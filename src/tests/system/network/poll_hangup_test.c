@@ -4,7 +4,8 @@
  *
  * poll() reports POLLHUP for a stream socket only when neither direction
  * can be used any more. When only the peer has finished sending, the socket
- * is readable (end of stream) and still writable, without POLLHUP.
+ * is readable (end of stream) and still writable, without POLLHUP. This
+ * also holds for an accepted connection.
  */
 
 
@@ -92,8 +93,9 @@ main()
 	shutdown(server, SHUT_WR);
 	usleep(100000);
 	revents = poll_events(server, POLLIN | POLLOUT, 1000);
-	check((revents & POLLHUP) != 0 && (revents & POLLOUT) == 0,
-		"both sides finished sending: POLLHUP, no POLLOUT", revents);
+	check((revents & POLLHUP) != 0 && (revents & POLLIN) != 0,
+		"both sides finished sending: POLLHUP and POLLIN", revents);
+		// (POLLOUT too, as on Linux: a write() fails at once)
 	close(client);
 	close(server);
 
