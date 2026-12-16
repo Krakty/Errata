@@ -8,11 +8,13 @@
 // driven through the requests in <virtgpu_render.h>, which mirror the Linux
 // virtio-gpu DRM ioctls.
 //
-// Every request completes before the ioctl returns: commands go to the host
-// one at a time (the device's commandLock), and SUBMIT_3D is fenced, so its
-// response arrives only once the host GPU has finished it. A buffer is thus
-// never busy when userland sees it again, and VIRTGPU_RENDER_WAIT has nothing
-// to wait for.
+// Commands go to the host one at a time (the device's commandLock), and the
+// host processes them in order: a 3D transfer from the host comes after the
+// rendering submitted before it, and its data is in the guest pages once the
+// command is answered. Only host-visible blobs, which the CPU reads directly,
+// need to wait for the host GPU: VIRTGPU_RENDER_WAIT on one sends a fenced
+// empty submission if the context submitted work since its last fence (a
+// fence costs up to 20 ms with QEMU, which polls them).
 //
 // Buffers belong to the team that opened the file: requests from any other
 // team (a fork()ed child, say) are refused, and their CPU mappings are areas
@@ -71,6 +73,7 @@ struct render_client {
 	uint32			contextId;		// 0 until created
 	bool			contextCreated;
 	uint32			numRings;
+	bool			unfencedWork;	// submitted since the last fence
 
 	render_bo*		bos;
 };
@@ -894,7 +897,10 @@ render_execbuffer(render_client* client, void* buffer, size_t length)
 		submit.hdr.ring_idx = request.ring_idx;
 	}
 	submit.size = request.size;
-	return send_nodata(info, &submit, sizeof(submit), request.size, true);
+	status = send_nodata(info, &submit, sizeof(submit), request.size, false);
+	if (status == B_OK)
+		client->unfencedWork = true;
+	return status;
 }
 
 
@@ -933,8 +939,7 @@ render_transfer(render_client* client, uint32 type, void* buffer,
 	status = ensure_context(client);
 	if (status != B_OK)
 		return status;
-	// fenced: the data is in place once the ioctl returns
-	return send_nodata(info, &transfer, sizeof(transfer), 0, true);
+	return send_nodata(info, &transfer, sizeof(transfer));
 }
 
 
@@ -946,8 +951,23 @@ render_wait(render_client* client, void* buffer, size_t length)
 	if (status != B_OK)
 		return status;
 
-	// every command has completed before its ioctl returned
-	return find_bo(client, request.handle) != NULL ? B_OK : B_ENTRY_NOT_FOUND;
+	render_bo* bo = find_bo(client, request.handle);
+	if (bo == NULL)
+		return B_ENTRY_NOT_FOUND;
+	if (!bo->hostMapped || !client->unfencedWork)
+		return B_OK;
+	if ((request.flags & VIRTGPU_WAIT_NOWAIT) != 0)
+		return B_BUSY;
+
+	virtio_gpu_driver_info* info = client->info;
+	MutexLocker commandLocker(&info->commandLock);
+	struct virtio_gpu_cmd_submit submit = {};
+	submit.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+	submit.hdr.ctx_id = client->contextId;
+	status = send_nodata(info, &submit, sizeof(submit), 0, true);
+	if (status == B_OK)
+		client->unfencedWork = false;
+	return status;
 }
 
 

@@ -122,15 +122,17 @@ virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, voi
     size_t responseSize, size_t headerSize = 0)
 {
 	struct virtio_gpu_ctrl_hdr *hdr = (struct virtio_gpu_ctrl_hdr *)info->commandBuffer;
-	struct virtio_gpu_ctrl_hdr *responseHdr = (struct virtio_gpu_ctrl_hdr *)response;
 
 	if (cmdSize + responseSize > VIRTIO_GPU_COMMAND_AREA_SIZE)
 		return B_BAD_VALUE;
 
+	// Not fenced: the device answers once it has processed the command, and
+	// commands go one at a time. A fence would only delay the answer until
+	// the host's GPU is idle (QEMU polls its fences every 10 ms).
 	memcpy((void*)info->commandBuffer, cmd, cmdSize);
 	memset((void*)(info->commandBuffer + cmdSize), 0, responseSize);
-	hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
-	hdr->fence_id = ++info->fenceId;
+	hdr->flags &= ~VIRTIO_GPU_FLAG_FENCE;
+	hdr->fence_id = 0;
 
 	physical_entry entries[] {
 		{ info->commandPhysAddr, cmdSize },
@@ -151,10 +153,6 @@ virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, voi
 		return status;
 
 	memcpy(response, (void*)(info->commandBuffer + cmdSize), responseSize);
-
-	if (responseHdr->fence_id != info->fenceId) {
-		ERROR("response fence id not right\n");
-	}
 	return B_OK;
 }
 
@@ -467,10 +465,14 @@ virtio_update_thread(void *arg)
 
 	while (info->updateThreadRunning) {
 		bigtime_t start = system_time();
-		MutexLocker commandLocker(&info->commandLock);
-		virtio_gpu_transfer_to_host_2d(info, info->displayResourceId, info->displayWidth,
-			info->displayHeight);
-		virtio_gpu_flush_resource(info, info->displayResourceId, info->displayWidth, info->displayHeight);
+		{
+			// not held while sleeping: every other command waits for it
+			MutexLocker commandLocker(&info->commandLock);
+			virtio_gpu_transfer_to_host_2d(info, info->displayResourceId,
+				info->displayWidth, info->displayHeight);
+			virtio_gpu_flush_resource(info, info->displayResourceId,
+				info->displayWidth, info->displayHeight);
+		}
 		bigtime_t delay = system_time() - start;
 		if (delay < 20000)
 			snooze(20000 - delay);
