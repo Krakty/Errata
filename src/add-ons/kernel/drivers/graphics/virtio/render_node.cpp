@@ -71,7 +71,15 @@ struct render_syncobj {
 };
 
 
+struct render_client;
+
+
 struct render_bo {
+	render_bo*		original;		// GPU-only import, no mappings
+	int32			references;
+	render_bo*		nextGrant;
+	render_client*	owner;
+	team_id			recipient;
 	render_bo*		next;
 	uint32			handle;			// == the host resource ID
 	uint32			blobMem;		// 0 for RESOURCE_CREATE resources
@@ -89,7 +97,12 @@ struct render_bo {
 };
 
 
+static mutex sGrantLock = MUTEX_INITIALIZER("virtio_gpu grants");
+static render_bo* sGrants;
+
+
 struct render_client {
+	uint32			capset;
 	virtio_gpu_driver_info*	info;
 	team_id			team;
 	mutex			lock;
@@ -365,6 +378,7 @@ create_context(render_client* client, uint32 capsetId, uint32 numRings)
 		return status;
 	}
 
+	client->capset = capsetId;
 	client->numRings = numRings;
 	client->timelines = timelines;
 	client->timelineCount = numRings + 1;
@@ -520,6 +534,7 @@ new_bo(virtio_gpu_driver_info* info, size_t size, bool guestBacking)
 	if (bo == NULL)
 		return NULL;
 
+	bo->references = 1;
 	bo->size = ROUNDUP(size, B_PAGE_SIZE);
 	bo->kernelArea = -1;
 	bo->teamArea = -1;
@@ -540,30 +555,12 @@ new_bo(virtio_gpu_driver_info* info, size_t size, bool guestBacking)
 }
 
 
-/*!	Releases everything a buffer holds, on the host as well, once the host
-	is done with it. The buffer must not be in the client's list any more.
-	Called with the client's lock held.
-*/
 static void
-destroy_bo(render_client* client, render_bo* bo)
+release_backing(virtio_gpu_driver_info* info, render_bo* bo)
 {
-	virtio_gpu_driver_info* info = client->info;
+	if (atomic_add(&bo->references, -1) != 1)
+		return;
 
-	if (bo->teamArea >= 0)
-		vm_delete_area(client->team, bo->teamArea, true);
-
-	// Submissions still running may use it (the host keeps its own
-	// references, but its guest backing must stay until they are done).
-	if (bo->fence.seqno != 0
-		&& wait_fence(client, bo->fence, system_time() + 10000000)
-			!= B_OK) {
-		ERROR("resource %" B_PRIu32 ": still busy, released anyway\n",
-			bo->handle);
-	}
-
-	if (client->contextCreated)
-		ctx_resource(client, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, bo->handle,
-			false);
 	if (bo->hostMapped) {
 		struct virtio_gpu_resource_unmap_blob request = {};
 		request.hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
@@ -582,6 +579,60 @@ destroy_bo(render_client* client, render_bo* bo)
 	} else
 		unref_resource(info, bo->handle, false);
 	free(bo);
+}
+
+
+// Protected by sGrantLock. Only an open producer handle may be listed.
+static void
+revoke_grant(render_bo* bo)
+{
+	if (bo->owner == NULL)
+		return;
+	render_bo** link = &sGrants;
+	while (*link != bo)
+		link = &(*link)->nextGrant;
+	*link = bo->nextGrant;
+	bo->owner = NULL;
+}
+
+
+/*!	Releases everything a buffer holds, on the host as well, once the host
+	is done with it. The buffer must not be in the client's list any more.
+	Called with the client's lock held.
+*/
+static void
+destroy_bo(render_client* client, render_bo* bo)
+{
+	virtio_gpu_driver_info* info = client->info;
+
+	if (bo->original == NULL) {
+		MutexLocker locker(&sGrantLock);
+		revoke_grant(bo);
+	}
+
+	if (bo->teamArea >= 0)
+		vm_delete_area(client->team, bo->teamArea, true);
+
+	// Submissions still running may use it (the host keeps its own
+	// references, but its guest backing must stay until they are done).
+	if (bo->fence.seqno != 0
+		&& wait_fence(client, bo->fence, system_time() + 10000000)
+			!= B_OK) {
+		ERROR("resource %" B_PRIu32 ": still busy, released anyway\n",
+			bo->handle);
+	}
+
+	if (client->contextCreated)
+		ctx_resource(client, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, bo->handle,
+			false);
+	// The original backing stays pinned until all contexts detach, even
+	// when the producer exits before the consumer.
+	if (bo->original != NULL) {
+		render_bo* original = bo->original;
+		free(bo);
+		bo = original;
+	}
+	release_backing(info, bo);
 }
 
 
@@ -1323,6 +1374,86 @@ render_wait(render_client* client, void* buffer, size_t length)
 
 
 static status_t
+render_share(render_client* client, void* buffer, size_t length, bool import)
+{
+	virtgpu_render_share request;
+	status_t status = copy_request_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+
+	if (!import) {
+		render_bo* bo = find_bo(client, request.handle);
+		if (bo == NULL || bo->original != NULL)
+			return B_BAD_VALUE;
+
+		MutexLocker locker(&sGrantLock);
+		if (request.team < 0) {
+			revoke_grant(bo);
+			return B_OK;
+		}
+		if (request.acquire != 0) {
+			render_syncobj* acquire = find_syncobj(client, request.acquire);
+			if (acquire == NULL)
+				return B_BAD_VALUE;
+			if (!acquire->hasFence || !fence_signalled(client, acquire->fence))
+				return B_BUSY;
+		}
+		if (bo->owner != NULL || atomic_get(&bo->references) != 1
+			|| !fence_signalled(client, bo->fence)) {
+			return B_BUSY;
+		}
+		bo->owner = client;
+		bo->recipient = request.team;
+		bo->nextGrant = sGrants;
+		sGrants = bo;
+		return B_OK;
+	}
+
+	if (find_bo(client, request.handle) != NULL)
+		return B_NAME_IN_USE;
+	status = ensure_context(client);
+	if (status != B_OK)
+		return status;
+
+	render_bo* imported = (render_bo*)calloc(1, sizeof(render_bo));
+	if (imported == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter deleter(imported);
+	{
+		MutexLocker locker(&sGrantLock);
+		render_bo* bo = sGrants;
+		while (bo != NULL && (bo->owner->info != client->info
+				|| bo->handle != request.handle)) {
+			bo = bo->nextGrant;
+		}
+		if (bo == NULL || bo->owner->team != request.team
+			|| bo->recipient != client->team || bo->owner->capset != client->capset)
+			return B_NOT_ALLOWED;
+
+		revoke_grant(bo);
+		atomic_add(&bo->references, 1);
+		imported->original = bo;
+		imported->size = bo->size;
+		imported->handle = bo->handle;
+		imported->blobMem = bo->blobMem;
+		imported->kernelArea = -1;
+		imported->teamArea = -1;
+	}
+	status = ctx_resource(client, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+		imported->handle, true);
+	if (status != B_OK) {
+		// Drop the pin without detaching a resource that never attached.
+		release_backing(client->info, imported->original);
+		return status;
+	}
+	imported->next = client->bos;
+	client->bos = imported;
+	deleter.Detach();
+	return B_OK;
+}
+
+
+static status_t
 render_close_handle(render_client* client, void* buffer, size_t length)
 {
 	virtgpu_render_close_handle request;
@@ -1721,6 +1852,9 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, buffer, length);
 		case VIRTGPU_RENDER_WAIT:
 			return render_wait(client, buffer, length);
+		case VIRTGPU_RENDER_SHARE:
+		case VIRTGPU_RENDER_IMPORT:
+			return render_share(client, buffer, length, op == VIRTGPU_RENDER_IMPORT);
 		case VIRTGPU_RENDER_CLOSE_HANDLE:
 			return render_close_handle(client, buffer, length);
 		case VIRTGPU_RENDER_SYNCOBJ_CREATE:

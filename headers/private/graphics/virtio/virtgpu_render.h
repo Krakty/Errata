@@ -30,8 +30,8 @@
  *   queues its commands; Linux queues them once they have signalled.
  * - Syncobj timeouts are absolute, in nanoseconds of system_time() (which
  *   is what CLOCK_MONOTONIC counts), as Linux's are of CLOCK_MONOTONIC.
- * - No buffer sharing between teams (no GEM names, no PRIME), and no sync
- *   object export.
+ * - SHARE grants one other team a GPU-only attachment. No global GEM
+ *   names, PRIME file descriptors or sync object export.
  */
 #ifndef _VIRTGPU_RENDER_H
 #define _VIRTGPU_RENDER_H
@@ -67,6 +67,8 @@ enum {
 	VIRTGPU_RENDER_SYNCOBJ_SIGNAL,
 	VIRTGPU_RENDER_SYNCOBJ_TRANSFER,
 	VIRTGPU_RENDER_SYNCOBJ_QUERY,
+	VIRTGPU_RENDER_SHARE,
+	VIRTGPU_RENDER_IMPORT,
 };
 
 
@@ -230,6 +232,17 @@ struct virtgpu_render_context_init {
 	uint32	pad;
 	uint64	ctx_set_params;	// user pointer to virtgpu_render_context_set_param[]
 };
+
+// SHARE: allow one import by team after the producer has finished its
+// writes. Set team to -1 to withdraw an unused grant. IMPORT: team names
+// the producer. The imported handle is closed like any other handle.
+struct virtgpu_render_share {
+	uint32	handle;
+	int32	team;
+	uint32	acquire;	// optional producer syncobj, must be signalled
+	uint32	pad;
+};
+
 
 // VIRTGPU_RENDER_CLOSE_HANDLE: drm_gem_close's layout.
 struct virtgpu_render_close_handle {
