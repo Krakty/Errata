@@ -99,6 +99,13 @@ typedef struct {
 	status_t (*setup_interrupt)(void* cookie, uint16 queueCount);
 	status_t (*free_interrupt)(void* cookie);
 	void	(*notify_queue)(void* cookie, uint16 queue);
+
+	// Looks up the device's shared memory region with the given ID (virtio
+	// 1.2, 2.10). The region is device memory the driver may map; it is not
+	// mapped here. Returns B_ENTRY_NOT_FOUND if the device has no such
+	// region, B_NOT_SUPPORTED if the transport cannot describe one.
+	status_t (*get_shared_memory_region)(void* cookie, uint8 id,
+		phys_addr_t* _address, uint64* _size);
 } virtio_sim_interface;
 
 
@@ -146,6 +153,11 @@ typedef struct {
 
 	bool (*queue_dequeue)(virtio_queue queue, void** _cookie,
 		uint32* _usedLength);
+
+	// Physical address and size of the device's shared memory region with
+	// the given ID. The driver maps it itself; see virtio_sim_interface.
+	status_t (*get_shared_memory_region)(virtio_device cookie, uint8 id,
+		phys_addr_t* _address, uint64* _size);
 
 } virtio_device_interface;
 

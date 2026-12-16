@@ -189,6 +189,20 @@ VirtioDevice::WriteDeviceConfig(uint8 offset, const void* buffer,
 
 
 status_t
+VirtioDevice::GetSharedMemoryRegion(uint8 id, phys_addr_t* _address,
+	uint64* _size)
+{
+	if (_address == NULL || _size == NULL)
+		return B_BAD_VALUE;
+	// Controllers built before shared memory support leave this NULL.
+	if (fController->get_shared_memory_region == NULL)
+		return B_NOT_SUPPORTED;
+	return fController->get_shared_memory_region(fCookie, id, _address,
+		_size);
+}
+
+
+status_t
 VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 	uint16 *requestedSizes)
 {
