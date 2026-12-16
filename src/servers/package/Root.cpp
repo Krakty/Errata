@@ -558,16 +558,17 @@ Root::_JobRunner()
 /*static*/ void
 Root::_ShowError(const char* errorMessage)
 {
+	ERROR("Root::_ShowError(): %s\n", errorMessage);
+
 	BServer* server = dynamic_cast<BServer*>(be_app);
 	if (server != NULL && server->InitGUIContext() == B_OK) {
 		BAlert* alert = new(std::nothrow) BAlert("Package error",
 			errorMessage, "OK", NULL, NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
 		if (alert != NULL) {
 			alert->SetShortcut(0, B_ESCAPE);
-			alert->Go();
-			return;
+			// Don't wait for the user: the job thread must go on with the
+			// other package jobs, and there may be nobody at the screen.
+			alert->Go(NULL);
 		}
 	}
-
-	ERROR("Root::_ShowError(): %s\n", errorMessage);
 }
