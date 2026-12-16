@@ -880,7 +880,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 				lastOffset, lastBuffer, lastPageOffset, lastLeft,
 				lastReservedPages, &reservation);
 			if (status != B_OK)
-				return status;
+				return partial(status);
 
 			// Since satisfy_cache_io() unlocks the cache, we need to look up
 			// the page again.
@@ -1001,44 +1001,57 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 }
 
 
+/*!	Touches every page of \a buffer, so that its pages are mapped, waiting
+	for busy pages if needed. The contents of the buffer are preserved.
+*/
+static status_t
+fault_in_buffer(addr_t buffer, size_t size, bool writable)
+{
+	const addr_t end = buffer + size;
+	for (addr_t address = buffer; address < end;
+			address = ROUNDDOWN(address, B_PAGE_SIZE) + B_PAGE_SIZE) {
+		uint8 value;
+		if (user_memcpy(&value, (void*)address, 1) != B_OK)
+			return B_BAD_ADDRESS;
+		if (writable && user_memcpy((void*)address, &value, 1) != B_OK)
+			return B_BAD_ADDRESS;
+	}
+
+	return B_OK;
+}
+
+
 static status_t
 cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 	size_t* _size, bool doWrite)
 {
-	size_t originalSize = *_size;
+	const size_t size = *_size;
+	const int32 kMaxRetries = 8;
 
-	thread_get_current_thread()->page_fault_waits_allowed--;
-	status_t status = do_cache_io(ref, cookie, offset, buffer, _size, doWrite);
-	thread_get_current_thread()->page_fault_waits_allowed++;
+	for (int32 retries = 0;; retries++) {
+		thread_get_current_thread()->page_fault_waits_allowed--;
+		status_t status = do_cache_io(ref, cookie, offset, buffer, _size,
+			doWrite);
+		thread_get_current_thread()->page_fault_waits_allowed++;
 
-	if (status == B_BUSY) {
-		// This likely means that fault handler would've needed to wait for a page,
-		// but we can't allow that here because it could be one of our pages that
-		// it would've waited on, which would cause a deadlock.
-		// Call memset so that all pages are faulted in, and retry.
-		off_t retryOffset = offset;
-		addr_t retryBuffer = buffer;
-		size_t retrySize = originalSize;
-		if (*_size != originalSize) {
-			retryOffset += *_size;
-			retryBuffer += *_size;
-			retrySize -= *_size;
+		// The buffer is accessed without waiting for busy pages, since it
+		// could be one of our own pages that the fault would wait for, which
+		// would deadlock. A fault that would have to wait fails instead, and
+		// user_memcpy() reports it as B_BAD_ADDRESS. Fault the buffer in
+		// with waits allowed, and try again: an invalid buffer fails there.
+		// do_cache_io() only returns an error if it made no progress.
+		if (status == B_OK || buffer == 0 || retries == kMaxRetries
+			|| (status != B_BAD_ADDRESS && status != B_BUSY)) {
+			return status;
 		}
-		if (IS_USER_ADDRESS(buffer)) {
-			status = user_memset((void*)retryBuffer, 0, retrySize);
-		} else {
-			memset((void*)retryBuffer, 0, retrySize);
-			status = B_OK;
-		}
-		if (status == B_OK) {
-			thread_get_current_thread()->page_fault_waits_allowed--;
-			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &retrySize, doWrite);
-			*_size += retrySize;
-			thread_get_current_thread()->page_fault_waits_allowed++;
-		}
+
+		// For a write, the buffer is the source: only read from it
+		status = fault_in_buffer(buffer, size, !doWrite);
+		if (status != B_OK)
+			return status;
+
+		*_size = size;
 	}
-
-	return status;
 }
 
 
