@@ -1056,7 +1056,10 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 			// The end of the stream after our own shutdown(SHUT_WR): now
 			// both directions are closed. (The send side state cannot be
 			// asked for here, protocols notify with their locks held.)
+			// A write fails at once now, too: a poll() waiting for POLLOUT
+			// must not get POLLHUP alone.
 			notify_select_event_pool(socket->select_pool, B_SELECT_DISCONNECTED);
+			notify_select_event_pool(socket->select_pool, B_SELECT_WRITE);
 		}
 		if (event == B_SELECT_ERROR) {
 			// always notify read/write on error
@@ -1763,9 +1766,13 @@ socket_shutdown(net_socket* _socket, int direction)
 
 		MutexLocker _(socket->lock);
 		socket->send_shut_down = true;
-		if (readClosed && socket->select_pool != NULL) {
-			notify_select_event_pool(socket->select_pool,
-				B_SELECT_DISCONNECTED);
+		if (socket->select_pool != NULL) {
+			// writing fails at once from now on: that does not block
+			notify_select_event_pool(socket->select_pool, B_SELECT_WRITE);
+			if (readClosed) {
+				notify_select_event_pool(socket->select_pool,
+					B_SELECT_DISCONNECTED);
+			}
 		}
 	}
 	return status;
