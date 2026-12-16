@@ -1178,9 +1178,15 @@ rule AddHaikuImageDisabledPackages packages
 {
 	# AddHaikuImageDisabledPackages <packages> ;
 	# Adds the given packages for <packages> to the image, in the _packages_
-	# directory, so they can be later enabled in Installer.
+	# directory, so they can be later enabled in Installer. With
+	# HAIKU_ACTIVATE_DEVELOPMENT_PACKAGES = 1 (an image that is booted
+	# directly, never installed) they are activated instead.
 
-	AddHaikuImagePackages $(packages) : _packages_ ;
+	if $(HAIKU_ACTIVATE_DEVELOPMENT_PACKAGES) = 1 {
+		AddHaikuImageSystemPackages $(packages) ;
+	} else {
+		AddHaikuImagePackages $(packages) : _packages_ ;
+	}
 }
 
 rule IsHaikuImagePackageAdded package
