@@ -14,7 +14,7 @@ class TLSBlock;
 
 class TLSBlockTemplate {
 public:
-						TLSBlockTemplate() {}
+						TLSBlockTemplate() : fStaticOffset(0) {}
 	inline				TLSBlockTemplate(void* address, size_t fileSize,
 							size_t memorySize, size_t memoryAlignment);
 
@@ -26,8 +26,20 @@ public:
 
 			TLSBlock	CreateBlock();
 
+			size_t		MemorySize() const	{ return fMemorySize; }
+			size_t		MemoryAlignment() const
+							{ return fMemoryAlignment; }
+			void		CopyInitialData(void* block) const;
+
+			void		SetStaticOffset(size_t offset)
+							{ fStaticOffset = offset; }
+			size_t		StaticOffset() const	{ return fStaticOffset; }
+								// distance of the static block below
+								// the thread pointer, 0 if dynamic
+
 private:
 			unsigned	fGeneration;
+			size_t		fStaticOffset;
 
 			void*		fAddress;
 			size_t		fFileSize;
@@ -48,6 +60,10 @@ public:
 
 			TLSBlock	CreateBlock(unsigned dso);
 
+			bool		AssignStaticBlock(unsigned dso);
+			size_t		StaticOffset(unsigned dso) const;
+			status_t	InstallStaticBlocks();
+
 private:
 	inline				TLSBlockTemplates();
 
@@ -57,12 +73,14 @@ private:
 
 			utility::vector<TLSBlockTemplate>	fTemplates;
 			utility::vector<unsigned>	fFreeDSOs;
+			size_t		fStaticSize;
 };
 
 
 TLSBlockTemplate::TLSBlockTemplate(void* address, size_t fileSize,
 	size_t memorySize, size_t memoryAlignment)
 	:
+	fStaticOffset(0),
 	fAddress(address),
 	fFileSize(fileSize),
 	fMemorySize(memorySize),

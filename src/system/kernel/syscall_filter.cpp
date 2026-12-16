@@ -162,6 +162,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 
 	// BASIC: the team's own threads
 	{ "_kern_spawn_thread", BASIC, kCheckNone },
+	{ "_kern_set_static_tls", BASIC, kCheckNone },
 	{ "_kern_kill_thread", BASIC, kCheckThread },
 	{ "_kern_suspend_thread", BASIC, kCheckThread },
 	{ "_kern_resume_thread", BASIC, kCheckThread },

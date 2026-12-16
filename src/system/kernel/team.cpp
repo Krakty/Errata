@@ -475,6 +475,9 @@ Team::Team(team_id id, bool kernel)
 	user_data_size = 0;
 	free_user_threads = NULL;
 
+	static_tls_image = 0;
+	static_tls_size = 0;
+
 	commpage_address = NULL;
 
 	clear_team_debug_info(&debug_info, true);
@@ -2043,6 +2046,8 @@ exec_team_args(struct team_arg* teamArgs)
 
 	delete_team_user_data(team);
 	vm_delete_areas(team->address_space, false);
+	team->static_tls_image = 0;
+	team->static_tls_size = 0;
 	xsi_sem_undo(team);
 	delete_owned_ports(team);
 	sem_delete_owned_sems(team);
@@ -2232,6 +2237,10 @@ fork_team(void)
 
 	team->commpage_address = parentTeam->commpage_address;
 
+	// the address space is copied, so is the static TLS image
+	team->static_tls_image = parentTeam->static_tls_image;
+	team->static_tls_size = parentTeam->static_tls_size;
+
 	// Inherit the parent's user/group.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
@@ -2319,6 +2328,7 @@ fork_team(void)
 
 	thread->user_stack_base = parentThread->user_stack_base;
 	thread->user_stack_size = parentThread->user_stack_size;
+	thread->user_static_tls_size = parentThread->user_static_tls_size;
 	thread->user_local_storage = parentThread->user_local_storage;
 	thread->sig_block_mask = parentThread->sig_block_mask;
 	thread->signal_stack_base = parentThread->signal_stack_base;

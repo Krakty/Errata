@@ -5,6 +5,7 @@
 
 
 #include "runtime_loader_private.h"
+#include "elf_tls.h"
 
 #include <runtime_loader.h>
 
@@ -65,12 +66,29 @@ relocate_rela(image_t* rootImage, image_t* image, Elf64_Rela* rel,
 			case R_X86_64_DTPOFF64:
 				relocValue = symAddr;
 				break;
+			case R_X86_64_TPOFF32:
+			case R_X86_64_TPOFF64:
+			{
+				// initial-exec: offset from the thread pointer to the
+				// variable in the static TLS
+				image_t* tlsImage = symbolImage != NULL ? symbolImage : image;
+				size_t staticOffset = TLSBlockTemplates::Get().StaticOffset(
+					tlsImage->dso_tls_id);
+				if (staticOffset == 0) {
+					FATAL("%s: initial-exec TLS reference into %s, which has "
+						"no static TLS\n", image->path, tlsImage->path);
+					return B_BAD_DATA;
+				}
+				relocValue = symAddr + rel[i].r_addend - staticOffset;
+				break;
+			}
 			default:
 				TRACE(("unhandled relocation type %d\n", type));
 				return B_BAD_DATA;
 		}
 
-		if (type == R_X86_64_PC32 || type == R_X86_64_DTPOFF32)
+		if (type == R_X86_64_PC32 || type == R_X86_64_DTPOFF32
+			|| type == R_X86_64_TPOFF32)
 			*(Elf32_Addr *)relocAddr = relocValue;
 		else
 			*(Elf64_Addr *)relocAddr = relocValue;

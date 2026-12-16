@@ -534,6 +534,84 @@ preload_addons()
 }
 
 
+#ifdef __x86_64__
+/*!	Makes static the TLS that the initial-exec references (R_X86_64_TPOFF64)
+	of \a image point into.
+*/
+static void
+assign_static_tls_of_references(image_t* rootImage, image_t* image)
+{
+	SymbolLookupCache cache(image);
+
+	for (int pass = 0; pass < 2; pass++) {
+		Elf64_Rela* rel = pass == 0 ? image->rela : (Elf64_Rela*)image->pltrel;
+		size_t length = pass == 0 ? image->rela_len : image->pltrel_len;
+		if (rel == NULL)
+			continue;
+
+		for (size_t i = 0; i < length / sizeof(Elf64_Rela); i++) {
+			int type = ELF64_R_TYPE(rel[i].r_info);
+			if (type != R_X86_64_TPOFF64 && type != R_X86_64_TPOFF32)
+				continue;
+
+			image_t* tlsImage = image;
+			int symIndex = ELF64_R_SYM(rel[i].r_info);
+			if (symIndex != 0) {
+				Elf64_Addr symAddr;
+				image_t* symbolImage = NULL;
+				if (resolve_symbol(rootImage, image, SYMBOL(image, symIndex),
+						&cache, &symAddr, &symbolImage) != B_OK) {
+					continue;
+				}
+				if (symbolImage != NULL)
+					tlsImage = symbolImage;
+			}
+
+			TLSBlockTemplates::Get().AssignStaticBlock(tlsImage->dso_tls_id);
+		}
+	}
+}
+#endif
+
+
+/*!	Puts into the static TLS the TLS of the images loaded with the program
+	that need it: position independent executables, which may use the
+	local-exec model, and images whose TLS is referenced with the initial-exec
+	model. The others keep dynamic TLS, as do libraries loaded later; an
+	initial-exec reference to those cannot be relocated.
+*/
+static status_t
+assign_static_tls(image_t* programImage)
+{
+	TLSBlockTemplates& templates = TLSBlockTemplates::Get();
+
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		if ((image->flags & RFLAG_RELOCATED) != 0
+			|| (image->flags & RFLAG_STATIC_TLS) == 0
+			|| image->dso_tls_id == unsigned(-1)) {
+			continue;
+		}
+
+		if (!templates.AssignStaticBlock(image->dso_tls_id)) {
+			FATAL("%s: the TLS does not fit into the static TLS\n",
+				image->path);
+			return B_NO_MEMORY;
+		}
+	}
+
+#ifdef __x86_64__
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		if ((image->flags & RFLAG_RELOCATED) == 0)
+			assign_static_tls_of_references(programImage, image);
+	}
+#endif
+
+	return B_OK;
+}
+
+
 //	#pragma mark - libroot.so exported functions
 
 
@@ -567,9 +645,20 @@ load_program(char const *path, void **_entry)
 	// This results in the desired symbol resolution for dlopen()ed libraries.
 	set_image_flags_recursively(gProgramImage, RTLD_GLOBAL);
 
+	status = assign_static_tls(gProgramImage);
+	if (status < B_OK)
+		goto err;
+
 	status = relocate_dependencies(gProgramImage);
 	if (status < B_OK)
 		goto err;
+
+	status = TLSBlockTemplates::Get().InstallStaticBlocks();
+	if (status < B_OK) {
+		FATAL("%s: Could not set up the static TLS: %s\n",
+			gProgramImage->path, strerror(status));
+		goto err;
+	}
 
 	inject_runtime_loader_api(gProgramImage);
 
