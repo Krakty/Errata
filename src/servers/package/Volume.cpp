@@ -157,6 +157,7 @@ Volume::Volume(BLooper* looper)
 	fPendingNodeMonitorEventsLock("pending node monitor events"),
 	fPendingNodeMonitorEvents(),
 	fNodeMonitorEventHandleTime(0),
+	fNodeMonitorEventMessagesPending(0),
 	fPackagesToBeActivated(),
 	fPackagesToBeDeactivated(),
 	fLocationInfoReply(B_MESSAGE_GET_INSTALLATION_LOCATION_INFO_REPLY),
@@ -674,11 +675,27 @@ Volume::MessageReceived(BMessage* message)
 		}
 
 		case kHandleNodeMonitorEvents:
-			if (fListener != NULL) {
-				if (system_time() >= fNodeMonitorEventHandleTime)
-					fListener->VolumeNodeMonitorEventOccurred(this);
+		{
+			if (fNodeMonitorEventMessagesPending > 0)
+				fNodeMonitorEventMessagesPending--;
+			if (fListener == NULL)
+				break;
+
+			bigtime_t now = system_time();
+			if (now >= fNodeMonitorEventHandleTime) {
+				fListener->VolumeNodeMonitorEventOccurred(this);
+			} else if (fNodeMonitorEventMessagesPending == 0) {
+				// This message arrived before the handling time (a little
+				// early, or a later event moved the time and its message got
+				// lost), and no other message is outstanding. Nothing else
+				// would handle the pending events until the next change in
+				// the packages directory, and a removed package would stay
+				// active until then. Schedule another message.
+				_ScheduleNodeMonitorEventHandling(
+					fNodeMonitorEventHandleTime - now);
 			}
 			break;
+		}
 
 		default:
 			BHandler::MessageReceived(message);
@@ -914,9 +931,27 @@ Volume::_QueueNodeMonitorEvent(const BString& name, bool wasCreated)
 
 	fNodeMonitorEventHandleTime
 		= system_time() + kNodeMonitorEventHandlingDelay;
+	_ScheduleNodeMonitorEventHandling(kNodeMonitorEventHandlingDelay);
+}
+
+
+void
+Volume::_ScheduleNodeMonitorEventHandling(bigtime_t delay)
+{
 	BMessage message(kHandleNodeMonitorEvents);
-	BMessageRunner::StartSending(this, &message, kNodeMonitorEventHandlingDelay,
-		1);
+	status_t error = BMessageRunner::StartSending(this, &message, delay, 1);
+	if (error == B_OK) {
+		fNodeMonitorEventMessagesPending++;
+		return;
+	}
+
+	// Without the message the pending events would only be handled with the
+	// next change in the packages directory. Handle them now instead.
+	ERROR("Volume::_ScheduleNodeMonitorEventHandling(): failed to start the "
+		"message runner: %s\n", strerror(error));
+	fNodeMonitorEventHandleTime = 0;
+	if (fListener != NULL)
+		fListener->VolumeNodeMonitorEventOccurred(this);
 }
 
 
