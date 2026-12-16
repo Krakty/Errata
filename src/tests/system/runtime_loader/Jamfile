@@ -24,3 +24,7 @@ Depends tls_dlopen_threads_test : tls_dlopen_threads_module.so ;
 
 # static_tls_debugged_team_test.sh: run on Haiku with a C compiler; starts
 # programs under a team debugger and checks they set up their static TLS.
+
+# test_tls_stress.sh builds these with the native gcc, too
+SimpleTest tls_stress_test : tls_stress_test.c ;
+Addon tls_stress_module.so : tls_stress_module.c ;
