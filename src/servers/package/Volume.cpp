@@ -1244,8 +1244,7 @@ Volume::_GetActivePackages(int fd)
 	_DumpState(fLatestState);
 #endif
 
-	if (fAllPackagesAssumedActive)
-		_HandlePackagesAddedBeforeWatching(request);
+	_HandlePackagesAddedBeforeWatching(request);
 
 	// check whether that matches the expected state
 	if (_CheckActivePackagesMatchLatestState(request)) {
@@ -1318,7 +1317,13 @@ Volume::_HandlePackagesAddedBeforeWatching(
 				break;
 			}
 		}
-		if (!active)
+		// With an activation file, the packages it does not list were not
+		// activated by packagefs either (unless it named a package that is
+		// gone, then packagefs activates all): a stale file, or packages
+		// copied in while the volume was not mounted. Unless the latest state
+		// has them active (a transaction for the next boot), no event will
+		// come for them either.
+		if (!active && (fAllPackagesAssumedActive || !package->IsActive()))
 			addedPackages.AddItem(package);
 	}
 
