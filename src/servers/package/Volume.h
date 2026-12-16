@@ -158,6 +158,8 @@ private:
 			void				_HandleEntryMoved(const BMessage* message);
 			void				_QueueNodeMonitorEvent(const BString& name,
 									bool wasCreated);
+			void				_ScheduleNodeMonitorEventHandling(
+									bigtime_t delay);
 
 			void				_PackagesEntryCreated(const char* name);
 			void				_PackagesEntryRemoved(const char* name);
@@ -208,6 +210,8 @@ private:
 			BLocker				fPendingNodeMonitorEventsLock;
 			NodeMonitorEventList fPendingNodeMonitorEvents;
 			bigtime_t			fNodeMonitorEventHandleTime;
+			int32				fNodeMonitorEventMessagesPending;
+									// only accessed in the looper thread
 			PackageSet			fPackagesToBeActivated;
 			PackageSet			fPackagesToBeDeactivated;
 			BMessage			fLocationInfoReply;
