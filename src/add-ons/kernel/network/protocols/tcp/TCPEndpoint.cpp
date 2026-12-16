@@ -1017,7 +1017,13 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	if (fState == CLOSED || fState == LISTEN) {
 		if (socket->error != B_OK)
 			return socket->error;
-		return ENOTCONN;
+		if (fState == CLOSED && fFinishReceived
+			&& fReceiveQueue.Available() == 0) {
+			// the peer closed the connection in order: end of stream
+			return B_OK;
+		}
+		if (fState == LISTEN || fReceiveQueue.Available() == 0)
+			return ENOTCONN;
 	}
 
 	bigtime_t timeout = 0;
@@ -1054,6 +1060,10 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 				break;
 			if (socket->error != B_OK)
 				return socket->error;
+			if (fFinishReceived) {
+				// the peer closed the connection in order: end of stream
+				return B_OK;
+			}
 			return ENOTCONN;
 		}
 

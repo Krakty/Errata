@@ -96,6 +96,12 @@ main()
 	check((revents & POLLHUP) != 0 && (revents & POLLIN) != 0,
 		"both sides finished sending: POLLHUP and POLLIN", revents);
 		// (POLLOUT too, as on Linux: a write() fails at once)
+	errno = 0;
+	check(read(server, buffer, sizeof(buffer)) == 0,
+		"both sides finished sending: read() still returns 0", 0);
+	errno = 0;
+	check(read(client, buffer, sizeof(buffer)) == 0,
+		"both sides finished sending: read() on the other side returns 0", 0);
 	close(client);
 	close(server);
 
