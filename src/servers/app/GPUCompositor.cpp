@@ -3,6 +3,7 @@
 #include "Compositor.h"
 
 #include <dlfcn.h>
+#include <map>
 #include <new>
 #include <string.h>
 #include <unistd.h>
@@ -10,6 +11,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 
+#include "Desktop.h"
 #include "MallocBuffer.h"
 #include "Window.h"
 #include "WindowBuffer.h"
@@ -25,7 +27,7 @@
 	F(glGetString) F(glGetError) F(glCreateProgram) F(glCreateShader) \
 	F(glShaderSource) F(glCompileShader) F(glAttachShader) F(glDeleteShader) \
 	F(glLinkProgram) F(glGetProgramiv) F(glUseProgram) F(glGetUniformLocation) \
-	F(glUniform2f) F(glUniform4f) F(glGenTextures) F(glBindTexture) \
+	F(glDeleteTextures) F(glUniform2f) F(glUniform4f) F(glGenTextures) F(glBindTexture) \
 	F(glTexParameteri) F(glTexImage2D) F(glTexSubImage2D) F(glPixelStorei) \
 	F(glViewport) F(glEnable) F(glDisable) F(glBlendFuncSeparate) \
 	F(glScissor) F(glClearColor) F(glClear) F(glDrawArrays) F(glReadPixels)
@@ -38,8 +40,20 @@ struct Compositor::GPU {
 	bool Init();
 	bool Resize(uint32 width, uint32 height);
 	void Attach(GLenum type, const char* source);
-	void Draw(const RenderingBuffer& buffer, const BRegion& region,
-		uint8 alpha, bool useAlpha);
+	struct Texture {
+		GLuint name;
+		int32 width;
+		int32 height;
+		int32 revision;
+		BRegion valid;
+	};
+
+	typedef std::map<area_id, Texture> TextureMap;
+
+	void Prune(Desktop* desktop);
+	Texture* Bind(WindowBufferHWInterface* source);
+	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
+		WindowBufferHWInterface* source = NULL);
 	void Read(RenderingBuffer* target, const BRegion& damage);
 
 	void* library;
@@ -49,6 +63,9 @@ struct Compositor::GPU {
 	EGLSurface surface;
 	GLuint program;
 	GLuint texture;
+	TextureMap windows;
+	uint32 cachedPixels;
+	GLint originLocation;
 	GLint rectLocation;
 	GLint alphaLocation;
 	MallocBuffer* mask;
@@ -67,6 +84,7 @@ Compositor::GPU::GPU()
 	display(EGL_NO_DISPLAY),
 	context(EGL_NO_CONTEXT),
 	surface(EGL_NO_SURFACE),
+	cachedPixels(0),
 	mask(NULL),
 	reported(false)
 {
@@ -165,10 +183,11 @@ Compositor::GPU::Init()
 		"#version 300 es\n"
 		"precision highp float;\n"
 		"uniform highp sampler2D pixels;\n"
+		"uniform vec2 origin;\n"
 		"uniform vec2 alpha;\n"
 		"out vec4 color;\n"
 		"void main() {\n"
-		"  vec4 c = texelFetch(pixels, ivec2(gl_FragCoord.xy), 0);\n"
+		"  vec4 c = texelFetch(pixels, ivec2(gl_FragCoord.xy - origin), 0);\n"
 		"  color = vec4(c.rgb, alpha.x + alpha.y * c.a);\n"
 		"}\n");
 	glLinkProgram(program);
@@ -177,6 +196,7 @@ Compositor::GPU::Init()
 	if (!linked)
 		return false;
 	glUseProgram(program);
+	originLocation = glGetUniformLocation(program, "origin");
 	rectLocation = glGetUniformLocation(program, "rect");
 	alphaLocation = glGetUniformLocation(program, "alpha");
 	glDisable(GL_DITHER);
@@ -216,8 +236,10 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 		glBindTexture(GL_TEXTURE_2D, texture);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	} else
+	} else {
+		glBindTexture(GL_TEXTURE_2D, texture);
 		eglDestroySurface(display, surface);
+	}
 	surface = next;
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
 		GL_UNSIGNED_BYTE, NULL);
@@ -226,12 +248,122 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 }
 
 
+// Only the compositor thread owns GL names. A hidden, closed or reallocated
+// window no longer needs its texture, even if its former area is still mapped.
 void
-Compositor::GPU::Draw(const RenderingBuffer& buffer, const BRegion& region,
-	uint8 alpha, bool useAlpha)
+Compositor::GPU::Prune(Desktop* desktop)
+{
+	WindowList& list = desktop->CurrentWindows();
+	for (TextureMap::iterator it = windows.begin(); it != windows.end();) {
+		Window* window = list.FirstWindow();
+		for (; window != NULL; window = window->NextWindow(
+				desktop->CurrentWorkspace())) {
+			if (!window->IsHidden() && window->BufferInterface() != NULL
+				&& window->BufferInterface()->Buffer().Area() == it->first) {
+				break;
+			}
+		}
+		if (window != NULL) {
+			++it;
+			continue;
+		}
+
+		Texture& entry = it->second;
+		cachedPixels -= entry.width * entry.height;
+		glDeleteTextures(1, &entry.name);
+		windows.erase(it++);
+	}
+}
+
+
+Compositor::GPU::Texture*
+Compositor::GPU::Bind(WindowBufferHWInterface* source)
+{
+	// Direct writers don't invalidate the pixels they change. Use the
+	// uncached, screen-sized texture for those and for coverage masks.
+	if (source == NULL || source->Buffer().HasScreenLayout())
+		return NULL;
+
+	const WindowBuffer& buffer = source->Buffer();
+	int32 width = buffer.Frame().IntegerWidth() + 1;
+	int32 height = buffer.Frame().IntegerHeight() + 1;
+	if (width > (int32)mask->Width() || height > (int32)mask->Height())
+		return NULL;
+
+	// Cap retained texture storage at 64 MiB, in addition to the scratch
+	// texture. Larger working sets can still be drawn a region at a time.
+	const uint32 kMaxPixels = 64 * 1024 * 1024 / 4;
+	TextureMap::iterator it = windows.find(buffer.Area());
+	if (it != windows.end()
+		&& (it->second.width != width || it->second.height != height)) {
+		cachedPixels -= it->second.width * it->second.height;
+		glDeleteTextures(1, &it->second.name);
+		windows.erase(it);
+		it = windows.end();
+	}
+	if (it == windows.end()) {
+		if ((uint32)width * height > kMaxPixels - cachedPixels)
+			return NULL;
+
+		Texture& entry = windows[buffer.Area()];
+		entry.width = width;
+		entry.height = height;
+		entry.revision = source->Revision();
+		cachedPixels += width * height;
+		glGenTextures(1, &entry.name);
+		glBindTexture(GL_TEXTURE_2D, entry.name);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+			GL_UNSIGNED_BYTE, NULL);
+		return &entry;
+	}
+
+	Texture& entry = it->second;
+	glBindTexture(GL_TEXTURE_2D, entry.name);
+	int32 revision = source->Revision();
+	if (entry.revision != revision) {
+		entry.revision = revision;
+		entry.valid.MakeEmpty();
+	}
+	return &entry;
+}
+
+
+void
+Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
+	WindowBufferHWInterface* source)
 {
 	if (region.CountRects() == 0)
 		return;
+
+	Texture* cached = Bind(source);
+	if (cached == NULL)
+		glBindTexture(GL_TEXTURE_2D, texture);
+
+	// Validity is in window coordinates. A move changes only the origin,
+	// and drawing a previously occluded part uploads just the missing texels.
+	BPoint origin = cached != NULL ? source->Buffer().Frame().LeftTop()
+		: BPoint(0, 0);
+	glUniform2f(originLocation, origin.x, origin.y);
+	BRegion upload(region);
+	if (cached != NULL) {
+		upload.OffsetBy(-origin.x, -origin.y);
+		upload.Exclude(&cached->valid);
+		cached->valid.Include(&upload);
+	}
+	uint32 stride = source != NULL ? source->Buffer().BytesPerRow()
+		: mask->BytesPerRow();
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+	for (int32 i = 0; i < upload.CountRects(); i++) {
+		clipping_rect r = upload.RectAtInt(i);
+		const uint8* pixels = source != NULL
+			? source->Buffer().PixelAt(r.left + origin.x, r.top + origin.y)
+			: (const uint8*)mask->Bits() + (size_t)r.top * stride + r.left * 4;
+		glTexSubImage2D(GL_TEXTURE_2D, 0, r.left, r.top,
+			r.right - r.left + 1, r.bottom - r.top + 1, GL_RGBA,
+			GL_UNSIGNED_BYTE, pixels);
+	}
 
 	float opacity = alpha / 255.0f;
 	glUniform2f(alphaLocation, useAlpha ? 0 : opacity, useAlpha ? opacity : 0);
@@ -242,15 +374,10 @@ Compositor::GPU::Draw(const RenderingBuffer& buffer, const BRegion& region,
 
 	const float sx = 2.0f / mask->Width();
 	const float sy = 2.0f / mask->Height();
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, buffer.BytesPerRow() / 4);
 	for (int32 i = 0; i < region.CountRects(); i++) {
 		clipping_rect r = region.RectAtInt(i);
 		int32 width = r.right - r.left + 1;
 		int32 height = r.bottom - r.top + 1;
-		const uint8* pixels = (const uint8*)buffer.Bits()
-			+ (intptr_t)r.top * buffer.BytesPerRow() + (intptr_t)r.left * 4;
-		glTexSubImage2D(GL_TEXTURE_2D, 0, r.left, r.top, width, height,
-			GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		glUniform4f(rectLocation, sx * r.left - 1, sy * r.top - 1,
 			sx * width, sy * height);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -320,6 +447,7 @@ Compositor::_DrawGPU(const BRegion& damage)
 		return false;
 	}
 
+	gpu.Prune(fDesktop);
 	gpu.glEnable(GL_SCISSOR_TEST);
 	gpu.glClearColor(fBandColor.blue / 255.0f, fBandColor.green / 255.0f,
 		fBandColor.red / 255.0f, 1);
@@ -333,12 +461,12 @@ Compositor::_DrawGPU(const BRegion& damage)
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		const Layer* layer = fLayers[i];
 		Window* window = layer->window;
-		const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+		WindowBufferHWInterface* source = window->BufferInterface();
 		if (layer->shadow.CountRects() > 0) {
 			_DrawShadow(gpu.mask, window, layer->shadow, fShadowColumns, true);
-			gpu.Draw(*gpu.mask, layer->shadow, 255, true);
+			gpu.Draw(layer->shadow, 255, true);
 		}
-		gpu.Draw(buffer, layer->clear, layer->alpha, true);
+		gpu.Draw(layer->clear, layer->alpha, true, source);
 		if (layer->edge.CountRects() > 0) {
 			// CoverageFor can fail to allocate a corner. Never sample
 			// uninitialized pixels from the scratch buffer in that case.
@@ -349,9 +477,9 @@ Compositor::_DrawGPU(const BRegion& damage)
 					return false;
 			}
 			_BlendEdges(gpu.mask, window, layer->edge, layer->alpha, true);
-			gpu.Draw(*gpu.mask, layer->edge, 255, true);
+			gpu.Draw(layer->edge, 255, true);
 		}
-		gpu.Draw(buffer, layer->opaque, layer->alpha, false);
+		gpu.Draw(layer->opaque, layer->alpha, false, source);
 	}
 	gpu.Read(fBandTarget, damage);
 	if (gpu.glGetError() != GL_NO_ERROR) {

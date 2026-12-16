@@ -334,7 +334,8 @@ WindowBufferHWInterface::WindowBufferHWInterface(Compositor* compositor)
 	:
 	HWInterface(),
 	fCompositor(compositor),
-	fWindow(NULL)
+	fWindow(NULL),
+	fRevision(0)
 {
 }
 
@@ -521,5 +522,6 @@ WindowBufferHWInterface::Invalidate(const BRect& frame)
 void
 WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
+	atomic_add(&fRevision, 1);
 	fCompositor->Composite(region);
 }

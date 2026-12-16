@@ -2,6 +2,8 @@ SubDir HAIKU_TOP src tests servers app ;
 
 UsePrivateHeaders app graphics input interface shared storage ;
 
+SimpleTest CompositorWindowTest : CompositorWindowTest.cpp : be ;
+
 SimpleTest app_server_debug :
 	app_server_debug.cpp
 	: be
