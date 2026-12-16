@@ -1,5 +1,5 @@
 /*
- * Copyright 2006-2015, Haiku, Inc. All Rights Reserved.
+ * Copyright 2006-2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -42,6 +42,10 @@ private:
 			void				_Update(const BMessage& services);
 			status_t			_LaunchService(struct service& service,
 									int socket);
+			void				_ServiceExited(const BMessage& message);
+			void				_RestartService(const BMessage& message);
+			struct service*		_FindService(const char* name,
+									uint32 serial);
 			status_t			_Listener();
 	static	status_t			_Listener(void* self);
 
@@ -51,6 +55,7 @@ private:
 			ServiceNameMap		fNameMap;
 			ServiceSocketMap	fSocketMap;
 			uint32				fUpdate;
+			uint32				fNextSerial;
 			int					fReadPipe;
 			int					fWritePipe;
 			int					fMinSocket;
@@ -60,6 +65,8 @@ private:
 
 
 const static uint32 kMsgUpdateServices = 'srvU';
+const static uint32 kMsgServiceExited = 'srvX';
+const static uint32 kMsgRestartService = 'srvR';
 
 
 #endif	// SERVICES_H

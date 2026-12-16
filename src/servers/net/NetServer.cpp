@@ -384,6 +384,11 @@ NetServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgServiceExited:
+			// from a thread that waited for a service process
+			fServices.SendMessage(message);
+			break;
+
 		case kMsgIsServiceRunning:
 		{
 			// Forward the message to the handler that can answer it
