@@ -1693,6 +1693,19 @@ addrconfig(uint64_t *mask)
  		if (ifa->ifa_addr && (ifa->ifa_flags & IFF_UP)
  				&& !(ifa->ifa_flags & IFF_LOOPBACK)) {
 			assert(ifa->ifa_addr->sa_family < 64);
+#ifdef INET6
+			/*
+			 * Every interface with IPv6 has a link-local address,
+			 * which cannot reach anything beyond the link: it does
+			 * not make IPv6 a configured family (RFC 3493 6.1, as in
+			 * glibc). Otherwise a host without IPv6 connectivity is
+			 * handed AAAA records first and fails to connect.
+			 */
+			if (ifa->ifa_addr->sa_family == AF_INET6
+				&& IN6_IS_ADDR_LINKLOCAL(
+					&((struct sockaddr_in6*)ifa->ifa_addr)->sin6_addr))
+				continue;
+#endif
 #endif
 			*mask |= (uint64_t)1 << ifa->ifa_addr->sa_family;
 		}
