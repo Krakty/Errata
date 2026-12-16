@@ -237,6 +237,11 @@ static int gai_srvok(const char *);
 static int str2number(const char *);
 static int explore_fqdn(const struct addrinfo *, const char *,
     const char *, struct addrinfo **, struct servent_data *);
+#ifdef __HAIKU__
+static int is_localhost_name(const char *);
+static int explore_localhost(const struct addrinfo *, const char *,
+    struct addrinfo **, struct servent_data *);
+#endif
 static int explore_null(const struct addrinfo *,
     const char *, struct addrinfo **, struct servent_data *);
 static int explore_numeric(const struct addrinfo *, const char *,
@@ -1210,6 +1215,7 @@ explore_fqdn(const struct addrinfo *pai, const char *hostname,
 	struct addrinfo *result;
 	struct addrinfo *cur;
 	int error = 0;
+	int dispatchResult;
 	static const ns_dtab dtab[] = {
 		NS_FILES_CB(_files_getaddrinfo, NULL)
 		{ NSSRC_DNS, _dns_getaddrinfo, NULL },	/* force -DHESIOD */
@@ -1230,8 +1236,21 @@ explore_fqdn(const struct addrinfo *pai, const char *hostname,
 	if (get_portmatch(pai, servname, svd) != 0)
 		return 0;
 
-	switch (nsdispatch(&result, dtab, NSDB_HOSTS, "getaddrinfo",
-	    default_dns_files, hostname, pai, servname)) {
+	dispatchResult = nsdispatch(&result, dtab, NSDB_HOSTS, "getaddrinfo",
+	    default_dns_files, hostname, pai, servname);
+#ifdef __HAIKU__
+	/*
+	 * RFC 6761 6.3: "localhost" names are the loopback addresses, also
+	 * when the hosts file does not list them (as in a chroot without
+	 * network settings) and no DNS server can be asked.
+	 */
+	if (dispatchResult != NS_SUCCESS && is_localhost_name(hostname)) {
+		if (result)
+			freeaddrinfo(result);
+		return explore_localhost(pai, servname, res, svd);
+	}
+#endif
+	switch (dispatchResult) {
 	case NS_TRYAGAIN:
 		error = EAI_AGAIN;
 		goto free;
@@ -1262,6 +1281,73 @@ free:
 		freeaddrinfo(result);
 	return error;
 }
+
+#ifdef __HAIKU__
+/*
+ * Whether the name is "localhost" or a name below it (RFC 6761 6.3), with
+ * or without the final dot.
+ */
+static int
+is_localhost_name(const char *hostname)
+{
+	size_t length;
+
+	if (hostname == NULL)
+		return 0;
+	length = strlen(hostname);
+	if (length > 0 && hostname[length - 1] == '.')
+		length--;
+	if (length < 9 || strncasecmp(hostname + length - 9, "localhost", 9) != 0)
+		return 0;
+	return length == 9 || hostname[length - 10] == '.';
+}
+
+/*
+ * The loopback addresses for a "localhost" name: ::1 and 127.0.0.1 for
+ * PF_UNSPEC, as the hosts file lists them.
+ */
+static int
+explore_localhost(const struct addrinfo *requested, const char *servname,
+    struct addrinfo **res, struct servent_data *svd)
+{
+	static const int families[] = { AF_INET6, AF_INET };
+	struct addrinfo ai;
+	const struct addrinfo *pai = &ai;
+	struct addrinfo *cur;
+	struct addrinfo sentinel;
+	const struct afd *afd;
+	size_t i;
+	int error;
+
+	*res = NULL;
+	sentinel.ai_next = NULL;
+	cur = &sentinel;
+
+	for (i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+		if (requested->ai_family != PF_UNSPEC
+		    && requested->ai_family != families[i])
+			continue;
+		afd = find_afd(families[i]);
+		if (afd == NULL)
+			continue;
+		ai = *requested;
+		ai.ai_family = families[i];
+		GET_AI(cur->ai_next, afd, afd->a_loopback);
+		GET_PORT(cur->ai_next, servname, svd);
+		if (pai->ai_flags & AI_CANONNAME)
+			GET_CANONNAME(cur->ai_next, "localhost");
+		cur = cur->ai_next;
+	}
+
+	*res = sentinel.ai_next;
+	return 0;
+
+free:
+	if (sentinel.ai_next)
+		freeaddrinfo(sentinel.ai_next);
+	return error;
+}
+#endif
 
 /*
  * hostname == NULL.
