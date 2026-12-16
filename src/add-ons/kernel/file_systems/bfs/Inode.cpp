@@ -2140,6 +2140,12 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 			// a new one
 			if (run.length == 0)
 				continue;
+
+			// The rest of the run is a multiple of the double indirect
+			// block length now: add it
+			status = _AddBlockRun(transaction, data, run, size);
+			if (status != B_OK)
+				return status;
 		}
 	}
 	// update the size of the data stream
