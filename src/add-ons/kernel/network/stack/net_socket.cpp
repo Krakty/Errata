@@ -71,6 +71,8 @@ struct net_socket_private : net_socket,
 
 	bool						is_connected;
 	bool						is_in_socket_list;
+	bool						send_shut_down;
+		// shutdown(SHUT_WR or SHUT_RDWR) was called
 };
 
 
@@ -100,7 +102,8 @@ net_socket_private::net_socket_private()
 	child_count(0),
 	select_pool(NULL),
 	is_connected(false),
-	is_in_socket_list(false)
+	is_in_socket_list(false),
+	send_shut_down(false)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -992,9 +995,13 @@ socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 			break;
 		case B_SELECT_DISCONNECTED:
 		{
-			ssize_t available = socket_read_avail(socket);
-			if (available < 0)
+			// A hang-up (POLLHUP) means that neither direction can be used
+			// any more. If only the peer has finished sending, the socket
+			// is readable (at the end of the stream) and still writable.
+			if (socket_read_avail(socket) < 0
+				&& (socket->send_shut_down || socket_send_avail(socket) < 0)) {
 				notify_select_event(sync, event);
+			}
 			break;
 		}
 	}
@@ -1045,8 +1052,12 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 	if (notify && socket->select_pool != NULL) {
 		notify_select_event_pool(socket->select_pool, event);
 
-		if (event == B_SELECT_READ && value < 0)
+		if (event == B_SELECT_READ && value < 0 && socket->send_shut_down) {
+			// The end of the stream after our own shutdown(SHUT_WR): now
+			// both directions are closed. (The send side state cannot be
+			// asked for here, protocols notify with their locks held.)
 			notify_select_event_pool(socket->select_pool, B_SELECT_DISCONNECTED);
+		}
 		if (event == B_SELECT_ERROR) {
 			// always notify read/write on error
 			notify_select_event_pool(socket->select_pool, B_SELECT_READ);
@@ -1740,9 +1751,24 @@ socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 
 
 int
-socket_shutdown(net_socket* socket, int direction)
+socket_shutdown(net_socket* _socket, int direction)
 {
-	return socket->first_info->shutdown(socket->first_protocol, direction);
+	net_socket_private* socket = (net_socket_private*)_socket;
+
+	status_t status = socket->first_info->shutdown(socket->first_protocol,
+		direction);
+	if (status == B_OK && (direction == SHUT_WR || direction == SHUT_RDWR)) {
+		// (protocols lock themselves before the socket, so ask first)
+		bool readClosed = socket_read_avail(socket) < 0;
+
+		MutexLocker _(socket->lock);
+		socket->send_shut_down = true;
+		if (readClosed && socket->select_pool != NULL) {
+			notify_select_event_pool(socket->select_pool,
+				B_SELECT_DISCONNECTED);
+		}
+	}
+	return status;
 }
 
 
