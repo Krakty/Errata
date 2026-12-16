@@ -21,10 +21,12 @@
 #include <Bitmap.h>
 #include <Catalog.h>
 #include <Locale.h>
+#include <Messenger.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <TranslatorFormats.h>
 
+#include <ScreenSaverSettings.h>
 #include <WindowInfo.h>
 #include <WindowPrivate.h>
 
@@ -209,6 +211,8 @@ Screenshot::_New(bigtime_t delay)
 	if (delay > 0)
 		snooze(delay);
 
+	_WakeScreen();
+
 	_GetActiveWindowFrame();
 
 	// There is a bug in the drawEngine code that prevents the drawCursor
@@ -251,6 +255,29 @@ Screenshot::_New(bigtime_t delay)
 			bits += 4;
 		}
 	}
+}
+
+
+/*!	Taking a screenshot counts as activity: a running screen saver is asked
+	to quit, as it is on any input. Otherwise a screen nobody has touched for
+	a while, such as that of a virtual machine used over the network, is
+	captured as the blank screen saver: all black. A locked screen shows its
+	password window instead, as on input.
+*/
+void
+Screenshot::_WakeScreen()
+{
+	if (!be_roster->IsRunning(SCREEN_BLANKER_SIG))
+		return;
+
+	BMessenger blanker(SCREEN_BLANKER_SIG);
+	if (blanker.SendMessage(B_QUIT_REQUESTED) != B_OK)
+		return;
+
+	// Wait for it to quit, and for the windows below it to be redrawn.
+	for (int32 i = 0; i < 40 && be_roster->IsRunning(SCREEN_BLANKER_SIG); i++)
+		snooze(50000);
+	snooze(300000);
 }
 
 
