@@ -120,11 +120,13 @@ FetchFileJob::Execute()
 
 		// Try to resume the download where we left off
 		off_t currentPosition = 0;
+		fResumeOffset = 0;
 		BHttpRequest* http = dynamic_cast<BHttpRequest*>(fUrlRequest);
 		if (http != NULL && fTargetFile.GetSize(&currentPosition) == B_OK
 			&& currentPosition > 0) {
 			http->SetRangeStart(currentPosition);
 			fTargetFile.Seek(0, SEEK_END);
+			fResumeOffset = currentPosition;
 		}
 
 		thread_id thread = fUrlRequest->Run();
@@ -174,6 +176,26 @@ FetchFileJob::DownloadProgress(BUrlRequest*, off_t bytesReceived,
 		fTotalBytes = bytesTotal;
 		fDownloadProgress = (float)bytesReceived/bytesTotal;
 		NotifyStateListeners();
+	}
+}
+
+
+void
+FetchFileJob::HeadersReceived(BUrlRequest* request)
+{
+	if (fResumeOffset <= 0)
+		return;
+
+	// We asked for the rest of the file. A server that does not do ranges
+	// answers with the whole file (200 instead of 206 Partial Content):
+	// start over instead of appending it to what we already have.
+	const BHttpResult* httpResult
+		= dynamic_cast<const BHttpResult*>(&request->Result());
+	if (httpResult != NULL
+		&& httpResult->StatusCode() != B_HTTP_STATUS_PARTIAL_CONTENT) {
+		fTargetFile.SetSize(0);
+		fTargetFile.Seek(0, SEEK_SET);
+		fResumeOffset = 0;
 	}
 }
 
