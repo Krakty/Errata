@@ -50,6 +50,7 @@ public:
 									uint64* negotiated,
 									const char* (*get_feature_name)(uint64));
 			status_t 			ClearFeature(uint64 feature);
+			status_t			ReadDeviceFeatures(uint64* features);
 
 			status_t			ReadDeviceConfig(uint8 offset, void* buffer,
 									size_t bufferSize);
@@ -65,6 +66,7 @@ public:
 			status_t			SetupInterrupt(virtio_intr_func config_handler,
 									void *driverCookie);
 			status_t			FreeInterrupts();
+			status_t			SetIndirectSize(uint16 maxEntries);
 
 			uint16				Alignment() const { return fAlignment; }
 			uint64				Features() const { return fFeatures; }
@@ -96,6 +98,7 @@ private:
 			size_t				fQueueCount;
 			uint64				fFeatures;
 			uint16				fAlignment;
+			uint16				fIndirectSize;
 			bool				fVirtio1;
 
 			virtio_intr_func	fConfigHandler;
@@ -103,13 +106,11 @@ private:
 };
 
 
-class TransferDescriptor;
-
-
 class VirtioQueue {
 public:
 								VirtioQueue(VirtioDevice *device,
-									uint16 queueNumber, uint16 ringSize);
+									uint16 queueNumber, uint16 ringSize,
+									uint16 indirectMaxSize);
 								~VirtioQueue();
 			status_t			InitCheck() { return fStatus; }
 
@@ -119,35 +120,39 @@ public:
 			bool				IsFull() const { return fRingFree == 0; }
 			bool				IsEmpty() const { return fRingFree == fRingSize; }
 			uint16				Size() const { return fRingSize; }
+			uint16				FreeCount() const { return fRingFree; }
 
 			VirtioDevice*		Device() { return fDevice; }
 
 			status_t			QueueRequest(const physical_entry* vector,
 									size_t readVectorCount,
 									size_t writtenVectorCount,
-									void *cookie);
-			status_t			QueueRequestIndirect(
-									const physical_entry* vector,
-									size_t readVectorCount,
-									size_t writtenVectorCount,
-									void *cookie);
+									void *cookie, uint32 flags = 0);
 
 			status_t			SetupInterrupt(virtio_callback_func handler,
 									void *cookie);
 
+			// for the device: enable all interrupts (after DRIVER_OK) or
+			// disable them (before reset)
 			void				EnableInterrupt();
 			void				DisableInterrupt();
+
+			// for drivers, see virtio_device_interface
+			void				DriverDisableInterrupt();
+			bool				DriverEnableInterrupt();
 
 			bool				Dequeue(void** _cookie = NULL,
 									uint32* _usedLength = NULL);
 
 private:
-			void				UpdateAvailable(uint16 index);
-			uint16				QueueVector(uint16 insertIndex,
+			void				_SetInterruptsEnabled(bool enabled);
+			bool				_NeedsNotification();
+			uint16				_QueueVector(uint16 insertIndex,
 									struct vring_desc *desc,
 									const physical_entry* vector,
 									size_t readVectorCount,
 									size_t writtenVectorCount);
+			status_t			_AllocateIndirectTables();
 
 			VirtioDevice*		fDevice;
 			uint16				fQueueNumber;
@@ -157,13 +162,29 @@ private:
 			struct vring		fRing;
 			uint16				fRingHeadIndex;
 			uint16				fRingUsedIndex;
+				// next used ring entry to dequeue
+			uint16				fAvailableIndex;
+				// shadow of fRing.avail->idx
+			uint16				fNotifiedIndex;
+				// avail index the device was last told about
+			bool				fEventIndex;
+			bool				fDriverDisabledInterrupts;
+			bool				fInterruptsEnabled;
 			status_t			fStatus;
 			size_t 				fAreaSize;
 			area_id				fArea;
 
+			// indirect descriptor tables, one per ring descriptor
 			uint16				fIndirectMaxSize;
+			size_t				fIndirectTableSize;
+			area_id				fIndirectArea;
+			uint8*				fIndirectTables;
+			phys_addr_t*		fIndirectPhysical;
 
-			TransferDescriptor**	fDescriptors;
+			// per head descriptor: the request's cookie and how many ring
+			// descriptors it uses
+			void**				fCookies;
+			uint16*				fChainLength;
 
 			virtio_callback_func fCallback;
 			void*				fCookie;
