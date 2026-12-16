@@ -1,5 +1,5 @@
 /*
- * Copyright 2013-2021, Haiku, Inc. All Rights Reserved.
+ * Copyright 2013-2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -37,6 +37,7 @@
 
 #include <AutoDeleter.h>
 #include <AutoLocker.h>
+#include <ObjectList.h>
 #include <NotOwningEntryRef.h>
 #include <package/DaemonDefs.h>
 #include <RosterPrivate.h>
@@ -153,6 +154,7 @@ Volume::Volume(BLooper* looper)
 	fLatestState(NULL),
 	fActiveState(NULL),
 	fChangeCount(0),
+	fAllPackagesAssumedActive(false),
 	fLock("volume"),
 	fPendingNodeMonitorEventsLock("pending node monitor events"),
 	fPendingNodeMonitorEvents(),
@@ -1043,6 +1045,7 @@ Volume::_InitLatestState()
 		" Assuming all package files in package directory are activated.\n");
 
 	AutoLocker<BLocker> locker(fLock);
+	fAllPackagesAssumedActive = true;
 
 	for (PackageFileNameHashTable::Iterator it
 				= fLatestState->ByFileNameIterator();
@@ -1229,7 +1232,50 @@ Volume::_GetActivePackages(int fd)
 
 	AutoLocker<BLocker> locker(fLock);
 	fActiveState = stateDeleter.Detach();
+
+	if (fAllPackagesAssumedActive)
+		_HandlePackagesAddedBeforeWatching();
+
 	return B_OK;
+}
+
+
+/*!	Without an activation file packagefs activated all packages that were in
+	the packages directory when it was mounted. A package that is in the
+	directory but not active was moved there after the mount and before
+	InitPackages() started watching the directory (haikuporter does that
+	with the build packages of a freshly mounted chroot), so no node monitor
+	event for it will come. Forget it, and handle it like a package that was
+	just added, as the event would have. Called with fLock held.
+*/
+void
+Volume::_HandlePackagesAddedBeforeWatching()
+{
+	BObjectList<Package> addedPackages;
+	for (PackageFileNameHashTable::Iterator it
+				= fLatestState->ByFileNameIterator();
+			Package* package = it.Next();) {
+		if (fActiveState->FindPackage(package->FileName().String()) == NULL)
+			addedPackages.AddItem(package);
+	}
+
+	for (int32 i = 0; Package* package = addedPackages.ItemAt(i); i++) {
+		INFORM("Volume::InitPackages(): package \"%s\" was added before the "
+			"packages directory was watched, activating it\n",
+			package->FileName().String());
+
+		BMessage message(B_NODE_MONITOR);
+		message.AddInt32("opcode", B_ENTRY_CREATED);
+		message.AddInt32("device", PackagesDeviceID());
+		message.AddInt64("directory", PackagesDirectoryRef().node);
+		message.AddString("name", package->FileName());
+
+		fLatestState->RemovePackage(package);
+		fChangeCount++;
+		delete package;
+
+		BMessenger(this).SendMessage(&message);
+	}
 }
 
 
