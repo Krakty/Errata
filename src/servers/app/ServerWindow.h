@@ -45,6 +45,8 @@ class ServerPicture;
 class DirectWindowInfo;
 struct window_info;
 
+struct SurfaceCommit;
+
 class ServerWindow : public MessageLooper {
 public:
 								ServerWindow(const char *title, ServerApp *app,
@@ -123,6 +125,7 @@ private:
 			// message handling methods.
 			void				_DispatchMessage(int32 code,
 									BPrivate::LinkReceiver &link);
+			status_t			_CommitSurface(const SurfaceCommit& commit);
 			void				_DispatchViewMessage(int32 code,
 									BPrivate::LinkReceiver &link);
 			void				_DispatchViewDrawingMessage(int32 code,

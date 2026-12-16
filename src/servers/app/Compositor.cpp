@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <Autolock.h>
+#include <SurfaceProtocol.h>
 #include <ByteOrder.h>
 
 #include "Desktop.h"
@@ -213,6 +214,44 @@ Compositor::Composite(const BRegion& damage)
 }
 
 
+void
+Compositor::FrameRequest::Notify(status_t status, bigtime_t time) const
+{
+	SurfaceEvent event = { time, serial, status };
+	write_port_etc(port, AS_SURFACE_FRAME, &event, sizeof(event),
+		B_RELATIVE_TIMEOUT, 0);
+}
+
+
+void
+Compositor::RequestFrame(port_id port, uint32 serial, const BRegion& damage)
+{
+	BAutolock _(fDamageLock);
+	// One callback port per surface. Superseded commits cannot be presented.
+	FrameRequest request = { port, serial };
+	for (size_t i = 0; i < fRequests.size(); i++) {
+		if (fRequests[i].port == port) {
+			fRequests[i].Notify(B_CANCELED, system_time());
+			fRequests[i] = request;
+			Composite(damage);
+			return;
+		}
+	}
+	fRequests.push_back(request);
+	Composite(damage);
+}
+
+
+void
+Compositor::_FinishFrame()
+{
+	bigtime_t time = system_time();
+	for (size_t i = 0; i < fInFrame.size(); i++)
+		fInFrame[i].Notify(B_OK, time);
+	fInFrame.clear();
+}
+
+
 uint32
 Compositor::NextFrame()
 {
@@ -288,6 +327,7 @@ Compositor::_Run()
 				wobbling = _StepWobbles();
 				_CompositeDamage();
 				fDesktop->UnlockSingleWindow();
+				_FinishFrame();
 			}
 
 			// The springs move on in the next frame.
@@ -323,6 +363,7 @@ Compositor::_Run()
 			}
 		}
 		_Present(present);
+		_FinishFrame();
 
 		if (wobbling)
 			_ScheduleFrame();
@@ -372,6 +413,8 @@ Compositor::_CompositeDamage(BRegion* present)
 		fMoved.MakeEmpty();
 		fWakePending = false;
 		frame = ++fFrame;
+		if (find_thread(NULL) == fThread)
+			fInFrame.swap(fRequests);
 	}
 
 	// A window with direct access draws to its buffer on its own, and doesn't

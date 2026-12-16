@@ -150,6 +150,10 @@ public:
 								IntRect sourceRect, IntRect destRect,
 								int32 resizingMode, int32 options);
 
+			void			SetSurfaceOwner(port_id port, uint32 serial)
+								{ fSurfacePort = port; fSurfaceSerial = serial; }
+			bool			HasSurface() const { return fSurfacePort >= 0; }
+
 			void			PushState();
 			void			PopState();
 
@@ -232,6 +236,7 @@ protected:
 								bool force = false) const;
 			void			_MoveScreenClipping(int32 x, int32 y,
 								bool deep);
+			void			_ReleaseSurface();
 			Overlay*		_Overlay() const;
 			void			_UpdateOverlayView() const;
 
@@ -251,6 +256,8 @@ protected:
 			IntRect			fBitmapDestination;
 			int32			fBitmapResizingMode;
 			int32			fBitmapOptions;
+			port_id			fSurfacePort;
+			uint32			fSurfaceSerial;
 
 			uint32			fResizeMode;
 			uint32			fFlags;

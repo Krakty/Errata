@@ -47,6 +47,8 @@
 #include <PortLink.h>
 #include <ShapePrivate.h>
 #include <ServerProtocolStructs.h>
+#include <AutoLocker.h>
+#include <SurfaceProtocol.h>
 #include <StackOrHeapArray.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
@@ -1236,6 +1238,65 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 }
 
 
+status_t
+ServerWindow::_CommitSurface(const SurfaceCommit& commit)
+{
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor == NULL || fWindow->BufferInterface() == NULL
+		|| !fWindow->IsVisible() || !fCurrentView->IsVisible()) {
+		return B_NOT_SUPPORTED;
+	}
+
+	port_info info;
+	if (get_port_info(commit.port, &info) != B_OK
+		|| info.team != fServerApp->ClientTeam()) {
+		return B_BAD_PORT_ID;
+	}
+
+	BReference<ServerBitmap> bitmap(fServerApp->GetBitmap(commit.bitmapToken), true);
+	if (bitmap == NULL || bitmap->Overlay() != NULL
+		|| bitmap->ColorSpace() != B_RGB32 || bitmap->Bits() == NULL
+		|| bitmap.Get() == fCurrentView->ViewBitmap()) {
+		return B_BAD_VALUE;
+	}
+
+	BRect bounds = fCurrentView->Bounds();
+	if (bounds.LeftTop() != BPoint(0, 0)
+		|| bounds.IntegerWidth() + 1 != (int32)bitmap->Width()
+		|| bounds.IntegerHeight() + 1 != (int32)bitmap->Height()) {
+		return B_BAD_VALUE;
+	}
+
+	const clipping_rect& rect = commit.damage;
+	BRect update(rect.left, rect.top, rect.right, rect.bottom);
+	if (!update.IsValid() || !bounds.Contains(update))
+		return B_BAD_VALUE;
+
+	// Every buffer contains the whole view. The first commit must establish
+	// every pixel even if the client only reported a small change.
+	if (!fCurrentView->HasSurface())
+		update = bounds;
+	fCurrentView->PenToScreenTransform().Apply(&update);
+	BRegion damage(update);
+	damage.IntersectWith(&fWindow->VisibleContentRegion());
+	if (damage.CountRects() == 0)
+		return B_WOULD_BLOCK;
+
+	AutoLocker<Compositor> locker(compositor);
+	DrawingEngine* engine = fWindow->GetDrawingEngine();
+	if (!locker.IsLocked() || !engine->LockParallelAccess())
+		return B_ERROR;
+
+	fCurrentView->SetViewBitmap(bitmap, bounds, bounds,
+		B_FOLLOW_LEFT | B_FOLLOW_TOP, 0);
+	fCurrentView->SetSurfaceOwner(commit.port, commit.serial);
+	fCurrentView->Draw(engine, &damage, &fWindow->VisibleContentRegion());
+	engine->UnlockParallelAccess();
+	compositor->RequestFrame(commit.port, commit.serial, damage);
+	return B_OK;
+}
+
+
 /*!
 	Dispatches all view messages that need a valid fCurrentView.
 */
@@ -2057,6 +2118,16 @@ fDesktop->LockSingleWindow();
 			fLink.Attach<int8>(drawingMode);
 			fLink.Flush();
 
+			break;
+		}
+		case AS_VIEW_COMMIT_SURFACE:
+		{
+			SurfaceCommit commit;
+			status_t status = link.Read<SurfaceCommit>(&commit);
+			if (status == B_OK)
+				status = _CommitSurface(commit);
+			fLink.StartMessage(status);
+			fLink.Flush();
 			break;
 		}
 		case AS_VIEW_SET_VIEW_BITMAP:

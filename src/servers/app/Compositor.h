@@ -52,6 +52,8 @@ public:
 
 			// The frame that will show what is passed to Composite() from now
 			// on. Windows hear about each frame through FramePresented().
+			void				RequestFrame(port_id port, uint32 serial,
+									const BRegion& damage);
 			uint32				NextFrame();
 
 			// Held while a frame is drawn: what is changed with it held is
@@ -139,6 +141,7 @@ private:
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
+			void				_FinishFrame();
 			void				_Present(const BRegion& region);
 
 	static	status_t			_HelperEntry(void* data);
@@ -229,6 +232,13 @@ private:
 			Desktop*			fDesktop;
 			BLocker				fLock;
 
+			struct FrameRequest {
+				port_id			port;
+				uint32			serial;
+				void			Notify(status_t status, bigtime_t time) const;
+			};
+			std::vector<FrameRequest> fRequests;
+			std::vector<FrameRequest> fInFrame;
 			BLocker				fDamageLock;
 			BRegion				fDamage;
 			// What changed because windows moved, appeared or went away

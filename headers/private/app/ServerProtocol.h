@@ -421,6 +421,10 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
+enum {
+	AS_VIEW_COMMIT_SURFACE		= 'RScs'
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

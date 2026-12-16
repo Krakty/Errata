@@ -9,6 +9,9 @@
 #include <View.h>
 #include <Window.h>
 
+#include <SurfaceProtocol.h>
+#include <ViewPrivate.h>
+
 
 static const rgb_color kRed = { 217, 35, 49, 255 };
 static const rgb_color kBlue = { 25, 67, 201, 255 };
@@ -55,6 +58,73 @@ check_pixel(const char* step, int32 x, int32 y, rgb_color expected)
 	fprintf(stderr, "%s failed at (%" B_PRId32 ", %" B_PRId32 ")\n",
 		step, x, y);
 	return false;
+}
+
+
+static bool
+expect_event(port_id port, int32 code, uint32 serial, bigtime_t since)
+{
+	SurfaceEvent event;
+	int32 type;
+	if (read_port_etc(port, &type, &event, sizeof(event), B_RELATIVE_TIMEOUT,
+			1000000) != sizeof(event) || type != code || event.serial != serial
+		|| event.status != B_OK || event.time < since) {
+		fprintf(stderr, "missing or invalid surface event %u\n", serial);
+		return false;
+	}
+	printf("surface %u %s after %lld us\n", serial,
+		code == AS_SURFACE_RELEASE ? "released" : "frame",
+		(long long)(event.time - since));
+	return true;
+}
+
+
+static bool
+commit_buffers(BWindow* window)
+{
+	const BRect bounds(0, 0, 99, 99);
+	BBitmap first(bounds, B_BITMAP_IS_AREA, B_RGB32);
+	BBitmap second(bounds, B_BITMAP_IS_AREA, B_RGB32);
+	port_id port = create_port(8, "composition test");
+	if (port < 0 || first.InitCheck() != B_OK || second.InitCheck() != B_OK)
+		return false;
+
+	uint32* pixels = (uint32*)first.Bits();
+	uint32* next = (uint32*)second.Bits();
+	for (int i = 0; i < 10000; i++) {
+		pixels[i] = 0xffd92331;
+		next[i] = i % 100 < 50 ? 0xff2cb748 : pixels[i];
+	}
+
+	window->Lock();
+	BView* view = window->ChildAt(0);
+	BView::Private surface(view);
+	clipping_rect damage = { 0, 0, 49, 99 };
+	bigtime_t start = system_time();
+	bool pass = surface.CommitSurface(&first, damage, port, 1) == B_OK;
+	window->Unlock();
+	pass &= expect_event(port, AS_SURFACE_FRAME, 1, start);
+	pass &= check_pixel("first full buffer", 375, 180, kRed);
+
+	window->Lock();
+	clipping_rect invalid = { 0, 0, 100, 99 };
+	pass &= surface.CommitSurface(&second, invalid, port, 2) == B_BAD_VALUE;
+	pass &= surface.CommitSurface(&first, damage, port, 2) == B_BAD_VALUE;
+	start = system_time();
+	pass &= surface.CommitSurface(&second, damage, port, 3) == B_OK;
+	window->Unlock();
+	pass &= expect_event(port, AS_SURFACE_RELEASE, 1, start);
+	pass &= expect_event(port, AS_SURFACE_FRAME, 3, start);
+	pass &= check_pixel("surface damage", 315, 180, kGreen);
+	pass &= check_pixel("surface outside damage", 375, 180, kRed);
+
+	window->Lock();
+	start = system_time();
+	view->ClearViewBitmap();
+	window->Unlock();
+	pass &= expect_event(port, AS_SURFACE_RELEASE, 3, start);
+	delete_port(port);
+	return pass && check_pixel("detach", 315, 180, kBlue);
 }
 
 
@@ -120,6 +190,7 @@ main()
 		pass &= check_pixel("workspace return", 315, 180, kBlue);
 	}
 
+	pass &= commit_buffers(front);
 	front->Lock();
 	front->Quit();
 	pass &= check_pixel("close", 315, 180, kRed);

@@ -59,6 +59,7 @@
 #include <PortLink.h>
 #include <ServerProtocol.h>
 #include <ServerProtocolStructs.h>
+#include <SurfaceProtocol.h>
 #include <ShapePrivate.h>
 #include <ToolTip.h>
 #include <ToolTipManager.h>
@@ -7350,6 +7351,25 @@ BView::_PrintTree()
 
 
 // #pragma mark -
+
+
+status_t
+BView::Private::CommitSurface(const BBitmap* bitmap, clipping_rect damage,
+	port_id port, uint32 serial)
+{
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK
+		|| !fView->_CheckOwnerLockAndSwitchCurrent()) {
+		return B_BAD_VALUE;
+	}
+
+	SurfaceCommit commit = { bitmap->_ServerToken(), damage, port, serial };
+	BPrivate::PortLink* link = fView->fOwner->fLink;
+	link->StartMessage(AS_VIEW_COMMIT_SURFACE);
+	link->Attach<SurfaceCommit>(commit);
+	status_t reply;
+	status_t status = link->FlushWithReply(reply);
+	return status == B_OK ? reply : status;
+}
 
 
 BLayoutItem*
