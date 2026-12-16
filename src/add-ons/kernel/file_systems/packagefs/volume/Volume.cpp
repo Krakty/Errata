@@ -93,6 +93,41 @@ private:
 };
 
 
+// #pragma mark - OldDirectoryAttributes
+
+
+/*!	The attributes of a directory before its modification time changed: only
+	the time is different.
+*/
+struct Volume::OldDirectoryAttributes : public OldNodeAttributes {
+	OldDirectoryAttributes(Node* node)
+		:
+		fNode(node),
+		fModifiedTime(node->ModifiedTime())
+	{
+	}
+
+	virtual timespec ModifiedTime() const
+	{
+		return fModifiedTime;
+	}
+
+	virtual off_t FileSize() const
+	{
+		return fNode->FileSize();
+	}
+
+	virtual void* IndexCookieForAttribute(const StringKey& name) const
+	{
+		return fNode->IndexCookieForAttribute(name);
+	}
+
+private:
+	Node*		fNode;
+	timespec	fModifiedTime;
+};
+
+
 // #pragma mark - ActivationChangeRequest
 
 
@@ -1267,6 +1302,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 						oldNode->ID());
 					notify_entry_created(ID(), directory->ID(), node->Name(),
 						node->ID());
+					_DirectoryEntriesChanged(directory);
 				}
 			} else
 				_RemoveNode(node);
@@ -1289,6 +1325,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 			}
 			notify_entry_created(ID(), directory->ID(), node->Name(),
 				node->ID());
+			_DirectoryEntriesChanged(directory);
 		} else if (packageNode == unpackingNode->GetPackageNode()) {
 			// The new package node has become the one representing the node.
 			// Send stat changed notification for directories and entry
@@ -1387,6 +1424,7 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 	// send notifications
 	if (nodeRemoved) {
 		notify_entry_removed(ID(), directory->ID(), node->Name(), node->ID());
+		_DirectoryEntriesChanged(directory);
 	} else if (packageNode == headPackageNode) {
 		// The removed package node was the one representing the node.
 		// Send stat changed notification for directories and entry
@@ -1400,8 +1438,38 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 				node->ID());
 			notify_entry_created(ID(), directory->ID(), newNode->Name(),
 				newNode->ID());
+			_DirectoryEntriesChanged(directory);
 		}
 	}
+}
+
+
+/*!	Entries of \a directory were added or removed while the volume is
+	mounted: give it a new modification time, as any file system would.
+	Caches that are validated by the modification time of a directory (like
+	fontconfig's for the font directories) would otherwise not notice that
+	a package was activated or deactivated. The caller must hold the
+	directory's write lock.
+*/
+void
+Volume::_DirectoryEntriesChanged(Directory* directory)
+{
+	UnpackingDirectory* unpackingDirectory
+		= dynamic_cast<UnpackingDirectory*>(directory);
+	if (unpackingDirectory == NULL)
+		return;
+
+	OldDirectoryAttributes oldAttributes(directory);
+
+	timespec now;
+	get_real_time(now);
+	unpackingDirectory->EntriesChanged(now);
+
+	_NotifyNodeChanged(directory, B_STAT_MODIFICATION_TIME, oldAttributes);
+
+	Directory* parent = directory->GetParentUnchecked();
+	notify_stat_changed(ID(), parent != NULL ? parent->ID() : -1,
+		directory->ID(), B_STAT_MODIFICATION_TIME);
 }
 
 

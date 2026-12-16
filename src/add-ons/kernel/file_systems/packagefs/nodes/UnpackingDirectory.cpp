@@ -1,5 +1,6 @@
 /*
  * Copyright 2009-2013, Ingo Weinhold, ingo_weinhold@gmx.de.
+ * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
  */
 
@@ -24,6 +25,8 @@ UnpackingDirectory::UnpackingDirectory(ino_t id)
 	:
 	Directory(id)
 {
+	fEntriesChangedTime.tv_sec = 0;
+	fEntriesChangedTime.tv_nsec = 0;
 }
 
 
@@ -81,10 +84,36 @@ UnpackingDirectory::GroupID() const
 timespec
 UnpackingDirectory::ModifiedTime() const
 {
-	if (PackageDirectory* packageDirectory = fPackageDirectories.Head())
-		return packageDirectory->ModifiedTime();
-
 	timespec time = { 0, 0 };
+	if (PackageDirectory* packageDirectory = fPackageDirectories.Head())
+		time = packageDirectory->ModifiedTime();
+
+	return _LatestTime(time);
+}
+
+
+/*!	Records that entries were added to or removed from the directory, by
+	activating or deactivating a package while the volume is mounted. The
+	directory's modification time is then at least \a time, as for a
+	directory on any other file system, and caches that check it, like
+	fontconfig's, see the change.
+*/
+void
+UnpackingDirectory::EntriesChanged(const timespec& time)
+{
+	fEntriesChangedTime = time;
+}
+
+
+timespec
+UnpackingDirectory::_LatestTime(const timespec& time) const
+{
+	if (fEntriesChangedTime.tv_sec > time.tv_sec
+		|| (fEntriesChangedTime.tv_sec == time.tv_sec
+			&& fEntriesChangedTime.tv_nsec > time.tv_nsec)) {
+		return fEntriesChangedTime;
+	}
+
 	return time;
 }
 
@@ -267,5 +296,5 @@ RootDirectory::OpenAttributeDirectory(AttributeDirectoryCookie*& _cookie)
 timespec
 RootDirectory::ModifiedTime() const
 {
-	return fModifiedTime;
+	return _LatestTime(fModifiedTime);
 }
