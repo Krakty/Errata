@@ -2255,9 +2255,18 @@ thread_exit(void)
 				death->InitDeadState();
 
 				// team_set_job_control_state() already moved our entry
-				// into the parent's list. We just check the soft limit of
-				// death entries.
-				if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
+				// into the parent's list. A parent that may still wait for
+				// its children keeps every entry (POSIX: a child that has
+				// not been waited for stays waitable). The soft limit only
+				// applies to the kernel team, which adopts orphans and never
+				// waits, and to parents that ignore SIGCHLD or set
+				// SA_NOCLDWAIT.
+				struct sigaction& handler = parent->SignalActionFor(SIGCHLD);
+				bool parentReaps = parent != kernelTeam
+					&& (handler.sa_flags & SA_NOCLDWAIT) == 0
+					&& handler.sa_handler != SIG_IGN;
+				if (!parentReaps
+					&& parent->dead_children.count > MAX_DEAD_CHILDREN) {
 					death = parent->dead_children.entries.RemoveHead();
 					parent->dead_children.count--;
 				} else
