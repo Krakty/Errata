@@ -1341,6 +1341,13 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		if (status != B_OK)
 			interface->RemoveAddress(address);
 	}
+	if (status == B_OK && address->local != NULL
+		&& (interface->flags & IFF_UP) != 0) {
+		// The routes for the addresses of an interface are added when it
+		// goes up; this one comes later (as IPv6 link-local addresses do),
+		// so add them now, or the address' network stays unreachable.
+		address->AddDefaultRoutes(SIOCSIFADDR);
+	}
 	if (status == B_OK)
 		notify_interface_changed(interface);
 	else
