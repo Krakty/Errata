@@ -25,6 +25,7 @@ public:
 private:
 			void		_ShowHelp();
 			void		_New(bigtime_t delay);
+			void		_WakeScreen();
 			status_t	_GetActiveWindowFrame();
 			int32		_ImageType(const char* name) const;
 
