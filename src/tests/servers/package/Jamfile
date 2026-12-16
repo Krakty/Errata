@@ -4,3 +4,8 @@ SimpleTest node_monitor_liveness_test :
 	node_monitor_liveness_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest unwatched_package_activation_test :
+	unwatched_package_activation_test.cpp
+	: be [ TargetLibsupc++ ]
+;

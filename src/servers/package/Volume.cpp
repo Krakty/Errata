@@ -299,6 +299,14 @@ Volume::Init(const node_ref& rootDirectoryRef, node_ref& _packageRootRef)
 status_t
 Volume::InitPackages(Listener* listener)
 {
+#ifdef PACKAGE_DAEMON_TEST_DELAY_WATCHING
+	// Test builds only: widen the window between the mount and the start
+	// of the node monitoring, in which package files can be added unseen.
+	INFORM("Volume::InitPackages(): test build, delaying watching by %d us\n",
+		(int)PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+	snooze(PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+#endif
+
 	// node-monitor the volume's packages directory
 	status_t error = watch_node(&PackagesDirectoryRef(), B_WATCH_DIRECTORY,
 		BMessenger(this));
