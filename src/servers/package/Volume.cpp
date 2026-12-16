@@ -940,6 +940,14 @@ Volume::_QueueNodeMonitorEvent(const BString& name, bool wasCreated)
 void
 Volume::_ScheduleNodeMonitorEventHandling(bigtime_t delay)
 {
+#ifdef PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE
+	// Test builds only: send the message this many microseconds before the
+	// handling time, as if it had arrived early. Used by
+	// src/tests/servers/package/node_monitor_liveness_test.cpp.
+	if (delay > PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE)
+		delay -= PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE;
+#endif
+
 	BMessage message(kHandleNodeMonitorEvents);
 	status_t error = BMessageRunner::StartSending(this, &message, delay, 1);
 	if (error == B_OK) {

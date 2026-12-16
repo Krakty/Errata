@@ -3,6 +3,13 @@ SubDir HAIKU_TOP src servers package ;
 UsePrivateSystemHeaders ;
 UsePrivateHeaders app interface shared storage ;
 
+# Test builds only, see src/tests/servers/package/node_monitor_liveness_test.cpp:
+# jam -sPACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE=<microseconds> ...
+if $(PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE) {
+	SubDirC++Flags
+		-DPACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE=$(PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE) ;
+}
+
 Application package_daemon
 	:
 	CommitTransactionHandler.cpp
