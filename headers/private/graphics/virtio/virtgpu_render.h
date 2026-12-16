@@ -1,0 +1,223 @@
+/*
+ * Copyright 2026, RenkuOS contributors.
+ * Distributed under the terms of the MIT License.
+ *
+ * The virtio-gpu render node, /dev/gpu/virtio_gpu/<n>: 3D (virgl, venus)
+ * contexts for userland drivers such as Mesa's virgl.
+ *
+ * Every request takes the same structure as the Linux virtio-gpu DRM ioctl
+ * of the same name (include/uapi/drm/virtgpu_drm.h), byte for byte, so a
+ * driver written for Linux needs only its ioctl numbers translated. The
+ * ioctl length argument is the size of the caller's structure: callers built
+ * against an older, shorter structure are accepted, the missing fields read
+ * as zero.
+ *
+ * Differences from Linux:
+ * - Buffer handles are the host resource IDs (bo_handle == res_handle).
+ * - VIRTGPU_RENDER_MAP maps the buffer into the calling team itself and
+ *   returns the area and its address; there is no mmap() on devices.
+ * - No fence file descriptors and no sync objects: VIRTGPU_EXECBUF_FENCE_FD_*
+ *   and syncobjs are refused. Use VIRTGPU_RENDER_WAIT on a buffer instead.
+ * - No buffer sharing between teams (no GEM names, no PRIME).
+ */
+#ifndef _VIRTGPU_RENDER_H
+#define _VIRTGPU_RENDER_H
+
+
+#include <Drivers.h>
+
+
+#define VIRTGPU_RENDER_DEVICE_DIRECTORY	"/dev/gpu/virtio_gpu"
+#define VIRTGPU_RENDER_IOCTL_VERSION	1
+
+
+enum {
+	VIRTGPU_RENDER_GET_VERSION = B_DEVICE_OP_CODES_END + 0x7600,
+	VIRTGPU_RENDER_MAP,
+	VIRTGPU_RENDER_EXECBUFFER,
+	VIRTGPU_RENDER_GETPARAM,
+	VIRTGPU_RENDER_RESOURCE_CREATE,
+	VIRTGPU_RENDER_RESOURCE_INFO,
+	VIRTGPU_RENDER_TRANSFER_FROM_HOST,
+	VIRTGPU_RENDER_TRANSFER_TO_HOST,
+	VIRTGPU_RENDER_WAIT,
+	VIRTGPU_RENDER_GET_CAPS,
+	VIRTGPU_RENDER_RESOURCE_CREATE_BLOB,
+	VIRTGPU_RENDER_CONTEXT_INIT,
+	VIRTGPU_RENDER_CLOSE_HANDLE,
+};
+
+
+#define VIRTGPU_EXECBUF_FENCE_FD_IN		0x01
+#define VIRTGPU_EXECBUF_FENCE_FD_OUT	0x02
+#define VIRTGPU_EXECBUF_RING_IDX		0x04
+
+#define VIRTGPU_PARAM_3D_FEATURES			1
+#define VIRTGPU_PARAM_CAPSET_QUERY_FIX		2
+#define VIRTGPU_PARAM_RESOURCE_BLOB			3
+#define VIRTGPU_PARAM_HOST_VISIBLE			4
+#define VIRTGPU_PARAM_CROSS_DEVICE			5
+#define VIRTGPU_PARAM_CONTEXT_INIT			6
+#define VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs	7
+#define VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME	8
+
+#define VIRTGPU_WAIT_NOWAIT	1
+
+#define VIRTGPU_BLOB_MEM_GUEST			0x0001
+#define VIRTGPU_BLOB_MEM_HOST3D			0x0002
+#define VIRTGPU_BLOB_MEM_HOST3D_GUEST	0x0003
+
+#define VIRTGPU_BLOB_FLAG_USE_MAPPABLE		0x0001
+#define VIRTGPU_BLOB_FLAG_USE_SHAREABLE		0x0002
+#define VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE	0x0004
+
+#define VIRTGPU_CONTEXT_PARAM_CAPSET_ID			0x0001
+#define VIRTGPU_CONTEXT_PARAM_NUM_RINGS			0x0002
+#define VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK	0x0003
+#define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME		0x0004
+
+
+// VIRTGPU_RENDER_GET_VERSION
+struct virtgpu_render_version {
+	uint32	version;		// out: VIRTGPU_RENDER_IOCTL_VERSION
+	uint32	pad;
+};
+
+// VIRTGPU_RENDER_MAP: drm_virtgpu_map's layout, but "offset" is the address
+// in the calling team, "area" the area the kernel created there for it.
+// Unmapped by VIRTGPU_RENDER_CLOSE_HANDLE (do not delete the area).
+struct virtgpu_render_map {
+	uint64	address;		// out
+	uint32	handle;			// in
+	int32	area;			// out
+};
+
+struct virtgpu_render_execbuffer {
+	uint32	flags;
+	uint32	size;
+	uint64	command;		// user pointer
+	uint64	bo_handles;		// user pointer to uint32[num_bo_handles]
+	uint32	num_bo_handles;
+	int32	fence_fd;
+	uint32	ring_idx;
+	uint32	syncobj_stride;
+	uint32	num_in_syncobjs;
+	uint32	num_out_syncobjs;
+	uint64	in_syncobjs;
+	uint64	out_syncobjs;
+};
+
+struct virtgpu_render_getparam {
+	uint64	param;
+	uint64	value;			// user pointer to an int (as in Linux)
+};
+
+struct virtgpu_render_resource_create {
+	uint32	target;
+	uint32	format;
+	uint32	bind;
+	uint32	width;
+	uint32	height;
+	uint32	depth;
+	uint32	array_size;
+	uint32	last_level;
+	uint32	nr_samples;
+	uint32	flags;
+	uint32	bo_handle;		// out
+	uint32	res_handle;		// out
+	uint32	size;			// in: size of the guest backing
+	uint32	stride;
+};
+
+struct virtgpu_render_resource_info {
+	uint32	bo_handle;
+	uint32	res_handle;		// out
+	uint32	size;			// out
+	uint32	blob_mem;		// out
+};
+
+struct virtgpu_render_box {
+	uint32	x;
+	uint32	y;
+	uint32	z;
+	uint32	w;
+	uint32	h;
+	uint32	d;
+};
+
+struct virtgpu_render_transfer {
+	uint32	bo_handle;
+	struct virtgpu_render_box box;
+	uint32	level;
+	uint32	offset;
+	uint32	stride;
+	uint32	layer_stride;
+};
+
+struct virtgpu_render_wait {
+	uint32	handle;
+	uint32	flags;
+};
+
+struct virtgpu_render_get_caps {
+	uint32	cap_set_id;
+	uint32	cap_set_ver;
+	uint64	addr;			// user pointer
+	uint32	size;
+	uint32	pad;
+};
+
+struct virtgpu_render_resource_create_blob {
+	uint32	blob_mem;
+	uint32	blob_flags;
+	uint32	bo_handle;		// out
+	uint32	res_handle;		// out
+	uint64	size;
+	uint32	pad;
+	uint32	cmd_size;
+	uint64	cmd;			// user pointer, submitted before the blob
+	uint64	blob_id;
+	uint32	blob_hints;
+	uint32	pad2;
+};
+
+struct virtgpu_render_context_set_param {
+	uint64	param;
+	uint64	value;
+};
+
+struct virtgpu_render_context_init {
+	uint32	num_params;
+	uint32	pad;
+	uint64	ctx_set_params;	// user pointer to virtgpu_render_context_set_param[]
+};
+
+// VIRTGPU_RENDER_CLOSE_HANDLE: drm_gem_close's layout.
+struct virtgpu_render_close_handle {
+	uint32	handle;
+	uint32	pad;
+};
+
+
+#ifdef __cplusplus
+// The Linux sizes, so that the structures stay interchangeable.
+static_assert(sizeof(virtgpu_render_map) == 16, "drm_virtgpu_map");
+static_assert(sizeof(virtgpu_render_execbuffer) == 64,
+	"drm_virtgpu_execbuffer");
+static_assert(sizeof(virtgpu_render_getparam) == 16, "drm_virtgpu_getparam");
+static_assert(sizeof(virtgpu_render_resource_create) == 56,
+	"drm_virtgpu_resource_create");
+static_assert(sizeof(virtgpu_render_resource_info) == 16,
+	"drm_virtgpu_resource_info");
+static_assert(sizeof(virtgpu_render_transfer) == 44,
+	"drm_virtgpu_3d_transfer_to_host");
+static_assert(sizeof(virtgpu_render_wait) == 8, "drm_virtgpu_3d_wait");
+static_assert(sizeof(virtgpu_render_get_caps) == 24, "drm_virtgpu_get_caps");
+static_assert(sizeof(virtgpu_render_resource_create_blob) == 56,
+	"drm_virtgpu_resource_create_blob");
+static_assert(sizeof(virtgpu_render_context_init) == 16,
+	"drm_virtgpu_context_init");
+#endif
+
+
+#endif	// _VIRTGPU_RENDER_H
