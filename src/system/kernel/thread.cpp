@@ -290,6 +290,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	kernel_stack_base(0),
 	user_stack_area(-1),
 	user_stack_base(0),
+	user_static_tls_size(0),
 	user_local_storage(0),
 	kernel_errno(0),
 	user_time(0),
@@ -759,6 +760,18 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
 	if (args->forkArgs == NULL) {
 		if (user_memcpy((void*)thread->user_local_storage, tls, sizeof(tls)) != B_OK)
 			return B_BAD_ADDRESS;
+
+		// copy the initial static TLS block of the team
+		Team* team = thread->team;
+		TeamLocker teamLocker(team);
+		addr_t staticTLSImage = team->static_tls_image;
+		size_t staticTLSSize = team->static_tls_size;
+		teamLocker.Unlock();
+		if (staticTLSSize != 0 && staticTLSSize <= thread->user_static_tls_size
+			&& user_memcpy((void*)(thread->user_local_storage - staticTLSSize),
+				(const void*)staticTLSImage, staticTLSSize) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
 	} else {
 		// This is a fork()ed thread.
 
@@ -904,11 +917,21 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	area_id stackArea = -1;
 	uint8* stackBase = (uint8*)_stackBase;
 
+	// Room for static TLS between the stack and the TLS slots. A main thread
+	// exists before its runtime loader knows how much it needs.
+	size_t staticTLSSize;
+	if (thread->id == team->id)
+		staticTLSSize = USER_STATIC_TLS_MAX_SIZE;
+	else {
+		TeamLocker teamLocker(team);
+		staticTLSSize = team->static_tls_size;
+	}
+
 	if (stackBase != NULL) {
 		// A stack has been specified. It must be large enough to hold the
 		// TLS space at least. Guard pages are ignored for existing stacks.
 		STATIC_ASSERT(TLS_SIZE < MIN_USER_STACK_SIZE);
-		if (stackSize < MIN_USER_STACK_SIZE)
+		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize)
 			return B_BAD_VALUE;
 
 		// The whole stack must be in userland.
@@ -937,6 +960,8 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 
 			stackSize = PAGE_ALIGN(stackSize);
 		}
+
+		stackSize += staticTLSSize;
 
 		size_t areaSize = PAGE_ALIGN(guardSize + stackSize + TLS_SIZE
 			+ additionalSize);
@@ -968,6 +993,7 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	thread->user_stack_base = (addr_t)stackBase;
 #endif
 	thread->user_stack_size = stackSize;
+	thread->user_static_tls_size = staticTLSSize;
 	thread->user_stack_area = stackArea;
 
 	return B_OK;
@@ -3710,6 +3736,38 @@ status_t
 _user_resume_thread(thread_id thread)
 {
 	return thread_resume_thread(thread, false);
+}
+
+
+/*!	Sets the initial contents of the static TLS block, which every thread
+	created from now on gets copied right below its TLS slots. The runtime
+	loader calls this once, while the main thread is the team's only thread
+	and before any code of the program runs; it fills the main thread's block
+	itself.
+*/
+status_t
+_user_set_static_tls(const void* userImage, size_t size)
+{
+	if (size == 0 || size > USER_STATIC_TLS_MAX_SIZE)
+		return B_BAD_VALUE;
+	if (userImage == NULL || !IS_USER_ADDRESS(userImage)
+		|| !IS_USER_ADDRESS((addr_t)userImage + size - 1)
+		|| (addr_t)userImage + size < (addr_t)userImage) {
+		return B_BAD_ADDRESS;
+	}
+
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
+
+	TeamLocker teamLocker(team);
+	if (team->static_tls_size != 0 || team->num_threads != 1
+		|| thread->user_static_tls_size < size) {
+		return B_NOT_ALLOWED;
+	}
+
+	team->static_tls_image = (addr_t)userImage;
+	team->static_tls_size = size;
+	return B_OK;
 }
 
 

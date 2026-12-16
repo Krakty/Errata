@@ -11,6 +11,8 @@
 
 #include <support/TLS.h>
 
+#include <syscalls.h>
+#include <thread_defs.h>
 #include <tls.h>
 
 #include <util/kernel_cpp.h>
@@ -93,6 +95,15 @@ TLSBlockTemplate::CreateBlock()
 }
 
 
+void
+TLSBlockTemplate::CopyInitialData(void* block) const
+{
+	memcpy(block, fAddress, fFileSize);
+	if (fMemorySize > fFileSize)
+		memset((char*)block + fFileSize, 0, fMemorySize - fFileSize);
+}
+
+
 TLSBlockTemplates&
 TLSBlockTemplates::Get()
 {
@@ -156,9 +167,89 @@ TLSBlockTemplates::CreateBlock(unsigned dso)
 }
 
 
+/*!	Puts the TLS block of \a dso into the static TLS of every thread, where
+	the initial-exec and local-exec models (R_X86_64_TPOFF64, and what the
+	linker resolved in an executable) expect it: at a fixed offset below the
+	thread pointer (variant II). Only possible for the images loaded with the
+	program, before InstallStaticBlocks(). Returns whether it fit.
+*/
+bool
+TLSBlockTemplates::AssignStaticBlock(unsigned dso)
+{
+#if USER_STATIC_TLS_MAX_SIZE > 0
+	if (dso == unsigned(-1) || dso >= fTemplates.size())
+		return false;
+
+	TLSBlockTemplate& block = fTemplates[dso];
+	if (block.StaticOffset() != 0)
+		return true;
+
+	size_t alignment = std::max(block.MemoryAlignment(), (size_t)1);
+	if (alignment > B_PAGE_SIZE)
+		return false;
+	size_t offset = fStaticSize + block.MemorySize();
+	offset = (offset + alignment - 1) / alignment * alignment;
+	if (offset == 0)
+		offset = alignment;
+	if (offset > USER_STATIC_TLS_MAX_SIZE)
+		return false;
+
+	block.SetStaticOffset(offset);
+	fStaticSize = offset;
+	return true;
+#else
+	return false;
+#endif
+}
+
+
+size_t
+TLSBlockTemplates::StaticOffset(unsigned dso) const
+{
+	if (dso == unsigned(-1) || dso >= fTemplates.size())
+		return 0;
+	return fTemplates[dso].StaticOffset();
+}
+
+
+/*!	Fills the static TLS of the calling (main) thread, and hands the same
+	contents to the kernel, which copies them for every thread created later.
+	Called after relocation, before any code of the program runs.
+*/
+status_t
+TLSBlockTemplates::InstallStaticBlocks()
+{
+	if (fStaticSize == 0)
+		return B_OK;
+
+	size_t size = (fStaticSize + 15) & ~(size_t)15;
+	uint8* image = (uint8*)malloc(size);
+	if (image == NULL)
+		return B_NO_MEMORY;
+	memset(image, 0, size);
+
+	for (unsigned dso = 0; dso < fTemplates.size(); dso++) {
+		size_t offset = fTemplates[dso].StaticOffset();
+		if (offset != 0)
+			fTemplates[dso].CopyInitialData(image + size - offset);
+	}
+
+	status_t status = _kern_set_static_tls(image, size);
+	if (status != B_OK) {
+		free(image);
+		return status;
+	}
+
+	addr_t threadPointer = (addr_t)tls_address(TLS_BASE_ADDRESS_SLOT);
+	memcpy((void*)(threadPointer - size), image, size);
+	return B_OK;
+}
+
+
 TLSBlockTemplates::TLSBlockTemplates()
 	:
-	fGeneration(0)
+	fGeneration(0),
+	fStaticSize(0)
 {
 }
 
@@ -298,6 +389,12 @@ DynamicThreadVector::_ResizeVector(unsigned minimumSize)
 void*
 get_tls_address(unsigned dso, addr_t offset)
 {
+	size_t staticOffset = TLSBlockTemplates::Get().StaticOffset(dso);
+	if (staticOffset != 0) {
+		return (void*)((addr_t)tls_address(TLS_BASE_ADDRESS_SLOT)
+			- staticOffset + offset);
+	}
+
 	DynamicThreadVector dynamicThreadVector;
 	TLSBlock& block = dynamicThreadVector[dso];
 	if (block.IsInvalid())

@@ -19,6 +19,14 @@
 #include "elf_haiku_version.h"
 #include "elf_symbol_lookup.h"
 #include "elf_tls.h"
+
+
+#ifndef DT_FLAGS_1
+#	define DT_FLAGS_1	0x6ffffffb
+#endif
+#ifndef DF_1_PIE
+#	define DF_1_PIE		0x08000000
+#endif
 #include "elf_versioning.h"
 #include "images.h"
 #include "runtime_loader_private.h"
@@ -348,10 +356,16 @@ parse_dynamic_segment(image_t* image)
 				uint32 flags = d[i].d_un.d_val;
 				if ((flags & DF_SYMBOLIC) != 0)
 					image->flags |= RFLAG_SYMBOLIC;
-				if ((flags & DF_STATIC_TLS) != 0) {
-					FATAL("Static TLS model is not supported.\n");
-					return false;
-				}
+				if ((flags & DF_STATIC_TLS) != 0)
+					image->flags |= RFLAG_STATIC_TLS;
+				break;
+			}
+			case DT_FLAGS_1:
+			{
+				// A position independent executable may use the local-exec
+				// model for its own TLS.
+				if ((d[i].d_un.d_val & DF_1_PIE) != 0)
+					image->flags |= RFLAG_STATIC_TLS;
 				break;
 			}
 			case DT_INIT_ARRAY:

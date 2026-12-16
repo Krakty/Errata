@@ -312,6 +312,9 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	area_id			user_stack_area;	// protected by thread lock
 	addr_t			user_stack_base;	// protected by thread lock
 	size_t			user_stack_size;	// protected by thread lock
+	size_t			user_static_tls_size;
+		// part of the user stack reserved for static TLS, right below
+		// user_local_storage; protected by thread lock
 
 	addr_t			user_local_storage;
 		// usually allocated at the safe side of the stack
@@ -494,6 +497,11 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	size_t			user_data_size;
 	size_t			used_user_data;
 	struct free_user_thread* free_user_threads;
+
+	addr_t			static_tls_image;	// protected by fLock
+	size_t			static_tls_size;	// protected by fLock
+		// initial contents of the static TLS block of every new thread,
+		// copied below its TLS slots; set by the runtime loader
 
 	void*			commpage_address;
 

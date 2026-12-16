@@ -163,6 +163,7 @@ extern status_t		_kern_change_root(const char *path);
 
 extern thread_id	_kern_spawn_thread(
 						struct thread_creation_attributes* attributes);
+extern status_t		_kern_set_static_tls(const void* image, size_t size);
 extern thread_id	_kern_find_thread(const char *name);
 extern status_t		_kern_suspend_thread(thread_id thread);
 extern status_t		_kern_resume_thread(thread_id thread);
