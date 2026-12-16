@@ -159,5 +159,7 @@ int
 main()
 {
 	ScreenshotApp app;
-	return app.Run();
+	app.Run();
+		// returns the thread ID of the application, not a status
+	return 0;
 }

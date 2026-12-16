@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 
 #include <AppDefs.h>
@@ -41,7 +42,9 @@ Screenshot::Screenshot()
 	:
 	BApplication("application/x-vnd.haiku-screenshot-cli"),
 	fUtility(new Utility()),
-	fLaunchGui(true)
+	fLaunchGui(true),
+	fSelectArea(false),
+	fStatus(B_OK)
 {
 }
 
@@ -95,6 +98,7 @@ Screenshot::ArgvReceived(int32 argc, char** argv)
 				printf("Screenshot: option requires an argument -- %s\n",
 					argv[i]);
 				fLaunchGui = false;
+				fStatus = B_BAD_VALUE;
 				return;
 			}
 		} else if (strcmp(argv[i], "-c") == 0
@@ -107,22 +111,31 @@ Screenshot::ArgvReceived(int32 argc, char** argv)
 			outputFilename = argv[i];
 	}
 
-	_New(delay);
+	fStatus = _New(delay);
 
 	if (copyToClipboard || saveScreenshotSilent) {
 		fLaunchGui = false;
+		if (fStatus != B_OK) {
+			fprintf(stderr, "screenshot: could not read the screen: %s\n",
+				strerror(fStatus));
+			return;
+		}
 
 		BBitmap* screenshot = fUtility->MakeScreenshot(includeCursor, includeBorder,
 			grabActiveWindow ? kActiveWindow : kWholeScreen);
 
-		if (screenshot == NULL)
+		if (screenshot == NULL) {
+			fStatus = B_ERROR;
 			return;
+		}
 
 		if (copyToClipboard)
 			fUtility->CopyToClipboard(*screenshot);
 
-		if (saveScreenshotSilent)
-			fUtility->Save(screenshot, outputFilename, imageFileType);
+		if (saveScreenshotSilent) {
+			fStatus = fUtility->Save(screenshot, outputFilename,
+				imageFileType);
+		}
 
 		delete screenshot;
 	}
@@ -135,7 +148,11 @@ Screenshot::ReadyToRun()
 	if (fLaunchGui) {
 		// Get a screenshot if we don't have one
 		if (fUtility->wholeScreen == NULL)
-			_New(0);
+			fStatus = _New(0);
+		if (fUtility->wholeScreen == NULL) {
+			be_app->PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
 
 		// Send the screenshot data to the GUI
 		BMessage message;
@@ -201,7 +218,7 @@ Screenshot::_ShowHelp()
 }
 
 
-void
+status_t
 Screenshot::_New(bigtime_t delay)
 {
 	delete fUtility->wholeScreen;
@@ -221,10 +238,15 @@ Screenshot::_New(bigtime_t delay)
 	bool cursorIsHidden = IsCursorHidden();
 	if (!cursorIsHidden)
 		HideCursor();
-	if (BScreen().GetBitmap(&fUtility->wholeScreen, false) != B_OK)
-		return;
+	status_t status = BScreen().GetBitmap(&fUtility->wholeScreen, false);
 	if (!cursorIsHidden)
 		ShowCursor();
+	if (status != B_OK) {
+		fUtility->wholeScreen = NULL;
+		fUtility->cursorBitmap = NULL;
+		fUtility->cursorAreaBitmap = NULL;
+		return status;
+	}
 
 	// Get the current cursor position, bitmap, and hotspot
 	BPoint cursorHotSpot;
@@ -255,6 +277,8 @@ Screenshot::_New(bigtime_t delay)
 			bits += 4;
 		}
 	}
+
+	return B_OK;
 }
 
 
@@ -420,6 +444,8 @@ Screenshot::_ImageType(const char* name) const
 int
 main()
 {
+	// Run() returns the thread ID of the application, not a status.
 	Screenshot screenshot;
-	return screenshot.Run();
+	screenshot.Run();
+	return screenshot.Status() == B_OK ? 0 : 1;
 }
