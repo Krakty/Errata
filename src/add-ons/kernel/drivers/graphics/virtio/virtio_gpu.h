@@ -7,6 +7,7 @@
 #define VIRTIO_GPU_H
 
 
+#include <condition_variable.h>
 #include <graphic_driver.h>
 #include <lock.h>
 #include <virtio.h>
@@ -18,7 +19,14 @@
 #define VIRTIO_GPU_DEVICE_MODULE_NAME "drivers/graphics/virtio_gpu/device_v1"
 #define VIRTIO_GPU_RENDER_MODULE_NAME "drivers/graphics/virtio_gpu/render_v1"
 
-#define VIRTIO_GPU_COMMAND_AREA_SIZE	(64 * 1024)
+// Commands are in flight concurrently: each one has a request with a slot
+// for the command and its response, and trailing data (SUBMIT_3D streams,
+// backing entries, large responses) in pages of the staging pool.
+#define VIRTIO_GPU_REQUEST_COUNT		128
+#define VIRTIO_GPU_SLOT_SIZE			4096
+#define VIRTIO_GPU_STAGING_POOL_SIZE	(8 * 1024 * 1024)
+#define VIRTIO_GPU_STAGING_PAGES		(VIRTIO_GPU_STAGING_POOL_SIZE / B_PAGE_SIZE)
+// the most trailing data a single command may have
 #define VIRTIO_GPU_STAGING_SIZE			(1024 * 1024)
 #define VIRTIO_GPU_MAX_CAPSETS			8
 // render node resources; the display's IDs count up from 1
@@ -32,6 +40,34 @@ typedef struct {
 	uint32	maxVersion;
 	uint32	maxSize;
 } virtio_gpu_capset;
+
+
+/*!	A fence timeline: a context's ring, or its fences without a ring. The
+	owner hands out seqnos in submission order; the device signals them in
+	that order, and the completion path records the last one signalled.
+*/
+typedef struct virtio_gpu_timeline {
+	uint64			submitted;	// the last seqno handed out (owner's lock)
+	int64			completed;	// the last seqno signalled (atomic)
+	int32			pending;	// fenced requests in flight (atomic)
+} virtio_gpu_timeline;
+
+
+typedef struct virtio_gpu_request {
+	struct virtio_gpu_request*	next;		// in the free list
+	addr_t			slot;
+	phys_addr_t		slotPhysAddr;
+	size_t			cmdSize;
+	size_t			responseSize;
+	bool			responseInStaging;
+	int32			stagingFirst;			// -1 if none
+	uint32			stagingCount;
+	bool			detached;				// nobody waits: recycled on completion
+	int32			done;
+	virtio_gpu_timeline*	timeline;		// fenced, or NULL
+	uint64			seqno;
+	ConditionVariable	condition;
+} virtio_gpu_request;
 
 
 typedef struct virtio_gpu_hostmem_range {
@@ -54,17 +90,25 @@ typedef struct {
 	uint64					hostVisibleSize;
 
 	::virtio_queue			controlQueue;
+	// serializes the display's state changes (mode, update thread)
 	mutex					commandLock;
-	area_id					commandArea;
-	addr_t					commandBuffer;
-	phys_addr_t				commandPhysAddr;
-	sem_id					commandDone;
-	uint64					fenceId;
-	// for trailing command data (SUBMIT_3D streams, backing entries), also
-	// protected by the commandLock
+	int64					fenceId;
+
+	// requests and the staging pool; poolLock guards both, the completion
+	// path (in interrupt context) returns to them
+	spinlock				poolLock;
+	area_id					requestArea;
+	addr_t					requestBuffer;
+	phys_addr_t				requestPhysAddr;
+	virtio_gpu_request*		requests;
+	virtio_gpu_request*		freeRequests;
 	area_id					stagingArea;
 	addr_t					stagingBuffer;
 	phys_addr_t				stagingPhysAddr;
+	uint32					stagingBitmap[VIRTIO_GPU_STAGING_PAGES / 32];
+	ConditionVariable		poolCondition;		// a request or pages freed
+	ConditionVariable		fenceCondition;		// a timeline advanced
+	int32					asyncErrors;
 
 	// the queues, interrupts and buffers above are set up while either the
 	// display or the render node is open
@@ -74,7 +118,8 @@ typedef struct {
 	uint32					numCapsets;
 	virtio_gpu_capset		capsets[VIRTIO_GPU_MAX_CAPSETS];
 
-	// host-visible memory in use by mapped blobs; commandLock
+	// host-visible memory in use by mapped blobs
+	mutex					hostmemLock;
 	virtio_gpu_hostmem_range*	hostmemRanges;
 
 	int32					nextResourceId;
@@ -114,13 +159,29 @@ typedef struct {
 status_t virtio_gpu_acquire_hw(virtio_gpu_driver_info* info);
 void virtio_gpu_release_hw(virtio_gpu_driver_info* info);
 
-/*!	Sends \a cmd, followed by \a extraSize bytes of the staging buffer when
-	not 0, and waits for \a response. Called with the commandLock held.
+/*!	Queues \a cmd, followed by \a dataSize bytes of \a data (a user address
+	when \a userData is set) in a descriptor of their own.
+
+	With a \a response the call waits for the device's answer and copies it
+	there. Without one it returns as soon as the command is queued; the
+	answer is checked when it arrives, and an error is only logged.
+
+	With a \a timeline the command is fenced: the device answers once the
+	host has finished it, and the timeline's \c completed advances to
+	\a seqno then. The caller sets the ring index in the header if it uses
+	one. The timeline must stay valid until it has no pending requests.
 */
-status_t virtio_gpu_send_cmd_ex(virtio_gpu_driver_info* info, void* cmd,
-	size_t cmdSize, void* response, size_t responseSize, size_t extraSize,
-	bool fence);
+status_t virtio_gpu_submit(virtio_gpu_driver_info* info, const void* cmd,
+	size_t cmdSize, const void* data, size_t dataSize, bool userData,
+	void* response, size_t responseSize, virtio_gpu_timeline* timeline = NULL,
+	uint64 seqno = 0);
 status_t virtio_gpu_response_status(const virtio_gpu_ctrl_hdr& response);
+
+static inline bool
+virtio_gpu_timeline_signalled(virtio_gpu_timeline* timeline, uint64 seqno)
+{
+	return (uint64)atomic_get64(&timeline->completed) >= seqno;
+}
 
 extern struct device_module_info gVirtioGpuRender;
 

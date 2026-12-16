@@ -16,9 +16,22 @@
  * - Buffer handles are the host resource IDs (bo_handle == res_handle).
  * - VIRTGPU_RENDER_MAP maps the buffer into the calling team itself and
  *   returns the area and its address; there is no mmap() on devices.
- * - No fence file descriptors and no sync objects: VIRTGPU_EXECBUF_FENCE_FD_*
- *   and syncobjs are refused. Use VIRTGPU_RENDER_WAIT on a buffer instead.
- * - No buffer sharing between teams (no GEM names, no PRIME).
+ * - Fences are sync objects of the opening team, named by handles that
+ *   VIRTGPU_RENDER_SYNCOBJ_* manage as Linux's DRM_IOCTL_SYNCOBJ_* do
+ *   (binary sync objects only, no timeline points). Every EXECBUFFER is
+ *   fenced, on the context's ring ring_idx with VIRTGPU_EXECBUF_RING_IDX,
+ *   and returns without waiting for the host.
+ * - There are no sync files: where Linux takes or returns a sync file
+ *   descriptor (EXECBUFFER's fence_fd with VIRTGPU_EXECBUF_FENCE_FD_IN or
+ *   _OUT), a sync object handle stands in. One returned by FENCE_FD_OUT is
+ *   the caller's to destroy with VIRTGPU_RENDER_SYNCOBJ_DESTROY.
+ * - An EXECBUFFER whose in-fences (in_syncobjs, FENCE_FD_IN) belong to
+ *   another ring and have not signalled yet waits for them before it
+ *   queues its commands; Linux queues them once they have signalled.
+ * - Syncobj timeouts are absolute, in nanoseconds of system_time() (which
+ *   is what CLOCK_MONOTONIC counts), as Linux's are of CLOCK_MONOTONIC.
+ * - No buffer sharing between teams (no GEM names, no PRIME), and no sync
+ *   object export.
  */
 #ifndef _VIRTGPU_RENDER_H
 #define _VIRTGPU_RENDER_H
@@ -28,7 +41,8 @@
 
 
 #define VIRTGPU_RENDER_DEVICE_DIRECTORY	"/dev/gpu/virtio_gpu"
-#define VIRTGPU_RENDER_IOCTL_VERSION	1
+// 2: fences (sync objects, asynchronous EXECBUFFER)
+#define VIRTGPU_RENDER_IOCTL_VERSION	2
 
 
 enum {
@@ -45,6 +59,14 @@ enum {
 	VIRTGPU_RENDER_RESOURCE_CREATE_BLOB,
 	VIRTGPU_RENDER_CONTEXT_INIT,
 	VIRTGPU_RENDER_CLOSE_HANDLE,
+	// version 2
+	VIRTGPU_RENDER_SYNCOBJ_CREATE,
+	VIRTGPU_RENDER_SYNCOBJ_DESTROY,
+	VIRTGPU_RENDER_SYNCOBJ_WAIT,
+	VIRTGPU_RENDER_SYNCOBJ_RESET,
+	VIRTGPU_RENDER_SYNCOBJ_SIGNAL,
+	VIRTGPU_RENDER_SYNCOBJ_TRANSFER,
+	VIRTGPU_RENDER_SYNCOBJ_QUERY,
 };
 
 
@@ -63,6 +85,13 @@ enum {
 
 #define VIRTGPU_WAIT_NOWAIT	1
 
+#define VIRTGPU_SYNCOBJ_CREATE_SIGNALED				(1 << 0)
+#define VIRTGPU_SYNCOBJ_WAIT_FLAGS_WAIT_ALL			(1 << 0)
+#define VIRTGPU_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT	(1 << 1)
+#define VIRTGPU_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE	(1 << 2)
+// in drm_virtgpu_execbuffer_syncobj.flags: reset an in-fence once waited for
+#define VIRTGPU_EXECBUF_SYNCOBJ_RESET				0x01
+
 #define VIRTGPU_BLOB_MEM_GUEST			0x0001
 #define VIRTGPU_BLOB_MEM_HOST3D			0x0002
 #define VIRTGPU_BLOB_MEM_HOST3D_GUEST	0x0003
@@ -77,10 +106,13 @@ enum {
 #define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME		0x0004
 
 
-// VIRTGPU_RENDER_GET_VERSION
+// VIRTGPU_RENDER_GET_VERSION: the client says which version it was built
+// for, and the node answers the one it will speak with it: the lower of
+// the two. Clients from before version 2 leave client_version 0 and get
+// version 1: no sync objects, and EXECBUFFER refuses the FENCE_FD flags.
 struct virtgpu_render_version {
-	uint32	version;		// out: VIRTGPU_RENDER_IOCTL_VERSION
-	uint32	pad;
+	uint32	version;		// out
+	uint32	client_version;	// in: VIRTGPU_RENDER_IOCTL_VERSION, or 0
 };
 
 // VIRTGPU_RENDER_MAP: drm_virtgpu_map's layout, but "offset" is the address
@@ -105,6 +137,13 @@ struct virtgpu_render_execbuffer {
 	uint32	num_out_syncobjs;
 	uint64	in_syncobjs;
 	uint64	out_syncobjs;
+};
+
+// in_syncobjs and out_syncobjs, syncobj_stride bytes apart
+struct virtgpu_render_execbuffer_syncobj {
+	uint32	handle;
+	uint32	flags;
+	uint64	point;			// must be 0
 };
 
 struct virtgpu_render_getparam {
@@ -198,6 +237,51 @@ struct virtgpu_render_close_handle {
 	uint32	pad;
 };
 
+// VIRTGPU_RENDER_SYNCOBJ_CREATE, _DESTROY: drm_syncobj_create's and
+// drm_syncobj_destroy's layout
+struct virtgpu_render_syncobj_create {
+	uint32	handle;			// out (in for DESTROY)
+	uint32	flags;
+};
+
+// VIRTGPU_RENDER_SYNCOBJ_WAIT: drm_syncobj_wait's layout
+struct virtgpu_render_syncobj_wait {
+	uint64	handles;		// user pointer to uint32[count_handles]
+	int64	timeout_nsec;	// absolute, system_time() * 1000
+	uint32	count_handles;
+	uint32	flags;
+	uint32	first_signaled;	// out: with neither WAIT_ALL
+	uint32	pad;
+	uint64	deadline_nsec;	// ignored
+};
+
+// VIRTGPU_RENDER_SYNCOBJ_RESET, _SIGNAL: drm_syncobj_array's layout
+struct virtgpu_render_syncobj_array {
+	uint64	handles;		// user pointer to uint32[count_handles]
+	uint32	count_handles;
+	uint32	pad;
+};
+
+// VIRTGPU_RENDER_SYNCOBJ_TRANSFER: drm_syncobj_transfer's layout; the
+// destination gets the source's fence
+struct virtgpu_render_syncobj_transfer {
+	uint32	src_handle;
+	uint32	dst_handle;
+	uint64	src_point;		// must be 0
+	uint64	dst_point;		// must be 0
+	uint32	flags;
+	uint32	pad;
+};
+
+// VIRTGPU_RENDER_SYNCOBJ_QUERY: drm_syncobj_timeline_array's layout; binary
+// sync objects have no points, and report 0 as on Linux
+struct virtgpu_render_syncobj_query {
+	uint64	handles;		// user pointer to uint32[count_handles]
+	uint64	points;			// user pointer to uint64[count_handles], out
+	uint32	count_handles;
+	uint32	flags;
+};
+
 
 #ifdef __cplusplus
 // The Linux sizes, so that the structures stay interchangeable.
@@ -217,6 +301,15 @@ static_assert(sizeof(virtgpu_render_resource_create_blob) == 56,
 	"drm_virtgpu_resource_create_blob");
 static_assert(sizeof(virtgpu_render_context_init) == 16,
 	"drm_virtgpu_context_init");
+static_assert(sizeof(virtgpu_render_execbuffer_syncobj) == 16,
+	"drm_virtgpu_execbuffer_syncobj");
+static_assert(sizeof(virtgpu_render_syncobj_wait) == 40, "drm_syncobj_wait");
+static_assert(sizeof(virtgpu_render_syncobj_array) == 16,
+	"drm_syncobj_array");
+static_assert(sizeof(virtgpu_render_syncobj_transfer) == 32,
+	"drm_syncobj_transfer");
+static_assert(sizeof(virtgpu_render_syncobj_query) == 24,
+	"drm_syncobj_timeline_array");
 #endif
 
 
