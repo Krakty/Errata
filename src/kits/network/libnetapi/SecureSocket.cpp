@@ -629,14 +629,32 @@ BSecureSocket::_SetupConnect(const char* host)
 		return error;
 
 	int result;
-	int retry;
-	do {
+	while (true) {
 		result = SSL_connect(fPrivate->fSSL);
-		if (result >= 0)
+		if (result > 0)
 			break;
 
-		retry = BIO_should_retry(SSL_get_rbio(fPrivate->fSSL));
-	} while (retry != 0);
+		// The socket blocks, with the timeout set with SetTimeout() (or
+		// passed to Connect()). SSL wants to read or write again when the
+		// timeout passed without the server sending (or taking) anything, or
+		// when a signal interrupted the wait. Only the latter is worth
+		// another try: retrying a timeout would wait for a stalled server
+		// forever.
+		int sslError = SSL_get_error(fPrivate->fSSL, result);
+		if ((sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE
+				|| sslError == SSL_ERROR_SYSCALL)
+			&& errno == EINTR) {
+			continue;
+		}
+
+		if (sslError == SSL_ERROR_WANT_READ
+			|| sslError == SSL_ERROR_WANT_WRITE) {
+			TRACE("SSLConnection timed out while connecting\n");
+			BSocket::Disconnect();
+			return B_TIMED_OUT;
+		}
+		break;
+	}
 
 	if (result <= 0) {
 		TRACE("SSLConnection can't connect\n");
