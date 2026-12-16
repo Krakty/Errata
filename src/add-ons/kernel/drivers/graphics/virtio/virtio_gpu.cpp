@@ -29,6 +29,7 @@
 #include <stdlib.h>
 
 #include <fs/devfs.h>
+#include <kernel.h>
 
 #define ROUND_TO_PAGE_SIZE(x) (((x) + (B_PAGE_SIZE) - 1) & ~((B_PAGE_SIZE) - 1))
 
@@ -46,9 +47,6 @@
 
 
 static device_manager_info* sDeviceManager;
-
-
-static void virtio_gpu_vqwait(void* driverCookie, void* cookie);
 
 
 const char*
@@ -73,9 +71,8 @@ get_feature_name(uint64 feature)
 static status_t
 virtio_gpu_drain_queues(virtio_gpu_driver_info* info)
 {
-	while (info->virtio->queue_dequeue(info->controlQueue, NULL, NULL))
-		;
-
+	// The control queue is drained by its interrupt: every request in it is
+	// some caller's, finished there.
 	while (info->virtio->queue_dequeue(info->cursorQueue, NULL, NULL))
 		;
 
@@ -83,30 +80,283 @@ virtio_gpu_drain_queues(virtio_gpu_driver_info* info)
 }
 
 
-static status_t
-virtio_gpu_queue_and_wait(virtio_gpu_driver_info* info,
-	const physical_entry* entries, size_t readCount, size_t writtenCount)
+//	#pragma mark - requests
+
+
+/*!	Takes \a count contiguous pages of the staging pool. Called with the
+	poolLock held.
+*/
+static int32
+staging_alloc(virtio_gpu_driver_info* info, uint32 count)
 {
-	if (!info->virtio->queue_is_empty(info->controlQueue))
-		return B_ERROR;
+	uint32 run = 0;
+	for (uint32 page = 0; page < VIRTIO_GPU_STAGING_PAGES; page++) {
+		if ((info->stagingBitmap[page / 32] & (1u << (page % 32))) != 0) {
+			run = 0;
+			continue;
+		}
+		if (++run == count) {
+			uint32 first = page + 1 - count;
+			for (uint32 i = first; i <= page; i++)
+				info->stagingBitmap[i / 32] |= 1u << (i % 32);
+			return first;
+		}
+	}
+	return -1;
+}
 
-	status_t status = info->virtio->queue_request_v(info->controlQueue,
-		entries, readCount, writtenCount, NULL);
-	if (status != B_OK)
-		return status;
 
-	// The interrupt releases commandDone; it may hold stale counts, so it is
-	// only a hint to look at the queue again. A fenced command completes once
-	// the host GPU has finished it, which may take a while: sleep, don't spin.
+static void
+staging_free(virtio_gpu_driver_info* info, int32 first, uint32 count)
+{
+	for (uint32 i = first; i < first + count; i++)
+		info->stagingBitmap[i / 32] &= ~(1u << (i % 32));
+}
+
+
+/*!	Returns a request with \a stagingPages pages of the staging pool, waiting
+	for requests in flight to finish if there is none.
+*/
+static virtio_gpu_request*
+request_get(virtio_gpu_driver_info* info, uint32 stagingPages)
+{
 	bigtime_t start = system_time();
 	bool warned = false;
-	while (!info->virtio->queue_dequeue(info->controlQueue, NULL, NULL)) {
-		acquire_sem_etc(info->commandDone, 1, B_RELATIVE_TIMEOUT, 1000);
+	while (true) {
+		ConditionVariableEntry entry;
+		{
+			InterruptsSpinLocker locker(info->poolLock);
+			virtio_gpu_request* request = info->freeRequests;
+			if (request != NULL) {
+				int32 first = -1;
+				if (stagingPages > 0)
+					first = staging_alloc(info, stagingPages);
+				if (stagingPages == 0 || first >= 0) {
+					info->freeRequests = request->next;
+					request->next = NULL;
+					request->stagingFirst = first;
+					request->stagingCount = stagingPages;
+					return request;
+				}
+			}
+			info->poolCondition.Add(&entry);
+		}
+		entry.Wait(B_RELATIVE_TIMEOUT, 1000000);
 		if (!warned && system_time() - start > 5000000) {
-			ERROR("command still pending after 5 s\n");
+			ERROR("no free request for 5 s\n");
 			warned = true;
 		}
 	}
+}
+
+
+/*!	Returns \a request to the pool. Called with the poolLock held. */
+static void
+request_put_locked(virtio_gpu_driver_info* info, virtio_gpu_request* request)
+{
+	if (request->stagingFirst >= 0)
+		staging_free(info, request->stagingFirst, request->stagingCount);
+	request->stagingFirst = -1;
+	request->stagingCount = 0;
+	request->timeline = NULL;
+	request->next = info->freeRequests;
+	info->freeRequests = request;
+}
+
+
+static void
+request_put(virtio_gpu_driver_info* info, virtio_gpu_request* request)
+{
+	{
+		InterruptsSpinLocker locker(info->poolLock);
+		request_put_locked(info, request);
+	}
+	info->poolCondition.NotifyAll();
+}
+
+
+static inline void*
+request_response(virtio_gpu_driver_info* info, virtio_gpu_request* request)
+{
+	if (request->responseInStaging) {
+		return (void*)(info->stagingBuffer
+			+ (request->stagingFirst + request->stagingCount) * B_PAGE_SIZE
+			- ROUND_TO_PAGE_SIZE(request->responseSize));
+	}
+	return (void*)(request->slot + request->cmdSize);
+}
+
+
+/*!	The control queue's interrupt: finishes every request the device has
+	answered. Runs in interrupt context.
+*/
+static void
+virtio_gpu_vqwait(void* driverCookie, void* cookie)
+{
+	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)cookie;
+
+	bool freed = false;
+	bool signalled = false;
+	void* requestCookie;
+	while (info->virtio->queue_dequeue(info->controlQueue, &requestCookie,
+			NULL)) {
+		virtio_gpu_request* request = (virtio_gpu_request*)requestCookie;
+		if (request == NULL)
+			continue;
+
+		virtio_gpu_timeline* timeline = request->timeline;
+		if (timeline != NULL) {
+			// signalled in order per timeline; max() all the same
+			int64 seqno = request->seqno;
+			int64 completed = atomic_get64(&timeline->completed);
+			while (completed < seqno) {
+				int64 previous = atomic_test_and_set64(&timeline->completed,
+					seqno, completed);
+				if (previous == completed)
+					break;
+				completed = previous;
+			}
+			atomic_add(&timeline->pending, -1);
+			signalled = true;
+		}
+
+		if (request->detached) {
+			virtio_gpu_ctrl_hdr* response
+				= (virtio_gpu_ctrl_hdr*)request_response(info, request);
+			if (response->type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
+				atomic_add(&info->asyncErrors, 1);
+				ERROR("command %#" B_PRIx32 " failed: %#" B_PRIx32 "\n",
+					((virtio_gpu_ctrl_hdr*)request->slot)->type,
+					response->type);
+			}
+			InterruptsSpinLocker locker(info->poolLock);
+			request_put_locked(info, request);
+			freed = true;
+		} else {
+			atomic_set(&request->done, 1);
+			request->condition.NotifyAll();
+		}
+	}
+
+	if (freed)
+		info->poolCondition.NotifyAll();
+	if (signalled)
+		info->fenceCondition.NotifyAll();
+}
+
+
+status_t
+virtio_gpu_submit(virtio_gpu_driver_info* info, const void* cmd,
+	size_t cmdSize, const void* data, size_t dataSize, bool userData,
+	void* response, size_t responseSize, virtio_gpu_timeline* timeline,
+	uint64 seqno)
+{
+	const size_t minResponse = sizeof(virtio_gpu_ctrl_hdr);
+	const size_t answerSize = response != NULL ? responseSize : minResponse;
+	if (cmdSize < sizeof(virtio_gpu_ctrl_hdr) || cmdSize > VIRTIO_GPU_SLOT_SIZE
+		|| answerSize < minResponse || dataSize > VIRTIO_GPU_STAGING_SIZE
+		|| answerSize > VIRTIO_GPU_STAGING_SIZE) {
+		return B_BAD_VALUE;
+	}
+	if (data == NULL)
+		dataSize = 0;
+
+	// a response that doesn't fit the slot goes after the data
+	const bool responseInStaging = cmdSize + answerSize > VIRTIO_GPU_SLOT_SIZE;
+	uint32 stagingPages = ROUND_TO_PAGE_SIZE(dataSize) / B_PAGE_SIZE;
+	if (responseInStaging)
+		stagingPages += ROUND_TO_PAGE_SIZE(answerSize) / B_PAGE_SIZE;
+
+	virtio_gpu_request* request = request_get(info, stagingPages);
+	request->cmdSize = cmdSize;
+	request->responseSize = answerSize;
+	request->responseInStaging = responseInStaging;
+	request->detached = response == NULL;
+	request->done = 0;
+	request->timeline = timeline;
+	request->seqno = seqno;
+
+	addr_t stagingAddress = info->stagingBuffer
+		+ (addr_t)request->stagingFirst * B_PAGE_SIZE;
+	phys_addr_t stagingPhysAddr = info->stagingPhysAddr
+		+ (phys_addr_t)request->stagingFirst * B_PAGE_SIZE;
+	if (dataSize > 0) {
+		status_t status;
+		if (userData) {
+			status = IS_USER_ADDRESS(data)
+				? user_memcpy((void*)stagingAddress, data, dataSize)
+				: B_BAD_ADDRESS;
+		} else {
+			memcpy((void*)stagingAddress, data, dataSize);
+			status = B_OK;
+		}
+		if (status != B_OK) {
+			request_put(info, request);
+			return status;
+		}
+	}
+
+	memcpy((void*)request->slot, cmd, cmdSize);
+	virtio_gpu_ctrl_hdr* hdr = (virtio_gpu_ctrl_hdr*)request->slot;
+	if (timeline != NULL) {
+		hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
+		hdr->fence_id = atomic_add64(&info->fenceId, 1) + 1;
+		atomic_add(&timeline->pending, 1);
+	} else {
+		hdr->flags &= ~VIRTIO_GPU_FLAG_FENCE;
+		hdr->fence_id = 0;
+	}
+	void* answer = request_response(info, request);
+	memset(answer, 0, answerSize);
+
+	physical_entry entries[3];
+	size_t count = 0;
+	entries[count++] = { request->slotPhysAddr, cmdSize };
+	if (dataSize > 0)
+		entries[count++] = { stagingPhysAddr, dataSize };
+	if (responseInStaging) {
+		entries[count++] = { stagingPhysAddr
+			+ (request->stagingCount * B_PAGE_SIZE
+				- ROUND_TO_PAGE_SIZE(answerSize)), answerSize };
+	} else
+		entries[count++] = { request->slotPhysAddr + cmdSize, answerSize };
+
+	// Once queued, a detached request belongs to the interrupt.
+	status_t status;
+	while ((status = info->virtio->queue_request_v(info->controlQueue,
+			entries, count - 1, 1, request)) == B_BUSY) {
+		ConditionVariableEntry entry;
+		info->poolCondition.Add(&entry);
+		entry.Wait(B_RELATIVE_TIMEOUT, 1000);
+	}
+	if (status != B_OK) {
+		if (timeline != NULL)
+			atomic_add(&timeline->pending, -1);
+		request_put(info, request);
+		return status;
+	}
+	if (response == NULL)
+		return B_OK;
+
+	// A fenced command completes once the host GPU has finished it, which
+	// may take a while: sleep, don't spin.
+	bigtime_t start = system_time();
+	bool warned = false;
+	while (atomic_get(&request->done) == 0) {
+		ConditionVariableEntry entry;
+		request->condition.Add(&entry);
+		if (atomic_get(&request->done) != 0)
+			break;
+		entry.Wait(B_RELATIVE_TIMEOUT, 1000000);
+		if (!warned && system_time() - start > 5000000) {
+			ERROR("command %#" B_PRIx32 " still pending after 5 s\n",
+				hdr->type);
+			warned = true;
+		}
+	}
+
+	memcpy(response, answer, responseSize);
+	request_put(info, request);
 	return B_OK;
 }
 
@@ -116,84 +366,20 @@ virtio_gpu_queue_and_wait(virtio_gpu_driver_info* info,
 	descriptors, as Linux does for commands with trailing data: Parallels
 	Desktop fails RESOURCE_ATTACH_BACKING with ERR_INVALID_PARAMETER when its
 	memory entries share the header's descriptor.
+
+	Not fenced: the device answers once it has processed the command.
 */
 status_t
 virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, void *response,
     size_t responseSize, size_t headerSize = 0)
 {
-	struct virtio_gpu_ctrl_hdr *hdr = (struct virtio_gpu_ctrl_hdr *)info->commandBuffer;
-
-	if (cmdSize + responseSize > VIRTIO_GPU_COMMAND_AREA_SIZE)
-		return B_BAD_VALUE;
-
-	// Not fenced: the device answers once it has processed the command, and
-	// commands go one at a time. A fence would only delay the answer until
-	// the host's GPU is idle (QEMU polls its fences every 10 ms).
-	memcpy((void*)info->commandBuffer, cmd, cmdSize);
-	memset((void*)(info->commandBuffer + cmdSize), 0, responseSize);
-	hdr->flags &= ~VIRTIO_GPU_FLAG_FENCE;
-	hdr->fence_id = 0;
-
-	physical_entry entries[] {
-		{ info->commandPhysAddr, cmdSize },
-		{ info->commandPhysAddr + cmdSize, responseSize },
-		{ 0, 0 },
-	};
-	size_t readCount = 1;
 	if (headerSize != 0 && headerSize < cmdSize) {
-		entries[2] = entries[1];
-		entries[0].size = headerSize;
-		entries[1].address = info->commandPhysAddr + headerSize;
-		entries[1].size = cmdSize - headerSize;
-		readCount = 2;
+		return virtio_gpu_submit(info, cmd, headerSize,
+			(uint8*)cmd + headerSize, cmdSize - headerSize, false, response,
+			responseSize);
 	}
-
-	status_t status = virtio_gpu_queue_and_wait(info, entries, readCount, 1);
-	if (status != B_OK)
-		return status;
-
-	memcpy(response, (void*)(info->commandBuffer + cmdSize), responseSize);
-	return B_OK;
-}
-
-
-status_t
-virtio_gpu_send_cmd_ex(virtio_gpu_driver_info* info, void* cmd, size_t cmdSize,
-	void* response, size_t responseSize, size_t extraSize, bool fence)
-{
-	struct virtio_gpu_ctrl_hdr* hdr
-		= (struct virtio_gpu_ctrl_hdr*)info->commandBuffer;
-
-	if (cmdSize < sizeof(virtio_gpu_ctrl_hdr)
-		|| responseSize < sizeof(virtio_gpu_ctrl_hdr)
-		|| cmdSize + responseSize > VIRTIO_GPU_COMMAND_AREA_SIZE
-		|| extraSize > VIRTIO_GPU_STAGING_SIZE) {
-		return B_BAD_VALUE;
-	}
-
-	memcpy((void*)info->commandBuffer, cmd, cmdSize);
-	memset((void*)(info->commandBuffer + cmdSize), 0, responseSize);
-	if (fence) {
-		hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
-		hdr->fence_id = ++info->fenceId;
-	} else {
-		hdr->flags &= ~VIRTIO_GPU_FLAG_FENCE;
-		hdr->fence_id = 0;
-	}
-
-	physical_entry entries[3];
-	size_t count = 0;
-	entries[count++] = { info->commandPhysAddr, cmdSize };
-	if (extraSize > 0)
-		entries[count++] = { info->stagingPhysAddr, extraSize };
-	entries[count++] = { info->commandPhysAddr + cmdSize, responseSize };
-
-	status_t status = virtio_gpu_queue_and_wait(info, entries, count - 1, 1);
-	if (status != B_OK)
-		return status;
-
-	memcpy(response, (void*)(info->commandBuffer + cmdSize), responseSize);
-	return B_OK;
+	return virtio_gpu_submit(info, cmd, cmdSize, NULL, 0, false, response,
+		responseSize);
 }
 
 
@@ -559,9 +745,7 @@ err1:
 //	#pragma mark - device module API
 
 
-/*!	Enumerates the capability sets for the render node. Called with the
-	commandLock held.
-*/
+/*!	Enumerates the capability sets for the render node. */
 static void
 virtio_gpu_read_capsets(virtio_gpu_driver_info* info)
 {
@@ -583,8 +767,8 @@ virtio_gpu_read_capsets(virtio_gpu_driver_info* info)
 		struct virtio_gpu_resp_capset_info response = {};
 		request.hdr.type = VIRTIO_GPU_CMD_GET_CAPSET_INFO;
 		request.capset_index = i;
-		if (virtio_gpu_send_cmd_ex(info, &request, sizeof(request), &response,
-				sizeof(response), 0, false) != B_OK
+		if (virtio_gpu_submit(info, &request, sizeof(request), NULL, 0, false,
+				&response, sizeof(response)) != B_OK
 			|| response.hdr.type != VIRTIO_GPU_RESP_OK_CAPSET_INFO) {
 			ERROR("capset %" B_PRIu32 ": no info\n", i);
 			continue;
@@ -597,6 +781,77 @@ virtio_gpu_read_capsets(virtio_gpu_driver_info* info)
 			", %" B_PRIu32 " bytes\n", capset.id, capset.maxVersion,
 			capset.maxSize);
 	}
+}
+
+
+static void
+virtio_gpu_uninit_requests(virtio_gpu_driver_info* info)
+{
+	delete[] info->requests;
+	info->requests = NULL;
+	info->freeRequests = NULL;
+	delete_area(info->requestArea);
+	info->requestArea = -1;
+	delete_area(info->stagingArea);
+	info->stagingArea = -1;
+}
+
+
+/*!	The request slots and the staging pool: physically contiguous, so that
+	each command, its data and its response take one descriptor apiece.
+*/
+static status_t
+virtio_gpu_init_requests(virtio_gpu_driver_info* info)
+{
+	B_INITIALIZE_SPINLOCK(&info->poolLock);
+	info->poolCondition.Init(info, "virtio_gpu pool");
+	info->fenceCondition.Init(&info->fenceId, "virtio_gpu fence");
+	memset(info->stagingBitmap, 0, sizeof(info->stagingBitmap));
+
+	info->requestArea = create_area("virtio_gpu requests",
+		(void**)&info->requestBuffer, B_ANY_KERNEL_BLOCK_ADDRESS,
+		VIRTIO_GPU_REQUEST_COUNT * VIRTIO_GPU_SLOT_SIZE, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	info->stagingArea = create_area("virtio_gpu staging",
+		(void**)&info->stagingBuffer, B_ANY_KERNEL_BLOCK_ADDRESS,
+		VIRTIO_GPU_STAGING_POOL_SIZE, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	info->requests = new(std::nothrow)
+		virtio_gpu_request[VIRTIO_GPU_REQUEST_COUNT];
+	if (info->requestArea < 0 || info->stagingArea < 0
+		|| info->requests == NULL) {
+		virtio_gpu_uninit_requests(info);
+		return B_NO_MEMORY;
+	}
+
+	physical_entry entry;
+	status_t status = get_memory_map((void*)info->requestBuffer, B_PAGE_SIZE,
+		&entry, 1);
+	if (status == B_OK) {
+		info->requestPhysAddr = entry.address;
+		status = get_memory_map((void*)info->stagingBuffer, B_PAGE_SIZE,
+			&entry, 1);
+		info->stagingPhysAddr = entry.address;
+	}
+	if (status != B_OK) {
+		virtio_gpu_uninit_requests(info);
+		return status;
+	}
+
+	info->freeRequests = NULL;
+	for (int32 i = VIRTIO_GPU_REQUEST_COUNT - 1; i >= 0; i--) {
+		virtio_gpu_request& request = info->requests[i];
+		request.slot = info->requestBuffer + i * VIRTIO_GPU_SLOT_SIZE;
+		request.slotPhysAddr = info->requestPhysAddr
+			+ i * VIRTIO_GPU_SLOT_SIZE;
+		request.stagingFirst = -1;
+		request.stagingCount = 0;
+		request.timeline = NULL;
+		request.condition.Init(&request, "virtio_gpu request");
+		request.next = info->freeRequests;
+		info->freeRequests = &request;
+	}
+	return B_OK;
 }
 
 
@@ -648,80 +903,33 @@ virtio_gpu_init_hw(virtio_gpu_driver_info* info)
 	info->controlQueue = virtioQueues[0];
 	info->cursorQueue = virtioQueues[1];
 
-	// create command buffer area
-	info->commandArea = create_area("virtiogpu command buffer", (void**)&info->commandBuffer,
-		B_ANY_KERNEL_BLOCK_ADDRESS, VIRTIO_GPU_COMMAND_AREA_SIZE,
-		B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-	if (info->commandArea < B_OK) {
-		status = info->commandArea;
-		goto err1;
-	}
-
-	physical_entry entry;
-	status = get_memory_map((void*)info->commandBuffer, B_PAGE_SIZE, &entry, 1);
+	status = virtio_gpu_init_requests(info);
 	if (status != B_OK)
-		goto err2;
-
-	info->commandPhysAddr = entry.address;
-
-	info->stagingArea = create_area("virtiogpu staging buffer",
-		(void**)&info->stagingBuffer, B_ANY_KERNEL_BLOCK_ADDRESS,
-		VIRTIO_GPU_STAGING_SIZE, B_CONTIGUOUS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-	if (info->stagingArea < B_OK) {
-		status = info->stagingArea;
-		goto err2;
-	}
-	status = get_memory_map((void*)info->stagingBuffer, B_PAGE_SIZE, &entry, 1);
-	if (status != B_OK) {
-		delete_area(info->stagingArea);
-		info->stagingArea = -1;
-		goto err2;
-	}
-	info->stagingPhysAddr = entry.address;
+		goto err1;
 	mutex_init(&info->commandLock, "virtiogpu command lock");
-
-	// Released by the control queue interrupt. It belongs to the device,
-	// not to an open handle: any handle's commands (and the update thread's)
-	// wait on it.
-	info->commandDone = create_sem(1, "virtio_gpu_command");
-	if (info->commandDone < B_OK) {
-		status = info->commandDone;
-		goto err3;
-	}
 
 	// Setup interrupt
 	status = info->virtio->setup_interrupt(info->virtio_device, NULL, info);
 	if (status != B_OK) {
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
-		goto err4;
+		goto err2;
 	}
 
 	status = info->virtio->queue_setup_interrupt(info->controlQueue,
 		virtio_gpu_vqwait, info);
 	if (status != B_OK) {
 		ERROR("queue interrupt setup failed (%s)\n", strerror(status));
-		goto err5;
+		goto err3;
 	}
 
-	{
-		MutexLocker commandLocker(&info->commandLock);
-		virtio_gpu_read_capsets(info);
-	}
+	virtio_gpu_read_capsets(info);
 	return B_OK;
 
-err5:
-	info->virtio->free_interrupts(info->virtio_device);
-err4:
-	delete_sem(info->commandDone);
-	info->commandDone = -1;
 err3:
-	mutex_destroy(&info->commandLock);
-	delete_area(info->stagingArea);
-	info->stagingArea = -1;
+	info->virtio->free_interrupts(info->virtio_device);
 err2:
-	delete_area(info->commandArea);
-	info->commandArea = -1;
+	mutex_destroy(&info->commandLock);
+	virtio_gpu_uninit_requests(info);
 err1:
 	info->virtio->free_queues(info->virtio_device);
 	return status;
@@ -734,16 +942,9 @@ virtio_gpu_uninit_hw(virtio_gpu_driver_info* info)
 	CALLED();
 
 	info->virtio->free_interrupts(info->virtio_device);
-
-	delete_sem(info->commandDone);
-	info->commandDone = -1;
 	mutex_destroy(&info->commandLock);
-
-	delete_area(info->commandArea);
-	info->commandArea = -1;
-	delete_area(info->stagingArea);
-	info->stagingArea = -1;
 	info->virtio->free_queues(info->virtio_device);
+	virtio_gpu_uninit_requests(info);
 
 	while (info->hostmemRanges != NULL) {
 		virtio_gpu_hostmem_range* range = info->hostmemRanges;
@@ -981,14 +1182,6 @@ virtio_gpu_free(void* cookie)
 	return B_OK;
 }
 
-static void
-virtio_gpu_vqwait(void* driverCookie, void* cookie)
-{
-	CALLED();
-	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)cookie;
-
-	release_sem_etc(info->commandDone, 1, B_DO_NOT_RESCHEDULE);
-}
 
 
 static status_t
@@ -1114,16 +1307,16 @@ virtio_gpu_init_driver(device_node* node, void** cookie)
 	if (info == NULL)
 		return B_NO_MEMORY;
 
-	memset(info, 0, sizeof(*info));
+	memset((void*)info, 0, sizeof(*info));
 
 	info->framebufferArea = -1;
 	info->sharedArea = -1;
-	info->commandArea = -1;
-	info->commandDone = -1;
+	info->requestArea = -1;
 	info->stagingArea = -1;
 	info->updateThread = -1;
 	info->nextResourceId = VIRTIO_GPU_FIRST_RENDER_RESOURCE;
 	info->nextContextId = 1;
+	mutex_init(&info->hostmemLock, "virtio_gpu host memory");
 	mutex_init(&info->openLock, "virtio_gpu open lock");
 	mutex_init(&info->hwLock, "virtio_gpu hardware lock");
 
@@ -1141,6 +1334,7 @@ virtio_gpu_uninit_driver(void* _cookie)
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)_cookie;
 	mutex_destroy(&info->openLock);
 	mutex_destroy(&info->hwLock);
+	mutex_destroy(&info->hostmemLock);
 	free(info);
 }
 
