@@ -156,6 +156,14 @@ virtio_gpu_get_preferred_mode(display_mode* _mode)
 	TRACE(("virtio_gpu_get_preferred_mode()\n"));
 	*_mode = gInfo->shared_info->current_mode;
 
+	// A second page belongs to the current framebuffer allocation. A new
+	// workspace must request just the visible mode, or it doubles the
+	// desktop height and scales absolute input to the wrong coordinates.
+	if (_mode->timing.v_display != 0
+		&& _mode->virtual_height == 2 * _mode->timing.v_display + 1) {
+		_mode->virtual_height = _mode->timing.v_display;
+	}
+
 	return B_OK;
 }
 

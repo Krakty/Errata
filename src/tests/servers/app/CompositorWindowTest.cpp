@@ -98,15 +98,25 @@ main()
 	front->Unlock();
 	pass &= check_pixel("restore", 315, 180, kBlue);
 
+	BRect originalFrame = BScreen().Frame();
 	int32 workspace = current_workspace();
 	if (count_workspaces() > 1) {
 		int32 other = (workspace + 1) % count_workspaces();
 		activate_workspace(other);
 		snooze(300000);
 		pass &= current_workspace() == other;
+		// Workspaces may have different modes, but the second scanout
+		// page and its extra row must never appear in a visible mode.
+		display_mode mode;
+		if (BScreen().GetMode(&mode) != B_OK
+			|| mode.virtual_height == 2 * mode.timing.v_display + 1) {
+			fprintf(stderr, "invalid workspace display mode\n");
+			pass = false;
+		}
 		activate_workspace(workspace);
 		snooze(300000);
 		pass &= current_workspace() == workspace;
+		pass &= BScreen().Frame() == originalFrame;
 		pass &= check_pixel("workspace return", 315, 180, kBlue);
 	}
 
