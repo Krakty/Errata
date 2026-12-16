@@ -168,7 +168,9 @@ private:
 			status_t			_InitLatestState();
 			status_t			_InitLatestStateFromActivatedPackages();
 			status_t			_GetActivePackages(int fd);
-			void				_HandlePackagesAddedBeforeWatching();
+			void				_HandlePackagesAddedBeforeWatching(
+									const PackageFSGetPackageInfosRequest*
+										request);
 			void				_RunQueuedScripts(); // TODO: Never called, fix?
 			bool				_CheckActivePackagesMatchLatestState(
 									PackageFSGetPackageInfosRequest* request);

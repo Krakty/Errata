@@ -1228,6 +1228,9 @@ Volume::_GetActivePackages(int fd)
 	_DumpState(fLatestState);
 #endif
 
+	if (fAllPackagesAssumedActive)
+		_HandlePackagesAddedBeforeWatching(request);
+
 	// check whether that matches the expected state
 	if (_CheckActivePackagesMatchLatestState(request)) {
 		INFORM("The latest volume state is also the currently active one\n");
@@ -1267,10 +1270,6 @@ Volume::_GetActivePackages(int fd)
 
 	AutoLocker<BLocker> locker(fLock);
 	fActiveState = stateDeleter.Detach();
-
-	if (fAllPackagesAssumedActive)
-		_HandlePackagesAddedBeforeWatching();
-
 	return B_OK;
 }
 
@@ -1280,17 +1279,30 @@ Volume::_GetActivePackages(int fd)
 	directory but not active was moved there after the mount and before
 	InitPackages() started watching the directory (haikuporter does that
 	with the build packages of a freshly mounted chroot), so no node monitor
-	event for it will come. Forget it, and handle it like a package that was
-	just added, as the event would have. Called with fLock held.
+	event for it will come. Forget it, so that the latest state matches what
+	packagefs activated, and handle it like a package that was just added,
+	as the event would have.
 */
 void
-Volume::_HandlePackagesAddedBeforeWatching()
+Volume::_HandlePackagesAddedBeforeWatching(
+	const PackageFSGetPackageInfosRequest* request)
 {
+	AutoLocker<BLocker> locker(fLock);
+
 	BObjectList<Package> addedPackages;
 	for (PackageFileNameHashTable::Iterator it
 				= fLatestState->ByFileNameIterator();
 			Package* package = it.Next();) {
-		if (fActiveState->FindPackage(package->FileName().String()) == NULL)
+		bool active = false;
+		for (uint32 i = 0; i < request->packageCount; i++) {
+			const PackageFSPackageInfo& info = request->infos[i];
+			if (node_ref(info.packageDeviceID, info.packageNodeID)
+					== package->NodeRef()) {
+				active = true;
+				break;
+			}
+		}
+		if (!active)
 			addedPackages.AddItem(package);
 	}
 
