@@ -30,6 +30,11 @@ typedef struct {
 
 	uint64 					features;
 
+	// Host-visible shared memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE),
+	// where the device maps blob resources. Zero size if the device has none.
+	phys_addr_t				hostVisibleAddress;
+	uint64					hostVisibleSize;
+
 	::virtio_queue			controlQueue;
 	mutex					commandLock;
 	area_id					commandArea;
@@ -526,6 +531,27 @@ virtio_gpu_init_device(void* _info, void** _cookie)
 		 &info->features, &get_feature_name);
 
 	// TODO read config
+
+	// Find the host-visible region. Blob resources mapped by the device appear
+	// there; nothing is mapped until a context asks for a blob, so the region
+	// is only recorded here, not mapped.
+	info->hostVisibleAddress = 0;
+	info->hostVisibleSize = 0;
+	if (info->virtio->get_shared_memory_region != NULL) {
+		status_t shmStatus = info->virtio->get_shared_memory_region(
+			info->virtio_device, VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
+			&info->hostVisibleAddress, &info->hostVisibleSize);
+		if (shmStatus == B_OK) {
+			dprintf(DEVICE_NAME ": host-visible memory at %#" B_PRIxPHYSADDR
+				", %" B_PRIu64 " MiB\n", info->hostVisibleAddress,
+				info->hostVisibleSize / (1024 * 1024));
+		} else {
+			info->hostVisibleAddress = 0;
+			info->hostVisibleSize = 0;
+			dprintf(DEVICE_NAME ": no host-visible memory (%s)\n",
+				strerror(shmStatus));
+		}
+	}
 
 	// Setup queues
 	::virtio_queue virtioQueues[2];

@@ -677,6 +677,81 @@ notify_queue(void* cookie, uint16 queue)
 }
 
 
+static status_t
+get_shared_memory_region(void* cookie, uint8 id, phys_addr_t* _address,
+	uint64* _size)
+{
+	CALLED();
+	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+	if (!bus->virtio1)
+		return B_NOT_SUPPORTED;
+
+	// A device may have several shared memory capabilities, one per region,
+	// so walk the whole list instead of stopping at the first match.
+	uint8 offset;
+	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec,
+			&offset) != B_OK) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	for (int32 guard = 0; offset != 0 && guard < 48; guard++) {
+		union {
+			uint32 reg[sizeof(virtio_pci_cap64) / sizeof(uint32)];
+			virtio_pci_cap64 cap64;
+		} v;
+		for (size_t i = 0; i < sizeof(virtio_pci_cap) / sizeof(uint32); i++)
+			v.reg[i] = bus->pci->read_pci_config(bus->device, offset + i * 4, 4);
+
+		virtio_pci_cap& cap = v.cap64.cap;
+		if (cap.cap_vndr != PCI_cap_id_vendspec
+			|| cap.cfg_type != VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+			|| cap.id != id || cap.cap_len < sizeof(virtio_pci_cap64)) {
+			offset = cap.cap_next;
+			continue;
+		}
+
+		for (size_t i = sizeof(virtio_pci_cap) / sizeof(uint32);
+				i < B_COUNT_OF(v.reg); i++) {
+			v.reg[i] = bus->pci->read_pci_config(bus->device, offset + i * 4,
+				4);
+		}
+
+		const uint8 bar = cap.bar;
+		if (bar >= 6) {
+			ERROR("shared memory region %u: invalid BAR %u\n", id, bar);
+			return B_BAD_DATA;
+		}
+
+		const pci_info& info = bus->info;
+		phys_addr_t barAddress = info.u.h0.base_registers[bar];
+		uint64 barSize = info.u.h0.base_register_sizes[bar];
+		if ((info.u.h0.base_register_flags[bar] & PCI_address_type)
+				== PCI_address_type_64 && bar < 5) {
+			barAddress |= (uint64)info.u.h0.base_registers[bar + 1] << 32;
+			barSize |= (uint64)info.u.h0.base_register_sizes[bar + 1] << 32;
+		}
+
+		const uint64 regionOffset = cap.offset
+			| ((uint64)v.cap64.offset_hi << 32);
+		const uint64 regionSize = cap.length
+			| ((uint64)v.cap64.length_hi << 32);
+		if (barAddress == 0 || regionSize == 0 || regionOffset > barSize
+			|| regionSize > barSize - regionOffset) {
+			ERROR("shared memory region %u does not fit BAR %u (offset %#"
+				B_PRIx64 ", size %#" B_PRIx64 ", BAR size %#" B_PRIx64 ")\n",
+				id, bar, regionOffset, regionSize, barSize);
+			return B_BAD_DATA;
+		}
+
+		*_address = barAddress + regionOffset;
+		*_size = regionSize;
+		return B_OK;
+	}
+
+	return B_ENTRY_NOT_FOUND;
+}
+
+
 //	#pragma mark -
 
 
@@ -1038,7 +1113,8 @@ static virtio_sim_interface gVirtioPCIDeviceModule = {
 	setup_queue,
 	setup_interrupt,
 	free_interrupt,
-	notify_queue
+	notify_queue,
+	get_shared_memory_region
 };
 
 

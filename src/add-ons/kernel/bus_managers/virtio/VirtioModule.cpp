@@ -204,6 +204,16 @@ virtio_queue_dequeue(virtio_queue _queue, void** _cookie, uint32* _usedLength)
 }
 
 
+status_t
+virtio_get_shared_memory_region(virtio_device _device, uint8 id,
+	phys_addr_t* _address, uint64* _size)
+{
+	CALLED();
+	VirtioDevice *device = (VirtioDevice *)_device;
+	return device->GetSharedMemoryRegion(id, _address, _size);
+}
+
+
 //	#pragma mark -
 
 
@@ -300,7 +310,8 @@ virtio_device_interface virtio_device_module = {
 	virtio_queue_is_full,
 	virtio_queue_is_empty,
 	virtio_queue_size,
-	virtio_queue_dequeue
+	virtio_queue_dequeue,
+	virtio_get_shared_memory_region
 };
 
 virtio_for_controller_interface virtio_for_controller_module = {

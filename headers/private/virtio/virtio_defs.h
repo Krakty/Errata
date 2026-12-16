@@ -77,7 +77,14 @@ struct VirtioRegs {
 	uint32 unknown9[2];
 	uint32 queueUsedLow;
 	uint32 queueUsedHi;
-	uint32 unknown10[21];
+	uint32 unknown10[1];
+	uint32 shmSel;        /* version 2 only, shared memory regions */
+	uint32 shmLenLow;
+	uint32 shmLenHigh;
+	uint32 shmBaseLow;
+	uint32 shmBaseHigh;
+	uint32 queueReset;    /* version 2 only */
+	uint32 unknown11[14];
 	uint32 configGeneration;
 	uint8 config[3840];
 };
