@@ -54,6 +54,7 @@ public:
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 	virtual void	DownloadProgress(BUrlRequest*,
 						off_t bytesReceived, off_t bytesTotal);
+	virtual void	HeadersReceived(BUrlRequest* request);
 	virtual void 	RequestCompleted(BUrlRequest* request,
 						bool success);
 #endif
@@ -73,6 +74,7 @@ private:
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 			BUrlRequest*			fUrlRequest;
+			off_t				fResumeOffset;
 #endif
 };
 
