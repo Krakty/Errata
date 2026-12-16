@@ -1680,6 +1680,12 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		return B_DEV_INVALID_IOCTL;
 
 	switch (op) {
+		// fcntl(F_SETFL) on the node, as a Linux DRM file takes O_NONBLOCK:
+		// nothing here reads or blocks on it
+		case B_SET_NONBLOCKING_IO:
+		case B_SET_BLOCKING_IO:
+			return B_OK;
+
 		case VIRTGPU_RENDER_GET_VERSION:
 		{
 			virtgpu_render_version version;
