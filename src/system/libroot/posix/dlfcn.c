@@ -11,14 +11,29 @@
 #include <libroot_private.h>
 
 #include <dlfcn.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <runtime_loader.h>
 #include <user_runtime.h>
 
 
+// Error state of the last failed dl*() call, reported (once) by dlerror().
+// Note, this is not thread-safe.
 static status_t sStatus;
-	// Note, this is not thread-safe
+static char sErrorObject[B_PATH_NAME_LENGTH];
+static char sErrorMessage[B_PATH_NAME_LENGTH + 128];
+
+
+static void
+set_status(status_t status, const char* object)
+{
+	sStatus = status;
+	if (status < B_OK && object != NULL)
+		strlcpy(sErrorObject, object, sizeof(sErrorObject));
+	else
+		sErrorObject[0] = '\0';
+}
 
 
 void *
@@ -29,7 +44,7 @@ dlopen(char const *name, int mode)
 	image_id imageID = __gRuntimeLoader->load_library(name, mode, caller,
 		&handle);
 
-	sStatus = imageID >= 0 ? B_OK : imageID;
+	set_status(imageID >= 0 ? B_OK : imageID, name);
 
 	return imageID >= 0 ? handle : NULL;
 }
@@ -48,7 +63,7 @@ dlsym(void *handle, char const *name)
 
 	status = __gRuntimeLoader->get_library_symbol(handle, caller, name,
 		&location);
-	sStatus = status;
+	set_status(status, name);
 
 	if (status < B_OK)
 		return NULL;
@@ -60,17 +75,30 @@ dlsym(void *handle, char const *name)
 int
 dlclose(void *handle)
 {
-	return sStatus = __gRuntimeLoader->unload_library(handle);
+	status_t status = __gRuntimeLoader->unload_library(handle);
+	set_status(status, NULL);
+	return status;
 }
 
 
 char *
 dlerror(void)
 {
-	if (sStatus < B_OK)
-		return strerror(sStatus);
+	// POSIX: return NULL if no error occurred since the last call, and
+	// report each error only once. Like other systems, name the object or
+	// symbol the error is about.
+	if (sStatus >= B_OK)
+		return NULL;
 
-	return NULL;
+	if (sErrorObject[0] != '\0') {
+		snprintf(sErrorMessage, sizeof(sErrorMessage), "%s: %s",
+			sErrorObject, strerror(sStatus));
+	} else
+		strlcpy(sErrorMessage, strerror(sStatus), sizeof(sErrorMessage));
+
+	sStatus = B_OK;
+	sErrorObject[0] = '\0';
+	return sErrorMessage;
 }
 
 
@@ -83,13 +111,12 @@ dladdr(const void *address, Dl_info *info)
 	void* location;
 	image_info imageInfo;
 
-	sStatus = __gRuntimeLoader->get_nearest_symbol_at_address(address, &image,
-		&imagePath, NULL, &symbolName, NULL, &location, NULL);
-	if (sStatus != B_OK)
-		return 0;
-
-	sStatus = get_image_info(image, &imageInfo);
-	if (sStatus != B_OK)
+	status_t status = __gRuntimeLoader->get_nearest_symbol_at_address(address,
+		&image, &imagePath, NULL, &symbolName, NULL, &location, NULL);
+	if (status == B_OK)
+		status = get_image_info(image, &imageInfo);
+	set_status(status, NULL);
+	if (status != B_OK)
 		return 0;
 
 	info->dli_fname = imagePath;
