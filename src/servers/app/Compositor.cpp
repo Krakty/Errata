@@ -270,6 +270,9 @@ Compositor::_ThreadEntry(void* data)
 void
 Compositor::_Run()
 {
+#ifdef HAVE_GPU_COMPOSITOR
+	_InitGPU();
+#endif
 	while (!fQuit) {
 		status_t status = acquire_sem(fWakeSem);
 		if (status == B_INTERRUPTED)
@@ -324,6 +327,9 @@ Compositor::_Run()
 		if (wobbling)
 			_ScheduleFrame();
 	}
+#ifdef HAVE_GPU_COMPOSITOR
+	_ShutdownGPU();
+#endif
 }
 
 
@@ -674,7 +680,11 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// once on its way to the frame: the cursor, drawn from here, would show
 	// what is in between, like the desktop or a shadow.
 	bool cursorLocked = interface->LockFloatingOverlays();
-	_DrawBands(screenDamage);
+#ifdef HAVE_GPU_COMPOSITOR
+	// Flush() can run on a different thread, without the EGL context.
+	if (find_thread(NULL) != fThread || !_DrawGPU(screenDamage))
+#endif
+		_DrawBands(screenDamage);
 
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
@@ -1436,7 +1446,7 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 */
 void
 Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
-	const BRegion& region, uint8 alpha)
+	const BRegion& region, uint8 alpha, bool mask)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
 	if (buffer.InitCheck() != B_OK)
@@ -1479,6 +1489,13 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
+					if (mask) {
+						memcpy(dst, src, 3);
+						dst[3] = cover;
+						src += 4;
+						dst += 4;
+						continue;
+					}
 					uint32 inverse = 255 - cover;
 					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
 					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
@@ -1497,7 +1514,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 */
 void
 Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
-	const BRegion& region, std::vector<uint8>& columns)
+	const BRegion& region, std::vector<uint8>& columns, bool mask)
 {
 	const WindowShape& shape = window->Shape();
 	const std::vector<BRect>& rects = shape.ShadowRects();
@@ -1649,7 +1666,12 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 				}
 
 				uint32 keep = 255 - (alpha / 255) * strength / 255;
-				if (isGlow) {
+				if (mask) {
+					dst[0] = isGlow ? glow.blue : 0;
+					dst[1] = isGlow ? glow.green : 0;
+					dst[2] = isGlow ? glow.red : 0;
+					dst[3] = 255 - keep;
+				} else if (isGlow) {
 					// Rounded, or the faint end of it comes out darker than
 					// what is behind it.
 					const uint32 give = 255 - keep;

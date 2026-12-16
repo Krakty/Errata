@@ -101,6 +101,13 @@ public:
 			void				SetGlass(uint8 glass, uint8 opacity);
 
 private:
+#ifdef HAVE_GPU_COMPOSITOR
+			struct GPU;
+			void				_InitGPU();
+			void				_ShutdownGPU();
+			bool				_DrawGPU(const BRegion& damage);
+#endif
+
 			struct Wobble;
 			struct SceneEntry {
 				const Window*	window;
@@ -153,10 +160,11 @@ private:
 									uint8 alpha);
 			void				_BlendEdges(RenderingBuffer* target,
 									Window* window, const BRegion& region,
-									uint8 alpha);
+									uint8 alpha, bool mask = false);
 			void				_DrawShadow(RenderingBuffer* target,
 									Window* window, const BRegion& region,
-									std::vector<uint8>& columns);
+									std::vector<uint8>& columns,
+									bool mask = false);
 
 			void				_ScheduleFrame();
 			bool				_StepWobbles();
@@ -215,6 +223,9 @@ private:
 									const std::vector<uint32>& sharp);
 
 private:
+#ifdef HAVE_GPU_COMPOSITOR
+			GPU*				fGPU;
+#endif
 			Desktop*			fDesktop;
 			BLocker				fLock;
 
