@@ -1029,8 +1029,16 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 				if (status != B_OK)
 					return partial(status);
 
+				// Only a kill ends the wait early. Any other signal would
+				// make the write fail with EINTR, or come back short, even
+				// with SA_RESTART, or if the signal is ignored, and a signal
+				// to the team interrupts all of its threads: but no one
+				// expects that of a regular file (GNU ld takes a short write
+				// for a full disk). The wait is a matter of the page writer
+				// catching up, not of something that might never happen.
 				locker.Unlock();
-				status = modifiedQueue->WaitIfOverQuota(toModified, 0, B_CAN_INTERRUPT);
+				status = modifiedQueue->WaitIfOverQuota(toModified, 0,
+					B_KILL_CAN_INTERRUPT);
 				locker.Lock();
 				if (status != B_OK)
 					return partial(status);
