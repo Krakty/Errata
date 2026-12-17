@@ -7,9 +7,11 @@
 
 
 #include <map>
+#include <vector>
 
 #include <Locker.h>
 #include <MediaAddOn.h>
+#include <OS.h>
 
 
 class BPath;
@@ -63,11 +65,24 @@ private:
 			void				_UnloadAddOn(BMediaAddOn* addOn,
 									image_id image);
 
+	// the delayed puts of PutAddOnDelayed()
+	static	status_t			_DelayedPutThread(void* data);
+			void				_DelayedPutLoop();
+
 private:
 			typedef std::map<media_addon_id, loaded_add_on_info> AddOnMap;
 
+			struct delayed_put {
+				media_addon_id	id;
+				bigtime_t		due;
+			};
+			typedef std::vector<delayed_put> DelayedPutList;
+
 			BLocker				fLock;
 			AddOnMap			fAddOnMap;
+			DelayedPutList		fDelayedPuts;
+			sem_id				fDelayedPutSem;
+			thread_id			fDelayedPutThread;
 };
 
 
