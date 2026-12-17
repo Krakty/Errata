@@ -71,10 +71,15 @@ BasicTerminalBuffer::_HistoryLineAt(int32 index, TerminalLine* lineBuffer) const
 	if (index >= fHeight)
 		return NULL;
 
-	if (index < 0 && fHistory != NULL)
+	if (index < 0) {
+		// Without a history (as on the alternate screen) there are no lines
+		// above the screen.
+		if (fHistory == NULL)
+			return NULL;
 		return fHistory->GetTerminalLineAt(-index - 1, lineBuffer);
+	}
 
-	return _LineAt(index + fHeight);
+	return _LineAt(index);
 }
 
 

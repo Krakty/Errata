@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src tests apps terminal ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps terminal ] ;
+UsePrivateHeaders shared ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps terminal ] ;
+
+SimpleTest TerminalBufferWithoutHistoryTest :
+	BufferWithoutHistoryTest.cpp
+
+	BasicTerminalBuffer.cpp
+	HistoryBuffer.cpp
+	TerminalCharClassifier.cpp
+	: be [ TargetLibsupc++ ] [ TargetLibstdc++ ]
+;
