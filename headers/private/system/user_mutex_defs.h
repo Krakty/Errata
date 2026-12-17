@@ -13,6 +13,10 @@
 #define B_USER_MUTEX_UNBLOCK_ALL	0x80000000
 	// All threads currently waiting on the mutex will be unblocked. The mutex
 	// state will be locked.
+#define B_USER_MUTEX_UNBLOCK_RELEASE	0x20000000
+	// The mutex has been released and stays unlocked: one waiting thread is
+	// woken up and competes for it again, instead of being handed the lock.
+	// Only for mutexes, not for wait objects whose unblock is a signal.
 
 
 // mutex value flags

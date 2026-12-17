@@ -149,7 +149,7 @@ struct LocalRWLock {
 		int32 status = atomic_and((int32*)&mutex,
 			~(int32)B_USER_MUTEX_LOCKED);
 		if ((status & B_USER_MUTEX_WAITING) != 0)
-			_kern_mutex_unblock((int32*)&mutex, 0);
+			_kern_mutex_unblock((int32*)&mutex, B_USER_MUTEX_UNBLOCK_RELEASE);
 	}
 
 	status_t ReadLock(uint32 flags, bigtime_t timeout)

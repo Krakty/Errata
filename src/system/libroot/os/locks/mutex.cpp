@@ -87,7 +87,7 @@ __mutex_unlock(mutex *lock)
 	int32 oldValue = atomic_and(&lock->lock, ~(int32)B_USER_MUTEX_LOCKED);
 	if ((oldValue & B_USER_MUTEX_WAITING) != 0
 			&& (oldValue & B_USER_MUTEX_DISABLED) == 0) {
-		_kern_mutex_unblock(&lock->lock, 0);
+		_kern_mutex_unblock(&lock->lock, B_USER_MUTEX_UNBLOCK_RELEASE);
 	}
 
 	if ((oldValue & B_USER_MUTEX_LOCKED) == 0)

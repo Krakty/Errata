@@ -23,6 +23,15 @@
 #include <arch/generic/user_memory.h>
 
 
+// Wait status of a thread woken up by a B_USER_MUTEX_UNBLOCK_RELEASE unblock:
+// it was not handed the lock and has to try to get it again.
+#define USER_MUTEX_RETRY		(B_ERRORS_END + 1)
+
+// A thread that has been waiting for a released mutex for longer than this
+// gets it handed off with the next release.
+static const bigtime_t kUserMutexHandoffAfter = 1000;
+
+
 /*! One UserMutexEntry corresponds to one mutex address.
  *
  * The mutex's "waiting" state is controlled by the rw_lock: a waiter acquires
@@ -34,6 +43,9 @@ struct UserMutexEntry {
 	generic_addr_t		address;
 	UserMutexEntry*		hash_next;
 	int32				ref_count;
+	int32				handoff;
+		// set by a waiter that keeps losing the released lock to running
+		// threads: the next unblock hands the lock off, so it can't starve
 
 	rw_lock				lock;
 	ConditionVariable	condition;
@@ -286,6 +298,7 @@ get_user_mutex_entry(struct user_mutex_context* context,
 
 	entry->address = address;
 	entry->ref_count = 1;
+	entry->handoff = 0;
 	rw_lock_init(&entry->lock, "UserMutexEntry lock");
 	entry->condition.Init(entry, kUserMutexEntryType);
 
@@ -363,10 +376,33 @@ static status_t
 user_mutex_lock_locked(UserMutexEntry* entry, int32* mutex,
 	uint32 flags, bigtime_t timeout, ReadLocker& locker, bool isWired)
 {
-	if (user_mutex_prepare_to_lock(entry, mutex, isWired))
-		return B_OK;
+	if ((flags & B_RELATIVE_TIMEOUT) != 0 && timeout != B_INFINITE_TIMEOUT) {
+		// we may have to wait more than once
+		timeout += system_time();
+		flags = (flags & ~(uint32)B_RELATIVE_TIMEOUT) | B_ABSOLUTE_TIMEOUT;
+	}
 
-	status_t error = user_mutex_wait_locked(entry, flags, timeout, locker);
+	status_t error;
+	bigtime_t waitingSince = -1;
+	while (true) {
+		if (user_mutex_prepare_to_lock(entry, mutex, isWired))
+			return B_OK;
+
+		if (waitingSince < 0) {
+			waitingSince = system_time();
+		} else if (system_time() - waitingSince > kUserMutexHandoffAfter) {
+			// We were woken up because the lock was released, but someone
+			// else got it first, and not for the first time. Have the next
+			// release hand it off, so that we can't starve.
+			atomic_set(&entry->handoff, 1);
+		}
+
+		error = user_mutex_wait_locked(entry, flags, timeout, locker);
+		if (error != USER_MUTEX_RETRY)
+			break;
+
+		locker.Lock();
+	}
 
 	// possibly unset waiting flag
 	if (error != B_OK && entry->condition.EntriesCount() == 0) {
@@ -386,6 +422,20 @@ user_mutex_unblock(UserMutexEntry* entry, int32* mutex, uint32 flags, bool isWir
 	if (entry->condition.EntriesCount() == 0) {
 		// Nobody is actually waiting at present.
 		user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
+		return;
+	}
+
+	if ((flags & (B_USER_MUTEX_UNBLOCK_ALL | B_USER_MUTEX_UNBLOCK_RELEASE))
+			== B_USER_MUTEX_UNBLOCK_RELEASE
+		&& atomic_get_and_set(&entry->handoff, 0) == 0
+		&& (user_atomic_get(mutex, isWired) & B_USER_MUTEX_DISABLED) == 0) {
+		// The mutex stays unlocked: wake up one waiter to compete for it.
+		// Handing it off would make every contended lock wait for the
+		// waiter to be scheduled, while the thread that just unlocked it
+		// keeps running and would have to block on its next lock.
+		entry->condition.NotifyOne(USER_MUTEX_RETRY);
+		if (entry->condition.EntriesCount() == 0)
+			user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
 		return;
 	}
 
@@ -590,6 +640,12 @@ user_mutex_switch_lock(int32* fromMutex, uint32 fromFlags,
 
 		if (!alreadyLocked)
 			error = waiter.Wait(toFlags, timeout);
+		if (error == USER_MUTEX_RETRY) {
+			// released rather than handed to us: get it like any lock
+			ReadLocker entryLocker(toEntry->lock);
+			error = user_mutex_lock_locked(toEntry, toMutex, toFlags, timeout,
+				entryLocker, toFetcher.IsWired());
+		}
 	}
 	put_user_mutex_entry(fromFetcher.Context(), fromEntry);
 	put_user_mutex_entry(toFetcher.Context(), toEntry);
