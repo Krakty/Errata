@@ -488,6 +488,7 @@ AddFilesToPackage add-ons input_server devices :
 	<input>keyboard
 	<input>mouse
 	<input>tablet
+	<input>vdagent
 	<input>virtio
 	<input>wacom
 	;
