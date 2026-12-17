@@ -7457,6 +7457,10 @@ BPoseView::_EndSelectionRect()
 		fSelectionPivotPose = NULL;
 	if (fRealPivotPose && !fSelectionList->HasItem(fRealPivotPose))
 		fRealPivotPose = NULL;
+
+	// tell the window (a file panel enables its default button)
+	if (fSelectionChangedHook && ContainerWindow() != NULL)
+		ContainerWindow()->SelectionChanged();
 }
 
 
