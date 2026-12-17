@@ -296,6 +296,12 @@ TrayView::~TrayView(){
 	}
 	delete_sem(fPollerSem);
 	wait_for_thread(poller_thread, &ret);
+
+	// The fronter threads run code of this image, which Deskbar unloads
+	// once the replicant is gone: wait for them. With the semaphore gone,
+	// they return after their delay.
+	for (size_t i = 0; i < fRaiserThreads.size(); i++)
+		wait_for_thread(fRaiserThreads[i], &ret);
 	if (_activeIcon) delete _activeIcon;
 	if (_inactiveIcon) delete _inactiveIcon;
 	if (_settings) delete _settings;
@@ -477,7 +483,20 @@ PRINT(("if (!%s && (%li, %li)isin(%" B_PRId32 ")(%" B_PRId32 ", %" B_PRId32
 					if ((tv->_settings->Mode() == Mode_All) || (wi->team == tv->fDeskbarTeam)) {
 						tv->current_window = wi->server_token;
 						tok = wi->server_token;
-						resume_thread(tv->last_raiser_thread = spawn_thread(fronter, "fronter", B_NORMAL_PRIORITY, (void *)tv));
+						// forget the fronters that are gone
+						for (size_t j = tv->fRaiserThreads.size(); j-- > 0;) {
+							thread_info info;
+							if (get_thread_info(tv->fRaiserThreads[j], &info)
+									!= B_OK) {
+								tv->fRaiserThreads.erase(
+									tv->fRaiserThreads.begin() + j);
+							}
+						}
+						thread_id raiser = spawn_thread(fronter, "fronter",
+							B_NORMAL_PRIORITY, (void *)tv);
+						if (raiser >= 0)
+							tv->fRaiserThreads.push_back(raiser);
+						resume_thread(tv->last_raiser_thread = raiser);
 						goto zzz;
 					} else if (tv->_settings->Mode() == Mode_DeskbarTouch) // give up, before we find Deskbar under it
 						goto zzz;
