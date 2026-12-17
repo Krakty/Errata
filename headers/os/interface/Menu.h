@@ -287,6 +287,8 @@ private:
 									bool keyDown = false);
 
 			bool				_CustomTrackingWantsToQuit();
+			bool				_TrackingStopped();
+			bool				_LockRootLooper(BMenu* root);
 
 			int					_State(BMenuItem** _item = NULL) const;
 			void				_InvokeItem(BMenuItem* item, bool now = false);

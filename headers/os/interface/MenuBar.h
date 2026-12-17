@@ -102,6 +102,7 @@ private:
 			void				_StealFocus();
 			void				_RestoreFocus();
 			void				_InitData(menu_layout layout);
+			bool				_LockLooperForTracking();
 
 			menu_bar_border		fBorder;
 			thread_id			fTrackingPID;
@@ -109,7 +110,8 @@ private:
 			sem_id				fMenuSem;
 			BRect*				fLastBounds;
 			uint32				fBorders;
-			uint32				_reserved[1];
+			int32				fStopTracking;
+				// was _reserved[1]: the size of the class is unchanged
 
 			bool				fTracking;
 };
