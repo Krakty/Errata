@@ -33,6 +33,7 @@ TerminalBuffer::TerminalBuffer()
 	fAlternateAttributes(),
 	fColorsPalette(NULL),
 	fListenerValid(false),
+	fHasPendingTitle(false),
 	fMode(MODE_INTERPRET_META_KEY | MODE_META_KEY_SENDS_ESCAPE | MODE_CURSOR_BLINKING),
 	fCursorStyle(BLOCK_CURSOR),
 	fNextOSCRef(1)
@@ -85,6 +86,14 @@ TerminalBuffer::SetListener(BMessenger listener)
 {
 	fListener = listener;
 	fListenerValid = true;
+
+	if (fHasPendingTitle) {
+		// the title was set while the view was detached, e.g. in an inactive
+		// tab
+		fHasPendingTitle = false;
+		SetTitle(fPendingTitle.String());
+		fPendingTitle.Truncate(0);
+	}
 }
 
 
@@ -141,6 +150,10 @@ TerminalBuffer::SetTitle(const char* title)
 		BMessage message(MSG_SET_TERMINAL_TITLE);
 		message.AddString("title", title);
 		fListener.SendMessage(&message);
+	} else {
+		// keep it for when the view is attached again
+		fPendingTitle = title;
+		fHasPendingTitle = true;
 	}
 }
 
