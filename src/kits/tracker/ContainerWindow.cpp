@@ -2528,6 +2528,24 @@ BContainerWindow::ShowContextMenu(BPoint where, const entry_ref* ref)
 
 		// update the rest
 		UpdateMenu(fContextMenu, kPosePopUpContext, ref);
+
+		// Paste in the context menu of a folder pastes into that folder
+		BEntry folder(ref, true);
+		entry_ref folderRef;
+		bool intoFolder = folder.IsDirectory() && folder.GetRef(&folderRef) == B_OK;
+		int32 itemCount = fContextMenu->CountItems();
+		for (int32 index = 0; index < itemCount; index++) {
+			BMessage* itemMessage = fContextMenu->ItemAt(index)->Message();
+			if (itemMessage == NULL
+				|| (itemMessage->what != B_PASTE
+					&& itemMessage->what != kPasteLinksFromClipboard)) {
+				continue;
+			}
+
+			itemMessage->RemoveName("refs");
+			if (intoFolder)
+				itemMessage->AddRef("refs", &folderRef);
+		}
 	} else if (fWindowContextMenu != NULL) {
 		// clicked on a window, show window context menu
 		fContextMenu = fWindowContextMenu;
