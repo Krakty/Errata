@@ -138,6 +138,7 @@ Volume::Volume(fs_volume* volume)
 	fIndicesNode(NULL),
 	fDirtyCachedBlocks(0),
 	fFlags(0),
+	fDebuggerOnCorruption(false),
 	fCheckingThread(-1),
 	fCheckVisitor(NULL)
 {
@@ -184,14 +185,25 @@ Volume::IsValidInodeBlock(off_t block) const
 }
 
 
+/*!	Called when the file system finds its on-disk structures corrupt:
+	logs what was found where, and switches the volume to read-only, so
+	that the damage does not spread. The caller fails the operation (with
+	B_BAD_DATA); corrupt media must not take the system down. Only with
+	"debugger_on_corruption true" in the "bfs" driver settings does it
+	enter the kernel debugger, to look at the state that led to it.
+*/
 void
-Volume::Panic()
+Volume::Panic(const char* what, ino_t inode, off_t block, const char* caller)
 {
-	FATAL(("Disk corrupted... switch to read-only mode!\n"));
+	FATAL(("volume \"%s\" is corrupt: %s (inode %" B_PRIdINO
+		", block %" B_PRIdOFF ", in %s)%s\n", Name(),
+		what != NULL ? what : "inconsistent data", inode, block,
+		caller != NULL ? caller : "?",
+		IsReadOnly() ? "" : "; it is read-only now, run checkfs on it"));
 	fFlags |= VOLUME_READ_ONLY;
-#if KDEBUG
-	kernel_debugger("BFS panics!");
-#endif
+
+	if (fDebuggerOnCorruption)
+		kernel_debugger("BFS panics!");
 }
 
 
@@ -203,6 +215,15 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	|| (B_HOST_IS_BENDIAN && defined(BFS_LITTLE_ENDIAN_ONLY))
 	// in big endian mode, we only mount read-only for now
 	flags |= B_MOUNT_READ_ONLY;
+#endif
+
+#if !defined(FS_SHELL) && !defined(_BOOT_MODE)
+	void* settings = load_driver_settings("bfs");
+	if (settings != NULL) {
+		fDebuggerOnCorruption = get_driver_boolean_parameter(settings,
+			"debugger_on_corruption", false, true);
+		unload_driver_settings(settings);
+	}
 #endif
 
 	DeviceOpener opener(deviceName, (flags & B_MOUNT_READ_ONLY) != 0
@@ -578,9 +599,10 @@ Volume::ValidateBlockRun(block_run run)
 		|| run.length == 0
 		|| uint32(run.Length() + run.Start())
 				> (1UL << AllocationGroupShift())) {
-		Panic();
-		FATAL(("*** invalid run(%d,%d,%d)\n", (int)run.AllocationGroup(),
-			run.Start(), run.Length()));
+		char what[80];
+		snprintf(what, sizeof(what), "invalid block run (%d, %d, %d)",
+			(int)run.AllocationGroup(), run.Start(), run.Length());
+		Panic(what, -1, -1, "ValidateBlockRun");
 		return B_BAD_DATA;
 	}
 	return B_OK;
