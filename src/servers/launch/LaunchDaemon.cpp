@@ -1043,6 +1043,23 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 	job->SetEnabled(true);
 	// an explicit start by the user ends any restart backoff
 	job->RestartBackoff().Reset();
+
+	// An explicit start is a request by the user: it launches the job even
+	// when its target hasn't been launched, as when the target waits for an
+	// event that hasn't happened (the desktop target without a desktop).
+	// Such a job hasn't been initialized yet. Its event is registered when
+	// its target is launched.
+	if (job->InitCheck() == B_NO_INIT) {
+		std::set<BString> dependencies;
+		status_t status = job->Init(*this, dependencies);
+		if (status != B_OK) {
+			BMessage reply(status);
+			message->SendReply(&reply);
+			return;
+		}
+		fLog.JobInitialized(job);
+	}
+
 	_LaunchJob(job, FORCE_NOW);
 
 	BMessage reply((uint32)B_OK);
@@ -1928,8 +1945,9 @@ LaunchDaemon::_CanLaunchJobRequirements(Job* job, uint32 options)
 /*!	Adds the specified \a job to the launch queue
 	queue, except those that are triggered by events.
 
-	Unless \c FORCE_NOW is set, the target is only launched if its events,
-	if any, have been triggered already.
+	Unless \c FORCE_NOW is set, the job is only launched if its events,
+	if any, have been triggered already, and its target has been launched.
+	\c FORCE_NOW is used for explicit starts by the user.
 
 	Calling this method will trigger a demand event if \c TRIGGER_DEMAND has
 	been set.
@@ -1970,8 +1988,11 @@ LaunchDaemon::_LaunchJob(Job* job, uint32 options)
 		job->Event()->ResetTrigger();
 
 	if (!job->IsLaunching() && !job->IsRunning()) {
-
-		if (job->CheckCondition(*this)) {
+		// A forced (explicit) launch only needs the job's own conditions;
+		// automatic launches also wait for the job's target.
+		bool conditionMet = (options & FORCE_NOW) != 0
+			? job->BaseJob::CheckCondition(*this) : job->CheckCondition(*this);
+		if (conditionMet) {
 			job->SetLaunching(true);
 			status_t status = fJobQueue.AddJob(job);
 			if (status != B_OK) {
