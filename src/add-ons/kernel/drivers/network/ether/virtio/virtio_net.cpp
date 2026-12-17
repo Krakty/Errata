@@ -870,7 +870,7 @@ init_tx_queue(virtio_net_driver_info* info, tx_queue* queue, uint16 index)
 	queue->info = info;
 	queue->index = index;
 	queue->slotCount = info->virtio->queue_size(queue->queue);
-	queue->slots = new(std::nothrow) tx_slot[queue->slotCount];
+	queue->slots = new(std::nothrow) tx_slot[queue->slotCount]();
 	queue->freeSlots = new(std::nothrow) uint16[queue->slotCount];
 	if (queue->slots == NULL || queue->freeSlots == NULL)
 		return B_NO_MEMORY;
@@ -892,7 +892,6 @@ init_tx_queue(virtio_net_driver_info* info, tx_queue* queue, uint16 index)
 		if (status != B_OK)
 			return status;
 		slot.headerPhysical = entry.address;
-		slot.buffer = NULL;
 		slot.index = i;
 		queue->freeSlots[i] = queue->slotCount - 1 - i;
 	}
@@ -919,13 +918,12 @@ init_rx_queue(virtio_net_driver_info* info, rx_queue* queue, uint16 index)
 	queue->index = index;
 	queue->partial = NULL;
 	queue->slotCount = info->virtio->queue_size(queue->queue);
-	queue->slots = new(std::nothrow) rx_slot[queue->slotCount];
+	queue->slots = new(std::nothrow) rx_slot[queue->slotCount]();
 	queue->freeSlots = new(std::nothrow) uint16[queue->slotCount];
 	if (queue->slots == NULL || queue->freeSlots == NULL)
 		return B_NO_MEMORY;
 
 	for (uint16 i = 0; i < queue->slotCount; i++) {
-		queue->slots[i].buffer = NULL;
 		queue->slots[i].index = i;
 		queue->freeSlots[i] = queue->slotCount - 1 - i;
 	}
