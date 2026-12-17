@@ -28,3 +28,12 @@ SimpleTest pages_io_test :
 	pages_io_test.cpp
 ;
 
+SimpleTest file_cache_read_scaling_test :
+	file_cache_read_scaling_test.cpp ;
+
+SimpleTest file_cache_busy_fault_test :
+	file_cache_busy_fault_test.cpp ;
+
+SimpleTest file_cache_read_race_test :
+	file_cache_read_race_test.cpp ;
+

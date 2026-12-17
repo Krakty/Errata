@@ -643,6 +643,7 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 	fWiredPagesCount = 0;
 	fFaultCount = 0;
 	fCopiedPagesCount = 0;
+	fPagesSequence = 0;
 	fPageWriteBlockers = 0;
 	type = cacheType;
 	fPageEventWaiters = NULL;
@@ -701,9 +702,11 @@ VMCache::Delete()
 		}
 
 		// remove it
+		_PagesChangeBegin();
 		pages.Remove(page);
 		page->SetCacheRef(NULL);
 		page_count--;
+		_PagesChangeEnd();
 
 		TRACE(("vm_cache_release_ref: freeing page 0x%lx\n",
 			page->physical_page_number));
@@ -793,6 +796,26 @@ VMCache::LookupPage(off_t offset)
 }
 
 
+/*!	Looks up the page at \a offset without the cache lock.
+	The result is only valid if PagesChangedSince() returns \c false for a
+	sequence count read with PagesSequence() before the lookup (and if
+	that wasn't odd). The page may be busy.
+	Returns \c NULL if there is no page, or if the lookup gave up (because
+	the tree changed meanwhile, or is unusually deep).
+*/
+vm_page*
+VMCache::LookupPageUnlocked(off_t offset) const
+{
+	// The treap is balanced in expectation; even a very large file's tree
+	// is far less deep than this, unless it is changed meanwhile.
+	const uint32 kMaxDepth = 128;
+
+	// All pages are vm_page structures that are never freed, and the links
+	// in the tree always point to such pages (or are NULL), even when stale.
+	return pages.LookupUnlocked((page_num_t)(offset >> PAGE_SHIFT), kMaxDepth);
+}
+
+
 void
 VMCache::InsertPage(vm_page* page, off_t offset)
 {
@@ -808,6 +831,8 @@ VMCache::InsertPage(vm_page* page, off_t offset)
 			page, this, page->Cache());
 	}
 
+	_PagesChangeBegin();
+
 	page->cache_offset = (page_num_t)(offset >> PAGE_SHIFT);
 	page_count++;
 	page->SetCacheRef(fCacheRef);
@@ -822,6 +847,8 @@ VMCache::InsertPage(vm_page* page, off_t offset)
 #endif	// KDEBUG
 
 	pages.Insert(page);
+
+	_PagesChangeEnd();
 
 	if (page->WiredCount() > 0)
 		IncrementWiredPagesCount();
@@ -865,9 +892,11 @@ VMCache::RemovePage(vm_page* page)
 		vm_page_set_state(page, PAGE_STATE_CACHED);
 	}
 
+	_PagesChangeBegin();
 	pages.Remove(page);
 	page_count--;
 	page->SetCacheRef(NULL);
+	_PagesChangeEnd();
 
 	if (page->WiredCount() > 0)
 		DecrementWiredPagesCount();
@@ -887,6 +916,10 @@ VMCache::MovePage(vm_page* page, off_t offset)
 	oldCache->AssertLocked();
 	ASSERT(offset >= virtual_base && offset < virtual_end);
 
+	_PagesChangeBegin();
+	if (oldCache != this)
+		oldCache->_PagesChangeBegin();
+
 	// remove from old cache
 	oldCache->pages.Remove(page);
 	oldCache->page_count--;
@@ -899,6 +932,10 @@ VMCache::MovePage(vm_page* page, off_t offset)
 	pages.Insert(page);
 	page_count++;
 	page->SetCacheRef(fCacheRef);
+
+	if (oldCache != this)
+		oldCache->_PagesChangeEnd();
+	_PagesChangeEnd();
 
 	if (page->WiredCount() > 0) {
 		IncrementWiredPagesCount();
@@ -928,6 +965,9 @@ VMCache::MoveAllPages(VMCache* fromCache)
 	fromCache->AssertLocked();
 	ASSERT(page_count == 0);
 
+	_PagesChangeBegin();
+	fromCache->_PagesChangeBegin();
+
 	std::swap(fromCache->pages, pages);
 	page_count = fromCache->page_count;
 	fromCache->page_count = 0;
@@ -940,6 +980,9 @@ VMCache::MoveAllPages(VMCache* fromCache)
 	fCacheRef->cache = this;
 	fromCache->fCacheRef->cache = fromCache;
 	rw_lock_write_unlock(&sCacheListLock);
+
+	fromCache->_PagesChangeEnd();
+	_PagesChangeEnd();
 
 #if VM_CACHE_TRACING >= 2
 	for (VMCachePagesTree::Iterator it = pages.GetIterator();
@@ -1211,8 +1254,10 @@ VMCache::Resize(off_t newSize, int priority)
 		if (partialBytes != 0) {
 			vm_page* page = LookupPage(newSize - partialBytes);
 			if (page != NULL) {
+				_PagesChangeBegin();
 				vm_memset_physical(page->physical_page_number * B_PAGE_SIZE
 					+ partialBytes, 0, B_PAGE_SIZE - partialBytes);
+				_PagesChangeEnd();
 			}
 		}
 	}
@@ -1223,7 +1268,9 @@ VMCache::Resize(off_t newSize, int priority)
 			return status;
 	}
 
+	_PagesChangeBegin();
 	virtual_end = newSize;
+	_PagesChangeEnd();
 	return B_OK;
 }
 

@@ -26,3 +26,7 @@ UnitTestLib libkernelutilstest.so
 	: [ TargetLibstdc++ ] be
 ;
 
+SimpleTest iteratable_treap_test
+	: iteratable_treap_test.cpp
+	: [ TargetLibstdc++ ]
+;
