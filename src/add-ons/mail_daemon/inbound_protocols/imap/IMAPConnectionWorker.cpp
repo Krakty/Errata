@@ -531,9 +531,14 @@ IMAPConnectionWorker::IMAPConnectionWorker(IMAPProtocol& owner,
 	fOwner(owner),
 	fSettings(settings),
 	fPendingCommandsSemaphore(-1),
+	fSyncPending(0),
 	fIdleBox(NULL),
+	fSelectedBox(NULL),
+	fMessagesExist(0),
+	fThread(-1),
 	fMain(main),
-	fStopped(false)
+	fStopped(false),
+	fIdle(false)
 {
 	fExistsHandler.SetListener(this);
 	fProtocol.AddHandler(fExistsHandler);
