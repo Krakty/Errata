@@ -75,6 +75,11 @@ struct PCIDev {
 		// ACPI slot object to eject once all functions of the slot are gone
 	pcie_slot*			native_slot;
 		// native PCIe hot plug slot to power off once it is empty
+
+	// The address space a bridge forwards to its secondary bus (I/O,
+	// memory, prefetchable memory), taken from the windows of its own bus.
+	// Hot plug gives it back when the bridge goes away.
+	pci_resource_range	bridge_window[3];
 };
 
 
@@ -184,6 +189,9 @@ public:
 			// hot plug (pci_hotplug.cpp)
 			PCIDev *		HotplugCreateDevice(PCIBus *bus, uint8 device,
 								uint8 function);
+			status_t		HotplugConfigureBridge(PCIDev *bridge,
+								uint8 secondaryBus, uint8 lastBus,
+								uint8 *_subordinateBus);
 			void			HotplugDeleteDevice(PCIDev *device);
 			void			HotplugLinkDevice(PCIDev *device);
 			void			HotplugUnlinkDevice(PCIDev *device);
@@ -215,6 +223,20 @@ private:
 			void			_ReserveDeviceBARs(PCIBus *bus, PCIDev *dev);
 			void			_AssignBARs(PCIBus *bus);
 			void			_AssignDeviceBARs(PCIBus *bus, PCIDev *dev);
+			void			_ReserveBridgeWindows(PCIDev *dev);
+			status_t		_AllocateBridgeWindows(PCIDev *bridge);
+			void			_FreeBridgeWindows(PCIDev *bridge);
+			void			_DisableBridgeWindows(PCIDev *bridge);
+			void			_BusAddressSpaceNeeded(PCIBus *bus,
+								uint64 &memory, uint64 &prefetchable);
+
+			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
+								uint8 function);
+			void			_HotplugEnableDevice(PCIDev *dev);
+			status_t		_HotplugScanBridge(PCIDev *bridge,
+								uint8 secondaryBus, uint8 lastBus,
+								uint8 *_subordinateBus);
+			status_t		_HotplugSetUpBridge(PCIDev *bridge);
 			void			_RefreshDeviceInfo(PCIBus *bus);
 
 			uint64			_BarSize(uint64 bits);
@@ -265,7 +287,8 @@ private:
 
 	rw_lock					fTreeLock;
 		// protects the bus and device lists against hot plug; they do not
-		// change otherwise once a domain has been added
+		// change otherwise once a domain has been added. Only the hot plug
+		// thread changes them, so it can walk them without the lock.
 };
 
 extern PCI *gPCI;

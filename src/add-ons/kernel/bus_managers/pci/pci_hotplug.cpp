@@ -33,6 +33,10 @@
 	the thread take it out of the tree, give its address space back to the
 	bridge, and complete the eject. A device that is kept open therefore
 	stays in the slot until it is closed.
+
+	A hot added PCI-to-PCI bridge gets bus numbers and windows, and the
+	devices behind it are added with it. A bridge is removed depth first:
+	the devices behind it go before it does.
 */
 
 
@@ -368,7 +372,92 @@ unregister_device_nodes(PCIDev* device)
 }
 
 
+/*!	Registers the device nodes of \a device and of everything behind it,
+	if it is a bridge. Their drivers are looked for right away.
+*/
+static status_t
+register_device_nodes(PCIDev* device)
+{
+	status_t status = pci_register_device_node(
+		domain_root_node(device->domain), device, 0);
+	if (status != B_OK) {
+		HP_INFO("registering %02x:%02x.%u failed: %s\n", device->bus,
+			device->device, device->function, strerror(status));
+		return status;
+	}
+
+	if (device->child != NULL) {
+		for (PCIDev* child = device->child->child; child != NULL;
+				child = child->next) {
+			register_device_nodes(child);
+		}
+	}
+	return B_OK;
+}
+
+
 //	#pragma mark - adding and removing devices
+
+
+/*!	Finds bus numbers for a bridge that appeared on \a bus: the first range
+	of numbers that the bridge of \a bus reserved and that no bus uses.
+*/
+static status_t
+find_bus_numbers(PCIBus* bus, uint8* _first, uint8* _last)
+{
+	PCIDev* bridge = bus->parent;
+	if (bridge == NULL)
+		return B_NOT_SUPPORTED;
+
+	uint8 subordinate = gPCI->ReadConfig(bridge, PCI_subordinate_bus, 1);
+	for (uint32 first = bus->bus + 1; first <= subordinate; first++) {
+		if (gPCI->FindBus(bus->domain, first) != NULL)
+			continue;
+
+		uint32 last = first;
+		while (last < subordinate
+			&& gPCI->FindBus(bus->domain, last + 1) == NULL) {
+			last++;
+		}
+		*_first = first;
+		*_last = last;
+		return B_OK;
+	}
+	return B_BUSY;
+}
+
+
+static void
+log_added(PCIDev* device, int32 depth)
+{
+	HP_INFO("added %02x:%02x.%u, %04x:%04x, class %02x:%02x:%02x%s\n",
+		device->bus, device->device, device->function, device->info.vendor_id,
+		device->info.device_id, device->info.class_base,
+		device->info.class_sub, device->info.class_api,
+		depth > 0 ? " (behind a hot added bridge)" : "");
+
+	if (device->child != NULL) {
+		for (PCIDev* child = device->child->child; child != NULL;
+				child = child->next) {
+			log_added(child, depth + 1);
+		}
+	}
+}
+
+
+/*!	Deletes \a device, which is not in the tree, and everything behind it.
+*/
+static void
+delete_unlinked_device(PCIDev* device)
+{
+	if (device->child != NULL) {
+		while (PCIDev* child = device->child->child) {
+			device->child->child = child->next;
+			delete_unlinked_device(child);
+		}
+	}
+	gPCI->HotplugDeleteDevice(device);
+}
 
 
 static void
@@ -376,37 +465,55 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 {
 	uint8 headerType = gPCI->ReadConfig(bus->domain, bus->bus, deviceNumber,
 		function, PCI_header_type, 1) & PCI_header_type_mask;
-	if (headerType != PCI_header_type_generic) {
-		// a bridge would need bus numbers, and its children resources
+	if (headerType != PCI_header_type_generic
+		&& headerType != PCI_header_type_PCI_to_PCI_bridge) {
 		HP_INFO("%02x:%02x.%u: header type %u is not supported\n", bus->bus,
 			deviceNumber, function, headerType);
 		return;
+	}
+
+	uint8 firstBus = 0, lastBus = 0;
+	if (headerType == PCI_header_type_PCI_to_PCI_bridge) {
+		status_t status = find_bus_numbers(bus, &firstBus, &lastBus);
+		if (status != B_OK) {
+			HP_INFO("%02x:%02x.%u: no bus numbers for a bridge: %s\n",
+				bus->bus, deviceNumber, function, strerror(status));
+			return;
+		}
 	}
 
 	PCIDev* device = gPCI->HotplugCreateDevice(bus, deviceNumber, function);
 	if (device == NULL)
 		return;
 
-	HP_INFO("added %02x:%02x.%u, %04x:%04x, class %02x:%02x:%02x\n", device->bus,
-		device->device, device->function, device->info.vendor_id,
-		device->info.device_id, device->info.class_base,
-		device->info.class_sub, device->info.class_api);
+	if (headerType == PCI_header_type_PCI_to_PCI_bridge) {
+		uint8 subordinateBus;
+		status_t status = gPCI->HotplugConfigureBridge(device, firstBus,
+			lastBus, &subordinateBus);
+		if (status != B_OK) {
+			HP_INFO("setting up the bridge %02x:%02x.%u failed: %s\n",
+				device->bus, device->device, device->function,
+				strerror(status));
+			delete_unlinked_device(device);
+			return;
+		}
+	}
+
+	log_added(device, 0);
 
 	gPCI->HotplugLinkDevice(device);
 
 	// Without B_FIND_CHILD_ON_DEMAND, its driver is looked for right away.
-	status_t status = pci_register_device_node(
-		domain_root_node(device->domain), device, 0);
-	if (status != B_OK) {
-		HP_INFO("registering %02x:%02x.%u failed: %s\n", device->bus,
-			device->device, device->function, strerror(status));
+	// The nodes behind a bridge are registered only after its own was.
+	if (register_device_nodes(device) != B_OK) {
 		gPCI->HotplugUnlinkDevice(device);
-		gPCI->HotplugDeleteDevice(device);
+		delete_unlinked_device(device);
 	}
 }
 
 
-/*!	Starts removing \a device. \a ejectHandle is the ACPI slot to eject, or \a slot the native hot plug
+/*!	Starts removing \a device, and everything behind it if it is a bridge.
+	\a ejectHandle is the ACPI slot to eject, or \a slot the native hot plug
 	slot to turn off, once all of its functions are gone, if any.
 */
 static void
@@ -432,6 +539,14 @@ remove_device(PCIDev* device, acpi_handle ejectHandle, pcie_slot* slot)
 		sRemovals[sRemovalCount++] = device;
 	}
 
+	// depth first: the devices behind a bridge go before it
+	if (device->child != NULL) {
+		for (PCIDev* child = device->child->child; child != NULL;
+				child = child->next) {
+			remove_device(child, NULL, NULL);
+		}
+	}
+
 	HP_INFO("removing %02x:%02x.%u\n", device->bus, device->device,
 		device->function);
 	unregister_device_nodes(device);
@@ -451,8 +566,9 @@ slot_is_empty(PCIBus* bus, uint8 deviceNumber)
 }
 
 
-/*!	Takes the devices that were unregistered and whose driver is gone out of
-	the tree, and ejects or turns off their slots once they are empty.
+/*!	Takes the devices that were unregistered, whose driver is gone, and that
+	have nothing behind them anymore out of the tree. Ejects or turns off
+	their slots once they are empty.
 */
 static void
 finish_removals()
@@ -466,8 +582,11 @@ finish_removals()
 			MutexLocker locker(sLock);
 			for (uint32 index = 0; index < sRemovalCount; index++) {
 				PCIDev* candidate = sRemovals[index];
-				if (candidate->driver_initialized)
+				if (candidate->driver_initialized
+					|| (candidate->child != NULL
+						&& candidate->child->child != NULL)) {
 					continue;
+				}
 
 				device = candidate;
 				sRemovals[index] = sRemovals[--sRemovalCount];
@@ -710,8 +829,8 @@ pci_hotplug_check_slot(PCIBus* bus, uint8 deviceNumber)
 }
 
 
-/*!	Starts removing all functions of a slot; \a slot is turned off once
-	they are gone.
+/*!	Starts removing all functions of a slot, and everything behind them;
+	\a slot is turned off once they are gone.
 */
 void
 pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, pcie_slot* slot)
