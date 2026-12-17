@@ -710,6 +710,16 @@ read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = read_uncached(ref, cookie, offset + pageOffset, buffer,
 		&toRead);
 
+	if (status == B_OK && toRead < bufferSize) {
+		// The file got shorter since the size of the request was checked.
+		// Clear what was not read, like read_into_cache() does.
+		void* rest = (void*)(buffer + toRead);
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memset(rest, 0, bufferSize - toRead);
+		else
+			memset(rest, 0, bufferSize - toRead);
+	}
+
 	if (status == B_OK)
 		reserve_pages(ref, reservation, reservePages, false);
 
@@ -782,6 +792,12 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 
 		status = vfs_read_pages(ref->vnode, cookie, offset, &readVec, 1,
 			B_PHYSICAL_IO_REQUEST, &bytesRead);
+
+		if (status == B_OK && bytesRead < B_PAGE_SIZE) {
+			// the space beyond the file size needs to be cleaned
+			vm_memset_physical(vecs[0].base + bytesRead, 0,
+				B_PAGE_SIZE - bytesRead);
+		}
 		if (status == B_OK) {
 			zero_range(unwrittenStart, unwrittenEnd, offset, &readVec, 1,
 				true);
