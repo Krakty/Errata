@@ -4725,10 +4725,10 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// application is stopped. It's never shown half drawn.
 		HWInterface* hwInterface = fDesktop->HWInterface();
 		presented = true;
+		fDirectRegion = fWindow->VisibleContentRegion();
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			hwInterface->DrawingBuffer(), fWindow->Frame(),
-			fWindow->VisibleContentRegion(),
+			hwInterface->DrawingBuffer(), fWindow->Frame(), fDirectRegion,
 			hwInterface->DrawingBufferArea());
 	} else {
 		status = fDirectWindowInfo->SetState(
@@ -4851,7 +4851,9 @@ ServerWindow::_PresentDirectFrame(bool stop)
 		return;
 	}
 
-	BRegion region(fWindow->VisibleContentRegion());
+	// The window's own regions are made again whenever they are asked
+	// for, by its thread, too: only the windows read lock is held here.
+	BRegion region(fDirectRegion);
 	if (region.CountRects() == 0)
 		return;
 

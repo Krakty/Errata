@@ -190,6 +190,9 @@ private:
 				// the direct access goes to the frame buffer itself
 			bool				fDirectPresented;
 			bool				fDirectFramesComplete;
+			BRegion				fDirectRegion;
+				// what a presented direct window shows: set with the
+				// windows write locked, read with them read locked
 									// the direct window says when it has
 									// drawn a frame
 				// it goes to the back buffer, and app_server shows it
