@@ -4456,6 +4456,8 @@ static const page_num_t kMaxFaultSyncPages = 16;
 static const uint32 kMaxFaultReadAroundMisses = 100;
 	// read-arounds without hits after which faults stop reading around
 static const page_num_t kFaultNoMarker = ~(page_num_t)0;
+static const page_num_t kFaultAroundPages = 16;
+	// a read fault maps the cached pages of the aligned block around it
 
 
 static uint32
@@ -4860,6 +4862,78 @@ fault_get_page(PageFaultContext& context)
 }
 
 
+/*!	Maps the pages around \a address that the file the fault read from has
+	cached, so that accessing them doesn't fault: the pages of the aligned
+	block of kFaultAroundPages pages around it that aren't mapped yet. They
+	are mapped read-only; a write faults as usual. Pages that are busy, the
+	marker page of the read-ahead (so that its fault reads on) and pages a
+	cache above the file's has (or might have, in swap) are left alone.
+	Everything vm_soft_fault() locked for the faulting page must still be
+	locked.
+*/
+static void
+fault_around(PageFaultContext& context, VMArea* area, addr_t address)
+{
+	VMCache* cache = context.page->Cache();
+	VMCache* topCache = context.topCache;
+	if (cache->type != CACHE_TYPE_VNODE || context.advice == MADV_RANDOM
+		|| area->wiring != B_NO_LOCK || area->IsWired()
+		|| area->address_space == VMAddressSpace::Kernel()
+		|| (cache != topCache && topCache->source != cache)) {
+		return;
+	}
+
+	const fault_read_ahead_state& state
+		= ((VMVnodeCache*)cache)->FaultReadAhead();
+	const addr_t blockSize = kFaultAroundPages * B_PAGE_SIZE;
+	const addr_t blockStart = ROUNDDOWN(address, blockSize);
+	const addr_t start = max_c(blockStart, area->Base());
+	const addr_t last = min_c(blockStart + (blockSize - B_PAGE_SIZE),
+		area->Base() + (area->Size() - B_PAGE_SIZE));
+
+	for (addr_t pageAddress = start; pageAddress <= last;
+			pageAddress += B_PAGE_SIZE) {
+		if (pageAddress == address)
+			continue;
+
+		const off_t offset = pageAddress - area->Base() + area->cache_offset;
+		if (offset >= cache->virtual_end)
+			break;
+
+		vm_page* page = cache->LookupPage(offset);
+		if (page == NULL || page->busy
+			|| (state.window != 0 && page->cache_offset == state.marker)) {
+			continue;
+		}
+		if (topCache != cache && (topCache->LookupPage(offset) != NULL
+				|| topCache->StoreHasPage(offset))) {
+			continue;
+		}
+
+		uint32 protection = get_area_page_protection(area, pageAddress);
+		if ((protection & B_READ_AREA) == 0)
+			continue;
+		protection &= ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA);
+
+		context.map->Lock();
+		phys_addr_t physicalAddress;
+		uint32 flags;
+		const bool mapped = context.map->Query(pageAddress, &physicalAddress,
+			&flags) == B_OK && (flags & PAGE_PRESENT) != 0;
+		context.map->Unlock();
+		if (mapped)
+			continue;
+
+		DEBUG_PAGE_ACCESS_START(page);
+		const status_t status = map_page(area, page, pageAddress, protection,
+			&context.reservation);
+		DEBUG_PAGE_ACCESS_END(page);
+		if (status != B_OK)
+			break;
+	}
+}
+
+
 /*!	Makes sure the address in the given address space is mapped.
 
 	\param addressSpace The address space.
@@ -5146,6 +5220,9 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		context.page->Cache()->IncrementFaultCount();
 
 		DEBUG_PAGE_ACCESS_END(context.page);
+
+		if (!isWrite && wirePage == NULL)
+			fault_around(context, area, address);
 		break;
 	}
 
