@@ -20,8 +20,9 @@
  *                                matches one entry only
  *   share <ino-a> <ino-b>        give inode b the first data run of inode a:
  *                                "blocks already set"
- *   badrun <ino>                 point the first data run of the inode past
- *                                the end of the volume
+ *   badrun <ino> [<index>]       point the data run <index> (default 0) of
+ *                                the inode's direct runs past the end of
+ *                                the volume
  *   btree <dir-ino>              break the root node of the directory's
  *                                B+tree (key count larger than the node)
  *   badinode <ino>               break the magic of the inode: it cannot be
@@ -30,6 +31,14 @@
  *                                in the block bitmap: "blocks weren't
  *                                allocated"
  *   bitmap-set <block>           mark an unused block as used: leaked block
+ *   entry <ino> indirect <index> (bad|dup)
+ *   entry <ino> double <index> <sub> (bad|dup)
+ *                                damage the run <index> of the indirect
+ *                                array, or the run <sub> of the array in
+ *                                entry <index> of the double indirect array:
+ *                                "bad" points it past the end of the volume,
+ *                                "dup" makes it the run before it (shared
+ *                                blocks)
  *   info <ino>                   print the inode's runs, change nothing
  */
 
@@ -192,6 +201,57 @@ main(int argc, char** argv)
 			(long long)run_block(inode + INODE_DATA),
 			le16(inode + INODE_DATA + 6),
 			(long long)le64(inode + INODE_DATA + 136));
+		printf("ranges: direct %lld indirect %lld double %lld\n",
+			(long long)le64(inode + INODE_DATA + 96),
+			(long long)le64(inode + INODE_DATA + 112),
+			(long long)le64(inode + INODE_DATA + 128));
+		return 0;
+	}
+
+	if (strcmp(damage, "entry") == 0 && argc >= 6) {
+		int64_t ino = atoll(argv[3]);
+		int isDouble = strcmp(argv[4], "double") == 0;
+		int64_t index = atoll(argv[5]);
+		int64_t sub = isDouble && argc >= 7 ? atoll(argv[6]) : 0;
+		const char* action = argv[isDouble ? 7 : 6];
+		if (isDouble && argc < 8)
+			die("missing arguments");
+		uint8_t* inode = load_inode(ino);
+		int64_t runsPerBlock = sBlockSize / 8;
+		uint8_t* array = inode + INODE_DATA + (isDouble ? 120 : 104);
+		if (le16(array + 6) == 0)
+			die("the inode has no such array");
+		uint8_t block[65536];
+		int64_t position;
+		if (isDouble) {
+			// the array in entry index of the double indirect array
+			read_at((run_block(array) + index / runsPerBlock) * sBlockSize,
+				block, sBlockSize);
+			uint8_t* run = block + (index % runsPerBlock) * 8;
+			if (le16(run + 6) == 0)
+				die("no such double indirect entry");
+			position = (run_block(run) + sub / runsPerBlock) * sBlockSize;
+			index = sub;
+		} else
+			position = (run_block(array) + index / runsPerBlock) * sBlockSize;
+
+		read_at(position, block, sBlockSize);
+		uint8_t* run = block + (index % runsPerBlock) * 8;
+		if (le16(run + 6) == 0)
+			die("no such entry");
+		if (strcmp(action, "bad") == 0) {
+			int32_t numAGs = (int32_t)le32(super + SB_NUM_AGS);
+			printf("entry %lld: allocation group %u -> %d\n",
+				(long long)index, le32(run), numAGs + 5);
+			put32(run, numAGs + 5);
+		} else {
+			if (index % runsPerBlock == 0)
+				die("dup needs an entry before it in the same block");
+			printf("entry %lld: block %lld -> %lld\n", (long long)index,
+				(long long)run_block(run), (long long)run_block(run - 8));
+			memcpy(run, run - 8, 8);
+		}
+		write_at(position, block, sBlockSize);
 		return 0;
 	}
 
@@ -257,11 +317,15 @@ main(int argc, char** argv)
 
 	if (strcmp(damage, "badrun") == 0) {
 		int64_t ino = atoll(argv[3]);
+		int index = argc > 4 ? atoi(argv[4]) : 0;
 		uint8_t* inode = load_inode(ino);
+		uint8_t* run = inode + INODE_DATA + 8 * index;
+		if (index < 0 || index >= 12 || le16(run + 6) == 0)
+			die("the inode has no such direct run");
 		int32_t numAGs = (int32_t)le32(super + SB_NUM_AGS);
-		printf("inode %lld first run: allocation group %u -> %d\n",
-			(long long)ino, le32(inode + INODE_DATA), numAGs + 5);
-		put32(inode + INODE_DATA, numAGs + 5);
+		printf("inode %lld run %d: allocation group %u -> %d\n",
+			(long long)ino, index, le32(run), numAGs + 5);
+		put32(run, numAGs + 5);
 		store_inode(ino, inode);
 		return 0;
 	}

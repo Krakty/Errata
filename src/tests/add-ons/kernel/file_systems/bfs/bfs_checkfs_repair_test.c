@@ -21,6 +21,13 @@
  *     has to keep d and its files, with their inodes.
  *   lost: the inode of d is broken. Its files have to end up in
  *     lost+found, with their inodes.
+ *   shared: file_b's first run is file_a's. checkfs reported "blocks already
+ *     set" and repaired nothing, so writing one file changed the other. The
+ *     repair has to give file_b a copy of its own (of file_a's data, as
+ *     file_b's own blocks are lost), and free file_b's old blocks.
+ *   badrun: the second run of file_a points past the end of the volume.
+ *     checkfs reported it and repaired nothing. The repair has to end file_a
+ *     before that run, keeping its first part.
  *
  * usage: bfs_checkfs_repair_test [<bfs_corrupt>] [case]
  *   <bfs_corrupt> defaults to "bfs_corrupt" in the directory of this test.
@@ -121,6 +128,32 @@ file_holds(const char* name, char letter)
 }
 
 
+/*!	Returns the size of the file if it only holds \a letter (and newlines),
+	or -1. */
+static off_t
+file_only_holds(const char* name, char letter)
+{
+	char path[1200];
+	snprintf(path, sizeof(path), "%s/%s/%s", sMount, sFileDir, name);
+	FILE* file = fopen(path, "r");
+	if (file == NULL)
+		return -1;
+	off_t count = 0;
+	int c;
+	while ((c = fgetc(file)) != EOF) {
+		if (c != letter && c != '\n') {
+			fclose(file);
+			return -1;
+		}
+		count++;
+	}
+	if (ferror(file))
+		count = -1;
+	fclose(file);
+	return count;
+}
+
+
 static int
 test(const char* name)
 {
@@ -161,6 +194,10 @@ test(const char* name)
 	ino_t a = inode_of("file_a");
 	ino_t b = inode_of("file_b");
 	ino_t c = inode_of("file_c");
+	if (strcmp(name, "badrun") == 0) {
+		// a second run for file_a, after file_b and file_c
+		run("yes a | head -c 3000 >> %s/d/file_a", sMount);
+	}
 	run("sync; unmount %s", sMount);
 
 	int status;
@@ -172,6 +209,11 @@ test(const char* name)
 	} else if (strcmp(name, "lost") == 0) {
 		status = run("%s %s badinode %lld", sCorrupt, sImage,
 			(long long)dir);
+	} else if (strcmp(name, "shared") == 0) {
+		status = run("%s %s share %lld %lld", sCorrupt, sImage,
+			(long long)a, (long long)b);
+	} else if (strcmp(name, "badrun") == 0) {
+		status = run("%s %s badrun %lld 1", sCorrupt, sImage, (long long)a);
 	} else {
 		status = run("%s %s rename %lld X", sCorrupt, sImage, (long long)a);
 	}
@@ -204,9 +246,33 @@ test(const char* name)
 	}
 	if (strcmp(name, "lost") == 0)
 		sFileDir = "lost+found";
-	if (!file_holds("file_b", 'b') || !file_holds("file_c", 'c')) {
+	if ((strcmp(name, "shared") != 0 && !file_holds("file_b", 'b'))
+		|| !file_holds("file_c", 'c')) {
 		printf("FAIL: an intact file was damaged or lost\n");
 		failed = 1;
+	}
+	if (strcmp(name, "shared") == 0) {
+		// file_b has a copy of file_a's data now, and writing it leaves
+		// file_a alone
+		if (!file_holds("file_b", 'a')) {
+			printf("FAIL: file_b does not have a copy of the shared run\n");
+			failed = 1;
+		}
+		run("yes z | head -c 3000 | dd of=%s/d/file_b conv=notrunc "
+			"2>/dev/null; sync", sMount);
+		if (!file_holds("file_b", 'z')) {
+			printf("FAIL: file_b cannot be written\n");
+			failed = 1;
+		}
+	}
+	if (strcmp(name, "badrun") == 0) {
+		// file_a ends before its broken run, its first part intact
+		off_t size = file_only_holds("file_a", 'a');
+		printf("  file_a: %lld bytes left\n", (long long)size);
+		if (size < 3000 || size >= 6000) {
+			printf("FAIL: file_a did not keep its first run\n");
+			failed = 1;
+		}
 	}
 	if (strcmp(name, "stale") == 0) {
 		if (inode_of("file_b") != b) {
@@ -214,7 +280,7 @@ test(const char* name)
 			failed = 1;
 		}
 	}
-	if (!file_holds("file_a", 'a')) {
+	if (strcmp(name, "badrun") != 0 && !file_holds("file_a", 'a')) {
 		printf("FAIL: file_a is gone\n");
 		failed = 1;
 	}
@@ -262,7 +328,7 @@ main(int argc, char** argv)
 		failed = test(argv[2]);
 	else
 		failed = test("rename") + test("stale") + test("btree")
-			+ test("lost");
+			+ test("lost") + test("shared") + test("badrun");
 
 	printf(failed == 0 ? "PASS\n" : "FAIL\n");
 	return failed == 0 ? 0 : 1;
