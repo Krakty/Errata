@@ -53,6 +53,11 @@ fi
 export USER=`id -un`
 export GROUP=`id -gn`
 
+# Applications started from Tracker have no terminal; as BeOS did, say so
+# with TERM=dumb instead of leaving TERM unset (some programs crash on a
+# NULL getenv("TERM")). A TERM given by Terminal or ssh is kept.
+export TERM="${TERM:-dumb}"
+
 #
 # Haiku setup for
 # XDG Base Directory Specification
