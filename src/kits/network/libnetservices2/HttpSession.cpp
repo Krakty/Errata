@@ -211,8 +211,10 @@ BHttpSession::Impl::~Impl() noexcept
 	delete_sem(fControlQueueSem);
 	delete_sem(fDataQueueSem);
 	status_t threadResult;
-	wait_for_thread(fControlThread, &threadResult);
-		// The control thread waits for the data thread
+	while (wait_for_thread(fControlThread, &threadResult) == B_INTERRUPTED)
+		;
+		// The control thread waits for the data thread. A signal can interrupt the wait; the
+		// session must not go away while either thread still uses it.
 }
 
 
@@ -323,8 +325,10 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 	// Clean up and make sure we are quitting
 	if (impl->fQuitting.load()) {
 		// First wait for the data thread to complete
+		// (again after a signal interrupted the wait)
 		status_t threadResult;
-		wait_for_thread(impl->fDataThread, &threadResult);
+		while (wait_for_thread(impl->fDataThread, &threadResult) == B_INTERRUPTED)
+			;
 		// Cancel all requests
 		for (auto& request: impl->fControlQueue) {
 			try {
