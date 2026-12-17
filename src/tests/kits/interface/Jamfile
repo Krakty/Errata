@@ -84,6 +84,11 @@ SimpleTest CheckBoxTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest AlertArchiveTest :
+	AlertArchiveTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ControlLookTest :
 	ControlLookTest.cpp
 	: be [ TargetLibsupc++ ]

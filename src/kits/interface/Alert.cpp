@@ -132,27 +132,30 @@ BAlert::BAlert(BMessage* data)
 	:
 	BWindow(data)
 {
-	fInvoker = NULL;
-	fAlertSem = -1;
-	fAlertValue = -1;
-
-	fTextView = (BTextView*)FindView("_tv_");
-
-	// TODO: window loses default button on dearchive!
-	// TODO: ButtonAt() doesn't work afterwards (also affects shortcuts)
-
-	TAlertView* view = (TAlertView*)FindView("_master_");
-	if (view)
-		view->SetBitmap(_CreateTypeIcon());
-
-	// Get keys
-	char key;
-	for (int32 i = 0; i < 3; ++i) {
-		if (data->FindInt8("_but_key", i, (int8*)&key) == B_OK)
-			fKeys[i] = key;
+	// The views of a deep archive aren't of much use: the alert keeps
+	// pointers to its views and buttons that BWindow(BMessage*) can't
+	// restore, and a shallow archive has no views at all. Throw away what
+	// was restored and build the alert again from the archived fields.
+	while (BView* child = ChildAt(0)) {
+		RemoveChild(child);
+		delete child;
 	}
 
-	AddCommonFilter(new(std::nothrow) _BAlertFilter_(this));
+	const char* labels[3] = { NULL, NULL, NULL };
+	for (int32 i = 0; i < 3; i++)
+		data->FindString("_but_label", i, &labels[i]);
+
+	_Init(data->GetString("_text", ""), labels[0], labels[1], labels[2],
+		(button_width)data->GetInt32("_but_width", B_WIDTH_AS_USUAL),
+		(button_spacing)data->GetInt32("_but_spacing", B_EVEN_SPACING),
+		(alert_type)data->GetInt32("_atype", B_INFO_ALERT));
+
+	// Get keys
+	int8 key;
+	for (int32 i = 0; i < CountButtons(); i++) {
+		if (data->FindInt8("_but_key", i, &key) == B_OK)
+			SetShortcut(i, key);
+	}
 }
 
 
@@ -187,20 +190,18 @@ BAlert::Archive(BMessage* data, bool deep) const
 	if (ret == B_OK)
 		ret = data->AddInt32("_atype", fType);
 
-	// Stow the button width
+	// Stow the button width and spacing
 	if (ret == B_OK)
 		ret = data->AddInt32("_but_width", fButtonWidth);
+	if (ret == B_OK)
+		ret = data->AddInt32("_but_spacing", fButtonSpacing);
 
-	// Stow the shortcut keys
-	if (fKeys[0] || fKeys[1] || fKeys[2]) {
-		// If we have any to save, we must save something for everyone so it
-		// doesn't get confusing on the unarchive.
+	// Stow the button labels and shortcut keys (one key for every button,
+	// so that they stay in step on the unarchive)
+	for (size_t i = 0; ret == B_OK && i < fButtons.size(); i++) {
+		ret = data->AddString("_but_label", fButtons[i]->Label());
 		if (ret == B_OK)
-			ret = data->AddInt8("_but_key", fKeys[0]);
-		if (ret == B_OK)
-			ret = data->AddInt8("_but_key", fKeys[1]);
-		if (ret == B_OK)
-			ret = data->AddInt8("_but_key", fKeys[2]);
+			ret = data->AddInt8("_but_key", fKeys[i]);
 	}
 
 	return ret;
