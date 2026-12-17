@@ -516,28 +516,28 @@ TWO_KEY_AVL_TREE_CLASS_NAME::FindLast(const PrimaryKey& key,
 {
 	const NodeStrategy& strategy = fTreeMap.GetNodeStrategy();
 	Node* node = fTreeMap.RootNode();
+	Node* found = NULL;
 
 	while (node) {
 		int cmp = fPrimaryKeyCompare(key, fGetPrimaryKey(
 			strategy.GetValue(node)));
 		if (cmp == 0) {
-			// found a matching node, now get the right-most node with that key
-			while (node->right && fPrimaryKeyCompare(key,
-				   	fGetPrimaryKey(strategy.GetValue(
-						strategy.GetNode(node->right)))) == 0) {
-				node = strategy.GetNode(node->right);
-			}
-			if (iterator)
-				iterator->_SetTo(fTreeMap.GetIterator(node));
-			return &strategy.GetValue(node);
-		}
-
-		if (cmp < 0)
+			// a matching node; the right-most one is this one or in its
+			// right subtree (not necessarily its right child)
+			found = node;
+			node = strategy.GetNode(node->right);
+		} else if (cmp < 0)
 			node = strategy.GetNode(node->left);
 		else
 			node = strategy.GetNode(node->right);
 	}
-	return NULL;
+
+	if (found == NULL)
+		return NULL;
+
+	if (iterator)
+		iterator->_SetTo(fTreeMap.GetIterator(found));
+	return &strategy.GetValue(found);
 }
 
 
@@ -626,18 +626,18 @@ TWO_KEY_AVL_TREE_CLASS_NAME::_FindFirst(const PrimaryKey& key,
 	Node* node = fTreeMap.RootNode();
 	Node* parent = NULL;
 
+	Node* found = NULL;
+
 	while (node) {
 		int cmp = fPrimaryKeyCompare(key, fGetPrimaryKey(
 			strategy.GetValue(node)));
 		if (cmp == 0) {
-			// found a matching node, now get the left-most node with that key
-			while (node->left && fPrimaryKeyCompare(key,
-				   	fGetPrimaryKey(strategy.GetValue(
-						strategy.GetNode(node->left)))) == 0) {
-				node = strategy.GetNode(node->left);
-			}
-
-			return node;
+			// a matching node; the left-most one is this one or in its left
+			// subtree: nodes with the same key can be anywhere in there, not
+			// just along the left children
+			found = node;
+			node = strategy.GetNode(node->left);
+			continue;
 		}
 
 		parent = node;
@@ -647,6 +647,9 @@ TWO_KEY_AVL_TREE_CLASS_NAME::_FindFirst(const PrimaryKey& key,
 		else
 			node = strategy.GetNode(node->right);
 	}
+
+	if (found != NULL)
+		return found;
 
 	if (_parent != NULL)
 		*_parent = parent;
