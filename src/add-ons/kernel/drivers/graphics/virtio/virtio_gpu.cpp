@@ -1264,8 +1264,10 @@ virtio_update_thread(void *arg)
 		// The client counts its drawing itself, and only wakes this
 		// thread when it ends while drawers_awaited says it waits.
 		virtio_gpu_shared_info* shared = info->sharedInfo;
+		// Drawing that lasts longer goes on while the copy is made, and the
+		// copy is shown only if what was drawn meanwhile can be copied again
+		// once that drawing ended; otherwise it is made again.
 		bigtime_t drawnBy = system_time() + info->frameInterval;
-		bool drawingLasts = false;
 		while (atomic_get(&shared->page_drawers) > 0
 			&& info->explicitOwner != NULL && info->updateThreadRunning) {
 			ConditionVariableEntry entry;
@@ -1276,10 +1278,8 @@ virtio_update_thread(void *arg)
 			locker.Unlock();
 			status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT, drawnBy);
 			locker.Lock();
-			if (status == B_TIMED_OUT) {
-				drawingLasts = true;
+			if (status == B_TIMED_OUT)
 				break;
-			}
 		}
 		atomic_set(&shared->drawers_awaited, 0);
 
@@ -1297,8 +1297,13 @@ virtio_update_thread(void *arg)
 		info->readPage = page;
 		info->copiedUntil = info->lastPending;
 		info->copyPostponed = false;
-		const uint32 drawStarts = atomic_get(&shared->draw_starts);
+		// Drawing that starts from here on changes draw_starts. A copy
+		// begun while somebody still draws is never taken as one nobody
+		// drew on, even if no drawing starts after it: as if one had.
+		uint32 drawStarts = atomic_get(&shared->draw_starts);
 		const bool drawnOn = atomic_get(&shared->page_drawers) > 0;
+		if (drawnOn)
+			drawStarts--;
 		// A copy is made while drawing goes on, and what was drawn
 		// meanwhile is copied again while drawing waits. If that fails, as
 		// when drawing doesn't end within a refresh, the next copy keeps
@@ -1323,7 +1328,7 @@ virtio_update_thread(void *arg)
 
 		const bigtime_t start = system_time();
 		if (!virtio_gpu_show_updates(info, updates, count, true,
-				drawingLasts || exclusive ? NULL : &drawStarts)) {
+				exclusive ? NULL : &drawStarts)) {
 			locker.Lock();
 			virtio_gpu_requeue_updates_locked(info, updates, count, flip);
 			const bool postponed = info->copyPostponed;
