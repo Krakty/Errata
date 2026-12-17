@@ -17,6 +17,13 @@ target desktop {
 		on initial_volumes_mounted
 	}
 
+	service x-vnd.RenkuOS-vdagent {
+		# the SPICE agent: clipboard sharing and screen size with the SPICE
+		# viewer of the VM, whenever it has the com.redhat.spice.0 port
+		launch /system/servers/vdagent
+		no_safemode
+	}
+
 	job x-vnd.Haiku-LaunchBox {
 		launch /system/apps/LaunchBox
 		if setting ~/config/settings/LaunchBox/main_settings autostart
