@@ -33,6 +33,7 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
+	fChangedBitmap(NULL),
 	fSkipInode(-1)
 {
 }
@@ -41,6 +42,7 @@ CheckVisitor::CheckVisitor(Volume* volume)
 CheckVisitor::~CheckVisitor()
 {
 	free(fCheckBitmap);
+	free(fChangedBitmap);
 }
 
 
@@ -56,7 +58,11 @@ CheckVisitor::StartBitmapPass()
 
 	size_t size = _BitmapSize();
 	fCheckBitmap = (uint32*)malloc(size);
-	if (fCheckBitmap == NULL) {
+	fChangedBitmap = (uint32*)calloc(1, size);
+	if (fCheckBitmap == NULL || fChangedBitmap == NULL) {
+		free(fCheckBitmap);
+		free(fChangedBitmap);
+		fCheckBitmap = fChangedBitmap = NULL;
 		recursive_lock_unlock(&GetVolume()->Allocator().Lock());
 		GetVolume()->GetJournal(0)->Unlock(NULL, true);
 		return B_NO_MEMORY;
@@ -93,8 +99,42 @@ CheckVisitor::WriteBackCheckBitmap()
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
-	// calculate the number of used blocks in the check bitmap
+	// Blocks that were allocated or freed while we checked keep the state
+	// they have now: the check may have passed their file before (or, freed,
+	// after) the change. The checking thread itself can change them, as
+	// checkfs writing its output to the volume it checks; other threads wait
+	// for the journal lock.
 	size_t size = _BitmapSize();
+	if (fChangedBitmap != NULL) {
+		size_t blockSize = GetVolume()->BlockSize();
+		size_t wordsPerBlock = blockSize / sizeof(uint32);
+		for (size_t bitmapBlock = 0; bitmapBlock * blockSize < size;
+				bitmapBlock++) {
+			size_t first = bitmapBlock * wordsPerBlock;
+			size_t end = min_c(first + wordsPerBlock, size / sizeof(uint32));
+			bool changed = false;
+			for (size_t i = first; i < end && !changed; i++)
+				changed = fChangedBitmap[i] != 0;
+			if (!changed)
+				continue;
+
+			CachedBlock cached(GetVolume());
+			status_t status = cached.SetTo(1 + bitmapBlock);
+			if (status != B_OK) {
+				FATAL(("could not read bitmap block %" B_PRIuSIZE ": %s\n",
+					1 + bitmapBlock, strerror(status)));
+				return status;
+			}
+			const uint32* current = (const uint32*)cached.Block();
+			for (size_t i = first; i < end; i++) {
+				uint32 mask = fChangedBitmap[i];
+				fCheckBitmap[i] = (fCheckBitmap[i] & ~mask)
+					| (current[i - first] & mask);
+			}
+		}
+	}
+
+	// calculate the number of used blocks in the check bitmap
 	off_t usedBlocks = 0LL;
 
 	// TODO: update the allocation groups used blocks info
@@ -164,6 +204,23 @@ CheckVisitor::WriteBackCheckBitmap()
 }
 
 
+/*!	Called by the block allocator, with its lock held, for every run it
+	allocates or frees while the volume is checked.
+*/
+void
+CheckVisitor::BlocksChanged(off_t block, uint32 length)
+{
+	if (fChangedBitmap == NULL)
+		return;
+
+	off_t numBlocks = GetVolume()->NumBlocks();
+	for (; length > 0 && block < numBlocks; block++, length--) {
+		fChangedBitmap[block >> 5]
+			|= HOST_ENDIAN_TO_BFS_INT32(1UL << (block & 0x1f));
+	}
+}
+
+
 status_t
 CheckVisitor::StartIndexPass()
 {
@@ -196,6 +253,9 @@ CheckVisitor::StopChecking()
 		FATAL(("CheckVisitor didn't run through\n"));
 
 	_FreeIndices();
+
+	free(fChangedBitmap);
+	fChangedBitmap = NULL;
 
 	recursive_lock_unlock(&GetVolume()->Allocator().Lock());
 	GetVolume()->GetJournal(0)->Unlock(NULL, true);

@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src tests kits app bapplication ;
+
+SimpleTest ScriptingUnstartedWindowTest
+	: ScriptingUnstartedWindowTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest NoAppServerExitTest
+	: NoAppServerExitTest.cpp
+	: be [ TargetLibsupc++ ]
+;

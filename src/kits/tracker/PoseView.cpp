@@ -1188,8 +1188,13 @@ BPoseView::ScrollView(int32 type)
 			fVScrollBar->SetValue(0);
 			break;
 		case B_END:
-			fVScrollBar->SetValue(max);
+		{
+			// max is the page step: go to the end of the range
+			float minValue, maxValue;
+			fVScrollBar->GetRange(&minValue, &maxValue);
+			fVScrollBar->SetValue(maxValue);
 			break;
+		}
 		case B_PAGE_UP:
 			fVScrollBar->SetValue(fVScrollBar->Value() - max);
 			break;
@@ -5765,7 +5770,12 @@ BPoseView::CreateSymlinkPoseTarget(Model* symlink)
 					| B_WATCH_INTERIM_STAT, this);
 			newResolvedModel = new Model(&entry, true);
 		} else {
-			fBrokenLinks->AddItem(symlink);
+			// This is called again for a link that is still broken (see
+			// TryUpdatingBrokenLinks()): list it once only. DeletePose()
+			// removes one entry, and another one would be left pointing to
+			// the deleted model.
+			if (!fBrokenLinks->HasItem(symlink))
+				fBrokenLinks->AddItem(symlink);
 			WatchParentOf(symlink->EntryRef());
 			return true;
 		}
@@ -7447,6 +7457,10 @@ BPoseView::_EndSelectionRect()
 		fSelectionPivotPose = NULL;
 	if (fRealPivotPose && !fSelectionList->HasItem(fRealPivotPose))
 		fRealPivotPose = NULL;
+
+	// tell the window (a file panel enables its default button)
+	if (fSelectionChangedHook && ContainerWindow() != NULL)
+		ContainerWindow()->SelectionChanged();
 }
 
 
@@ -8067,9 +8081,7 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 		if (selectionRect.Intersects(poseRect)) {
 			bool selected = pose->IsSelected();
 			pose->Select(!fSelectionList->HasItem(pose));
-			newList->AddItem((void*)(addr_t)index);
-				// this sucks, need to clean up using a vector class instead
-				// of BList
+			newList->AddItem(pose);
 
 			if (selected != pose->IsSelected())
 				Invalidate(poseRect);
@@ -8091,12 +8103,17 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 
 	// take the old set of enclosed poses and invert selection state
 	// on those which are no longer enclosed
+	// The old set holds poses, not indices: poses may have been added or
+	// removed since the last call (DeletePose() drops deleted ones).
 	int32 count = (*oldList)->CountItems();
 	for (int32 index = 0; index < count; index++) {
-		int32 oldIndex = (addr_t)(*oldList)->ItemAt(index);
+		BPose* pose = (BPose*)(*oldList)->ItemAt(index);
 
-		if (!newList->HasItem((void*)(addr_t)oldIndex)) {
-			BPose* pose = poseList->ItemAt(oldIndex);
+		if (!newList->HasItem(pose)) {
+			int32 oldIndex = poseList->IndexOf(pose);
+			if (oldIndex < 0)
+				continue;
+
 			pose->Select(!pose->IsSelected());
 
 			BRect poseRect;
@@ -8267,6 +8284,8 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 			fSelectionPivotPose = NULL;
 		if (fRealPivotPose == pose)
 			fRealPivotPose = NULL;
+		if (fSelectionRectInfo.selection != NULL)
+			fSelectionRectInfo.selection->RemoveItem(pose);
 
 		if (pose->IsSelected() && fSelectionChangedHook)
 			ContainerWindow()->SelectionChanged();
@@ -8595,6 +8614,8 @@ BPoseView::ClearPoses()
 	fVSPoseList->MakeEmpty();
 	fZombieList->MakeEmpty();
 	fSelectionList->MakeEmpty();
+	if (fSelectionRectInfo.selection != NULL)
+		fSelectionRectInfo.selection->MakeEmpty();
 	fSelectionPivotPose = NULL;
 	fRealPivotPose = NULL;
 	fMimeTypesInSelectionCache.MakeEmpty();

@@ -9,3 +9,15 @@ SimpleTest unwatched_package_activation_test :
 	unwatched_package_activation_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+UsePrivateHeaders package ;
+
+SimpleTest unregistered_volume_test :
+	unregistered_volume_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest removed_package_reactivation_test :
+	removed_package_reactivation_test.cpp
+	: be [ TargetLibsupc++ ]
+;

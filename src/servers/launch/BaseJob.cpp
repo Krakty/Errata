@@ -14,7 +14,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <map>
+
 #include <AutoDeleter.h>
+#include <Autolock.h>
+#include <Locker.h>
 #include <Message.h>
 
 #include "Conditions.h"
@@ -170,12 +174,32 @@ BaseJob::SetEnvironment(const BMessage& message)
 }
 
 
+/*!	Each script is evaluated once per launch_daemon: several jobs and
+	targets use the same one (/system/boot/SetupEnvironment), and it
+	sources UserSetupEnvironment, which the user expects to run once per
+	session, not once for each job.
+*/
+static BLocker sSourceFilesLock("source files environment");
+static std::map<BString, BStringList> sSourceFilesEnvironment;
+
+
 void
 BaseJob::GetSourceFilesEnvironment(BStringList& environment)
 {
 	int32 count = fSourceFiles.CountStrings();
 	for (int32 index = 0; index < count; index++) {
-		_GetSourceFileEnvironment(fSourceFiles.StringAt(index), environment);
+		const BString& script = fSourceFiles.StringAt(index);
+
+		BAutolock locker(sSourceFilesLock);
+		std::map<BString, BStringList>::iterator found
+			= sSourceFilesEnvironment.find(script);
+		if (found == sSourceFilesEnvironment.end()) {
+			BStringList scriptEnvironment;
+			_GetSourceFileEnvironment(script, scriptEnvironment);
+			found = sSourceFilesEnvironment.insert(
+				std::make_pair(script, scriptEnvironment)).first;
+		}
+		environment.Add(found->second);
 	}
 }
 

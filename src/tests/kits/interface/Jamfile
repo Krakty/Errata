@@ -2,7 +2,7 @@ SubDir HAIKU_TOP src tests kits interface ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders interface shared ;
+UsePrivateHeaders app interface shared ;
 
 # Let Jam know where to find some of our source files
 SEARCH_SOURCE += [ FDirName $(SUBDIR) balert ] ;
@@ -84,8 +84,28 @@ SimpleTest CheckBoxTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest AlertArchiveTest :
+	AlertArchiveTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ColorControlScreenChangeTest :
+	ColorControlScreenChangeTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ControlLookTest :
 	ControlLookTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest CMAP8AfterAppTest :
+	CMAP8AfterAppTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest CtrlTabShortcutTest :
+	CtrlTabShortcutTest.cpp
 	: be [ TargetLibsupc++ ]
 	;
 
@@ -93,8 +113,43 @@ SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
 
+SimpleTest BilinearWhiteTest :
+	BilinearWhiteTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest EmptyLineArrayTest :
+	EmptyLineArrayTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ManyViewsUpdateTest :
+	ManyViewsUpdateTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ListViewTest :
 	ListViewTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ZoomLimitsTest :
+	ZoomLimitsTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest QuitWithoutHideTest :
+	QuitWithoutHideTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest TextViewTrackAfterSetTextTest :
+	TextViewTrackAfterSetTextTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest WindowStackOwnerQuitTest :
+	WindowStackOwnerQuitTest.cpp
 	: be [ TargetLibsupc++ ]
 	;
 
@@ -105,6 +160,16 @@ SimpleTest ScreenTest :
 
 SimpleTest ScrollViewTest_r5 :
 	ScrollViewTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest MenuWheelScrollTest :
+	MenuWheelScrollTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ScrollBarRangeRedrawTest :
+	ScrollBarRangeRedrawTest.cpp
 	: be [ TargetLibsupc++ ]
 	;
 
@@ -206,6 +271,21 @@ SEARCH on [ FGristFiles
 		ScrollView.cpp CheckBox.cpp ChannelSlider.cpp ChannelControl.cpp
 		Slider.cpp Control.cpp
 	] = [ FDirName $(HAIKU_TOP) src kits interface ] ;
+
+SimpleTest MenuItemReplacedWhileTrackingTest :
+	MenuItemReplacedWhileTrackingTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest StackedWindowNoBorderTest :
+	StackedWindowNoBorderTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest DeskbarExpandTest :
+	DeskbarExpandTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
 
 SubInclude HAIKU_TOP src tests kits interface bprintjob ;
 SubInclude HAIKU_TOP src tests kits interface bfont ;

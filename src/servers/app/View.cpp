@@ -1307,8 +1307,8 @@ View::MarkBackgroundDirty()
 
 
 void
-View::AddTokensForViewsInRegion(BPrivate::PortLink& link, BRegion& region,
-	BRegion* windowContentClipping)
+View::AddTokensForViewsInRegion(std::vector<ViewUpdateInfo>& infos,
+	BRegion& region, BRegion* windowContentClipping)
 {
 	if (!fVisible)
 		return;
@@ -1328,13 +1328,13 @@ View::AddTokensForViewsInRegion(BPrivate::PortLink& link, BRegion& region,
 		BRegion localDirty = _ScreenClipping(windowContentClipping);
 		localDirty.IntersectWith(&region);
 		if (localDirty.CountRects() > 0) {
-			link.Attach<int32>(fToken);
-			link.Attach<BRect>(localDirty.Frame());
+			ViewUpdateInfo info = { fToken, localDirty.Frame() };
+			infos.push_back(info);
 		}
 	}
 
 	for (View* child = FirstChild(); child; child = child->NextSibling())
-		child->AddTokensForViewsInRegion(link, region, windowContentClipping);
+		child->AddTokensForViewsInRegion(infos, region, windowContentClipping);
 }
 
 

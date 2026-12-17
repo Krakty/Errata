@@ -17,6 +17,7 @@ Application Screen :
 	ScreenSettings.cpp
 	ScreenWindow.cpp
 	Utility.cpp
+	VesaSettings.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub libaccelerantscommon.a
 	: Screen.rdef
 	;

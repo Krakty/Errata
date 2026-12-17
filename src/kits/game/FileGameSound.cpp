@@ -118,6 +118,10 @@ BFileGameSound::BFileGameSound(BDataIO* data, bool looping,
 
 BFileGameSound::~BFileGameSound()
 {
+	// Stop the producer before this object goes away: it calls our
+	// FillBuffer() until then, and ~BGameSound() runs too late for that.
+	BGameSound::StopPlaying();
+
 	if (fAudioStream != NULL) {
 		if (fAudioStream->stream != NULL)
 			fAudioStream->file->ReleaseTrack(fAudioStream->stream);

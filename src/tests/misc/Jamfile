@@ -2,5 +2,6 @@ SubDir HAIKU_TOP src tests misc ;
 
 SimpleTest rtti-test : rtti-test.cpp : be [ TargetLibsupc++ ] ;
 SimpleTest writev-test : writev-test.cpp : be ;
+SimpleTest window_message : window_message.cpp : be ;
 
 SubInclude HAIKU_TOP src tests misc exception-test ;

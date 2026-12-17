@@ -239,8 +239,9 @@ static int explore_fqdn(const struct addrinfo *, const char *,
     const char *, struct addrinfo **, struct servent_data *);
 #ifdef __HAIKU__
 static int is_localhost_name(const char *);
+static int is_own_hostname(const char *);
 static int explore_localhost(const struct addrinfo *, const char *,
-    struct addrinfo **, struct servent_data *);
+    const char *, struct addrinfo **, struct servent_data *);
 #endif
 static int explore_null(const struct addrinfo *,
     const char *, struct addrinfo **, struct servent_data *);
@@ -1246,7 +1247,19 @@ explore_fqdn(const struct addrinfo *pai, const char *hostname,
 	if (dispatchResult != NS_SUCCESS && is_localhost_name(hostname)) {
 		if (result)
 			freeaddrinfo(result);
-		return explore_localhost(pai, servname, res, svd);
+		return explore_localhost(pai, "localhost", servname, res, svd);
+	}
+	/*
+	 * The machine's own name is its loopback addresses as well, when
+	 * neither the hosts file nor DNS know it (as nss-myhostname does).
+	 * Programs look it up to learn their own address, like Java's
+	 * InetAddress.getLocalHost(), and failed on networks whose DNS does
+	 * not register the host name.
+	 */
+	if (dispatchResult != NS_SUCCESS && is_own_hostname(hostname)) {
+		if (result)
+			freeaddrinfo(result);
+		return explore_localhost(pai, hostname, servname, res, svd);
 	}
 #endif
 	switch (dispatchResult) {
@@ -1302,12 +1315,33 @@ is_localhost_name(const char *hostname)
 }
 
 /*
- * The loopback addresses for a "localhost" name: ::1 and 127.0.0.1 for
- * PF_UNSPEC, as the hosts file lists them.
+ * Whether the name is the one gethostname() returns, ignoring case and a
+ * final dot.
  */
 static int
-explore_localhost(const struct addrinfo *requested, const char *servname,
-    struct addrinfo **res, struct servent_data *svd)
+is_own_hostname(const char *hostname)
+{
+	char ownName[MAXHOSTNAMELEN + 1];
+	size_t length;
+
+	if (hostname == NULL || gethostname(ownName, sizeof(ownName)) != 0)
+		return 0;
+	ownName[sizeof(ownName) - 1] = '\0';
+	length = strlen(hostname);
+	if (length > 0 && hostname[length - 1] == '.')
+		length--;
+	return length > 0 && strlen(ownName) == length
+	    && strncasecmp(hostname, ownName, length) == 0;
+}
+
+/*
+ * The loopback addresses for a "localhost" name or the own host name
+ * (\a canonname): ::1 and 127.0.0.1 for PF_UNSPEC, as the hosts file lists
+ * them for "localhost".
+ */
+static int
+explore_localhost(const struct addrinfo *requested, const char *canonname,
+    const char *servname, struct addrinfo **res, struct servent_data *svd)
 {
 	static const int families[] = { AF_INET6, AF_INET };
 	struct addrinfo ai;
@@ -1334,7 +1368,7 @@ explore_localhost(const struct addrinfo *requested, const char *servname,
 		GET_AI(cur->ai_next, afd, afd->a_loopback);
 		GET_PORT(cur->ai_next, servname, svd);
 		if (pai->ai_flags & AI_CANONNAME)
-			GET_CANONNAME(cur->ai_next, "localhost");
+			GET_CANONNAME(cur->ai_next, canonname);
 		cur = cur->ai_next;
 	}
 

@@ -11,6 +11,7 @@
 
 #include <BufferProducer.h>
 #include <MediaEventLooper.h>
+#include <Messenger.h>
 
 
 class AudioSupplier;
@@ -130,7 +131,9 @@ private:
 
 			AudioSupplier*		fSupplier;
 
-			BHandler*			fPeakListener;
+			BMessenger			fPeakListener;
+				// A messenger, not the handler: peak events wait in the
+				// global EventQueue and may fire after the view is gone.
 };
 
 #endif // AUDIO_PRODUCER_H

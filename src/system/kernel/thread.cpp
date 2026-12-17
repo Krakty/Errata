@@ -3868,7 +3868,17 @@ _user_set_static_tls(const void* userImage, size_t size, size_t reserve)
 
 	TeamLocker teamLocker(team);
 	if (team->static_tls_reserve == 0) {
-		if (team->num_threads != 1 || thread->user_static_tls_size < reserve)
+		// No other thread of the team may run userland code yet. Kernel
+		// threads living in the team, like the debug nub thread a debugger
+		// (strace, Debugger) installs before the program starts, have no
+		// user_thread and never touch the static TLS.
+		for (Thread* teamThread = team->thread_list.First();
+				teamThread != NULL;
+				teamThread = team->thread_list.GetNext(teamThread)) {
+			if (teamThread != thread && teamThread->user_thread != NULL)
+				return B_NOT_ALLOWED;
+		}
+		if (thread->user_static_tls_size < reserve)
 			return B_NOT_ALLOWED;
 
 		team->static_tls_image = (addr_t)userImage;

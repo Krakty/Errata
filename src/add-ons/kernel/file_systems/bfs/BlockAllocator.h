@@ -87,6 +87,8 @@ private:
 	static	status_t		_Initialize(BlockAllocator* self);
 
 			void			_GroupChanged(int32 group);
+			void			_BlocksChanged(int32 group, uint16 start,
+								uint16 length);
 			status_t		_RescanGroup(int32 group);
 
 private:

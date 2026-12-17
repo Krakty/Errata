@@ -44,6 +44,7 @@
 #include <RosterPrivate.h>
 #include <Screen.h>
 #include <ServerProtocol.h>
+#include <ServerProtocolStructs.h>
 #include <String.h>
 #include <TextView.h>
 #include <TokenSpace.h>
@@ -585,9 +586,13 @@ BWindow::Quit()
 		return;
 	}
 
-	while (!IsHidden())	{
+	// Let a subclass know through Hide(), but don't rely on it calling
+	// BWindow::Hide(): some BeOS applications override it without, and
+	// calling it until the window was hidden spun forever.
+	if (!IsHidden())
 		Hide();
-	}
+	while (!IsHidden())
+		BWindow::Hide();
 
 	if (fFlags & B_QUIT_ON_WINDOW_CLOSE)
 		be_app->PostMessage(B_QUIT_REQUESTED);
@@ -1248,33 +1253,22 @@ FrameMoved(origin);
 				fLink->Read<float>(&width);
 				fLink->Read<float>(&height);
 
-				// read tokens for views that need to be drawn
-				// NOTE: we need to read the tokens completely
-				// first, we cannot draw views in between reading
-				// the tokens, since other communication would likely
-				// mess up the data in the link.
-				struct ViewUpdateInfo {
-					int32 token;
-					BRect updateRect;
-				};
-				BList infos(20);
-				while (true) {
-					// read next token and create/add ViewUpdateInfo
-					int32 token;
-					status_t error = fLink->Read<int32>(&token);
-					if (error < B_OK || token == B_NULL_TOKEN)
-						break;
-					ViewUpdateInfo* info = new(std::nothrow) ViewUpdateInfo;
-					if (info == NULL || !infos.AddItem(info)) {
-						delete info;
-						break;
+				// read the views that need to be drawn, all of them
+				// before drawing, since drawing talks over the same link
+				int32 count = 0;
+				ViewUpdateInfo* infos = NULL;
+				if (fLink->Read<int32>(&count) == B_OK && count > 0) {
+					int32 transferCount
+						= view_update_info_transfer_count(count);
+					infos = new(std::nothrow) ViewUpdateInfo[transferCount];
+					if (infos == NULL
+						|| fLink->Read(infos,
+							transferCount * sizeof(ViewUpdateInfo)) != B_OK) {
+						count = 0;
 					}
-					info->token = token;
-					// read culmulated update rect (is in screen coords)
-					error = fLink->Read<BRect>(&(info->updateRect));
-					if (error < B_OK)
-						break;
-				}
+				} else
+					count = 0;
+
 				// Hooks should be called after finishing reading reply because
 				// they can access fLink.
 				if (origin != fFrame.LeftTop()) {
@@ -1296,11 +1290,9 @@ FrameMoved(origin);
 				}
 
 				// draw
-				int32 count = infos.CountItems();
 				for (int32 i = 0; i < count; i++) {
 //bigtime_t drawStart = system_time();
-					ViewUpdateInfo* info
-						= (ViewUpdateInfo*)infos.ItemAtFast(i);
+					ViewUpdateInfo* info = &infos[i];
 					if (BView* view = _FindView(info->token))
 						view->_Draw(info->updateRect);
 					else {
@@ -1313,12 +1305,11 @@ FrameMoved(origin);
 				// so traversing the list in revers and calling
 				// child->_DrawAfterChildren() actually works like intended.
 				for (int32 i = count - 1; i >= 0; i--) {
-					ViewUpdateInfo* info
-						= (ViewUpdateInfo*)infos.ItemAtFast(i);
+					ViewUpdateInfo* info = &infos[i];
 					if (BView* view = _FindView(info->token))
 						view->_DrawAfterChildren(info->updateRect);
-					delete info;
 				}
+				delete[] infos;
 
 //printf("  %ld views drawn, total Draw() time: %lld\n", count, drawTime);
 			}
@@ -1670,8 +1661,12 @@ BWindow::Zoom()
 
 	// inset towards center vertically first to see if there will be room
 	// above or below Deskbar
-	if (zoomArea.Height() > maxZoomHeight)
-		zoomArea.InsetBy(0, roundf((zoomArea.Height() - maxZoomHeight) / 2));
+	// (Move one edge and place the other: insetting both sides by the
+	// rounded half of an odd difference would end a pixel short.)
+	if (zoomArea.Height() > maxZoomHeight) {
+		zoomArea.top += floorf((zoomArea.Height() - maxZoomHeight) / 2);
+		zoomArea.bottom = zoomArea.top + maxZoomHeight;
+	}
 
 	if (zoomArea.top > deskbarFrame.bottom
 		|| zoomArea.bottom < deskbarFrame.top) {
@@ -1682,8 +1677,10 @@ BWindow::Zoom()
 	}
 
 	// inset towards center
-	if (zoomArea.Width() > maxZoomWidth)
-		zoomArea.InsetBy(roundf((zoomArea.Width() - maxZoomWidth) / 2), 0);
+	if (zoomArea.Width() > maxZoomWidth) {
+		zoomArea.left += floorf((zoomArea.Width() - maxZoomWidth) / 2);
+		zoomArea.right = zoomArea.left + maxZoomWidth;
+	}
 
 	// Un-Zoom
 
@@ -3676,6 +3673,10 @@ BWindow::_Switcher(int32 rawKey, uint32 modifiers, bool repeat)
 }
 
 
+static const uint32 kTabKey = 0x26;
+	// the key code of the Tab key
+
+
 /*!	Handles keyboard input before it gets forwarded to the target handler.
 	This includes shortcut evaluation, keyboard navigation, etc.
 
@@ -3721,7 +3722,9 @@ BWindow::_HandleKeyDown(BMessage* event)
 	}
 
 	// Deskbar's Switcher
-	if ((key == B_TAB || rawKey == 0x11) && (modifiers & B_CONTROL_KEY) != 0) {
+	// Test the key, not the byte: Ctrl+I also produces a tab byte.
+	if ((rawKey == kTabKey || rawKey == 0x11)
+		&& (modifiers & B_CONTROL_KEY) != 0) {
 		_Switcher(rawKey, modifiers, event->HasInt32("be:key_repeat"));
 		return true;
 	}

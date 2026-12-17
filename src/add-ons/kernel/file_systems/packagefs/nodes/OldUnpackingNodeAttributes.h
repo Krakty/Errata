@@ -15,7 +15,8 @@ class PackageNode;
 class OldUnpackingNodeAttributes : public OldNodeAttributes {
 public:
 								OldUnpackingNodeAttributes(
-									PackageNode* packageNode);
+									PackageNode* packageNode,
+									const timespec& modifiedTime);
 
 	virtual	timespec			ModifiedTime() const;
 	virtual	off_t				FileSize() const;
@@ -24,6 +25,7 @@ public:
 
 private:
 			PackageNode*		fPackageNode;
+			timespec			fModifiedTime;
 };
 
 

@@ -14,6 +14,7 @@
 #include <MidiSynth.h>
 
 #include "debug.h"
+#include "MidiGlue.h"
 #include "SoftSynth.h"
 
 using namespace BPrivate;
@@ -35,6 +36,10 @@ BMidiSynth::BMidiSynth()
 
 BMidiSynth::~BMidiSynth()
 {
+	// The consumer's event thread may still deliver queued events, at their
+	// time, to this object: stop it before the synthesizer can go away.
+	static_cast<BPrivate::BMidiGlue*>(fConsumer)->Detach();
+
 	be_synth->fClientCount--;
 	if (be_synth->fClientCount == 0) {
 		delete be_synth;

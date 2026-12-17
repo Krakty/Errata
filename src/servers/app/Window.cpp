@@ -1635,8 +1635,13 @@ Window::SetLook(window_look look, BRegion* updateRegion)
 		_ObeySizeLimits();
 	}
 
-	if (look == B_NO_BORDER_WINDOW_LOOK) {
-		// we don't need a decorator for this window
+	if (look == B_NO_BORDER_WINDOW_LOOK
+		&& fCurrentStack->CountWindows() == 1) {
+		// We don't need a decorator for this window. Don't delete the one
+		// a stack shares, though: the other windows still draw with it.
+		// A window without a border can't stay in a stack; Stack & Tile
+		// takes it out right after this, and it gets a stack of its own,
+		// without a decorator.
 		fCurrentStack->SetDecorator(NULL);
 	}
 }
@@ -2272,11 +2277,25 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	link.Attach<BPoint>(fFrame.LeftTop());
 	link.Attach<float>(fFrame.Width());
 	link.Attach<float>(fFrame.Height());
-	// find and attach all views that intersect with
-	// the dirty region
-	fTopView->AddTokensForViewsInRegion(link, *dirty, &fContentRegion);
-	// mark the end of the token "list"
-	link.Attach<int32>(B_NULL_TOKEN);
+	// find and attach all views that intersect with the dirty region, as
+	// a count and one block: attached one by one, thousands of views
+	// overflowed the link buffer and the client never got its reply
+	std::vector<ViewUpdateInfo> infos;
+	try {
+		fTopView->AddTokensForViewsInRegion(infos, *dirty, &fContentRegion);
+	} catch (std::bad_alloc&) {
+		infos.clear();
+	}
+	int32 count = (int32)infos.size();
+	int32 transferCount = view_update_info_transfer_count(count);
+	try {
+		infos.resize(transferCount);
+	} catch (std::bad_alloc&) {
+		count = transferCount = 0;
+	}
+	link.Attach<int32>(count);
+	if (count > 0)
+		link.Attach(&infos[0], transferCount * sizeof(ViewUpdateInfo));
 	link.Flush();
 
 	// suppress back to front buffer copies in the drawing engine

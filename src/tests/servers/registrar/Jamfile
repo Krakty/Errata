@@ -17,6 +17,12 @@ SimpleTest RosterShell
 
 SimpleTest message_deliverer_test : message_deliverer_test.cpp : be ;
 
+# Crashes when asked to quit; used by shutdown_crash_report_test.sh.
+SimpleTest crash_on_quit
+	: crash_on_quit.cpp
+	: be
+;
+
 
 # libbe_test related stuff
 

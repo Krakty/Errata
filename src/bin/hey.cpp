@@ -140,6 +140,29 @@ const char VERSION[] = "v1.2.8";
 bool silent;
 // flag for stdout mode
 bool output;
+// how long to wait for a message to be delivered and answered
+bigtime_t timeout = 10000000;
+	// A window that was never shown (or a looper that does not run) never
+	// answers; without a timeout, hey would wait for it forever.
+
+
+static status_t
+send_message(BMessenger* target, BMessage* message, BMessage* reply)
+{
+	if (reply == NULL)
+		return target->SendMessage(message, (BHandler*)NULL, timeout);
+
+	status_t result = target->SendMessage(message, reply, timeout, timeout);
+	if (result == B_TIMED_OUT || result == B_WOULD_BLOCK) {
+		if (!silent) {
+			fprintf(stderr, "No reply within %g s; the target may not be "
+				"running its message loop (e.g. a hidden window).\n",
+				timeout / 1000000.0);
+		}
+	}
+	return result;
+}
+
 
 status_t
 parse(BMessenger& the_application, int argc, char *argv[], int32 argapp)
@@ -248,7 +271,7 @@ usage(int exitCode)
 {
 	fprintf(exitCode == EXIT_SUCCESS ? stdout : stderr,
 		"hey %s, written by Attila Mezei (attila.mezei@mail.datanet.hu)\n"
-		"usage: hey [-s][-o] <app|signature|teamid> [let <specifier> do] <verb> <specifier_1> <of\n"
+		"usage: hey [-s][-o][-t <seconds>] <app|signature|teamid> [let <specifier> do] <verb> <specifier_1> <of\n"
 		"           <specifier_n>>* [to <value>] [with name=<value> [and name=<value>]*]\n"
 		"where  <verb> : DO|GET|SET|COUNT|CREATE|DELETE|GETSUITES|QUIT|SAVE|LOAD|'what'\n"
 		"  <specifier> : [the] <property_name> [ <index> | name | \"name\" | '\"name\"' ]\n"
@@ -257,7 +280,9 @@ usage(int exitCode)
 		"                | int16(value) | int32(value) | float(value) | double(value)\n"
 		"                | BPoint(x,y) | BRect(l,t,r,b) | rgb_color(r,g,b,a) | file(path)\n"
 		"options: -s: silent\n"
-		"         -o: output result to stdout for easy parsing\n\n", VERSION);
+		"         -o: output result to stdout for easy parsing\n"
+		"         -t: wait at most <seconds> for a reply (default 10, 0 waits\n"
+		"             forever)\n\n", VERSION);
 	exit(exitCode);
 }
 
@@ -282,6 +307,13 @@ main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "-O") == 0) {
 			output = true;
 			argapp++;
+		} else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc
+			&& i == argapp) {
+			double seconds = atof(argv[i + 1]);
+			timeout = seconds > 0 ? (bigtime_t)(seconds * 1000000)
+				: B_INFINITE_TIMEOUT;
+			argapp += 2;
+			i++;
 		} else  if (strcmp(argv[1], "-h") == 0
 			|| strcmp(argv[1], "--help") == 0)
 			usage(0);
@@ -438,7 +470,7 @@ Hey(BMessenger* target, char* argv[], int32* argx, int32 argc, BMessage* reply)
 		}
 		BMessage msgr;
 		if (target && target->IsValid()) {
-			result = target->SendMessage(&get_target, &msgr);
+			result = send_message(target, &get_target, &msgr);
 			if (result != B_OK)
 				return result;
 			result = msgr.FindMessenger ("result", target);
@@ -500,8 +532,8 @@ Hey(BMessenger* target, char* argv[], int32* argx, int32 argc, BMessage* reply)
 				bool found = false;
 				if (target && target->IsValid()) {
 					BMessage reply;
-					if (target->SendMessage(B_GET_SUPPORTED_SUITES, &reply)
-						== B_OK) {
+					BMessage getSuites(B_GET_SUPPORTED_SUITES);
+					if (send_message(target, &getSuites, &reply) == B_OK) {
 						// if all goes well, reply contains all kinds of
 						// property infos
 						int32 j = 0;
@@ -612,10 +644,7 @@ Hey(BMessenger* target, char* argv[], int32* argx, int32 argc, BMessage* reply)
 #endif
 
 	if (target && target->IsValid()) {
-		if (reply)
-			result = target->SendMessage(&the_message, reply);
-		else
-			result = target->SendMessage(&the_message);
+		result = send_message(target, &the_message, reply);
 	}
 	return result;
 }

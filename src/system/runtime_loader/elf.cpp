@@ -937,8 +937,21 @@ unload_library(void* handle, image_id imageID, bool addOn)
 	}
 	bind_lock_write_unlock();
 
-	while ((image = get_disposable_images().head) != NULL) {
-		dequeue_disposable_image(image);
+	// Run the terminators of all images that go away before unmapping any of
+	// them. A terminator may still call into the image's dependencies, and a
+	// PLT entry it binds lazily is looked up in the scope of the image's load
+	// root (the dlopen()ed library), which goes away in the same call: all of
+	// them have to stay mapped until the last terminator has run. The images
+	// stay in the disposable list meanwhile; a terminator that unloads
+	// another library finishes the whole list itself.
+	for (;;) {
+		image = get_disposable_images().head;
+		while (image != NULL && (image->flags & RFLAG_TERMINATED) != 0)
+			image = image->next;
+		if (image == NULL)
+			break;
+
+		image->flags |= RFLAG_TERMINATED;
 
 		if ((image->flags & RFLAG_INITIALIZED) != 0) {
 			// Call the exit hooks that live in this image.
@@ -964,6 +977,12 @@ unload_library(void* handle, image_id imageID, bool addOn)
 
 			call_term_functions(image);
 		}
+	}
+
+	while ((image = get_disposable_images().head) != NULL) {
+		bind_lock_write_lock();
+		dequeue_disposable_image(image);
+		bind_lock_write_unlock();
 
 		TLSBlockTemplates::Get().Unregister(image->dso_tls_id);
 

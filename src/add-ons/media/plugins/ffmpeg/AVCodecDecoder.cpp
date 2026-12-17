@@ -15,6 +15,7 @@
 
 #include "AVCodecDecoder.h"
 
+#include <algorithm>
 #include <new>
 
 #include <assert.h>
@@ -246,7 +247,8 @@ AVCodecDecoder::Setup(media_format* ioEncodedFormat, const void* infoBuffer,
 			if (waveFormatData != NULL && waveFormatSize > 0) {
 				fBlockAlign = waveFormatData->block_align;
 				TRACE("  found block align: %d\n", fBlockAlign);
-				fExtraDataSize = waveFormatData->extra_size;
+				fExtraDataSize = std::min((size_t)waveFormatData->extra_size,
+					infoSize - sizeof(wave_format_ex));
 				// skip the wave_format_ex from the extra data.
 				extraData = waveFormatData + 1;
 			}
@@ -260,11 +262,7 @@ AVCodecDecoder::Setup(media_format* ioEncodedFormat, const void* infoBuffer,
 		}
 		if (extraData != NULL && fExtraDataSize > 0) {
 			TRACE("AVCodecDecoder: extra data size %ld\n", infoSize);
-			delete[] fExtraData;
-			fExtraData = new(std::nothrow) char[fExtraDataSize];
-			if (fExtraData != NULL)
-				memcpy(fExtraData, infoBuffer, fExtraDataSize);
-			else
+			if (_SetExtraData(extraData, fExtraDataSize) != B_OK)
 				fExtraDataSize = 0;
 		}
 
@@ -913,10 +911,11 @@ AVCodecDecoder::_ApplyEssentialAudioContainerPropertiesToContext()
 	// extradata_size into media_format::MetaData(), but used to ignore
 	// the infoBuffer passed to GetStreamInfo(). I think this may be why
 	// the code below was added.
-	if (fInputFormat.MetaDataSize() > 0) {
-		fCodecContext->extradata = static_cast<uint8_t*>(
-			const_cast<void*>(fInputFormat.MetaData()));
-		fCodecContext->extradata_size = fInputFormat.MetaDataSize();
+	if (fInputFormat.MetaDataSize() > 0
+		&& _SetExtraData(fInputFormat.MetaData(), fInputFormat.MetaDataSize())
+			== B_OK) {
+		fCodecContext->extradata = reinterpret_cast<uint8_t*>(fExtraData);
+		fCodecContext->extradata_size = fExtraDataSize;
 	}
 
 	TRACE("  bit_rate %" PRId64 ", sample_rate %d, channels %d, block_align %d, "
@@ -1559,6 +1558,29 @@ AVCodecDecoder::_LoadNextChunkIfNeededAndAssignStartTime()
 		logFile->Unset();
 #endif
 
+	return B_OK;
+}
+
+
+/*!	\brief Keeps a copy of \a data as the codec's extradata.
+
+	FFmpeg's bitstream readers may read up to AV_INPUT_BUFFER_PADDING_SIZE
+	bytes beyond the end of the extradata, so the copy is followed by that
+	many zero bytes, as FFmpeg requires.
+*/
+status_t
+AVCodecDecoder::_SetExtraData(const void* data, size_t size)
+{
+	char* extraData = new(std::nothrow) char[size + AV_INPUT_BUFFER_PADDING_SIZE];
+	if (extraData == NULL)
+		return B_NO_MEMORY;
+
+	memcpy(extraData, data, size);
+	memset(extraData + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+	delete[] fExtraData;
+	fExtraData = extraData;
+	fExtraDataSize = size;
 	return B_OK;
 }
 

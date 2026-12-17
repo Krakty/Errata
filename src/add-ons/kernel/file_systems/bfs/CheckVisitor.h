@@ -35,6 +35,8 @@ public:
 			status_t			StartIndexPass();
 			status_t			StopChecking();
 
+			void				BlocksChanged(off_t block, uint32 length);
+
 	virtual status_t			VisitDirectoryEntry(Inode* inode,
 									Inode* parent, const char* treeName);
 	virtual bool				ShouldVisitAttributes(Inode* inode);
@@ -74,6 +76,7 @@ private:
 			IndexStack			indices;
 
 			uint32*				fCheckBitmap;
+			uint32*				fChangedBitmap;
 			ino_t				fSkipInode;
 };
 

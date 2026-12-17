@@ -10,7 +10,32 @@
 
 
 #include <AffineTransform.h>
+#include <Font.h>
 #include <Rect.h>
+
+
+// One entry of the AS_BEGIN_UPDATE reply: a view to draw and its dirty
+// rectangle (in screen coordinates). The reply sends them as one block, so
+// that any number of views fits (large blocks go through an area).
+struct ViewUpdateInfo {
+	int32		token;
+	BRect		updateRect;
+};
+
+
+// Number of ViewUpdateInfo entries to transfer for count views. The link
+// sends a block of 64 KiB or more through an area, but a block just below
+// that doesn't fit next to the rest of the message: round blocks over
+// 32 KiB up to 64 KiB, so that they always go through the area.
+static inline int32
+view_update_info_transfer_count(int32 count)
+{
+	const size_t kAreaSize = 65536;
+	size_t size = (size_t)count * sizeof(ViewUpdateInfo);
+	if (size > kAreaSize / 2 && size < kAreaSize)
+		return (kAreaSize + sizeof(ViewUpdateInfo) - 1) / sizeof(ViewUpdateInfo);
+	return count;
+}
 
 
 struct ViewSetStateInfo {

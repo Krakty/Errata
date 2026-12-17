@@ -27,6 +27,7 @@
 #include <SymLink.h>
 
 #include <package/CommitTransactionResult.h>
+#include <package/PackageInfo.h>
 #include <package/PackageRoster.h>
 #include <package/solver/Solver.h>
 #include <package/solver/SolverPackage.h>
@@ -1241,6 +1242,7 @@ Volume::_GetActivePackages(int fd)
 	PackageFSGetPackageInfosRequest* request = NULL;
 	MemoryDeleter requestDeleter;
 	size_t bufferSize = 64 * 1024;
+	bool deactivationTried = false;
 	for (;;) {
 		request = (PackageFSGetPackageInfosRequest*)malloc(bufferSize);
 		if (request == NULL)
@@ -1254,10 +1256,20 @@ Volume::_GetActivePackages(int fd)
 			RETURN_ERROR(errno);
 		}
 
-		if (request->bufferSize <= bufferSize)
-			break;
+		if (request->bufferSize > bufferSize) {
+			bufferSize = request->bufferSize;
+			requestDeleter.Unset();
+			continue;
+		}
 
-		bufferSize = request->bufferSize;
+		// Packages that were removed while we were not running are still
+		// active. Deactivate them, as the node monitoring event would have,
+		// and get the infos again.
+		if (deactivationTried
+			|| !_DeactivatePackagesRemovedBeforeWatching(fd, request)) {
+			break;
+		}
+		deactivationTried = true;
 		requestDeleter.Unset();
 	}
 
@@ -1308,6 +1320,103 @@ Volume::_GetActivePackages(int fd)
 	AutoLocker<BLocker> locker(fLock);
 	fActiveState = stateDeleter.Detach();
 	return B_OK;
+}
+
+
+/*!	A package file removed from the packages directory while package_daemon
+	was not running (it was stopped or had crashed) stays active in packagefs,
+	and no node monitoring event will come for it. The latest state, read from
+	the directory, does not have it, so it would not match the active one, and
+	every later change of the volume (moving the package back in, installing
+	or uninstalling anything) would only be written for the next mount instead
+	of being activated. Deactivate such packages, as the removal event would
+	have. The system package is left alone: removing it is not done live
+	either.
+	Returns whether packages were deactivated.
+*/
+bool
+Volume::_DeactivatePackagesRemovedBeforeWatching(int fd,
+	const PackageFSGetPackageInfosRequest* request)
+{
+	if (fPackagesDirectoryCount != 1)
+		return false;
+
+	const node_ref packagesDirRef(PackagesDirectoryRef());
+	BDirectory packagesDirectory;
+	if (packagesDirectory.SetTo(&packagesDirRef) != B_OK)
+		return false;
+
+	BObjectList<const PackageFSPackageInfo> removedPackages;
+	size_t requestSize = sizeof(PackageFSActivationChangeRequest);
+	for (uint32 i = 0; i < request->packageCount; i++) {
+		const PackageFSPackageInfo& info = request->infos[i];
+		if (node_ref(info.directoryDeviceID, info.directoryNodeID)
+				!= packagesDirRef
+			|| fLatestState->FindPackage(info.name) != NULL
+			|| BEntry(&packagesDirectory, info.name).Exists()) {
+			continue;
+		}
+
+		// the package name is the file name up to the first '-'
+		BString packageName(info.name);
+		int32 dash = packageName.FindFirst('-');
+		if (dash >= 0)
+			packageName.Truncate(dash);
+		BPackageArchitecture architecture;
+		if (packageName == "haiku"
+			|| (packageName.StartsWith("haiku_")
+				&& BPackageInfo::GetArchitectureByName(
+					packageName.String() + 6, architecture) == B_OK)) {
+			WARN("Volume::InitPackages(): system package \"%s\" was removed "
+				"before the packages directory was watched; it stays active "
+				"until the volume is mounted again\n", info.name);
+			continue;
+		}
+
+		if (!removedPackages.AddItem(&info))
+			return false;
+		requestSize += sizeof(PackageFSActivationChangeItem)
+			+ strlen(info.name) + 1;
+	}
+
+	int32 itemCount = removedPackages.CountItems();
+	if (itemCount == 0)
+		return false;
+
+	PackageFSActivationChangeRequest* changeRequest
+		= (PackageFSActivationChangeRequest*)malloc(requestSize);
+	if (changeRequest == NULL)
+		return false;
+	MemoryDeleter changeRequestDeleter(changeRequest);
+
+	changeRequest->itemCount = itemCount;
+	char* nameBuffer = (char*)(changeRequest->items + itemCount);
+	for (int32 i = 0; i < itemCount; i++) {
+		const PackageFSPackageInfo* info = removedPackages.ItemAt(i);
+		INFORM("Volume::InitPackages(): package \"%s\" was removed before "
+			"the packages directory was watched, deactivating it\n",
+			info->name);
+
+		PackageFSActivationChangeItem* item = &changeRequest->items[i];
+		item->type = PACKAGE_FS_DEACTIVATE_PACKAGE;
+		item->packageDeviceID = info->packageDeviceID;
+		item->packageNodeID = info->packageNodeID;
+		item->nameLength = strlen(info->name);
+		item->parentDeviceID = PackagesDeviceID();
+		item->parentDirectoryID = PackagesDirectoryID();
+		item->name = nameBuffer;
+		strcpy(nameBuffer, info->name);
+		nameBuffer += item->nameLength + 1;
+	}
+
+	if (ioctl(fd, PACKAGE_FS_OPERATION_CHANGE_ACTIVATION, changeRequest,
+			requestSize) != 0) {
+		ERROR("Volume::InitPackages(): failed to deactivate the removed "
+			"packages: %s\n", strerror(errno));
+		return false;
+	}
+
+	return true;
 }
 
 
@@ -1471,8 +1580,11 @@ Volume::_SetLatestState(VolumeState* state, bool isActive)
 {
 	AutoLocker<BLocker> locker(fLock);
 
-	bool sendNotification = fRoot->IsSystemRoot();
-		// Send a notification, if this is a system root volume.
+	bool sendNotification = fRoot != NULL && fRoot->IsSystemRoot();
+		// Send a notification, if this is a system root volume. A volume
+		// that was never registered with a root has none: the daemon deletes
+		// it when Init() fails, when it is custom mounted, or when its root
+		// has a volume of its type already.
 	BStringList addedPackageNames;
 	BStringList removedPackageNames;
 

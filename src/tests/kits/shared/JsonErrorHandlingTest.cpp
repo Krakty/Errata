@@ -8,6 +8,7 @@
 #include <JsonEventListener.h>
 
 #include <AutoDeleter.h>
+#include <OS.h>
 #include <DataIO.h>
 #include <String.h>
 
@@ -91,6 +92,9 @@ class JsonErrorHandlingTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestStringUnterminated);
 	CPPUNIT_TEST(TestObjectWithPrematureSeparator);
 	CPPUNIT_TEST(TestCompletelyUnknown);
+	CPPUNIT_TEST(TestDeeplyNestedArray);
+	CPPUNIT_TEST(TestDeeplyNestedObject);
+	CPPUNIT_TEST(TestNestingLimitFitsThreadStack);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _TestParseWithErrorMessage(BDataIO* inputData, int32 line, status_t expectedStatus,
@@ -111,6 +115,26 @@ class JsonErrorHandlingTest : public CppUnit::TestFixture {
 	{
 		BMemoryIO inputData(input, strlen(input));
 		_TestParseWithErrorMessage(&inputData, line, expectedStatus, expectedMessage);
+	}
+
+	static BString _Nested(int32 depth, bool object)
+	{
+		BString json;
+		for (int32 i = 0; i < depth; i++)
+			json << (object ? "{\"a\":" : "[");
+		json << "1";
+		for (int32 i = 0; i < depth; i++)
+			json << (object ? "}" : "]");
+		return json;
+	}
+
+	static status_t _ParseNestedThread(void* data)
+	{
+		ErrorCapturingListener* listener = (ErrorCapturingListener*)data;
+		BString json = _Nested(1000, false);
+		BMemoryIO inputData(json.String(), json.Length());
+		BPrivate::BJson::Parse(&inputData, listener);
+		return B_OK;
 	}
 
 	void _TestParseWithUnexpectedCharacter(const char* input, int32 line, status_t expectedStatus,
@@ -168,6 +192,36 @@ public:
 	{
 		_TestParseWithUnexpectedCharacter(JSON_SAMPLE_BROKEN_COMPLETELY_UNKNOWN,
 			1, B_BAD_DATA, 'z');
+	}
+
+	/*! A recursive descent parser must not overflow its stack on deeply
+		nested input (ticket #13747); it reports an error instead.
+	*/
+	void TestDeeplyNestedArray()
+	{
+		_TestParseWithErrorMessage(_Nested(1000000, false).String(), 1, B_BAD_DATA,
+			"arrays and objects are nested too deeply");
+	}
+
+	void TestDeeplyNestedObject()
+	{
+		_TestParseWithErrorMessage(_Nested(1000000, true).String(), 1, B_BAD_DATA,
+			"arrays and objects are nested too deeply");
+	}
+
+	/*! The deepest input that is still accepted must parse in a thread with
+		the default stack size, as a BLooper's.
+	*/
+	void TestNestingLimitFitsThreadStack()
+	{
+		ErrorCapturingListener listener;
+		thread_id thread = spawn_thread(_ParseNestedThread, "json nesting",
+			B_NORMAL_PRIORITY, &listener);
+		CPPUNIT_ASSERT(thread >= 0);
+		CPPUNIT_ASSERT_EQUAL(B_OK, resume_thread(thread));
+		status_t result;
+		CPPUNIT_ASSERT_EQUAL(B_OK, wait_for_thread(thread, &result));
+		CPPUNIT_ASSERT_EQUAL(B_OK, listener.ErrorStatus());
 	}
 };
 

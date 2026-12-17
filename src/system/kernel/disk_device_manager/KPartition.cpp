@@ -1234,9 +1234,13 @@ KPartition::UninitializeContents(bool logChanges)
 			flags |= B_PARTITION_CHANGED_CONTENT_SIZE;
 		}
 
-		// block size
-		if (Parent() && Parent()->BlockSize() != BlockSize()) {
-			SetBlockSize(Parent()->BlockSize());
+		// block size: the contents may have set their own (BFS sets its
+		// block size), so go back to that of the parent, or for the device
+		// itself, to its sector size
+		uint32 blockSize = Parent() != NULL ? Parent()->BlockSize()
+			: Device()->DeviceData()->geometry.bytes_per_sector;
+		if (blockSize != 0 && blockSize != BlockSize()) {
+			SetBlockSize(blockSize);
 			flags |= B_PARTITION_CHANGED_BLOCK_SIZE;
 		}
 
