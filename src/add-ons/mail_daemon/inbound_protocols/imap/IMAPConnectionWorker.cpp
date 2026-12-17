@@ -38,6 +38,7 @@ public:
 
 	status_t AddFolders(BObjectList<IMAPFolder>& folders)
 	{
+		BAutolock locker(fWorker.fMailboxesLocker);
 		IMAPConnectionWorker::MailboxMap::iterator iterator
 			= fWorker.fMailboxes.begin();
 		for (; iterator != fWorker.fMailboxes.end(); iterator++) {
@@ -536,6 +537,7 @@ IMAPConnectionWorker::IMAPConnectionWorker(IMAPProtocol& owner,
 	fIdleBox(NULL),
 	fSelectedBox(NULL),
 	fMessagesExist(0),
+	fMailboxesLocker("imap mailboxes"),
 	fThread(-1),
 	fMain(main),
 	fStopped(false),
@@ -560,7 +562,8 @@ IMAPConnectionWorker::~IMAPConnectionWorker()
 bool
 IMAPConnectionWorker::HasMailboxes() const
 {
-	BAutolock locker(const_cast<IMAPConnectionWorker*>(this)->fLocker);
+	BAutolock locker(
+		const_cast<IMAPConnectionWorker*>(this)->fMailboxesLocker);
 	return !fMailboxes.empty();
 }
 
@@ -568,7 +571,8 @@ IMAPConnectionWorker::HasMailboxes() const
 uint32
 IMAPConnectionWorker::CountMailboxes() const
 {
-	BAutolock locker(const_cast<IMAPConnectionWorker*>(this)->fLocker);
+	BAutolock locker(
+		const_cast<IMAPConnectionWorker*>(this)->fMailboxesLocker);
 	return fMailboxes.size();
 }
 
@@ -577,6 +581,7 @@ void
 IMAPConnectionWorker::AddMailbox(IMAPFolder* folder)
 {
 	BAutolock locker(fLocker);
+	BAutolock mailboxesLocker(fMailboxesLocker);
 
 	fMailboxes.insert(std::make_pair(folder, (IMAPMailbox*)NULL));
 
@@ -590,6 +595,7 @@ void
 IMAPConnectionWorker::RemoveAllMailboxes()
 {
 	BAutolock locker(fLocker);
+	BAutolock mailboxesLocker(fMailboxesLocker);
 
 	// Reset listeners, and release the mailboxes: commands that are still
 	// queued keep the ones they use
@@ -822,9 +828,17 @@ IMAPConnectionWorker::_SelectMailbox(IMAPFolder& folder, uint32* _nextUID)
 }
 
 
+/*!	Returns the mailbox of \a folder, and creates it when it is asked for
+	the first time after the folder was added. The mail_daemon looper calls
+	this, too.
+	The mailbox stays valid while the worker has the folder; to use it after
+	RemoveAllMailboxes() (in a command), acquire a reference.
+*/
 IMAPMailbox*
 IMAPConnectionWorker::_MailboxFor(IMAPFolder& folder)
 {
+	BAutolock locker(fMailboxesLocker);
+
 	MailboxMap::iterator found = fMailboxes.find(&folder);
 	if (found == fMailboxes.end())
 		return NULL;

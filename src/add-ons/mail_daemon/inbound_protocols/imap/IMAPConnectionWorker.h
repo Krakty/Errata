@@ -93,6 +93,9 @@ private:
 			uint32				fMessagesExist;
 
 			BLocker				fLocker;
+			BLocker				fMailboxesLocker;
+				// guards fMailboxes and fIdleBox: the mail_daemon looper
+				// asks for mailboxes, too (EnqueueFetchBody())
 			BLocker				fQueueLocker;
 			thread_id			fThread;
 			bool				fMain;

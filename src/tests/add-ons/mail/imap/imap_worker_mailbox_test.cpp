@@ -26,6 +26,9 @@
 	  memory that is not zero (as from libroot_debug.so's guarded heap).
 	- lifetime: a FetchHeadersCommand that is queued when the worker gives up
 	  its mailboxes still uses its IMAPMailbox afterwards.
+	- concurrent: the looper (EnqueueFetchBody()) and the worker
+	  (CheckMailboxesCommand) ask for the mailbox of the same folder at the
+	  same time; both must get the one that is the folder's listener.
 
 	Usage: imap_worker_mailbox_test [test ...]
 */
@@ -457,6 +460,95 @@ test_lifetime(IMAPProtocol& protocol, const ::Settings& settings)
 }
 
 
+struct MailboxForArguments {
+	IMAPConnectionWorker*	worker;
+	IMAPFolder*				folder;
+	sem_id					start;
+	IMAPMailbox*			mailbox;
+};
+
+
+static status_t
+mailbox_for_thread(void* _arguments)
+{
+	MailboxForArguments* arguments = (MailboxForArguments*)_arguments;
+	acquire_sem(arguments->start);
+	arguments->mailbox = arguments->worker->_MailboxFor(*arguments->folder);
+	return B_OK;
+}
+
+
+/*!	_MailboxFor() creates the mailbox of a folder when it is first asked for
+	it after a redistribution. The mail_daemon looper (EnqueueFetchBody(), when
+	Mail asks for a body) called it without any lock, at the same time as the
+	worker: both created a mailbox and made it the folder's listener.
+*/
+static void
+test_concurrent(IMAPProtocol& protocol, const ::Settings& settings)
+{
+	sPhase = "concurrent: set up";
+	const int32 rounds = 200;
+	entry_ref directoryRef;
+	if (!make_folder("concurrent", 10, directoryRef))
+		return;
+
+	IMAPFolder folder(protocol, "INBOX", directoryRef);
+	if (folder.Init() != B_OK) {
+		fail("IMAPFolder::Init() failed");
+		return;
+	}
+	folder.SetUIDValidity(kUIDValidity);
+
+	IMAPConnectionWorker worker(protocol, settings, true);
+	sem_id start = create_sem(0, "start");
+
+	sPhase = "concurrent: looper and worker ask for the same mailbox";
+	int32 different = 0;
+	int32 notListener = 0;
+	for (int32 round = 0; round < rounds; round++) {
+		worker.RemoveAllMailboxes();
+		worker.AddMailbox(&folder);
+
+		MailboxForArguments arguments[2];
+		thread_id threads[2];
+		for (int32 i = 0; i < 2; i++) {
+			arguments[i].worker = &worker;
+			arguments[i].folder = &folder;
+			arguments[i].start = start;
+			arguments[i].mailbox = NULL;
+			threads[i] = spawn_thread(&mailbox_for_thread,
+				i == 0 ? "looper" : "worker", B_NORMAL_PRIORITY,
+				&arguments[i]);
+			resume_thread(threads[i]);
+		}
+		release_sem_etc(start, 2, 0);
+		for (int32 i = 0; i < 2; i++)
+			wait_for_thread(threads[i], NULL);
+
+		if (arguments[0].mailbox != arguments[1].mailbox)
+			different++;
+		if (folder.fListener != arguments[1].mailbox
+			|| worker.fMailboxes[&folder] != folder.fListener) {
+			notListener++;
+		}
+	}
+	if (different > 0) {
+		fail("in %" B_PRId32 " of %" B_PRId32 " rounds, the looper and the "
+			"worker got different mailboxes for the same folder", different,
+			rounds);
+	}
+	if (notListener > 0) {
+		fail("in %" B_PRId32 " of %" B_PRId32 " rounds, the worker's mailbox "
+			"is not the folder's listener", notListener, rounds);
+	}
+
+	sPhase = "concurrent: clean up";
+	worker.RemoveAllMailboxes();
+	wait_for_folder_state(folder);
+	delete_sem(start);
+}
+
+
 static bool
 selected(int argc, char** argv, const char* test)
 {
@@ -499,6 +591,7 @@ main(int argc, char** argv)
 	} tests[] = {
 		{ "init", &test_init },
 		{ "lifetime", &test_lifetime },
+		{ "concurrent", &test_concurrent },
 	};
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
 		if (!selected(argc, argv, tests[i].name))
