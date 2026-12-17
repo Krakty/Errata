@@ -680,6 +680,15 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		}
 #endif
 
+		case BFS_IOCTL_FAIL_NEXT_TRANSACTION:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
+			volume->GetJournal(0)->FailNextTransaction();
+			return B_OK;
+
 		case BFS_IOCTL_VERSION:
 		{
 			uint32 version = 0x10000;

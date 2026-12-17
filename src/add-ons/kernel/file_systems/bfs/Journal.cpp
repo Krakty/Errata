@@ -407,7 +407,8 @@ Journal::Journal(Volume* volume)
 	fUsed(0),
 	fUnwrittenTransactions(0),
 	fHasSubtransaction(false),
-	fSeparateSubTransactions(false)
+	fSeparateSubTransactions(false),
+	fFailNextTransaction(0)
 {
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
@@ -1050,6 +1051,24 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions)
 			TRANSACTION_IDLE, _TransactionIdle, this);
 	}
 	return B_OK;
+}
+
+
+/*!	Returns whether the transaction that is about to be done has to fail
+	instead, as a test asked for it with BFS_IOCTL_FAIL_NEXT_TRANSACTION.
+	Only a transaction that is really ended by Unlock() fails, not a nested
+	one. The journal must be locked.
+*/
+bool
+Journal::TakeInjectedFailure()
+{
+	if (atomic_get(&fFailNextTransaction) == 0
+		|| (!fSeparateSubTransactions
+			&& recursive_lock_get_recursion(&fLock) != 1)) {
+		return false;
+	}
+
+	return atomic_get_and_set(&fFailNextTransaction, 0) != 0;
 }
 
 
