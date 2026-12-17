@@ -411,8 +411,11 @@ private:
 			::BPrivate::PortLink* fLink;
 			BMessageRunner*		fPulseRunner;
 			BRect				fPreviousFrame;
+			uint32				fWorkspaces;
+				// the workspaces the window was last on, to restore them
+				// when the window is recreated after an app_server restart
 
-			uint32				_reserved[9];
+			uint32				_reserved[8];
 };
 
 
