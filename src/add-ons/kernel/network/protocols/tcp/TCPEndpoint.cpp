@@ -1017,7 +1017,13 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	if (fState == CLOSED || fState == LISTEN) {
 		if (socket->error != B_OK)
 			return socket->error;
-		return ENOTCONN;
+		if (fState == CLOSED && fFinishReceived
+			&& fReceiveQueue.Available() == 0) {
+			// the peer closed the connection in order: end of stream
+			return B_OK;
+		}
+		if (fState == LISTEN || fReceiveQueue.Available() == 0)
+			return ENOTCONN;
 	}
 
 	bigtime_t timeout = 0;
@@ -1054,6 +1060,10 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 				break;
 			if (socket->error != B_OK)
 				return socket->error;
+			if (fFinishReceived) {
+				// the peer closed the connection in order: end of stream
+				return B_OK;
+			}
 			return ENOTCONN;
 		}
 
@@ -1605,7 +1615,7 @@ TCPEndpoint::_AvailableData() const
 	ssize_t availableData = fReceiveQueue.Available();
 
 	// Reading was shut down: once the queue is empty, that is the end of
-	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
+	// the stream.
 	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
 		return ESHUTDOWN;
 	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
@@ -1759,6 +1769,10 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 	// an SO_SNDBUF set on the listening socket applies to its connections
 	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
 		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
+	// A connection accepted is a connection like one connected: once it has
+	// ended, reading and writing fail at once, and select()/poll() have to
+	// report that, or they wait forever.
+	fFlags |= FLAG_CAN_NOTIFY;
 
 	_PrepareReceivePath(segment);
 
