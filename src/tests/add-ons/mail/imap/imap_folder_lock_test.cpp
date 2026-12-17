@@ -257,6 +257,8 @@ check_map(const char* name, Map& map, int32 round)
 /*!	Starts the folder state thread again, as the connection worker does when
 	it redistributes its mailboxes: RemoveAllMailboxes() resets the listener,
 	_MailboxFor() sets a new one. Returns while the last thread is running.
+	Since the folder state is read only once, this only resets and sets the
+	listener; the worker's changes still must take the folder lock.
 */
 static void
 restart_folder_state(IMAPFolder& folder, FolderListener& listener)

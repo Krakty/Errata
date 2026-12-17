@@ -68,3 +68,15 @@ SimpleTest imap_folder_lock_test :
 
 	: be mail [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+# The connection worker with IMAPMailbox.cpp, IMAPFolder.cpp and a stub
+# IMAPProtocol (found with ticket #16939)
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons mail_daemon
+	inbound_protocols imap imap_lib ] ;
+
+SimpleTest imap_worker_mailbox_test :
+	imap_worker_mailbox_test.cpp
+	$(libSources)
+
+	: be mail bnetapi [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
