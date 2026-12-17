@@ -12,6 +12,10 @@
 
 #include <ctype.h>
 #include <new>
+
+#include <Autolock.h>
+#include <Locker.h>
+#include <ObjectList.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -832,6 +836,36 @@ BRoster::Broadcast(BMessage* message, BMessenger replyTo) const
 }
 
 
+// The roster watchers of this team, to register them again with a
+// restarted registrar.
+struct RosterWatcher {
+	BMessenger	target;
+	uint32		events;
+};
+static BObjectList<RosterWatcher, true> sRosterWatchers(4);
+static BLocker sRosterWatchersLock("roster watchers");
+
+
+static void
+remember_roster_watcher(const BMessenger& target, uint32 events, bool add)
+{
+	BAutolock locker(sRosterWatchersLock);
+	for (int32 i = sRosterWatchers.CountItems() - 1; i >= 0; i--) {
+		if (sRosterWatchers.ItemAt(i)->target == target)
+			delete sRosterWatchers.RemoveItemAt(i);
+	}
+	if (!add)
+		return;
+	RosterWatcher* watcher = new(std::nothrow) RosterWatcher;
+	if (watcher == NULL)
+		return;
+	watcher->target = target;
+	watcher->events = events;
+	if (!sRosterWatchers.AddItem(watcher))
+		delete watcher;
+}
+
+
 status_t
 BRoster::StartWatching(BMessenger target, uint32 eventMask) const
 {
@@ -852,6 +886,9 @@ BRoster::StartWatching(BMessenger target, uint32 eventMask) const
 	if (error == B_OK && reply.what != B_REG_SUCCESS
 		&& reply.FindInt32("error", &error) != B_OK)
 		error = B_ERROR;
+
+	if (error == B_OK)
+		remember_roster_watcher(target, eventMask, true);
 
 	return error;
 }
@@ -875,6 +912,8 @@ BRoster::StopWatching(BMessenger target) const
 	if (error == B_OK && reply.what != B_REG_SUCCESS
 		&& reply.FindInt32("error", &error) != B_OK)
 		error = B_ERROR;
+
+	remember_roster_watcher(target, 0, false);
 
 	return error;
 }
@@ -2889,4 +2928,25 @@ BRoster::_SaveRecentLists(const char* filename) const
 
 	// Nothing to return... how sad :-(
 	//return error;
+}
+
+
+void
+BRoster::Private::Reconnect()
+{
+	fRoster->_InitMessenger();
+
+	// the MIME messenger is looked up again on its next use
+	fRoster->fMimeMessenger = BMessenger();
+	atomic_set(&fRoster->fMimeMessengerInitOnce, INIT_ONCE_UNINITIALIZED);
+
+	BAutolock locker(sRosterWatchersLock);
+	for (int32 i = 0; i < sRosterWatchers.CountItems(); i++) {
+		RosterWatcher* watcher = sRosterWatchers.ItemAt(i);
+		BMessage request(B_REG_START_WATCHING);
+		request.AddMessenger("target", watcher->target);
+		request.AddInt32("events", (int32)watcher->events);
+		BMessage reply;
+		fRoster->fMessenger.SendMessage(&request, &reply);
+	}
 }

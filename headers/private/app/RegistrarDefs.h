@@ -133,6 +133,10 @@ enum {
 	// package watching requests
 	B_REG_PACKAGE_START_WATCHING			= 'rgPw',
 	B_REG_PACKAGE_STOP_WATCHING				= 'rgPx',
+
+	// sent by a restarted registrar to the running applications, so that
+	// they register again
+	B_REG_REGISTRAR_RESTARTED				= 'rgRr',
 };
 
 // B_REG_MIME_SET_PARAM "which" constants

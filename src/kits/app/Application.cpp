@@ -739,6 +739,38 @@ BApplication::AboutRequested()
 }
 
 
+/*!	The registrar was restarted, and its roster is empty: find it, and
+	register this application (and its roster watchers) with it again.
+*/
+static void
+register_with_restarted_registrar(const char* signature, port_id port,
+	thread_id thread)
+{
+	BRoster::Private roster;
+	if (roster.IsWithoutRegistrar() || signature == NULL)
+		return;
+
+	roster.Reconnect();
+
+	entry_ref ref;
+	if (BPrivate::get_app_ref(&ref) != B_OK)
+		return;
+
+	uint32 appFlags = B_REG_DEFAULT_APP_FLAGS;
+	BFile file(&ref, B_READ_ONLY);
+	BAppFileInfo fileInfo;
+	if (fileInfo.SetTo(&file) == B_OK)
+		fileInfo.GetAppFlags(&appFlags);
+
+	status_t status = roster.AddApplication(signature, &ref, appFlags,
+		current_team(), thread, port, true, NULL, NULL);
+	if (status != B_OK && status != B_ALREADY_RUNNING) {
+		syslog(LOG_ERR, "%s: cannot register with the restarted registrar: "
+			"%s\n", signature, strerror(status));
+	}
+}
+
+
 /*!	Forwards a scripting message to \a looper. A looper whose message loop
 	never started (a window that was never shown, for example) would never
 	answer it, and the sender would wait forever, so such a looper is
@@ -1054,6 +1086,10 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 	switch (message->what) {
 		case B_ARGV_RECEIVED:
 			_ArgvReceived(message);
+			break;
+
+		case B_REG_REGISTRAR_RESTARTED:
+			register_with_restarted_registrar(fAppName, fMsgPort, Thread());
 			break;
 
 		case B_REFS_RECEIVED:
