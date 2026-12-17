@@ -137,10 +137,12 @@ WebPTranslator::DerivedIdentify(BPositionIO* stream,
 	if (outType != B_TRANSLATOR_BITMAP)
 		return B_NO_TRANSLATOR;
 
-	// Read header and first chunck bytes...
+	// Read header and first chunck bytes... A small image can be shorter
+	// than the buffer: a 128x128 thumbnail of a plain image takes about 140
+	// bytes. WebPGetInfo() checks that what was read is enough.
 	uint32 buf[64];
-	ssize_t size = sizeof(buf);
-	if (stream->Read(buf, size) != size)
+	ssize_t size = stream->Read(buf, sizeof(buf));
+	if (size < 0)
 		return B_IO_ERROR;
 
 	// Check it's a valid WebP format
