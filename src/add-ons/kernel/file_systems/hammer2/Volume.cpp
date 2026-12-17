@@ -323,8 +323,9 @@ Volume::~Volume()
 status_t
 Volume::_Collect(Refs& refs, const Ref* array, size_t count, int depth)
 {
-	if (depth > 16)
+	if (depth > 16 || count > size / sizeof(Ref) - fVisits)
 		return B_BAD_DATA;
+	fVisits += count;
 	for (size_t i = 0; i < count; i++) {
 		const Ref& ref = array[i];
 		if (ref.type == 0)
@@ -363,6 +364,7 @@ Volume::Load(const Ref& ref, Node& node)
 	if (m.op_flags & HAMMER2_OPFLAG_DIRECTDATA)
 		return m.size <= HAMMER2_EMBEDDED_BYTES && m.type != HAMMER2_OBJTYPE_DIRECTORY
 			? B_OK : B_BAD_DATA;
+	fVisits = 0;
 	return _Collect(node.refs, node.inode.u.blockset.blockref, HAMMER2_SET_COUNT, 0);
 }
 
@@ -499,11 +501,52 @@ Volume::_Map(bool checkData)
 
 
 status_t
+Volume::_CheckMap(const Ref& ref, int depth)
+{
+	if (ref.type == 0)
+		return B_OK;
+	if (depth > 5 || PhysicalSize(ref) != HAMMER2_FREEMAP_LEVELN_PSIZE
+		|| (ref.type != HAMMER2_BREF_TYPE_FREEMAP_NODE
+			&& ref.type != HAMMER2_BREF_TYPE_FREEMAP_LEAF))
+		return B_BAD_DATA;
+	Buffer data(HAMMER2_FREEMAP_LEVELN_PSIZE);
+	if (!data.data)
+		return B_NO_MEMORY;
+	CHECK(ReadBlock(ref, data.data, HAMMER2_FREEMAP_LEVELN_PSIZE));
+	if (ref.type == HAMMER2_BREF_TYPE_FREEMAP_NODE) {
+		const Ref* children = (const Ref*)data.data;
+		for (unsigned i = 0; i < HAMMER2_FREEMAP_LEVELN_PSIZE / sizeof(Ref); i++) {
+			if (children[i].type && children[i].keybits >= ref.keybits)
+				return B_BAD_DATA;
+			CHECK(_CheckMap(children[i], depth + 1));
+		}
+	} else {
+		if (ref.keybits != 30 || ref.key >= size || ref.key % kGiB != 0)
+			return B_BAD_DATA;
+		const hammer2_bmap_data* maps = (const hammer2_bmap_data*)data.data;
+		for (size_t j = 0; j < kGiB / kUnit; j++) {
+			Key pos = ref.key + j * kUnit;
+			if (pos >= size)
+				break;
+			if (pos < header.allocator_beg || pos % kGiB < HAMMER2_ZONE_SEG)
+				continue;
+			Key pair = maps[j / 256].bitmapq[j / 32 % 8] >> (2 * (j % 32));
+			if (fUsed[pos / kUnit] && !(pair & 3))
+				return B_BAD_DATA;
+		}
+	}
+	return B_OK;
+}
+
+
+status_t
 Volume::Check(bool reclaim)
 {
 	if (dirty || (reclaim && readOnly))
 		return B_BAD_VALUE;
 	CHECK(_Map(true));
+	for (unsigned i = 0; i < HAMMER2_SET_COUNT; i++)
+		CHECK(_CheckMap(header.freemap_blockset.blockref[i], 0));
 	if (reclaim) {
 		dirty = true;
 		return Sync();
@@ -941,7 +984,10 @@ Volume::_ReadData(Node& node, Key offset, char* bytes)
 		if (!length || length > size - 4)
 			return B_BAD_DATA;
 		int decoded = LZ4_decompress_safe(input.data + 4, bytes, length, kBlock);
-		return decoded > 0 ? B_OK : B_BAD_DATA;
+		if (decoded <= 0)
+			return B_BAD_DATA;
+		memset(bytes + decoded, 0, kBlock - decoded);
+		return B_OK;
 	}
 	if (method == HAMMER2_COMP_ZLIB) {
 		uLongf length = kBlock;
@@ -972,7 +1018,7 @@ Volume::_WriteData(Node& node, Key offset, char* bytes)
 	size_t length = 0;
 	if (packed.data && method == HAMMER2_COMP_LZ4) {
 		uint32_t n = LZ4_compress_limitedOutput(bytes, packed.data + 4, kBlock,
-			kBlock / 2 - 4);
+			kBlock / 2 - 8);
 		if (n) {
 			memcpy(packed.data, &n, 4);
 			length = n + 4;

@@ -5,6 +5,7 @@ HaikuSubInclude btrfs ;
 HaikuSubInclude cdda ;
 HaikuSubInclude exfat ;
 HaikuSubInclude fat ;
+HaikuSubInclude hammer2 ;
 HaikuSubInclude iso9660 ;
 HaikuSubInclude shared ;
 HaikuSubInclude udf ;
