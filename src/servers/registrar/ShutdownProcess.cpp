@@ -744,18 +744,10 @@ ShutdownProcess::Init(BMessage* request)
 	if (fInternalEventSemaphore < 0)
 		RETURN_ERROR(fInternalEventSemaphore);
 
-	// start watching application quits
-	status_t error = fRoster->AddWatcher(this);
-	if (error != B_OK) {
-		fRoster->SetShuttingDown(false);
-		RETURN_ERROR(error);
-	}
-
 	// start the worker thread
 	fWorker = spawn_thread(_WorkerEntry, "shutdown worker",
 		B_NORMAL_PRIORITY + 1, this);
 	if (fWorker < 0) {
-		fRoster->RemoveWatcher(this);
 		fRoster->SetShuttingDown(false);
 		RETURN_ERROR(fWorker);
 	}
@@ -1347,11 +1339,10 @@ ShutdownProcess::_WorkerDoShutdown()
 	fWorkerLock.Lock();
 	// get a list of all applications to shut down and sort them
 	status_t status = fRoster->GetShutdownApps(fUserApps, fSystemApps,
-		fBackgroundApps, fVitalSystemApps);
-	if (status  != B_OK) {
+		fBackgroundApps, fVitalSystemApps, this);
+	if (status != B_OK) {
 		fWorkerLock.Unlock();
-		fRoster->RemoveWatcher(this);
-		return;
+		throw_error(status);
 	}
 
 	fUserApps.Sort(&inverse_compare_by_registration_time);

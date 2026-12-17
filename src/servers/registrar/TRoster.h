@@ -74,10 +74,10 @@ public:
 			status_t		GetShutdownApps(AppInfoList& userApps,
 								AppInfoList& systemApps,
 								AppInfoList& backgroundApps,
-								HashSet<HashKey32<team_id> >& vitalSystemApps);
+								HashSet<HashKey32<team_id> >& vitalSystemApps,
+								Watcher* watcher);
 			status_t		AddAppInfo(AppInfoList& apps, team_id team);
 
-			status_t		AddWatcher(Watcher* watcher);
 			void			RemoveWatcher(Watcher* watcher);
 
 private:

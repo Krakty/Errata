@@ -1376,11 +1376,13 @@ TRoster::SetShuttingDown(bool shuttingDown)
 		   user applications are gone.
 	\param vitalSystemApps A set of team_ids identifying teams that must not
 		   be terminated (app server and registrar).
+	\param watcher Receives launch and quit events after this snapshot.
 	\return \c B_OK, if everything went fine, another error code otherwise.
 */
 status_t
 TRoster::GetShutdownApps(AppInfoList& userApps, AppInfoList& systemApps,
-	AppInfoList& backgroundApps, HashSet<HashKey32<team_id> >& vitalSystemApps)
+	AppInfoList& backgroundApps, HashSet<HashKey32<team_id> >& vitalSystemApps,
+	Watcher* watcher)
 {
 	BAutolock _(fLock);
 
@@ -1444,8 +1446,14 @@ TRoster::GetShutdownApps(AppInfoList& userApps, AppInfoList& systemApps,
 	if (info != NULL)
 		vitalSystemApps.Add(info->team);
 
+	// Start watching under the same lock as the snapshot. A launch during
+	// GUI startup must not also arrive as a new user app after enumeration.
+	if (error == B_OK && !fWatchingService.AddWatcher(watcher))
+		error = B_NO_MEMORY;
+
 	// clean up on error
 	if (error != B_OK) {
+		backgroundApps.MakeEmpty(true);
 		userApps.MakeEmpty(true);
 		systemApps.MakeEmpty(true);
 	}
@@ -1475,21 +1483,6 @@ TRoster::AddAppInfo(AppInfoList& apps, team_id team)
 	}
 
 	return B_BAD_TEAM_ID;
-}
-
-
-status_t
-TRoster::AddWatcher(Watcher* watcher)
-{
-	BAutolock _(fLock);
-
-	if (!watcher)
-		return B_BAD_VALUE;
-
-	if (!fWatchingService.AddWatcher(watcher))
-		return B_NO_MEMORY;
-
-	return B_OK;
 }
 
 
