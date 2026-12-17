@@ -5,6 +5,7 @@ UsePrivateHeaders shared ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 SimpleTest advisory_lock_replace_test : advisory_lock_replace_test.c ;
+SimpleTest file_disk_device_busy_test : file_disk_device_busy_test.c ;
 SimpleTest file_disk_device_dir_test : file_disk_device_dir_test.c ;
 SimpleTest concurrent_mount_test : concurrent_mount_test.cpp ;
 
