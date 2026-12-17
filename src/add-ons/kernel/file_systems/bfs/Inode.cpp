@@ -1730,8 +1730,9 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	status_t status = B_OK;
 
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
-		// let's grow the data stream to the size needed
-		status = SetFileSize(transaction, pos + length);
+		// let's grow the data stream to the size needed; until we have
+		// filled the new part, it reads as zeros
+		status = SetFileSize(transaction, pos + length, true);
 		if (status != B_OK) {
 			*_length = 0;
 			writeLocker.Unlock();
@@ -1759,9 +1760,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
 	}
 
-	if (gapLockedExclusively)
+	if (gapLockedExclusively) {
+		// the new part is filled now (or we failed, and leave it as it is)
+		file_cache_clear_unwritten(FileCache());
 		rw_lock_write_unlock(&fGapLock);
-	else
+	} else
 		rw_lock_read_unlock(&fGapLock);
 
 	if (transaction.IsStarted())
@@ -2446,8 +2449,15 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 }
 
 
+/*!	Changes the file's size. If the file grows and \a fillLater is \c true,
+	the caller fills the new part (with FillGapWithZeros(), or data), and
+	calls file_cache_clear_unwritten() when it is done, holding fGapLock
+	exclusively all the while. Until then, reading the file's new blocks,
+	which still hold what they held before they were allocated, gives
+	zeros.
+*/
 status_t
-Inode::SetFileSize(Transaction& transaction, off_t size)
+Inode::SetFileSize(Transaction& transaction, off_t size, bool fillLater)
 {
 	if (size < 0)
 		return B_BAD_VALUE;
@@ -2474,7 +2484,10 @@ Inode::SetFileSize(Transaction& transaction, off_t size)
 	if (status < B_OK)
 		return status;
 
-	file_cache_set_size(FileCache(), size);
+	if (fillLater && size > oldSize)
+		file_cache_set_size_unwritten(FileCache(), size);
+	else
+		file_cache_set_size(FileCache(), size);
 	file_map_set_size(Map(), size);
 
 	return WriteBack(transaction);
