@@ -50,6 +50,45 @@ private:
 			size_t		fMemoryAlignment;
 };
 
+// TLSBlockTemplates is read without the loader lock. gcc 2 has no __atomic
+// built-ins; Haiku's atomic functions are acquire loads and release stores
+// built on them where they exist.
+static inline unsigned
+tls_load_acquire(const unsigned* value)
+{
+	return (unsigned)atomic_get((int32*)value);
+}
+
+
+static inline void
+tls_store_release(unsigned* value, unsigned newValue)
+{
+	atomic_set((int32*)value, (int32)newValue);
+}
+
+
+template<typename Type> static inline Type*
+tls_load_acquire(Type* const* pointer)
+{
+#ifdef B_HAIKU_64_BIT
+	return (Type*)atomic_get64((int64*)pointer);
+#else
+	return (Type*)atomic_get((int32*)pointer);
+#endif
+}
+
+
+template<typename Type> static inline void
+tls_store_release(Type** pointer, Type* newValue)
+{
+#ifdef B_HAIKU_64_BIT
+	atomic_set64((int64*)pointer, (int64)newValue);
+#else
+	atomic_set((int32*)pointer, (int32)newValue);
+#endif
+}
+
+
 class TLSBlockTemplates {
 public:
 	static	TLSBlockTemplates&	Get();
@@ -73,11 +112,9 @@ private:
 	inline				TLSBlockTemplates();
 
 			TLSBlockTemplate& _At(unsigned dso) const
-								{ return __atomic_load_n(&fTemplates,
-									__ATOMIC_ACQUIRE)[dso]; }
+								{ return tls_load_acquire(&fTemplates)[dso]; }
 			unsigned	_Count() const
-								{ return __atomic_load_n(&fCount,
-									__ATOMIC_ACQUIRE); }
+								{ return tls_load_acquire(&fCount); }
 			bool		_Grow();
 
 	static	TLSBlockTemplates*	fInstance;
