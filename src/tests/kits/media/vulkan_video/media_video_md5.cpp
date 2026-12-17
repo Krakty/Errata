@@ -12,7 +12,10 @@
 	to compare the software and the Vulkan Video paths of the ffmpeg plugin
 	(run_media_conformance.sh does that).
 
-	Usage: media_video_md5 [--bench] [--frames N] [--yuv] <file>
+	--repeat N decodes the file N times in the same process (--bench
+	implied) and prints the team's memory after each pass, for soak tests.
+
+	Usage: media_video_md5 [--bench] [--frames N] [--repeat N] [--yuv] <file>
 */
 
 
@@ -166,12 +169,29 @@ cpu_time()
 }
 
 
+static size_t
+team_memory()
+{
+	size_t total = 0;
+	ssize_t cookie = 0;
+	area_info info;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+		total += info.ram_size;
+	return total;
+}
+
+
+static int decode_file(const char* path, bool bench, bool yuv,
+	int64 maxFrames);
+
+
 int
 main(int argc, char** argv)
 {
 	bool bench = false;
 	bool yuv = false;
 	int64 maxFrames = -1;
+	int64 repeat = 0;
 	const char* path = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--bench") == 0)
@@ -180,14 +200,35 @@ main(int argc, char** argv)
 			yuv = true;
 		else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
 			maxFrames = atoll(argv[++i]);
+		else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc)
+			repeat = atoll(argv[++i]);
 		else
 			path = argv[i];
 	}
 	if (path == NULL) {
-		fprintf(stderr, "usage: %s [--bench] [--frames N] [--yuv] <file>\n",
-			argv[0]);
+		fprintf(stderr, "usage: %s [--bench] [--frames N] [--repeat N] [--yuv] "
+			"<file>\n", argv[0]);
 		return 2;
 	}
+
+	if (repeat <= 0)
+		return decode_file(path, bench, yuv, maxFrames);
+
+	for (int64 pass = 0; pass < repeat; pass++) {
+		int result = decode_file(path, true, yuv, maxFrames);
+		printf("pass=%" B_PRId64 " time=%" B_PRIdBIGTIME " team_memory=%zu "
+			"result=%d\n", pass, system_time(), team_memory(), result);
+		fflush(stdout);
+		if (result != 0)
+			return result;
+	}
+	return 0;
+}
+
+
+static int
+decode_file(const char* path, bool bench, bool yuv, int64 maxFrames)
+{
 
 	entry_ref ref;
 	if (get_ref_for_path(path, &ref) != B_OK) {

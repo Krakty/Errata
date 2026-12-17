@@ -17,10 +17,12 @@ extern "C" {
 	through Venus.  The decoded frames are read back into system memory and
 	then take the same color conversion path as software decoded ones.
 
-	It is used when the environment variable MEDIA_VULKAN_VIDEO is "1" (or
-	kVulkanVideoDefault is true and the variable is unset; "0" disables it).
-	Every stream falls back to software decoding on its own: when there is
-	no Vulkan device with video decode, when the hwaccel cannot set up a
+	It is on by default (kVulkanVideoDefault); the environment variable
+	MEDIA_VULKAN_VIDEO=0 turns it off per process.  A stream uses it when
+	the Vulkan device has a decode queue for its codec, and FFmpeg checks
+	the stream's profile when it sets up the session.  Every stream falls
+	back to software decoding on its own: when there is no Vulkan device or
+	no decode queue for the codec, when the hwaccel cannot set up a
 	session for the stream, after repeated hardware decode errors, or when a
 	frame cannot be read back.  MEDIA_VULKAN_VIDEO_DEBUG=1 reports to stderr
 	which way each stream decodes.

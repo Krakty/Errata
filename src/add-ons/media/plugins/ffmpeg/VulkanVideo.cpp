@@ -22,12 +22,27 @@ extern "C" {
 	#include <libavutil/hwcontext.h>
 	#include <libavutil/imgutils.h>
 	#include <libavutil/macros.h>
+	#include <libavutil/version.h>
 }
 
+// The device probe needs the Vulkan headers, which FFmpeg's Vulkan
+// hwcontext header includes.  Without them, FFmpeg's hwaccel still probes
+// the decode queue and the profile when the stream is opened.
+#if defined(__has_include)
+#	if __has_include(<vulkan/vulkan.h>) \
+		&& LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 34, 100)
+#		define VULKAN_VIDEO_QUEUE_PROBE 1
+extern "C" {
+	#include <libavutil/hwcontext_vulkan.h>
+}
+#	endif
+#endif
 
-// Off until the stack is verified on the target; MEDIA_VULKAN_VIDEO=1
-// enables it per process.
-static const bool kVulkanVideoDefault = false;
+
+// On wherever the probe finds a decode queue for the codec and FFmpeg can
+// set up a session for the stream's profile; every other stream decodes in
+// software.  MEDIA_VULKAN_VIDEO=0 turns it off per process.
+static const bool kVulkanVideoDefault = true;
 
 // consecutive hardware decode errors before a stream goes to software
 static const int32 kMaxVulkanErrors = 8;
@@ -111,6 +126,50 @@ vulkan_video_codec_supported(AVCodecID codec)
 		default:
 			return false;
 	}
+}
+
+
+/*!	Whether \a device has a queue family that decodes \a codec.  FFmpeg
+	checks the stream's profile, level and size against the device when it
+	sets up the session, and asks get_format() again when it cannot.
+*/
+static bool
+device_decodes(AVBufferRef* device, AVCodecID codec)
+{
+#ifdef VULKAN_VIDEO_QUEUE_PROBE
+	uint32 operation;
+	switch (codec) {
+		case AV_CODEC_ID_H264:
+			operation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+			break;
+		case AV_CODEC_ID_HEVC:
+			operation = VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+			break;
+		case AV_CODEC_ID_VP9:
+			operation = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+			break;
+		case AV_CODEC_ID_AV1:
+			operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+			break;
+		default:
+			return false;
+	}
+
+	const AVHWDeviceContext* deviceContext
+		= (const AVHWDeviceContext*)device->data;
+	const AVVulkanDeviceContext* vulkan
+		= (const AVVulkanDeviceContext*)deviceContext->hwctx;
+	for (int i = 0; i < vulkan->nb_qf; i++) {
+		if ((vulkan->qf[i].flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
+			&& (vulkan->qf[i].video_caps & operation) != 0)
+			return true;
+	}
+	return false;
+#else
+	(void)device;
+	(void)codec;
+	return true;
+#endif
 }
 
 
@@ -276,6 +335,15 @@ AVCodecDecoder::_VulkanVideoCodec()
 	if (fVulkanDevice == NULL)
 		fVulkanDevice = acquire_vulkan_video_device();
 	if (fVulkanDevice == NULL) {
+		fVulkanFailed = true;
+		return fCodec;
+	}
+	if (!device_decodes(fVulkanDevice, fCodec->id)) {
+		if (vulkan_video_debug()) {
+			fprintf(stderr, "ffmpeg plugin: %s: no Vulkan Video decode "
+				"queue\n", avcodec_get_name(fCodec->id));
+		}
+		release_vulkan_video_device(&fVulkanDevice);
 		fVulkanFailed = true;
 		return fCodec;
 	}
