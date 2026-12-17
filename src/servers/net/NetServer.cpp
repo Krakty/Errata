@@ -508,12 +508,16 @@ NetServer::_RemoveInterface(const char* name)
 {
 	BNetworkRoster& roster = BNetworkRoster::Default();
 	status_t status = roster.RemoveInterface(name);
-	if (status != B_OK) {
+	if (status != B_OK && BNetworkInterface(name).Exists()) {
 		fprintf(stderr, "%s: Could not delete interface %s: %s\n",
 			Name(), name, strerror(status));
 		return status;
 	}
 
+	// The stack takes the interface of a device that is unplugged down
+	// itself, before its node goes: the autoconfiguration and the name
+	// servers of the device have to go all the same. Its sockets would keep
+	// the device in the stack, and the name servers in resolv.conf.
 	_QuitLooperForDevice(name);
 	_ClearResolverInterface(name);
 	return B_OK;
