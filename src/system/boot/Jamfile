@@ -377,6 +377,7 @@ for platform in [ MultiBootSubDirSetup ] {
 
 				# file systems
 				boot_bfs.a
+				boot_hammer2.a
 				boot_amiga_ffs.a
 				boot_tarfs.a
 				boot_fatfs.a

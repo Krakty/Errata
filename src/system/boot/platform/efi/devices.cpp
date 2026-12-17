@@ -149,10 +149,12 @@ device_contains_partition(EfiDevice *device, boot::Partition *partition)
 				sizeof(gpt_partition_entry)) != 0)
 			return false;
 
-		for (size_t i = 0; i < sizeof(kTypeMap) / sizeof(struct type_map); ++i)
-			if (strcmp(kTypeMap[i].type, BFS_NAME) == 0)
-				if (kTypeMap[i].guid == header->EntryAt(index).partition_type)
-					return true;
+		for (size_t i = 0; i < sizeof(kTypeMap) / sizeof(struct type_map); i++) {
+			if ((strcmp(kTypeMap[i].type, BFS_NAME) == 0
+					|| strcmp(kTypeMap[i].type, "DragonFlyBSD data (hammer2)") == 0)
+				&& kTypeMap[i].guid == header->EntryAt(index).partition_type)
+				return true;
+		}
 
 		// Our partition has an EFI header, but we couldn't find one, so bail
 		return false;

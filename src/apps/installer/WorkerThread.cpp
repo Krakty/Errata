@@ -6,6 +6,7 @@
 
 #include "WorkerThread.h"
 
+#include <fs_info.h>
 #include <errno.h>
 #include <stdio.h>
 
@@ -418,8 +419,13 @@ WorkerThread::WriteBootSector(BMenu* targetMenu)
 status_t
 WorkerThread::_WriteBootSector(BPath &path)
 {
-	BPath bootPath;
-	find_directory(B_BEOS_BOOT_DIRECTORY, &bootPath);
+	// HAMMER2 uses the EFI system partition. Never install BFS boot
+	// code over its first volume header.
+	fs_info info;
+	if (fs_stat_dev(dev_for_path(path.Path()), &info) != B_OK)
+		return B_ERROR;
+	if (strcmp(info.fsh_name, "hammer2") == 0)
+		return B_OK;
 	BString command;
 	command.SetToFormat("makebootable \"%s\"", path.Path());
 	_SetStatusMessage(B_TRANSLATE("Writing bootsector."));
@@ -981,8 +987,9 @@ SourceVisitor::Visit(BPartition *partition, int32 level)
 	}
 
 	if (!isBootPartition
-		&& strcmp(partition->ContentType(), kPartitionTypeBFS) != 0) {
-		// Except only BFS partitions, except this is the boot partition
+		&& strcmp(partition->ContentType(), kPartitionTypeBFS) != 0
+		&& strcmp(partition->ContentType(), "HAMMER2") != 0) {
+		// Accept BFS, HAMMER2 and the running boot volume
 		// (ISO9660 with write overlay for example).
 		return false;
 	}
@@ -1046,13 +1053,14 @@ TargetVisitor::Visit(BPartition *partition, int32 level)
 		isBootPartition = strcmp(BOOT_PATH, mountPoint.Path()) == 0;
 	}
 
-	// Only writable non-boot BFS partitions are valid targets, but we want to
+	// Only writable non-boot BFS and HAMMER2 partitions are valid targets, but we want to
 	// display the other partitions as well, to inform the user that they are
 	// detected but somehow not appropriate.
 	bool isValidTarget = isBootPartition == false
 		&& !partition->IsReadOnly()
 		&& partition->ContentType() != NULL
-		&& strcmp(partition->ContentType(), kPartitionTypeBFS) == 0;
+		&& (strcmp(partition->ContentType(), kPartitionTypeBFS) == 0
+			|| strcmp(partition->ContentType(), "HAMMER2") == 0);
 
 	char label[255];
 	char menuLabel[255];
