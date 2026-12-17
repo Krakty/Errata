@@ -122,3 +122,8 @@ if $(TARGET_PLATFORM) = libbe_test {
 	HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR) : run_test_registrar
 		: tests!apps ;
 }
+
+SimpleTest RosterAfterRegistrarRestartTest
+	: RosterAfterRegistrarRestartTest.cpp
+	: be [ TargetLibsupc++ ]
+;
