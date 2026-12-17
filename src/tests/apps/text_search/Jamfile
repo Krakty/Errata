@@ -23,3 +23,11 @@ SimpleTest TextSearchParallelOutputTest :
 	Model.cpp
 	: be localestub textencoding shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest TextSearchBrokenLinkTest :
+	BrokenLinkTest.cpp
+	FileIterator.cpp
+	InitialIterator.cpp
+	Model.cpp
+	: be shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
