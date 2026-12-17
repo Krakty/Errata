@@ -243,6 +243,35 @@ BMailComponent::HeaderField(const char* key, BMessage* structure,
 	// There's also white space and quotes to be removed, and even comments in
 	// parenthesis like this, which can appear anywhere white space is: (header comment)
 
+	// Remove the comments, but not text in parentheses inside a quoted
+	// string, such as name="report (final).pdf". A '(' without a matching
+	// ')' is kept as it is.
+	bool inQuotes = false;
+	for (int32 h = 0; h < string.Length(); h++) {
+		char c = string.ByteAt(h);
+		if (c == '\\' && inQuotes)
+			h++;
+		else if (c == '\"')
+			inQuotes = !inQuotes;
+		else if (c == '(' && !inQuotes) {
+			int32 depth = 0;
+			int32 close = h;
+			for (; close < string.Length(); close++) {
+				char d = string.ByteAt(close);
+				if (d == '\\')
+					close++;
+				else if (d == '(')
+					depth++;
+				else if (d == ')' && --depth == 0)
+					break;
+			}
+			if (close >= string.Length())
+				break;
+			string.Remove(h, close + 1 - h);
+			string.Insert(' ', 1, h);
+		}
+	}
+
 	while (end < string.Length()) {
 		// find the next ';' outside of a quoted string
 		bool quoted = false;
