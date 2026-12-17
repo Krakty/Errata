@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src tests apps screen_blanker ;
+
+UsePrivateHeaders screen_saver ;
+
+SimpleTest set_screensaver_module :
+	set_screensaver_module.cpp
+	: be screensaver
+	;
