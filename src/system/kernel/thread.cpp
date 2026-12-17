@@ -291,6 +291,8 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	user_stack_area(-1),
 	user_stack_base(0),
 	user_static_tls_size(0),
+	user_tls_area(-1),
+	user_tls_area_top(0),
 	user_local_storage(0),
 	kernel_errno(0),
 	user_time(0),
@@ -338,6 +340,8 @@ Thread::~Thread()
 
 	if (user_stack_area >= 0)
 		delete_area(user_stack_area);
+	if (user_tls_area >= 0)
+		delete_area(user_tls_area);
 
 	DeleteUserTimers(false);
 
@@ -920,27 +924,22 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	// Room for static TLS between the stack and the TLS slots. A main thread
 	// exists before its runtime loader knows how much it needs.
 	size_t staticTLSSize;
-	size_t staticTLSInUse = 0;
 	if (thread->id == team->id)
 		staticTLSSize = USER_STATIC_TLS_MAX_SIZE;
 	else {
 		TeamLocker teamLocker(team);
 		staticTLSSize = team->static_tls_reserve;
-		staticTLSInUse = team->static_tls_size;
 	}
 
+	area_id tlsArea = -1;
+	addr_t tlsAreaTop = 0;
+
 	if (stackBase != NULL) {
-		// A stack has been specified. It must be large enough to hold the
-		// TLS space at least. Guard pages are ignored for existing stacks.
-		// A stack of PTHREAD_STACK_MIN must still work: if it has no room
-		// for the reserve, the thread only gets the static TLS in use now,
-		// and none of what libraries loaded later take from the reserve.
+		// A stack has been specified. It holds the TLS slots and the static
+		// TLS at its top, if it is large enough. Guard pages are ignored for
+		// existing stacks.
 		STATIC_ASSERT(TLS_SIZE < MIN_USER_STACK_SIZE);
-		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize
-			&& thread->id != team->id) {
-			staticTLSSize = staticTLSInUse;
-		}
-		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize)
+		if (stackSize < MIN_USER_STACK_SIZE)
 			return B_BAD_VALUE;
 
 		// The whole stack must be in userland.
@@ -950,7 +949,30 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 		}
 
 		guardSize = 0;
-		stackSize -= TLS_SIZE;
+
+		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize) {
+			// A stack of PTHREAD_STACK_MIN must work, but has no room for
+			// the static TLS of a team that uses it: put the TLS slots and
+			// the static TLS into an area of their own.
+			size_t tlsAreaSize = PAGE_ALIGN(staticTLSSize + TLS_SIZE);
+			snprintf(nameBuffer, B_OS_NAME_LENGTH, "%s_%" B_PRId32 "_tls",
+				thread->name, thread->id);
+
+			virtual_address_restrictions virtualRestrictions = {};
+			virtualRestrictions.address_specification
+				= B_RANDOMIZED_BASE_ADDRESS;
+			virtualRestrictions.address = (void*)USER_STACK_REGION;
+			physical_address_restrictions physicalRestrictions = {};
+
+			void* tlsAreaBase;
+			tlsArea = create_area_etc(team->id, nameBuffer, tlsAreaSize,
+				B_NO_LOCK, B_READ_AREA | B_WRITE_AREA, 0, 0,
+				&virtualRestrictions, &physicalRestrictions, &tlsAreaBase);
+			if (tlsArea < 0)
+				return tlsArea;
+			tlsAreaTop = (addr_t)tlsAreaBase + tlsAreaSize;
+		} else
+			stackSize -= TLS_SIZE;
 	} else {
 		// No user-defined stack -- allocate one. For non-main threads the stack
 		// will be between USER_STACK_REGION and the main thread stack area. For
@@ -1004,8 +1026,29 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	thread->user_stack_size = stackSize;
 	thread->user_static_tls_size = staticTLSSize;
 	thread->user_stack_area = stackArea;
+	thread->user_tls_area = tlsArea;
+	thread->user_tls_area_top = tlsAreaTop;
 
 	return B_OK;
+}
+
+
+addr_t
+thread_user_local_storage(Thread* thread)
+{
+	if (thread->user_tls_area >= 0)
+		return thread->user_tls_area_top - TLS_SIZE;
+	return thread->user_stack_base + thread->user_stack_size;
+}
+
+
+addr_t
+thread_user_stack_top(Thread* thread)
+{
+	addr_t top = thread->user_stack_base + thread->user_stack_size;
+	if (thread->user_tls_area < 0)
+		top -= thread->user_static_tls_size;
+	return top;
 }
 
 
@@ -2191,9 +2234,14 @@ thread_exit(void)
 
 	// remember the user stack area -- we will delete it below
 	area_id userStackArea = -1;
+	area_id userTLSArea = -1;
 	if (team->address_space != NULL && thread->user_stack_area >= 0) {
 		userStackArea = thread->user_stack_area;
 		thread->user_stack_area = -1;
+	}
+	if (team->address_space != NULL && thread->user_tls_area >= 0) {
+		userTLSArea = thread->user_tls_area;
+		thread->user_tls_area = -1;
 	}
 
 	struct job_control_entry *death = NULL;
@@ -2483,6 +2531,8 @@ thread_exit(void)
 		// need to do that explicitly in that case.
 		vm_delete_area(teamID, userStackArea, true);
 	}
+	if (!deleteTeam && userTLSArea >= 0)
+		vm_delete_area(teamID, userTLSArea, true);
 
 	// notify the debugger
 	if (teamID != kernelTeam->id)
@@ -2598,6 +2648,8 @@ thread_reset_for_exec(void)
 	thread->user_stack_area = -1;
 	thread->user_stack_base = 0;
 	thread->user_stack_size = 0;
+	thread->user_tls_area = -1;
+	thread->user_tls_area_top = 0;
 
 	// reset signals
 	thread->ResetSignalsOnExec();

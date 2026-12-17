@@ -2314,6 +2314,8 @@ fork_team(void)
 
 			if (info.area == parentThread->user_stack_area)
 				thread->user_stack_area = area;
+			if (info.area == parentThread->user_tls_area)
+				thread->user_tls_area = area;
 		}
 	}
 
@@ -2332,6 +2334,7 @@ fork_team(void)
 	thread->user_stack_base = parentThread->user_stack_base;
 	thread->user_stack_size = parentThread->user_stack_size;
 	thread->user_static_tls_size = parentThread->user_static_tls_size;
+	thread->user_tls_area_top = parentThread->user_tls_area_top;
 	thread->user_local_storage = parentThread->user_local_storage;
 	thread->sig_block_mask = parentThread->sig_block_mask;
 	thread->signal_stack_base = parentThread->signal_stack_base;
