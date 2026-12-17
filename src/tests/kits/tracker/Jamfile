@@ -27,3 +27,9 @@ SimpleTest FilePanelOnScreenTest :
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+SimpleTest ReplaceSymlinkTest :
+	ReplaceSymlinkTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
