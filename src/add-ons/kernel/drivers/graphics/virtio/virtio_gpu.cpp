@@ -959,13 +959,15 @@ virtio_gpu_rects_intersect(const display_update_rect& a,
 */
 static bool
 virtio_gpu_copy_drawn(virtio_gpu_driver_info* info, uint32 page,
-	uint32 drawStarts, const virtio_gpu_pending_update* copied, uint32 count,
-	display_update_rect& bounds)
+	const uint32* drawStarts, const virtio_gpu_pending_update* copied,
+	uint32 count, display_update_rect& bounds)
 {
 	InterruptsSpinLocker locker(info->updateLock);
 	virtio_gpu_shared_info* shared = info->sharedInfo;
-	if (atomic_get(&shared->page_drawers) <= 0
-		&& (uint32)atomic_get(&shared->draw_starts) == drawStarts) {
+	// A writer already active at the start can finish during the copy
+	// without changing draw_starts. In that case always check its damage.
+	if (drawStarts != NULL && atomic_get(&shared->page_drawers) <= 0
+		&& (uint32)atomic_get(&shared->draw_starts) == *drawStarts) {
 		return true;
 	}
 
@@ -1028,10 +1030,9 @@ virtio_gpu_copy_drawn(virtio_gpu_driver_info* info, uint32 page,
 	shows all of them, or none yet. Returns once the device has done so, which
 	means it has read the pages, too. Called by the update thread.
 
-	With \a drawStarts, the copy is only shown if nobody drew on the page
-	while it was made: \a drawStarts is what draw_starts was before,
-	and nobody may have been drawing then. Returns \c false if somebody
-	did; the display is left as it was.
+	When the page was idle at the start, \a drawStarts lets us detect
+	whether drawing overlapped the copy. Otherwise we must recheck the
+	damage even if drawing has ended by the time the copy finishes.
 
 	With \a mirror, the rectangles are copied to the display copy first and
 	go to the device from there, in a single transfer: the device may read
@@ -1098,8 +1099,8 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	wholePage.rect.top = 0;
 	wholePage.rect.right = width - 1;
 	wholePage.rect.bottom = height - 1;
-	if (mirror && drawStarts != NULL && count > 0
-		&& !virtio_gpu_copy_drawn(info, updates[0].page, *drawStarts,
+	if (mirror && count > 0
+		&& !virtio_gpu_copy_drawn(info, updates[0].page, drawStarts,
 			copyWasValid ? updates : &wholePage, copyWasValid ? count : 1,
 			bounds)) {
 		// Some of the copy may be half drawn. The device hasn't got any of
@@ -1413,7 +1414,6 @@ virtio_update_thread(void *arg)
 		// thread when it ends while drawers_awaited says it waits.
 		virtio_gpu_shared_info* shared = info->sharedInfo;
 		bigtime_t drawnBy = system_time() + info->frameInterval;
-		bool drawingLasts = false;
 		while (atomic_get(&shared->page_drawers) > 0
 			&& info->explicitOwner != NULL && info->updateThreadRunning) {
 			ConditionVariableEntry entry;
@@ -1424,10 +1424,8 @@ virtio_update_thread(void *arg)
 			locker.Unlock();
 			status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT, drawnBy);
 			locker.Lock();
-			if (status == B_TIMED_OUT) {
-				drawingLasts = true;
+			if (status == B_TIMED_OUT)
 				break;
-			}
 		}
 		atomic_set(&shared->drawers_awaited, 0);
 
@@ -1459,13 +1457,12 @@ virtio_update_thread(void *arg)
 		// starts, so nobody waits for a drawer that waits for it.
 		// The client may begin drawing as the flag is set: either it sees
 		// the flag and waits, or this sees it drawing and doesn't wait.
-		bool exclusive = redone > 0 && !drawnOn;
+		const bool exclusive = redone > 0 && !drawnOn;
 		bool exclusiveAbandoned = false;
 		if (exclusive) {
 			atomic_get_and_set(&shared->copy_exclusive, 1);
 			if (atomic_get(&shared->page_drawers) > 0) {
 				atomic_set(&shared->copy_exclusive, 0);
-				exclusive = false;
 				exclusiveAbandoned = true;
 			}
 		}
@@ -1475,7 +1472,7 @@ virtio_update_thread(void *arg)
 
 		const bigtime_t start = system_time();
 		if (!virtio_gpu_show_updates(info, updates, count, true,
-				drawingLasts || exclusive ? NULL : &drawStarts)) {
+				drawnOn ? NULL : &drawStarts)) {
 			locker.Lock();
 			virtio_gpu_requeue_updates_locked(info, updates, count, flip);
 			const bool postponed = info->copyPostponed;
