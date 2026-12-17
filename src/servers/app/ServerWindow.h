@@ -141,6 +141,7 @@ private:
 			void				_ResizeToFullScreen();
 			void				_SetDirectlyAccessesScreen(bool accesses);
 			void				_SetDirectPresented(bool presented);
+			void				_PresentDirectFrame(bool stop);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 
@@ -184,6 +185,9 @@ private:
 			bool				fDirectlyAccessesScreen;
 				// the direct access goes to the frame buffer itself
 			bool				fDirectPresented;
+			bool				fDirectFramesComplete;
+									// the direct window says when it has
+									// drawn a frame
 				// it goes to the back buffer, and app_server shows it
 };
 

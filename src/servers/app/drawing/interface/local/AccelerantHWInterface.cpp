@@ -1660,10 +1660,11 @@ AccelerantHWInterface::InvalidateRegion(const BRegion& region)
 	tls_set(sUpdateSlot, &collected);
 	status_t status = HWInterface::InvalidateRegion(region);
 	tls_set(sUpdateSlot, NULL);
-	_DrawOnDisplayPage(page, false);
 
+	// Publish damage before the driver can finish its copy.
 	if (collected.region.CountRects() > 0)
 		_UpdateDisplay(collected.page, collected.region);
+	_DrawOnDisplayPage(page, false);
 	return status;
 }
 

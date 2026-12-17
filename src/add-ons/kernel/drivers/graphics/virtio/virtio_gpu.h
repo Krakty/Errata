@@ -199,6 +199,9 @@ typedef struct {
 													// queued update came
 	bigtime_t				lastPending;			// and the newest
 	bool					pendingFlip;			// a whole new page
+	uint32					damageTail;				// the next position to
+													// take from the shared
+													// damage ring
 	int32					readPage;				// -1, or the page the device
 													// is being given
 	ConditionVariable		readCondition;
@@ -207,8 +210,15 @@ typedef struct {
 													// much of it there is
 													// is counted in
 													// sharedInfo
-	bool					exclusiveWaited;		// drawing waited for
-													// that copy
+	virtio_gpu_pending_update	drawnUpdates[VIRTIO_GPU_MAX_PENDING_UPDATES];
+													// what was drawn while
+													// the update thread
+													// copied
+	bigtime_t				copiedUntil;			// when the newest
+													// update it copies came
+	bool					copyPostponed;			// the copy was drawn
+													// on by a new change:
+													// it waits for that
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 
