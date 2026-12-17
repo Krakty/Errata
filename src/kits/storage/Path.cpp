@@ -12,6 +12,7 @@
 #include <Path.h>
 
 #include <new>
+#include <string.h>
 
 #include <Directory.h>
 #include <Entry.h>
@@ -373,14 +374,10 @@ BPath::operator=(const char* path)
 //	#pragma mark - BFlattenable functionality
 
 
-// that's the layout of a flattened entry_ref
-struct flattened_entry_ref {
-	dev_t device;
-	ino_t directory;
-	char name[1];
-};
-
-// base size of a flattened entry ref
+// A flattened entry_ref is the device (dev_t), the directory (ino_t) and the
+// name with its terminating null, packed without padding: the layout
+// BMessage::AddRef() and FindRef() use. A struct with these members would
+// have padding after the device on x86_64.
 static const size_t flattened_entry_ref_size
 	= sizeof(dev_t) + sizeof(ino_t);
 
@@ -445,11 +442,13 @@ BPath::Flatten(void* buffer, ssize_t size) const
 	}
 
 	// store the entry_ref in the buffer
-	flattened_entry_ref& fref = *(flattened_entry_ref*)buffer;
-	fref.device = ref.device;
-	fref.directory = ref.directory;
-	if (ref.name)
-		strcpy(fref.name, ref.name);
+	char* data = (char*)buffer;
+	memcpy(data, &ref.device, sizeof(ref.device));
+	memcpy(data + sizeof(ref.device), &ref.directory, sizeof(ref.directory));
+	if (ref.name != NULL) {
+		memcpy(data + flattened_entry_ref_size, ref.name,
+			strlen(ref.name) + 1);
+	}
 
 	return B_OK;
 }
@@ -480,10 +479,14 @@ BPath::Unflatten(type_code code, const void* buffer, ssize_t size)
 			// already Unset();
 		} else {
 			// reconstruct the entry_ref from the buffer
-			const flattened_entry_ref& fref
-				= *(const flattened_entry_ref*)buffer;
-			BString name(fref.name, size - flattened_entry_ref_size);
-			entry_ref ref(fref.device, fref.directory, name.String());
+			const char* data = (const char*)buffer;
+			dev_t device;
+			ino_t directory;
+			memcpy(&device, data, sizeof(device));
+			memcpy(&directory, data + sizeof(device), sizeof(directory));
+			BString name(data + flattened_entry_ref_size,
+				size - flattened_entry_ref_size);
+			entry_ref ref(device, directory, name.String());
 			error = SetTo(&ref);
 		}
 	}

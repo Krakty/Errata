@@ -36,6 +36,8 @@ UnitTestLib libstoragetest.so
 	UnitTestResources $(rsrcs:D=$(sourceDir)) : $(destDir) ;
 }
 
+SimpleTest path_flatten_test : path_flatten_test.cpp : be ;
+
 SubInclude HAIKU_TOP src tests kits storage disk_device ;
 SubInclude HAIKU_TOP src tests kits storage testapps ;
 SubInclude HAIKU_TOP src tests kits storage virtualdrive ;
