@@ -14,7 +14,8 @@ class TLSBlock;
 
 class TLSBlockTemplate {
 public:
-						TLSBlockTemplate() : fStaticOffset(0) {}
+						TLSBlockTemplate()
+							: fGeneration(0), fStaticOffset(0) {}
 	inline				TLSBlockTemplate(void* address, size_t fileSize,
 							size_t memorySize, size_t memoryAlignment);
 
@@ -68,11 +69,24 @@ public:
 private:
 	inline				TLSBlockTemplates();
 
+			TLSBlockTemplate& _At(unsigned dso) const
+								{ return __atomic_load_n(&fTemplates,
+									__ATOMIC_ACQUIRE)[dso]; }
+			unsigned	_Count() const
+								{ return __atomic_load_n(&fCount,
+									__ATOMIC_ACQUIRE); }
+			bool		_Grow();
+
 	static	TLSBlockTemplates*	fInstance;
 
 			unsigned	fGeneration;
 
-			utility::vector<TLSBlockTemplate>	fTemplates;
+			// Written with the loader lock held, but read without it by
+			// get_tls_address(), that is by any thread at any time.
+			TLSBlockTemplate*	fTemplates;
+			unsigned	fCount;
+			unsigned	fCapacity;
+
 			utility::vector<unsigned>	fFreeDSOs;
 			size_t		fStaticSize;
 			size_t		fInstalledStaticSize;

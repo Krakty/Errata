@@ -113,21 +113,31 @@ TLSBlockTemplates::Get()
 }
 
 
+/*!	The template table is changed with the loader lock held only, but
+	get_tls_address() reads it without the lock, from any thread, also while
+	another one loads or unloads an image. So the table is never moved or
+	freed while in use, and the count, the generations and the table itself
+	are published with release semantics, after what they refer to.
+*/
 unsigned
 TLSBlockTemplates::Register(const TLSBlockTemplate& block)
 {
-	unsigned dso;
+	TLSBlockTemplate newTemplate = block;
+	newTemplate.SetGeneration(fGeneration);
 
+	unsigned dso;
 	if (!fFreeDSOs.empty()) {
 		dso = fFreeDSOs.back();
 		fFreeDSOs.pop_back();
-		fTemplates[dso] = block;
+		fTemplates[dso] = newTemplate;
 	} else {
-		dso = fTemplates.size();
-		fTemplates.push_back(block);
+		if (fCount == fCapacity && !_Grow())
+			return unsigned(-1);
+		dso = fCount;
+		fTemplates[dso] = newTemplate;
+		__atomic_store_n(&fCount, fCount + 1, __ATOMIC_RELEASE);
 	}
 
-	fTemplates[dso].SetGeneration(fGeneration);
 	return dso;
 }
 
@@ -138,7 +148,8 @@ TLSBlockTemplates::Unregister(unsigned dso)
 	if (dso == unsigned(-1))
 		return;
 
-	fGeneration++;
+	__atomic_store_n(&fGeneration, fGeneration + 1, __ATOMIC_RELEASE);
+
 	fFreeDSOs.push_back(dso);
 }
 
@@ -155,15 +166,15 @@ unsigned
 TLSBlockTemplates::GetGeneration(unsigned dso) const
 {
 	if (dso == unsigned(-1))
-		return fGeneration;
-	return fTemplates[dso].Generation();
+		return __atomic_load_n(&fGeneration, __ATOMIC_ACQUIRE);
+	return _At(dso).Generation();
 }
 
 
 TLSBlock
 TLSBlockTemplates::CreateBlock(unsigned dso)
 {
-	return fTemplates[dso].CreateBlock();
+	return _At(dso).CreateBlock();
 }
 
 
@@ -179,7 +190,7 @@ bool
 TLSBlockTemplates::AssignStaticBlock(unsigned dso)
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
-	if (dso == unsigned(-1) || dso >= fTemplates.size())
+	if (dso == unsigned(-1) || dso >= fCount)
 		return false;
 
 	TLSBlockTemplate& block = fTemplates[dso];
@@ -210,9 +221,9 @@ TLSBlockTemplates::AssignStaticBlock(unsigned dso)
 size_t
 TLSBlockTemplates::StaticOffset(unsigned dso) const
 {
-	if (dso == unsigned(-1) || dso >= fTemplates.size())
+	if (dso == unsigned(-1) || dso >= _Count())
 		return 0;
-	return fTemplates[dso].StaticOffset();
+	return _At(dso).StaticOffset();
 }
 
 
@@ -220,7 +231,7 @@ TLSBlockTemplates::StaticOffset(unsigned dso) const
 	at the thread pointer, or \c NULL if out of memory.
 */
 static uint8*
-create_static_image(const utility::vector<TLSBlockTemplate>& templates,
+create_static_image(const TLSBlockTemplate* templates, unsigned count,
 	size_t size)
 {
 	uint8* image = (uint8*)malloc(size);
@@ -228,7 +239,7 @@ create_static_image(const utility::vector<TLSBlockTemplate>& templates,
 		return NULL;
 	memset(image, 0, size);
 
-	for (unsigned dso = 0; dso < templates.size(); dso++) {
+	for (unsigned dso = 0; dso < count; dso++) {
 		size_t offset = templates[dso].StaticOffset();
 		if (offset != 0)
 			templates[dso].CopyInitialData(image + size - offset);
@@ -252,7 +263,7 @@ TLSBlockTemplates::InstallStaticBlocks()
 
 	uint8* image = NULL;
 	if (size != 0) {
-		image = create_static_image(fTemplates, size);
+		image = create_static_image(fTemplates, fCount, size);
 		if (image == NULL)
 			return B_NO_MEMORY;
 	}
@@ -288,7 +299,7 @@ TLSBlockTemplates::UpdateStaticBlocks()
 	if (fStaticReserve == 0 || size == fInstalledStaticSize)
 		return B_OK;
 
-	uint8* image = create_static_image(fTemplates, size);
+	uint8* image = create_static_image(fTemplates, fCount, size);
 	if (image == NULL)
 		return B_NO_MEMORY;
 
@@ -309,10 +320,35 @@ TLSBlockTemplates::UpdateStaticBlocks()
 TLSBlockTemplates::TLSBlockTemplates()
 	:
 	fGeneration(0),
+	fTemplates(NULL),
+	fCount(0),
+	fCapacity(0),
 	fStaticSize(0),
 	fInstalledStaticSize(0),
 	fStaticReserve(0)
 {
+}
+
+
+/*!	Replaces the template table with a larger copy. The old table is not
+	freed: other threads may be reading it in get_tls_address() right now.
+	As each table is twice the size of the previous one, all the old ones
+	together take less memory than the current one.
+*/
+bool
+TLSBlockTemplates::_Grow()
+{
+	unsigned capacity = std::max(fCapacity * 2, 8u);
+	TLSBlockTemplate* templates = new(mynothrow) TLSBlockTemplate[capacity];
+	if (templates == NULL)
+		return false;
+
+	if (fCount > 0)
+		memcpy((void*)templates, fTemplates, fCount * sizeof(TLSBlockTemplate));
+
+	__atomic_store_n(&fTemplates, templates, __ATOMIC_RELEASE);
+	fCapacity = capacity;
+	return true;
 }
 
 
