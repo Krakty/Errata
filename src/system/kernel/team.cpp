@@ -477,6 +477,7 @@ Team::Team(team_id id, bool kernel)
 
 	static_tls_image = 0;
 	static_tls_size = 0;
+	static_tls_reserve = 0;
 
 	commpage_address = NULL;
 
@@ -2048,6 +2049,7 @@ exec_team_args(struct team_arg* teamArgs)
 	vm_delete_areas(team->address_space, false);
 	team->static_tls_image = 0;
 	team->static_tls_size = 0;
+	team->static_tls_reserve = 0;
 	xsi_sem_undo(team);
 	delete_owned_ports(team);
 	sem_delete_owned_sems(team);
@@ -2240,6 +2242,7 @@ fork_team(void)
 	// the address space is copied, so is the static TLS image
 	team->static_tls_image = parentTeam->static_tls_image;
 	team->static_tls_size = parentTeam->static_tls_size;
+	team->static_tls_reserve = parentTeam->static_tls_reserve;
 
 	// Inherit the parent's user/group.
 	inherit_parent_user_and_group(team, parentTeam);
