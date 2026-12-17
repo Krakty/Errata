@@ -638,12 +638,14 @@ void
 pcie_hotplug_init()
 {
 	for (uint8 domain = 0; domain < gPCI->DomainCount(); domain++) {
-		if (!pci_hotplug_native_control(domain))
+		domain_data* data = gPCI->_GetDomainData(domain);
+		if (data == NULL)
 			continue;
 
-		domain_data* data = gPCI->_GetDomainData(domain);
-		if (data != NULL && data->bus != NULL)
-			find_slots(data->bus);
+		for (PCIBus* root = data->bus; root != NULL; root = root->next_root) {
+			if (pci_hotplug_native_control(root))
+				find_slots(root);
+		}
 	}
 }
 
@@ -695,7 +697,7 @@ pcie_hotplug_handle_events()
 void
 pcie_hotplug_bridge_added(PCIDev* bridge)
 {
-	if (!pci_hotplug_native_control(bridge->domain))
+	if (!pci_hotplug_native_control(bridge->parent))
 		return;
 
 	check_port(bridge);

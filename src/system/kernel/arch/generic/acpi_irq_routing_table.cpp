@@ -12,6 +12,7 @@
 #include "acpi.h"
 
 #include <interrupts.h>
+#include <AutoDeleter.h>
 
 #include <PCI.h>
 
@@ -963,28 +964,19 @@ out:
 }
 
 static status_t
-read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
+read_irq_routing_table_of_root(acpi_module_info* acpi, pci_module_info* pci,
+	const char* rootPciName, IRQRoutingTable& table,
+	IRQRoutingTable& unmatchedTable, uint8& rootBus,
 	interrupt_available_check_function checkFunction)
 {
-	char rootPciName[255];
 	acpi_handle rootPciHandle;
-	rootPciName[0] = 0;
-
-	// Query the PCIe root bridge, falling back to the PCI root bridge
-	status_t status = acpi->get_device(kACPIPciExpressRootName, 0, rootPciName, 255);
-	if (status != B_OK) {
-		status = acpi->get_device(kACPIPciRootName, 0, rootPciName, 255);
-		if (status != B_OK)
-			return status;
-	}
-
-	status = acpi->get_handle(NULL, rootPciName, &rootPciHandle);
+	status_t status = acpi->get_handle(NULL, rootPciName, &rootPciHandle);
 	if (status != B_OK)
 		return status;
 
 	// We reset the root bus to 0 here. Any failed evaluation means default
 	// values, so we don't have to do anything in the error case.
-	uint8 rootBus = 0;
+	rootBus = 0;
 
 	uint64 value;
 	if (evaluate_integer(acpi, rootPciHandle, "_BBN", value) == B_OK)
@@ -996,8 +988,51 @@ read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
 		rootPciAddress.segment = (uint8)value;
 #endif
 
+	return read_irq_routing_table_recursive(acpi, pci, ACPI_ROOT_OBJECT,
+		rootPciHandle, rootBus, table, unmatchedTable, true, checkFunction);
+}
+
+
+static status_t
+read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
+	interrupt_available_check_function checkFunction)
+{
+	// The first PCIe root bridge, or else the first PCI root bridge, comes
+	// first; failing to read its routing table fails it all, as before. The
+	// other host bridges (a QEMU pxb-pcie, say) have root busses of their
+	// own, with routing tables of their own.
+	static const int kMaxRoots = 16;
+	typedef char RootName[255];
+	RootName* rootPciNames = (RootName*)malloc(kMaxRoots * sizeof(RootName));
+	if (rootPciNames == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter namesDeleter(rootPciNames);
+	int rootCount = 0;
+
+	static const char* kRootIDs[] = { kACPIPciExpressRootName,
+		kACPIPciRootName };
+	for (size_t id = 0; id < B_COUNT_OF(kRootIDs); id++) {
+		char name[255];
+		for (uint32 index = 0; rootCount < kMaxRoots
+				&& acpi->get_device(kRootIDs[id], index, name, sizeof(name))
+					== B_OK;
+				index++) {
+			bool known = false;
+			for (int i = 0; i < rootCount; i++) {
+				if (strcmp(rootPciNames[i], name) == 0)
+					known = true;
+			}
+			if (!known) {
+				strlcpy(rootPciNames[rootCount++], name,
+					sizeof(RootName));
+			}
+		}
+	}
+	if (rootCount == 0)
+		return B_ENTRY_NOT_FOUND;
+
 	pci_module_info* pci;
-	status = get_module(B_PCI_MODULE_NAME, (module_info**)&pci);
+	status_t status = get_module(B_PCI_MODULE_NAME, (module_info**)&pci);
 	if (status != B_OK) {
 		// shouldn't happen, since the PCI module is a dependency of the
 		// ACPI module and we shouldn't be here at all if it wasn't loaded
@@ -1006,11 +1041,21 @@ read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
 	}
 
 	IRQRoutingTable unmatchedTable;
-	status = read_irq_routing_table_recursive(acpi, pci, ACPI_ROOT_OBJECT,
-		rootPciHandle, rootBus, table, unmatchedTable, true, checkFunction);
-	if (status != B_OK) {
-		put_module(B_PCI_MODULE_NAME);
-		return status;
+	uint8 rootBusses[kMaxRoots];
+	bool rootRead[kMaxRoots] = {};
+	for (int i = 0; i < rootCount; i++) {
+		status = read_irq_routing_table_of_root(acpi, pci, rootPciNames[i],
+			table, unmatchedTable, rootBusses[i], checkFunction);
+		if (status != B_OK) {
+			if (i == 0) {
+				put_module(B_PCI_MODULE_NAME);
+				return status;
+			}
+			dprintf("failed to read the irq routing table of %s: %s\n",
+				rootPciNames[i], strerror(status));
+			continue;
+		}
+		rootRead[i] = true;
 	}
 
 	if (table.Count() == 0) {
@@ -1022,7 +1067,19 @@ read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
 	// table entry. For the devices without a match, we calculate their pins
 	// on the bridges and try to match these in the parent routing table. We
 	// do this going up the tree until we find a match or arrive at the top.
-	status = ensure_all_functions_matched(pci, rootBus, table, unmatchedTable);
+	for (int i = 0; i < rootCount; i++) {
+		if (!rootRead[i])
+			continue;
+		status = ensure_all_functions_matched(pci, rootBusses[i], table,
+			unmatchedTable);
+		if (status != B_OK) {
+			if (i == 0)
+				break;
+			dprintf("failed to route the irqs of the root bus %u of %s\n",
+				rootBusses[i], rootPciNames[i]);
+			status = B_OK;
+		}
+	}
 
 	put_module(B_PCI_MODULE_NAME);
 	return status;

@@ -57,6 +57,7 @@
 #include <util/AutoLock.h>
 
 #include "pci.h"
+#include "pci_acpi.h"
 #include "pci_hotplug.h"
 #include "pci_private.h"
 
@@ -107,7 +108,6 @@ static bool sInitialized;
 static PCIDev* sRemovals[DEVICES_PER_BUS * FUNCTIONS_PER_DEVICE];
 static uint32 sRemovalCount;
 
-#define MAX_DOMAINS					8
 #define OSC_CONTROL_NATIVE_HOTPLUG	(1 << 0)
 #define OSC_CONTROL_SHPC_HOTPLUG	(1 << 1)
 #define OSC_CONTROL_PCIE_CAPABILITY	(1 << 4)
@@ -116,17 +116,21 @@ static uint32 sRemovalCount;
 #define OSC_RESULT_ERRORS			0x0e
 	// _OSC failure, unrecognized UUID, unrecognized revision
 
-// what _OSC granted the OS, per domain; set before the thread starts
-static uint32 sOSCControl[MAX_DOMAINS];
-
-// The bus numbers of the host bridges, from their _CRS, also set before
-// the thread starts: the last one of each domain's, and those of the host
-// bridges whose busses are not in the PCI tree (a QEMU pxb-pcie, say), per
-// domain. Renumbering must stay within the former and out of the latter.
-#define MAX_FOREIGN_BUS_RANGES		16
-static uint8 sDomainLastBus[MAX_DOMAINS];
-static pci_bus_range sForeignBusRanges[MAX_DOMAINS][MAX_FOREIGN_BUS_RANGES];
-static int32 sForeignBusRangeCount[MAX_DOMAINS];
+// The ACPI host bridges, set before the thread starts: their bus numbers,
+// whether their root bus is in the PCI tree, and what their _OSC granted
+// the OS. Renumbering stays within the bus numbers of the host bridge of
+// the bus, and out of those of the others.
+struct hotplug_host_bridge {
+	char			path[64];
+	uint64			segment;
+	uint8			base_bus;
+	pci_bus_range	busses;
+	bool			known;
+	uint8			domain;
+	uint32			osc_control;
+};
+static hotplug_host_bridge sHostBridges[PCI_ACPI_MAX_HOST_BRIDGES];
+static int32 sHostBridgeCount;
 
 
 static const char*
@@ -275,111 +279,64 @@ eject_slot(acpi_handle handle)
 }
 
 
-static acpi_status
-bus_range_callback(acpi_resource* resource, void* context)
-{
-	pci_bus_range* range = (pci_bus_range*)context;
-	uint64 minimum, maximum, length;
-	switch (resource->type) {
-		case ACPI_RESOURCE_TYPE_ADDRESS16:
-			minimum = resource->data.address16.address.minimum;
-			maximum = resource->data.address16.address.maximum;
-			length = resource->data.address16.address.address_length;
-			break;
-		case ACPI_RESOURCE_TYPE_ADDRESS32:
-			minimum = resource->data.address32.address.minimum;
-			maximum = resource->data.address32.address.maximum;
-			length = resource->data.address32.address.address_length;
-			break;
-		case ACPI_RESOURCE_TYPE_ADDRESS64:
-			minimum = resource->data.address64.address.minimum;
-			maximum = resource->data.address64.address.maximum;
-			length = resource->data.address64.address.address_length;
-			break;
-		default:
-			return B_OK;
-	}
-	if (resource->data.address.resource_type != 2) {
-		// not a bus number range
-		return B_OK;
-	}
-
-	if (length != 0 && (maximum < minimum
-			|| !resource->data.address.maxAddress_fixed)) {
-		maximum = minimum + length - 1;
-	}
-	if (minimum > 255 || maximum < minimum)
-		return B_OK;
-	range->first = minimum;
-	range->last = min_c(maximum, 255);
-	return B_OK;
-}
-
-
-/*!	Finds the bus numbers of each host bridge: from the bus number range in
-	its _CRS, or else from its _BBN up to 255. Host bridges whose busses
-	the PCI tree knows give the last bus number of their domain; the others
-	give ranges that renumbering must stay out of.
+/*!	Reads the host bridges from ACPI: their bus numbers, from the bus
+	number range in their _CRS, or else from their _BBN up to 255, and
+	whether their root bus is in the PCI tree.
 */
 static void
-read_host_bridge_bus_ranges()
+read_host_bridges()
 {
-	for (uint8 domain = 0; domain < MAX_DOMAINS; domain++)
-		sDomainLastBus[domain] = 255;
+	pci_host_bridge* bridges
+		= new(std::nothrow) pci_host_bridge[PCI_ACPI_MAX_HOST_BRIDGES];
+	if (bridges == NULL)
+		return;
+	int32 count = pci_acpi_get_host_bridges(bridges,
+		PCI_ACPI_MAX_HOST_BRIDGES);
 
-	struct host_bridge {
-		uint64			segment;
-		pci_bus_range	range;
-		bool			known;
-		uint8			domain;
-	} bridges[MAX_FOREIGN_BUS_RANGES];
-	int32 count = 0;
+	for (int32 i = 0; i < count; i++) {
+		hotplug_host_bridge& bridge = sHostBridges[sHostBridgeCount++];
+		strlcpy(bridge.path, bridges[i].path, sizeof(bridge.path));
+		bridge.segment = bridges[i].segment;
+		bridge.base_bus = bridges[i].base_bus;
+		bridge.busses = bridges[i].busses;
+		bridge.known = false;
+		bridge.domain = 0;
+		bridge.osc_control = 0;
 
-	char path[256];
-	for (uint32 index = 0; count < MAX_FOREIGN_BUS_RANGES
-			&& sACPI->get_device("PNP0A03", index, path, sizeof(path)) == B_OK;
-			index++) {
-		acpi_handle handle;
-		if (sACPI->get_handle(NULL, path, &handle) != B_OK)
-			continue;
+		// Our domains are numbered in the order the controllers were
+		// found, not by _SEG: look for the one that has this bus.
+		for (uint8 domain = 0; domain < gPCI->DomainCount(); domain++) {
+			PCIBus* bus = gPCI->FindBus(domain, bridge.base_bus);
+			if (bus != NULL && bus->parent == NULL) {
+				bridge.known = true;
+				bridge.domain = domain;
+				break;
+			}
+		}
 
-		host_bridge& bridge = bridges[count++];
-		bridge.segment = 0;
-		evaluate_integer(handle, "_SEG", &bridge.segment);
-		uint64 busNumber = 0;
-		evaluate_integer(handle, "_BBN", &busNumber);
-		bridge.range.first = min_c(busNumber, 255);
-		bridge.range.last = 255;
-		sACPI->walk_resources(handle, (char*)"_CRS", &bus_range_callback,
-			&bridge.range);
-
-		uint8 domain, bus;
-		bridge.known = host_bridge_bus(handle, &domain, &bus) == B_OK
-			&& domain < MAX_DOMAINS;
-		bridge.domain = bridge.known ? domain : 0;
-		if (bridge.known)
-			sDomainLastBus[domain] = bridge.range.last;
-
-		HP_INFO("%s: segment %" B_PRIu64 ", busses %u-%u%s\n", path,
-			bridge.segment, bridge.range.first, bridge.range.last,
+		HP_INFO("%s: segment %" B_PRIu64 ", busses %u-%u%s\n", bridge.path,
+			bridge.segment, bridge.busses.first, bridge.busses.last,
 			bridge.known ? "" : ", not in the PCI tree");
 	}
 
-	// The busses of a host bridge the tree does not know are excluded in
-	// the domains of the host bridges with the same segment.
-	for (int32 i = 0; i < count; i++) {
-		if (bridges[i].known)
-			continue;
-		for (int32 j = 0; j < count; j++) {
-			if (!bridges[j].known || bridges[j].segment != bridges[i].segment)
-				continue;
-			uint8 domain = bridges[j].domain;
-			if (sForeignBusRangeCount[domain] < MAX_FOREIGN_BUS_RANGES) {
-				sForeignBusRanges[domain][sForeignBusRangeCount[domain]++]
-					= bridges[i].range;
-			}
+	delete[] bridges;
+}
+
+
+/*!	Returns the host bridge of the root bus that \a bus is on or behind, or
+	NULL if ACPI does not know it.
+*/
+static hotplug_host_bridge*
+host_bridge_of(PCIBus* bus)
+{
+	PCIBus* root = PCI::RootBusOf(bus);
+	for (int32 i = 0; i < sHostBridgeCount; i++) {
+		if (sHostBridges[i].known && sHostBridges[i].domain == root->domain
+			&& sHostBridges[i].base_bus == root->bus) {
+			return &sHostBridges[i];
 		}
 	}
+	return NULL;
 }
 
 
@@ -397,16 +354,12 @@ negotiate_hotplug_control()
 		0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66
 	};
 
-	char path[256];
-	for (uint32 index = 0; sACPI->get_device("PNP0A03", index, path,
-			sizeof(path)) == B_OK; index++) {
+	for (int32 i = 0; i < sHostBridgeCount; i++) {
+		hotplug_host_bridge& bridge = sHostBridges[i];
+		const char* path = bridge.path;
 		acpi_handle handle;
-		uint8 domain, bus;
-		if (sACPI->get_handle(NULL, path, &handle) != B_OK
-			|| host_bridge_bus(handle, &domain, &bus) != B_OK
-			|| domain >= MAX_DOMAINS) {
+		if (!bridge.known || sACPI->get_handle(NULL, path, &handle) != B_OK)
 			continue;
-		}
 
 		uint32 capabilities[3] = {
 			0,
@@ -451,12 +404,15 @@ negotiate_hotplug_control()
 			continue;
 		}
 
-		sOSCControl[domain] = returned[2];
+		bridge.osc_control = returned[2];
+		uint32 native = OSC_CONTROL_NATIVE_HOTPLUG
+			| OSC_CONTROL_PCIE_CAPABILITY;
 		HP_INFO("%s: _OSC granted control 0x%" B_PRIx32 " (asked for 0x%"
 			B_PRIx32 "): %s PCIe hot plug, %s\n", path, returned[2],
 			capabilities[2],
-			pci_hotplug_native_control(domain) ? "native" : "ACPI",
-			pci_hotplug_shpc_control(domain) ? "SHPC" : "no SHPC");
+			(returned[2] & native) == native ? "native" : "ACPI",
+			(returned[2] & OSC_CONTROL_SHPC_HOTPLUG) != 0
+				? "SHPC" : "no SHPC");
 	}
 }
 
@@ -652,10 +608,21 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 			// The firmware left the port the bridge was plugged into no
 			// spare bus numbers; as nothing else is behind it, it can be
 			// given new ones.
-			uint8 domain = min_c(bus->domain, MAX_DOMAINS - 1);
-			status = gPCI->HotplugRenumberBus(bus, sForeignBusRanges[domain],
-				sForeignBusRangeCount[domain], sDomainLastBus[domain],
-				&firstBus, &lastBus);
+			// within the bus numbers of its host bridge, and out of those
+			// of the others
+			hotplug_host_bridge* own = host_bridge_of(bus);
+			pci_bus_range excluded[PCI_ACPI_MAX_HOST_BRIDGES];
+			int32 excludedCount = 0;
+			for (int32 i = 0; i < sHostBridgeCount; i++) {
+				hotplug_host_bridge& other = sHostBridges[i];
+				if (&other == own || (own != NULL
+						? other.segment != own->segment : other.known)) {
+					continue;
+				}
+				excluded[excludedCount++] = other.busses;
+			}
+			status = gPCI->HotplugRenumberBus(bus, excluded, excludedCount,
+				own != NULL ? own->busses.last : 255, &firstBus, &lastBus);
 		}
 		if (status != B_OK) {
 			PCIDev* above = bus->parent;
@@ -1056,34 +1023,33 @@ pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, hotplug_slot* slot)
 }
 
 
-/*!	Returns whether the OS controls the native PCIe hot plug ports of
-	\a domain. Without ACPI, nobody else can.
+/*!	Returns whether the OS controls native PCIe hot plug on the root bus
+	that \a bus is on or behind. Without ACPI, nobody else can.
 */
 bool
-pci_hotplug_native_control(uint8 domain)
+pci_hotplug_native_control(PCIBus* bus)
 {
 	if (sACPI == NULL)
 		return true;
-	if (domain >= MAX_DOMAINS)
-		return false;
 
+	hotplug_host_bridge* bridge = host_bridge_of(bus);
 	uint32 needed = OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_PCIE_CAPABILITY;
-	return (sOSCControl[domain] & needed) == needed;
+	return bridge != NULL && (bridge->osc_control & needed) == needed;
 }
 
 
-/*!	Returns whether the OS controls the Standard Hot-Plug Controllers of
-	\a domain.
+/*!	Returns whether the OS controls the Standard Hot-Plug Controllers on the
+	root bus that \a bus is on or behind.
 */
 bool
-pci_hotplug_shpc_control(uint8 domain)
+pci_hotplug_shpc_control(PCIBus* bus)
 {
 	if (sACPI == NULL)
 		return true;
-	if (domain >= MAX_DOMAINS)
-		return false;
 
-	return (sOSCControl[domain] & OSC_CONTROL_SHPC_HOTPLUG) != 0;
+	hotplug_host_bridge* bridge = host_bridge_of(bus);
+	return bridge != NULL
+		&& (bridge->osc_control & OSC_CONTROL_SHPC_HOTPLUG) != 0;
 }
 
 
@@ -1152,13 +1118,10 @@ pci_hotplug_init()
 
 	read_settings();
 
-	for (uint8 domain = 0; domain < MAX_DOMAINS; domain++)
-		sDomainLastBus[domain] = 255;
-
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sACPI) != B_OK)
 		sACPI = NULL;
 	else {
-		read_host_bridge_bus_ranges();
+		read_host_bridges();
 		negotiate_hotplug_control();
 	}
 
