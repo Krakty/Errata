@@ -29,12 +29,14 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	finddir
 	findpaths
 	fortune
+	fsck_hammer2
 	fstrim
 	ftpd
 	getarch
 	groupadd
 	groupdel
 	groupmod
+	<bin>hammer2
 	hd
 	hey
 	ifconfig
@@ -67,6 +69,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	mount
 	mountvolume
 	netstat
+	newfs_hammer2
 	notify
 	open
 	package
@@ -388,6 +391,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	btrfs
 	exfat
 	ext2
+	hammer2
 	fat
 	iso9660
 	log_overlay
