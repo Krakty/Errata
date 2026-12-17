@@ -143,19 +143,17 @@ if [ IsOptionalHaikuImagePackageAdded DevelopmentMin ]
 	# haiku_devel, and haiku_<arch>_devel for a secondary architecture,
 	# require the nghttp2 development files of their architecture when its
 	# libnetservices2 is built with HTTP/2 (see BuildFeatures). The feature is
-	# per architecture: on x86_gcc2 only the secondary x86 has it.
+	# per architecture: on x86_gcc2 only the secondary x86 has it. For a
+	# secondary architecture IsPackageAvailable() turns nghttp2_devel into
+	# nghttp2_<arch>_devel.
 	local architectureObject ;
 	for architectureObject in [ MultiArchSubDirSetup ] {
 		on $(architectureObject) {
 			if [ FIsBuildFeatureEnabled nghttp2 ] {
-				local nghttp2Devel = nghttp2_devel ;
-				if $(TARGET_PACKAGING_ARCH) != $(TARGET_PACKAGING_ARCHS[1]) {
-					nghttp2Devel = nghttp2_$(TARGET_PACKAGING_ARCH)_devel ;
-				}
 				if $(container[1]) = system {
-					AddHaikuImageSystemPackages $(nghttp2Devel) ;
+					AddHaikuImageSystemPackages nghttp2_devel ;
 				} else {
-					AddHaikuImageDisabledPackages $(nghttp2Devel) ;
+					AddHaikuImageDisabledPackages nghttp2_devel ;
 				}
 			}
 		}
