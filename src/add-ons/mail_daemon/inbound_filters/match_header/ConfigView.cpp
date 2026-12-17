@@ -157,6 +157,7 @@ RuleFilterConfig::RuleFilterConfig(const BMailAddOnSettings& addOnSettings)
 			.Add(actionField->CreateMenuBarLayoutItem())
 		.End()
 		.Add(fFileControl)
+		.Add(fFlagsControl)
 		.Add(fAccountField);
 }
 

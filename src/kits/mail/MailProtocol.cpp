@@ -335,8 +335,10 @@ BMailProtocol::_ProcessHeaderFetched(entry_ref& ref, BFile& file,
 				workerName << "_" << uniqueNumber;
 
 			// TODO: support copying to another device!
+			// Rename() alone kept the mail in its folder; the filter asked
+			// for another directory.
 			BEntry entry(&ref);
-			status = entry.Rename(workerName);
+			status = entry.MoveTo(&newParent, workerName);
 
 			uniqueNumber++;
 		} while (status == B_FILE_EXISTS);

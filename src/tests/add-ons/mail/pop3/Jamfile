@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src tests add-ons mail pop3 ;
+
+UsePrivateHeaders mail ;
+
+SimpleTest pop3_filter_tool :
+	pop3_filter_tool.cpp
+
+	: be [ TargetLibstdc++ ] mail
+;
