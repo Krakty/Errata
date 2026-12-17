@@ -37,3 +37,6 @@ SimpleTest file_cache_busy_fault_test :
 SimpleTest file_cache_read_race_test :
 	file_cache_read_race_test.cpp ;
 
+
+SimpleTest file_cache_unlink_dirty_test :
+	file_cache_unlink_dirty_test.cpp ;
