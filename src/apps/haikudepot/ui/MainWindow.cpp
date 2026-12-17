@@ -1512,6 +1512,13 @@ MainWindow::_BulkLoadCompleteReceived(status_t errorStatus)
 		HDINFO("no prominent packages; will display all packages instead");
 		fModel.SetPackageListViewMode(ALL);
 	}
+
+	// The lists and the package information were cleared for the load
+	// (_StartBulkLoad()); the model still has the selected package, so show
+	// and select it again.
+	PackageInfoRef selectedPackage = fModel.SelectedPackage();
+	if (selectedPackage.IsSet())
+		_AdoptPackage(selectedPackage);
 }
 
 
