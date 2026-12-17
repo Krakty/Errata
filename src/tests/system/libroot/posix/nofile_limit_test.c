@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -33,6 +34,37 @@ int
 main()
 {
 	struct rlimit limit;
+	getrlimit(RLIMIT_NOFILE, &limit);
+	if (limit.rlim_max >= 1024) {
+		// Start small, then grow by specifying a high descriptor.
+		// The poll count is limited by the soft limit,
+		// even before the table has grown to that size.
+		limit.rlim_cur = 64;
+		check(setrlimit(RLIMIT_NOFILE, &limit) == 0, "shrink to 64 slots");
+		limit.rlim_cur = 1024;
+		check(setrlimit(RLIMIT_NOFILE, &limit) == 0, "raise the soft limit");
+		struct pollfd fds[128];
+		for (int i = 0; i < 128; i++) {
+			fds[i].fd = -1;
+			fds[i].events = POLLIN;
+		}
+		check(poll(fds, 128, 0) == 0, "poll up to the soft limit");
+
+		int fd = open("/dev/null", O_RDONLY);
+		int copy = fcntl(fd, F_DUPFD_CLOEXEC, 300);
+		check(copy == 300, "F_DUPFD beyond the initial table");
+		check(dup2(fd, 1023) == 1023, "dup2 at the last slot");
+		check(fcntl(copy, F_GETFD) == FD_CLOEXEC, "growth preserves FD_CLOEXEC");
+		check(dup2(fd, 1024) == -1 && errno == EBADF, "dup2 beyond the limit");
+		limit.rlim_cur = 64;
+		check(setrlimit(RLIMIT_NOFILE, &limit) != 0, "cannot drop live slots");
+		getrlimit(RLIMIT_NOFILE, &limit);
+		check(limit.rlim_cur == 1024, "failed shrink leaves the limit alone");
+		close(1023);
+		close(copy);
+		close(fd);
+	}
+
 	limit.rlim_cur = 64;
 	limit.rlim_max = 64;
 	int result = setrlimit(RLIMIT_NOFILE, &limit);
