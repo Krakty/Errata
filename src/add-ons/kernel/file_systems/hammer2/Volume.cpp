@@ -1,0 +1,1183 @@
+// SPDX-License-Identifier: MIT
+#include <zlib.h>
+#ifdef _KERNEL_MODE
+#	include <util/Random.h>
+#endif
+#ifdef FS_SHELL
+extern "C" int fssh_host_sync(int) __asm__("fsync");
+#endif
+
+#include "Volume.h"
+#include "hammer2_lz4.h"
+#include "xxhash.h"
+
+
+namespace Hammer2 {
+
+#define CHECK(call) do { status_t _error = (call); if (_error != B_OK) return _error; } while (0)
+
+struct Buffer {
+	explicit Buffer(size_t length = kBlock) : data((char*)calloc(1, length)) {}
+	~Buffer() { free(data); }
+	char* data;
+};
+
+
+Key
+Now()
+{
+#if defined(__HAIKU__) || defined(FS_SHELL)
+	return real_time_clock_usecs();
+#else
+	timeval tv;
+	gettimeofday(&tv, NULL);
+	return (Key)tv.tv_sec * 1000000 + tv.tv_usec;
+#endif
+}
+
+
+status_t
+RandomID(hammer2_uuid& id)
+{
+#ifdef _KERNEL_MODE
+	for (size_t i = 0; i < sizeof(id); i += 4) {
+		uint32_t value = secure_random_value();
+		memcpy(id.bytes + i, &value, sizeof(value));
+	}
+#else
+	int random = open("/dev/urandom", O_RDONLY);
+	if (random < 0)
+		return B_IO_ERROR;
+	ssize_t bytes = read(random, &id, sizeof(id));
+	close(random);
+	if (bytes != sizeof(id))
+		return B_IO_ERROR;
+#endif
+	id.bytes[7] = (id.bytes[7] & 15) | 0x40;
+	id.bytes[8] = (id.bytes[8] & 63) | 0x80;
+	return B_OK;
+}
+
+
+static status_t
+ReadAt(int fd, Key offset, void* data, size_t bytes)
+{
+#if defined(FS_SHELL) || defined(__HAIKU__)
+	ssize_t result = read_pos(fd, offset, data, bytes);
+#else
+	ssize_t result = pread(fd, data, bytes, offset);
+#endif
+	return result == (ssize_t)bytes ? B_OK : B_IO_ERROR;
+}
+
+
+static status_t
+WriteAt(int fd, Key offset, const void* data, size_t bytes)
+{
+#if defined(FS_SHELL) || defined(__HAIKU__)
+	ssize_t result = write_pos(fd, offset, data, bytes);
+#else
+	ssize_t result = pwrite(fd, data, bytes, offset);
+#endif
+	return result == (ssize_t)bytes ? B_OK : B_IO_ERROR;
+}
+
+
+static status_t
+Barrier(int fd)
+{
+#ifdef FS_SHELL
+	return ::fssh_host_sync(fd) == 0 ? B_OK : B_IO_ERROR;
+#elif defined(_KERNEL_MODE)
+	return ioctl(fd, B_FLUSH_DRIVE_CACHE) == 0 ? B_OK : B_IO_ERROR;
+#else
+	return fsync(fd) == 0 ? B_OK : B_IO_ERROR;
+#endif
+}
+
+
+static uint32_t
+CRC(const void* data, size_t size)
+{
+	const uint8_t* bytes = (const uint8_t*)data;
+	uint32_t crc = ~0U;
+	while (size-- != 0) {
+		crc ^= *bytes++;
+		for (int i = 0; i < 8; i++)
+			crc = (crc >> 1) ^ (0x82f63b78U & -(crc & 1));
+	}
+	return ~crc;
+}
+
+
+Key
+NameKey(const char* name)
+{
+	const char* start = name;
+	uint32_t hash = 0;
+	for (const char* p = name; ; p++) {
+		if (*p == 0 || *p == '.' || *p == '-' || *p == '_' || *p == '~') {
+			hash += CRC(start, p - start);
+			if (*p == 0)
+				break;
+			start = p + 1;
+		}
+	}
+	uint32_t crc = CRC(name, strlen(name));
+	return (Key(hash | 0x80000000U) << 32)
+		| ((crc ^ (crc << 16)) & 0xffff0000U) | 0x8000U;
+}
+
+
+static const uint8_t kTypeID[] = {
+	0xd1, 0x9a, 0xbb, 0x5c, 0x2d, 0x86, 0xdc, 0x11,
+	0xa9, 0x4d, 0x01, 0x30, 0x1b, 0xb8, 0xa9, 0xf5
+};
+
+
+status_t
+ReadHeader(int fd, Key size, Header& header, unsigned& slot)
+{
+	Buffer block;
+	if (!block.data)
+		return B_NO_MEMORY;
+	Header& h = *(Header*)block.data;
+	bool found = false;
+	for (unsigned i = 0; i < HAMMER2_NUM_VOLHDRS; i++) {
+		Key offset = i * HAMMER2_ZONE_BYTES64;
+		if (offset + kBlock > size)
+			break;
+		if (ReadAt(fd, offset, &h, sizeof(h)) != B_OK
+			|| h.magic != HAMMER2_VOLUME_ID_HBO
+			|| CRC(&h, 508) != h.icrc_sects[7]
+			|| CRC(&h.sroot_blockset, 512) != h.icrc_sects[6]
+			|| CRC(&h, kBlock - 4) != h.icrc_volheader)
+			continue;
+		if (!found || h.modify_tid > header.modify_tid) {
+			header = h;
+			slot = i;
+			found = true;
+		}
+	}
+	if (!found || memcmp(header.fstype.bytes, kTypeID, 16) != 0
+		|| header.volu_size > size || header.volu_size < kMinSize
+		|| (header.volu_size & HAMMER2_VOLUME_ALIGNMASK)
+		|| header.allocator_beg >= header.volu_size
+		|| header.allocator_beg < header.aux_end || header.modify_tid == ~Key(0))
+		return B_BAD_DATA;
+	if (header.version < 1 || header.version > 2 || header.volu_id != 0
+		|| (header.version == 2 && (header.nvolumes != 1
+			|| header.total_size != header.volu_size))
+		|| header.volu_size > kMaxSize)
+		return B_NOT_SUPPORTED;
+	return B_OK;
+}
+
+
+static size_t
+PhysicalSize(const Ref& ref)
+{
+	unsigned bits = ref.data_off & HAMMER2_OFF_MASK_RADIX;
+	return bits >= 10 && bits <= 16 ? size_t(1) << bits : 0;
+}
+
+
+status_t
+Volume::ReadBlock(const Ref& ref, void* buffer, size_t capacity)
+{
+	size_t bytes = PhysicalSize(ref);
+	Key offset = ref.data_off & HAMMER2_OFF_MASK;
+	if (bytes == 0 || bytes > capacity || offset > size - bytes
+		|| (offset & (bytes - 1)) != 0)
+		return B_BAD_DATA;
+	CHECK(ReadAt(fd, offset, buffer, bytes));
+	switch (HAMMER2_DEC_CHECK(ref.methods)) {
+		case HAMMER2_CHECK_NONE:
+		case HAMMER2_CHECK_DISABLED:
+			return B_OK;
+		case HAMMER2_CHECK_ISCSI32:
+		case HAMMER2_CHECK_FREEMAP:
+			return CRC(buffer, bytes) == ref.check.iscsi32.value ? B_OK : B_BAD_DATA;
+		case HAMMER2_CHECK_XXHASH64:
+			return XXH64(buffer, bytes, kSeed) == ref.check.xxhash64.value
+				? B_OK : B_BAD_DATA;
+		default:
+			return B_NOT_SUPPORTED;
+	}
+}
+
+
+size_t
+Refs::Find(Key key) const
+{
+	size_t low = 0, high = count;
+	while (low < high) {
+		size_t mid = low + (high - low) / 2;
+		if (items[mid].key < key)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	return low;
+}
+
+
+status_t
+Refs::Insert(const Ref& ref)
+{
+	size_t index = Find(ref.key);
+	if (index < count && items[index].key == ref.key)
+		return B_FILE_EXISTS;
+	if (count == capacity) {
+		if (capacity > SIZE_MAX / sizeof(Ref) / 2)
+			return B_NO_MEMORY;
+		size_t next = capacity ? 2 * capacity : 4;
+		Ref* grown = (Ref*)realloc(items, next * sizeof(Ref));
+		if (!grown)
+			return B_NO_MEMORY;
+		capacity = next;
+		items = grown;
+	}
+	memmove(items + index + 1, items + index, (count - index) * sizeof(Ref));
+	items[index] = ref;
+	count++;
+	return B_OK;
+}
+
+
+void
+Refs::Remove(size_t index)
+{
+	count--;
+	memmove(items + index, items + index + 1, (count - index) * sizeof(Ref));
+}
+
+
+Node::Node()
+	:
+	next(NULL),
+	cache(NULL),
+	dirty(false)
+{
+	memset(&inode, 0, sizeof(inode));
+}
+
+
+void
+Node::Changed()
+{
+	dirty = true;
+	inode.meta.ctime = inode.meta.mtime = Now();
+}
+
+
+void
+Node::Init(Key id, Key parent, const char* name, int type, int mode)
+{
+	hammer2_inode_meta& m = inode.meta;
+	m.version = HAMMER2_INODE_VERSION_ONE;
+	m.inum = id;
+	m.iparent = parent;
+	m.mode = mode & 07777;
+	m.type = type;
+	m.nlinks = 1;
+	m.check_algo = HAMMER2_CHECK_XXHASH64;
+	m.comp_algo = HAMMER2_COMP_LZ4;
+	m.name_len = strlen(name);
+	m.name_key = NameKey(name);
+	memcpy(inode.filename, name, m.name_len);
+	if (type != HAMMER2_OBJTYPE_DIRECTORY)
+		m.op_flags = HAMMER2_OPFLAG_DIRECTDATA;
+	Changed();
+	m.btime = m.ctime;
+}
+
+
+Volume::Volume(int device, Key bytes)
+	:
+	fd(device),
+	size(bytes),
+	readOnly(true),
+	dirty(false),
+	fSlot(0),
+	fUsed(NULL),
+	fCursor(0),
+	fVisits(0)
+{
+	memset(&header, 0, sizeof(header));
+	memset(fDedup, 0, sizeof(fDedup));
+}
+
+
+Volume::~Volume()
+{
+	while (root.next) {
+		Node* node = root.next;
+		root.next = node->next;
+		delete node;
+	}
+	free(fUsed);
+}
+
+
+status_t
+Volume::_Collect(Refs& refs, const Ref* array, size_t count, int depth)
+{
+	if (depth > 16)
+		return B_BAD_DATA;
+	for (size_t i = 0; i < count; i++) {
+		const Ref& ref = array[i];
+		if (ref.type == 0)
+			continue;
+		if (ref.type == HAMMER2_BREF_TYPE_INDIRECT) {
+			size_t bytes = PhysicalSize(ref);
+			if (bytes < HAMMER2_IND_BYTES_MIN || ref.keybits >= 64)
+				return B_BAD_DATA;
+			Buffer block(bytes);
+			if (!block.data)
+				return B_NO_MEMORY;
+			CHECK(ReadBlock(ref, block.data, bytes));
+			CHECK(_Collect(refs, (Ref*)block.data, bytes / sizeof(Ref), depth + 1));
+		} else {
+			if (ref.type != HAMMER2_BREF_TYPE_INODE
+				&& ref.type != HAMMER2_BREF_TYPE_DATA
+				&& ref.type != HAMMER2_BREF_TYPE_DIRENT)
+				return B_BAD_DATA;
+			CHECK(refs.Insert(ref));
+		}
+	}
+	return B_OK;
+}
+
+
+status_t
+Volume::Load(const Ref& ref, Node& node)
+{
+	if (ref.type != HAMMER2_BREF_TYPE_INODE || PhysicalSize(ref) != sizeof(Inode))
+		return B_BAD_DATA;
+	CHECK(ReadBlock(ref, &node.inode, sizeof(Inode)));
+	const hammer2_inode_meta& m = node.inode.meta;
+	if (m.name_len > HAMMER2_INODE_MAXNAME || m.version != 1
+		|| m.size > INT64_MAX || m.inum >= HAMMER2_DIRHASH_VISIBLE)
+		return B_BAD_DATA;
+	if (m.op_flags & HAMMER2_OPFLAG_DIRECTDATA)
+		return m.size <= HAMMER2_EMBEDDED_BYTES && m.type != HAMMER2_OBJTYPE_DIRECTORY
+			? B_OK : B_BAD_DATA;
+	return _Collect(node.refs, node.inode.u.blockset.blockref, HAMMER2_SET_COUNT, 0);
+}
+
+
+status_t
+Volume::Mount(const char* label, bool ro)
+{
+	CHECK(ReadHeader(fd, size, header, fSlot));
+	size = header.volu_size;
+	CHECK(Load(header.sroot_blockset.blockref[0], super));
+	if (super.inode.meta.pfs_type != HAMMER2_PFSTYPE_SUPROOT)
+		return B_BAD_DATA;
+	size_t selected = super.refs.count;
+	for (size_t i = 0; i < super.refs.count; i++) {
+		Inode inode = {};
+		const Ref& ref = super.refs.items[i];
+		if (ref.type != HAMMER2_BREF_TYPE_INODE || PhysicalSize(ref) != sizeof(Inode))
+			return B_NOT_SUPPORTED;
+		CHECK(ReadBlock(ref, &inode, sizeof(inode)));
+		if (inode.meta.name_len > 255)
+			return B_BAD_DATA;
+		if (label && *label) {
+			if (inode.meta.name_len == strlen(label)
+				&& memcmp(inode.filename, label, inode.meta.name_len) == 0) {
+				selected = i;
+				break;
+			}
+		} else if (inode.meta.pfs_subtype == 0) {
+			if (selected == super.refs.count)
+				selected = i;
+			if (inode.meta.name_len == 4 && memcmp(inode.filename, "DATA", 4) == 0) {
+				selected = i;
+				break;
+			}
+		}
+	}
+	if (selected == super.refs.count)
+		return B_ENTRY_NOT_FOUND;
+	CHECK(Load(super.refs.items[selected], root));
+	if (root.inode.meta.inum != 1 || root.inode.meta.type != HAMMER2_OBJTYPE_DIRECTORY
+		|| root.inode.meta.name_key != super.refs.items[selected].key)
+		return B_BAD_DATA;
+	root.inode.filename[root.inode.meta.name_len] = 0;
+	readOnly = ro || root.inode.meta.pfs_subtype != 0
+		|| root.inode.meta.pfs_type != HAMMER2_PFSTYPE_MASTER;
+	if (!readOnly)
+		CHECK(_Map(false));
+	return B_OK;
+}
+
+
+// Walk all PFS roots, including snapshots. A shared block stays allocated
+// until no current root reaches it. Never follow media pointers recursively
+// without bounding both depth and the total amount of work.
+status_t
+Volume::_Mark(const Ref& ref, int depth, bool checkData)
+{
+	if (!ref.type)
+		return B_OK;
+	if (depth > 24 || ++fVisits > size / 64)
+		return B_BAD_DATA;
+	if (ref.type == HAMMER2_BREF_TYPE_DIRENT) {
+		unsigned length = ref.embed.dirent.namlen;
+		if (length == 0 || length > 255)
+			return B_BAD_DATA;
+		if (length <= sizeof(ref.check.buf))
+			return ref.data_off == 0 ? B_OK : B_BAD_DATA;
+	}
+	Key offset = ref.data_off & HAMMER2_OFF_MASK;
+	size_t bytes = PhysicalSize(ref);
+	if (!bytes || (offset & (bytes - 1)) || offset > size - bytes
+		|| (offset % kGiB) < HAMMER2_ZONE_SEG || offset < header.aux_end)
+		return B_BAD_DATA;
+	for (size_t i = 0; i < bytes; i += kUnit)
+		fUsed[(offset + i) / kUnit] = 1;
+	if (ref.type == HAMMER2_BREF_TYPE_DATA || ref.type == HAMMER2_BREF_TYPE_DIRENT) {
+		if (!checkData)
+			return B_OK;
+		Buffer block(bytes);
+		if (!block.data)
+			return B_NO_MEMORY;
+		return ReadBlock(ref, block.data, bytes);
+	}
+	Buffer block(bytes);
+	if (!block.data)
+		return B_NO_MEMORY;
+	CHECK(ReadBlock(ref, block.data, bytes));
+	const Ref* refs;
+	size_t count;
+	if (ref.type == HAMMER2_BREF_TYPE_INODE && bytes == sizeof(Inode)) {
+		const Inode* inode = (const Inode*)block.data;
+		if (inode->meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA)
+			return inode->meta.size <= HAMMER2_EMBEDDED_BYTES ? B_OK : B_BAD_DATA;
+		refs = inode->u.blockset.blockref;
+		count = HAMMER2_SET_COUNT;
+	} else if (ref.type == HAMMER2_BREF_TYPE_INDIRECT) {
+		refs = (const Ref*)block.data;
+		count = bytes / sizeof(Ref);
+	} else
+		return B_BAD_DATA;
+	for (size_t i = 0; i < count; i++)
+		CHECK(_Mark(refs[i], depth + 1, checkData));
+	return B_OK;
+}
+
+
+status_t
+Volume::_Map(bool checkData)
+{
+	uint8_t* previous = fUsed;
+	fUsed = (uint8_t*)calloc(size / kUnit, 1);
+	if (!fUsed) {
+		fUsed = previous;
+		return B_NO_MEMORY;
+	}
+	fVisits = 0;
+	for (Key i = 0; i < size; i += kUnit) {
+		if (i < header.allocator_beg || i % kGiB < HAMMER2_ZONE_SEG)
+			fUsed[i / kUnit] = 1;
+	}
+	for (unsigned i = 0; i < HAMMER2_SET_COUNT; i++) {
+		status_t status = _Mark(header.sroot_blockset.blockref[i], 0, checkData);
+		if (status != B_OK) {
+			free(fUsed);
+			fUsed = previous;
+			return status;
+		}
+	}
+	free(previous);
+	memset(fDedup, 0, sizeof(fDedup));
+	fCursor = 0;
+	return B_OK;
+}
+
+
+status_t
+Volume::Check(bool reclaim)
+{
+	if (dirty || (reclaim && readOnly))
+		return B_BAD_VALUE;
+	CHECK(_Map(true));
+	if (reclaim) {
+		dirty = true;
+		return Sync();
+	}
+	return B_OK;
+}
+
+
+status_t
+Volume::_Allocate(Ref& ref, const void* data, unsigned radix)
+{
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	size_t bytes = size_t(1) << radix;
+	size_t units = (bytes + kUnit - 1) / kUnit;
+	size_t limit = size / kUnit;
+	for (size_t scanned = 0; scanned < limit; scanned += units) {
+		fCursor = ((fCursor + units - 1) & ~(units - 1)) % limit;
+		size_t index = fCursor;
+		fCursor += units;
+		size_t i = 0;
+		while (i < units && fUsed[index + i] == 0)
+			i++;
+		if (i != units)
+			continue;
+		Key pos = Key(index) * kUnit;
+		CHECK(WriteAt(fd, pos, data, bytes));
+		memset(fUsed + index, 1, units);
+		ref.data_off = pos | radix;
+		ref.vradix = radix;
+		ref.copyid = HAMMER2_COPYID_LOCAL;
+		ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_XXHASH64)
+			| HAMMER2_DEC_COMP(ref.methods);
+		ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
+		ref.check.xxhash64.value = XXH64(data, bytes, kSeed);
+		return B_OK;
+	}
+	return B_DEVICE_FULL;
+}
+
+
+// Split a sorted range on the highest differing bit. Each indirect block
+// describes a disjoint aligned interval of keys, including sparse holes.
+status_t
+Volume::_Pack(Ref* target, const Ref* refs, size_t count, int depth)
+{
+	if (depth > 16)
+		return B_BAD_DATA;
+	if (count <= (depth ? HAMMER2_IND_COUNT_NOM : HAMMER2_SET_COUNT)) {
+		if (count)
+			memcpy(target, refs, count * sizeof(Ref));
+		return B_OK;
+	}
+	Key different = refs[0].key ^ refs[count - 1].key;
+	if (different == 0)
+		return B_BAD_DATA;
+	unsigned bit = 63 - __builtin_clzll(different);
+	Key mask = ~Key(0) << bit;
+	size_t split = 1;
+	while (split < count && (refs[split].key & (Key(1) << bit)) == 0)
+		split++;
+	for (int side = 0; side < 2; side++) {
+		const Ref* begin = refs + (side ? split : 0);
+		size_t length = side ? count - split : split;
+		if (length == 1) {
+			target[side] = *begin;
+			continue;
+		}
+		Buffer block(HAMMER2_IND_BYTES_NOM);
+		if (!block.data)
+			return B_NO_MEMORY;
+		CHECK(_Pack((Ref*)block.data, begin, length, depth + 1));
+		Ref& ref = target[side];
+		ref.type = HAMMER2_BREF_TYPE_INDIRECT;
+		ref.key = begin->key & mask;
+		ref.keybits = bit;
+		ref.leaf_count = length > 65535 ? 65535 : length;
+		CHECK(_Allocate(ref, block.data, HAMMER2_IND_RADIX_NOM));
+	}
+	return B_OK;
+}
+
+
+status_t
+Volume::_Save(Node& node, Key key, Ref& ref)
+{
+	if (!(node.inode.meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA)) {
+		memset(&node.inode.u, 0, sizeof(node.inode.u));
+		CHECK(_Pack(node.inode.u.blockset.blockref, node.refs.items,
+			node.refs.count, 0));
+	}
+	Ref result = {};
+	result.key = key;
+	result.type = HAMMER2_BREF_TYPE_INODE;
+	if (node.inode.meta.op_flags & HAMMER2_OPFLAG_PFSROOT)
+		result.flags = HAMMER2_BREF_FLAG_PFSROOT;
+	CHECK(_Allocate(result, &node.inode, 10));
+	ref = result;
+	return B_OK;
+}
+
+
+status_t
+Volume::_WriteMap()
+{
+	const size_t mapBytes = HAMMER2_FREEMAP_LEVELN_PSIZE;
+	Buffer nodes(mapBytes), leaves(mapBytes);
+	if (!nodes.data || !leaves.data)
+		return B_NO_MEMORY;
+	Ref* array = (Ref*)nodes.data;
+	unsigned rotation = (header.modify_tid + 1) % 8;
+	Key base = (HAMMER2_ZONE_FREEMAP_00 + rotation * HAMMER2_ZONE_FREEMAP_INC)
+		* kBlock;
+	Key available = 0;
+	for (Key zone = 0; zone < size; zone += kGiB) {
+		memset(leaves.data, 0, mapBytes);
+		hammer2_bmap_data* maps = (hammer2_bmap_data*)leaves.data;
+		Ref& ref = array[zone / kGiB];
+		for (size_t j = 0; j < kGiB / kUnit; j++) {
+			Key pos = zone + j * kUnit;
+			hammer2_bmap_data& map = maps[j / 256];
+			if (pos >= size || fUsed[pos / kUnit])
+				map.bitmapq[j / 32 % 8] |= Key(3) << (2 * (j % 32));
+			else {
+				map.avail += kUnit;
+				ref.check.freemap.avail += kUnit;
+			}
+		}
+		available += ref.check.freemap.avail;
+		ref.key = zone;
+		ref.keybits = 30;
+		ref.type = HAMMER2_BREF_TYPE_FREEMAP_LEAF;
+		ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_FREEMAP);
+		ref.copyid = HAMMER2_COPYID_LOCAL;
+		ref.vradix = 15;
+		ref.data_off = (zone + base) | 15;
+		ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
+		ref.check.freemap.bigmask = ~0U;
+		ref.check.freemap.icrc32 = CRC(leaves.data, mapBytes);
+		CHECK(WriteAt(fd, zone + base, leaves.data, mapBytes));
+	}
+	hammer2_blockset_t set = {};
+	if (size <= 4 * kGiB)
+		memcpy(&set, array, sizeof(set));
+	else {
+		Ref& ref = set.blockref[0];
+		ref.type = HAMMER2_BREF_TYPE_FREEMAP_NODE;
+		ref.keybits = 38;
+		ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_FREEMAP);
+		ref.copyid = HAMMER2_COPYID_LOCAL;
+		ref.vradix = 15;
+		ref.data_off = (base + kBlock) | 15;
+		ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
+		ref.check.freemap.bigmask = ~0U;
+		ref.check.freemap.avail = available;
+		ref.check.freemap.icrc32 = CRC(nodes.data, mapBytes);
+		CHECK(WriteAt(fd, base + kBlock, nodes.data, mapBytes));
+	}
+	header.freemap_blockset = set;
+	header.allocator_free = available;
+	return B_OK;
+}
+
+
+status_t
+Volume::_Commit()
+{
+	CHECK(_WriteMap());
+	CHECK(Barrier(fd));
+	header.freemap_tid = ++header.modify_tid;
+	header.icrc_sects[6] = CRC(&header.sroot_blockset, 512);
+	header.icrc_sects[7] = CRC(&header, 508);
+	header.icrc_volheader = CRC(&header, kBlock - 4);
+	unsigned slots = (size + HAMMER2_ZONE_BYTES64 - 1) / HAMMER2_ZONE_BYTES64;
+	if (slots > HAMMER2_NUM_VOLHDRS)
+		slots = HAMMER2_NUM_VOLHDRS;
+	fSlot = (fSlot + 1) % slots;
+	CHECK(WriteAt(fd, fSlot * HAMMER2_ZONE_BYTES64, &header, sizeof(header)));
+	return Barrier(fd);
+}
+
+
+status_t
+Volume::Sync()
+{
+	if (readOnly || !dirty)
+		return B_OK;
+	for (Node* node = root.next; node; node = node->next) {
+		if (!node->dirty)
+			continue;
+		Key id = node->inode.meta.inum;
+		size_t i = root.refs.Find(id);
+		bool exists = i < root.refs.count && root.refs.items[i].key == id;
+		if (!node->inode.meta.nlinks) {
+			if (exists)
+				root.refs.Remove(i);
+			continue;
+		}
+		Ref ref;
+		CHECK(_Save(*node, id, ref));
+		if (exists)
+			root.refs.items[i] = ref;
+		else
+			CHECK(root.refs.Insert(ref));
+	}
+	Key key = root.inode.meta.name_key;
+	Ref ref;
+	CHECK(_Save(root, key, ref));
+	size_t i = super.refs.Find(key);
+	if (i < super.refs.count && super.refs.items[i].key == key)
+		super.refs.items[i] = ref;
+	else
+		CHECK(super.refs.Insert(ref));
+	CHECK(_Save(super, 0, header.sroot_blockset.blockref[0]));
+	CHECK(_Commit());
+	for (Node* node = &root; node; node = node->next)
+		node->dirty = false;
+	dirty = false;
+	return B_OK;
+}
+
+
+status_t
+Volume::Format(const char* label)
+{
+	size &= ~HAMMER2_VOLUME_ALIGNMASK64;
+	if (size < kMinSize || size > kMaxSize || !label || !*label
+		|| strlen(label) > 255 || strchr(label, '/'))
+		return B_BAD_VALUE;
+	header.magic = HAMMER2_VOLUME_ID_HBO;
+	header.version = HAMMER2_VOL_VERSION_DEFAULT;
+	header.nvolumes = 1;
+	header.peer_type = 3;
+	header.total_size = header.volu_size = size;
+	header.boot_beg = HAMMER2_ZONE_SEG;
+	header.aux_beg = header.boot_end = header.boot_beg + HAMMER2_BOOT_MIN_BYTES;
+	header.allocator_beg = header.aux_end = header.aux_beg + HAMMER2_AUX_MIN_BYTES;
+	header.allocator_size = size - header.allocator_beg
+		- ((size - 1) / kGiB) * HAMMER2_ZONE_SEG;
+	header.modify_tid = 15;
+	memset(header.volu_loff + 1, 0xff, sizeof(header.volu_loff) - sizeof(Key));
+	memcpy(header.fstype.bytes, kTypeID, 16);
+	CHECK(RandomID(header.fsid));
+	super.Init(0, 0, "SUPROOT", HAMMER2_OBJTYPE_DIRECTORY, 0700);
+	super.inode.meta.name_key = 0;
+	super.inode.meta.pfs_type = HAMMER2_PFSTYPE_SUPROOT;
+	super.inode.meta.nlinks = 2;
+	CHECK(RandomID(super.inode.meta.pfs_fsid));
+	CHECK(RandomID(super.inode.meta.pfs_clid));
+	root.Init(1, 1, label, HAMMER2_OBJTYPE_DIRECTORY, 0755);
+	root.inode.meta.pfs_type = HAMMER2_PFSTYPE_MASTER;
+	root.inode.meta.op_flags = HAMMER2_OPFLAG_PFSROOT;
+	root.inode.meta.pfs_inum = HAMMER2_INODE_START;
+	CHECK(RandomID(root.inode.meta.pfs_fsid));
+	CHECK(RandomID(root.inode.meta.pfs_clid));
+	CHECK(_Map(false));
+	readOnly = false;
+	dirty = true;
+	CHECK(Sync());
+	for (unsigned i = 0; i < HAMMER2_NUM_VOLHDRS && i * HAMMER2_ZONE_BYTES64 < size; i++) {
+		if (i != fSlot)
+			CHECK(WriteAt(fd, i * HAMMER2_ZONE_BYTES64, &header, sizeof(header)));
+	}
+	return Barrier(fd);
+}
+
+
+status_t
+Volume::GetNode(Key id, Node*& node)
+{
+	if (!id || id >= HAMMER2_DIRHASH_VISIBLE)
+		return B_ENTRY_NOT_FOUND;
+	for (node = &root; node; node = node->next) {
+		if (node->inode.meta.inum == id)
+			return B_OK;
+	}
+	size_t i = root.refs.Find(id);
+	if (i == root.refs.count || root.refs.items[i].key != id)
+		return B_ENTRY_NOT_FOUND;
+	node = new(std::nothrow) Node;
+	if (!node)
+		return B_NO_MEMORY;
+	status_t result = Load(root.refs.items[i], *node);
+	if (result != B_OK || node->inode.meta.inum != id) {
+		delete node;
+		node = NULL;
+		return result == B_OK ? B_BAD_DATA : result;
+	}
+	node->next = root.next;
+	root.next = node;
+	return B_OK;
+}
+
+
+status_t
+Volume::EntryName(const Ref& ref, char* buffer)
+{
+	size_t length = ref.embed.dirent.namlen;
+	if (ref.type != HAMMER2_BREF_TYPE_DIRENT || !length || length > 255)
+		return B_BAD_DATA;
+	if (length <= sizeof(ref.check.buf))
+		memcpy(buffer, ref.check.buf, length);
+	else {
+		Buffer name(HAMMER2_ALLOC_MIN);
+		if (!name.data)
+			return B_NO_MEMORY;
+		CHECK(ReadBlock(ref, name.data, HAMMER2_ALLOC_MIN));
+		memcpy(buffer, name.data, length);
+	}
+	buffer[length] = 0;
+	return strlen(buffer) == length && !strchr(buffer, '/') ? B_OK : B_BAD_DATA;
+}
+
+
+status_t
+Volume::Lookup(Node& dir, const char* name, size_t& index)
+{
+	Key key = NameKey(name);
+	index = dir.refs.Find(key);
+	while (index < dir.refs.count
+		&& (dir.refs.items[index].key & ~HAMMER2_DIRHASH_LOMASK) == key) {
+		char found[256];
+		CHECK(EntryName(dir.refs.items[index], found));
+		if (strcmp(found, name) == 0)
+			return B_OK;
+		index++;
+	}
+	return B_ENTRY_NOT_FOUND;
+}
+
+
+status_t
+Volume::Link(Node& dir, const char* name, Node& node)
+{
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	size_t length = strlen(name);
+	if (length == 0 || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+		return B_BAD_VALUE;
+	if (length > 255)
+		return B_NAME_TOO_LONG;
+	size_t index;
+	status_t found = Lookup(dir, name, index);
+	if (found != B_ENTRY_NOT_FOUND)
+		return found == B_OK ? B_FILE_EXISTS : found;
+	Ref ref = {};
+	ref.key = NameKey(name);
+	index = dir.refs.Find(ref.key);
+	while (index < dir.refs.count && dir.refs.items[index].key == ref.key) {
+		if ((ref.key & HAMMER2_DIRHASH_LOMASK) == HAMMER2_DIRHASH_LOMASK)
+			return B_DEVICE_FULL;
+		ref.key++;
+		index++;
+	}
+	ref.type = HAMMER2_BREF_TYPE_DIRENT;
+	ref.copyid = HAMMER2_COPYID_LOCAL;
+	ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
+	ref.embed.dirent.inum = node.inode.meta.inum;
+	ref.embed.dirent.type = node.inode.meta.type;
+	ref.embed.dirent.namlen = length;
+	if (length <= sizeof(ref.check.buf))
+		memcpy(ref.check.buf, name, length);
+	else {
+		Buffer block(HAMMER2_ALLOC_MIN);
+		if (!block.data)
+			return B_NO_MEMORY;
+		memcpy(block.data, name, length);
+		CHECK(_Allocate(ref, block.data, 10));
+	}
+	CHECK(dir.refs.Insert(ref));
+	node.inode.meta.nlinks++;
+	node.dirty = dirty = true;
+	dir.Changed();
+	return B_OK;
+}
+
+
+status_t
+Volume::Create(Node& dir, const char* name, int type, int mode, Node*& node)
+{
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	if (strlen(name) > 255)
+		return B_NAME_TOO_LONG;
+	Key id = root.inode.meta.pfs_inum;
+	if (id < 2 || id >= HAMMER2_DIRHASH_VISIBLE - 1
+		|| (root.refs.Find(id) < root.refs.count
+			&& root.refs.items[root.refs.Find(id)].key == id))
+		return B_BAD_DATA;
+	node = new(std::nothrow) Node;
+	if (!node)
+		return B_NO_MEMORY;
+	node->Init(id, dir.inode.meta.inum, name, type, mode);
+	node->inode.meta.nlinks = 0;
+	node->inode.meta.comp_algo = dir.inode.meta.comp_algo;
+	status_t result = Link(dir, name, *node);
+	if (result != B_OK) {
+		delete node;
+		node = NULL;
+		return result;
+	}
+	root.inode.meta.pfs_inum++;
+	node->next = root.next;
+	root.next = node;
+	return B_OK;
+}
+
+
+status_t
+Volume::_ReadData(Node& node, Key offset, char* bytes)
+{
+	memset(bytes, 0, kBlock);
+	if (node.inode.meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA) {
+		if (offset == 0)
+			memcpy(bytes, node.inode.u.data, node.inode.meta.size);
+		return B_OK;
+	}
+	size_t i = node.refs.Find(offset);
+	if (i == node.refs.count || node.refs.items[i].key != offset)
+		return B_OK;
+	const Ref& ref = node.refs.items[i];
+	if (ref.type != HAMMER2_BREF_TYPE_DATA)
+		return B_BAD_DATA;
+	unsigned method = HAMMER2_DEC_COMP(ref.methods);
+	if (method <= HAMMER2_COMP_AUTOZERO)
+		return ReadBlock(ref, bytes, kBlock);
+	size_t size = PhysicalSize(ref);
+	Buffer input(size);
+	if (!input.data)
+		return B_NO_MEMORY;
+	CHECK(ReadBlock(ref, input.data, size));
+	if (method == HAMMER2_COMP_LZ4) {
+		uint32_t length;
+		memcpy(&length, input.data, sizeof(length));
+		if (!length || length > size - 4)
+			return B_BAD_DATA;
+		int decoded = LZ4_decompress_safe(input.data + 4, bytes, length, kBlock);
+		return decoded > 0 ? B_OK : B_BAD_DATA;
+	}
+	if (method == HAMMER2_COMP_ZLIB) {
+		uLongf length = kBlock;
+		return uncompress((Bytef*)bytes, &length, (Bytef*)input.data, size)
+			== Z_OK ? B_OK : B_BAD_DATA;
+	}
+	return B_NOT_SUPPORTED;
+}
+
+
+status_t
+Volume::_WriteData(Node& node, Key offset, char* bytes)
+{
+	size_t i = node.refs.Find(offset);
+	bool exists = i < node.refs.count && node.refs.items[i].key == offset;
+	if (bytes[0] == 0 && memcmp(bytes, bytes + 1, kBlock - 1) == 0) {
+		if (exists)
+			node.refs.Remove(i);
+		return B_OK;
+	}
+	Ref ref = {};
+	ref.type = HAMMER2_BREF_TYPE_DATA;
+	ref.key = offset;
+	ref.keybits = HAMMER2_PBUFRADIX;
+	Buffer packed(kBlock / 2);
+	unsigned method = node.inode.meta.comp_algo & 15;
+	unsigned radix = HAMMER2_PBUFRADIX;
+	size_t length = 0;
+	if (packed.data && method == HAMMER2_COMP_LZ4) {
+		uint32_t n = LZ4_compress_limitedOutput(bytes, packed.data + 4, kBlock,
+			kBlock / 2 - 4);
+		if (n) {
+			memcpy(packed.data, &n, 4);
+			length = n + 4;
+		}
+	} else if (packed.data && method == HAMMER2_COMP_ZLIB) {
+		uLongf n = kBlock / 2;
+		if (compress2((Bytef*)packed.data, &n, (Bytef*)bytes, kBlock, 6) == Z_OK)
+			length = n;
+	}
+	if (length) {
+		radix = 10;
+		while ((size_t(1) << radix) < length)
+			radix++;
+		ref.methods = method;
+		bytes = packed.data;
+	}
+	size_t physical = size_t(1) << radix;
+	Key hash = XXH64(bytes, physical, kSeed);
+	Ref& match = fDedup[hash % 64];
+	bool shared = false;
+	if (match.type && match.check.xxhash64.value == hash
+		&& PhysicalSize(match) == physical
+		&& HAMMER2_DEC_COMP(match.methods) == ref.methods) {
+		Buffer compare(physical);
+		if (compare.data && ReadBlock(match, compare.data, physical) == B_OK
+			&& memcmp(bytes, compare.data, physical) == 0) {
+			ref = match;
+			ref.key = offset;
+			shared = true;
+		}
+	}
+	if (!shared) {
+		CHECK(_Allocate(ref, bytes, radix));
+		match = ref;
+	}
+	if (exists)
+		node.refs.items[i] = ref;
+	else
+		CHECK(node.refs.Insert(ref));
+	return B_OK;
+}
+
+
+status_t
+Volume::Read(Node& node, Key pos, void* buffer, size_t& length)
+{
+	size_t wanted = length;
+	length = 0;
+	if (pos >= node.inode.meta.size || !wanted)
+		return B_OK;
+	if (wanted > node.inode.meta.size - pos)
+		wanted = node.inode.meta.size - pos;
+	Buffer block;
+	if (!block.data)
+		return B_NO_MEMORY;
+	while (length < wanted) {
+		size_t start = pos % kBlock;
+		size_t n = kBlock - start;
+		if (n > wanted - length)
+			n = wanted - length;
+		CHECK(_ReadData(node, pos - start, block.data));
+		memcpy((char*)buffer + length, block.data + start, n);
+		pos += n;
+		length += n;
+	}
+	return B_OK;
+}
+
+
+status_t
+Volume::Resize(Node& node, Key size)
+{
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	hammer2_inode_meta& m = node.inode.meta;
+	if (size > INT64_MAX || m.type == HAMMER2_OBJTYPE_DIRECTORY)
+		return B_BAD_VALUE;
+	if (m.op_flags & HAMMER2_OPFLAG_DIRECTDATA) {
+		if (size > HAMMER2_EMBEDDED_BYTES) {
+			if (m.size) {
+				Buffer block;
+				if (!block.data)
+					return B_NO_MEMORY;
+				memcpy(block.data, node.inode.u.data, m.size);
+				CHECK(_WriteData(node, 0, block.data));
+			}
+			m.op_flags &= ~HAMMER2_OPFLAG_DIRECTDATA;
+			memset(&node.inode.u, 0, sizeof(node.inode.u));
+		} else if (size != m.size) {
+			Key start = size < m.size ? size : m.size;
+			memset(node.inode.u.data + start, 0, HAMMER2_EMBEDDED_BYTES - start);
+		}
+	} else if (size < m.size) {
+		size_t tail = size % kBlock;
+		if (tail) {
+			Buffer block;
+			if (!block.data)
+				return B_NO_MEMORY;
+			CHECK(_ReadData(node, size - tail, block.data));
+			memset(block.data + tail, 0, kBlock - tail);
+			CHECK(_WriteData(node, size - tail, block.data));
+		}
+		node.refs.count = node.refs.Find((size + kBlock - 1) & ~Key(kBlock - 1));
+	}
+	m.size = size;
+	dirty = true;
+	node.Changed();
+	return B_OK;
+}
+
+
+status_t
+Volume::Write(Node& node, Key pos, const void* buffer, size_t& length)
+{
+	size_t wanted = length;
+	length = 0;
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	if (pos > INT64_MAX || wanted > INT64_MAX - pos
+		|| node.inode.meta.type == HAMMER2_OBJTYPE_DIRECTORY)
+		return B_BAD_VALUE;
+	if (!wanted)
+		return B_OK;
+	hammer2_inode_meta& m = node.inode.meta;
+	if (m.op_flags & HAMMER2_OPFLAG_DIRECTDATA) {
+		if (pos + wanted <= HAMMER2_EMBEDDED_BYTES) {
+			if (pos + wanted > m.size)
+				CHECK(Resize(node, pos + wanted));
+			memcpy(node.inode.u.data + pos, buffer, wanted);
+			length = wanted;
+			dirty = true;
+			node.Changed();
+			return B_OK;
+		}
+		Key oldSize = m.size;
+		CHECK(Resize(node, pos + wanted));
+		m.size = oldSize;
+	}
+	Buffer block;
+	if (!block.data)
+		return B_NO_MEMORY;
+	while (length < wanted) {
+		size_t start = pos % kBlock;
+		size_t n = kBlock - start;
+		if (n > wanted - length)
+			n = wanted - length;
+		if (n != kBlock)
+			CHECK(_ReadData(node, pos - start, block.data));
+		memcpy(block.data + start, (const char*)buffer + length, n);
+		CHECK(_WriteData(node, pos - start, block.data));
+		pos += n;
+		length += n;
+		if (m.size < pos)
+			m.size = pos;
+		node.Changed();
+		dirty = true;
+	}
+	return B_OK;
+}
+
+
+status_t
+Volume::Snapshot(const char* name, bool rollback)
+{
+	if (readOnly || dirty || root.next || !*name || strlen(name) > 255
+		|| strchr(name, '/'))
+		return B_BAD_VALUE;
+	Key key = NameKey(name);
+	size_t index = super.refs.Find(key);
+	bool found = index < super.refs.count && super.refs.items[index].key == key;
+	if (!rollback && found)
+		return B_FILE_EXISTS;
+	Node copy;
+	if (rollback) {
+		if (!found)
+			return B_ENTRY_NOT_FOUND;
+		CHECK(Load(super.refs.items[index], copy));
+		if (copy.inode.meta.pfs_subtype != HAMMER2_PFSSUBTYPE_SNAPSHOT
+			|| copy.inode.meta.name_len != strlen(name)
+			|| memcmp(copy.inode.filename, name, strlen(name)) != 0)
+			return B_BAD_VALUE;
+		root.inode.u = copy.inode.u;
+		root.inode.meta.pfs_inum = copy.inode.meta.pfs_inum;
+		root.refs.count = 0;
+		for (size_t i = 0; i < copy.refs.count; i++)
+			CHECK(root.refs.Insert(copy.refs.items[i]));
+	} else {
+		copy.inode = root.inode;
+		copy.inode.meta.name_key = key;
+		copy.inode.meta.name_len = strlen(name);
+		memset(copy.inode.filename, 0, sizeof(copy.inode.filename));
+		memcpy(copy.inode.filename, name, strlen(name));
+		copy.inode.meta.pfs_subtype = HAMMER2_PFSSUBTYPE_SNAPSHOT;
+		CHECK(RandomID(copy.inode.meta.pfs_fsid));
+		CHECK(RandomID(copy.inode.meta.pfs_clid));
+		Ref ref = {};
+		ref.key = key;
+		ref.flags = HAMMER2_BREF_FLAG_PFSROOT;
+		ref.type = HAMMER2_BREF_TYPE_INODE;
+		CHECK(_Allocate(ref, &copy.inode, 10));
+		CHECK(super.refs.Insert(ref));
+	}
+	root.inode.meta.pfs_lsnap_tid = header.modify_tid + 1;
+	dirty = true;
+	return Sync();
+}
+
+} // namespace Hammer2
