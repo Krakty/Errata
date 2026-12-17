@@ -35,6 +35,7 @@ SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
 SimpleTest posix_madvise_test : posix_madvise_test.c ;
 SimpleTest priority_test : priority_test.c ;
+SimpleTest pthread_cancel_exit_test : pthread_cancel_exit_test.c ;
 SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;

@@ -288,7 +288,8 @@ ethernet_send_data(net_device *_device, net_buffer *buffer)
 		return B_BAD_VALUE;
 	if (buffer->size > device->frame_size) {
 		// only the device can split a segmentation buffer
-		if ((buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0
+		if ((buffer->buffer_flags & (NET_BUFFER_TCP_SEGMENTATION
+				| NET_BUFFER_UDP_SEGMENTATION)) == 0
 			|| !device->supports_net_buffer
 			|| buffer->size > NET_DEVICE_TSO_MAX_SIZE + ETHER_HEADER_LENGTH)
 			return B_BAD_VALUE;
