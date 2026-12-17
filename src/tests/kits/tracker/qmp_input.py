@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Drives the keyboard and the absolute pointer (usb-tablet) of a QEMU guest
 # through its QMP socket, for the host-driven Tracker tests in this folder.
