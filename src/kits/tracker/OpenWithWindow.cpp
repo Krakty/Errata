@@ -56,8 +56,10 @@ All rights reserved.
 #include <NodeInfo.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <PathFinder.h>
 #include <Roster.h>
 #include <SpaceLayoutItem.h>
+#include <StringList.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
 
@@ -1684,6 +1686,37 @@ SearchForSignatureEntryList::RelationDescription(const BMessage* entriesToOpen,
 }
 
 
+/*!	Tracker add-ons are executables with an application signature and the
+	types they handle, so they are found as candidates. Those that are not
+	also applications have no application flags; launching them fails, so
+	they are not offered.
+*/
+static bool
+IsTrackerAddOnOnly(const Model* appModel)
+{
+	BEntry parent;
+	BPath parentPath;
+	if (BEntry(appModel->EntryRef()).GetParent(&parent) != B_OK
+		|| parent.GetPath(&parentPath) != B_OK) {
+		return false;
+	}
+
+	BStringList addOnPaths;
+	if (BPathFinder::FindPaths(B_FIND_PATH_ADD_ONS_DIRECTORY, "Tracker",
+			addOnPaths) != B_OK
+		|| !addOnPaths.HasString(parentPath.Path())) {
+		return false;
+	}
+
+	BFile* file = dynamic_cast<BFile*>(appModel->Node());
+	if (file == NULL)
+		return false;
+
+	uint32 flags;
+	return BAppFileInfo(file).GetAppFlags(&flags) != B_OK;
+}
+
+
 bool
 SearchForSignatureEntryList::CanOpenWithFilter(const Model* appModel,
 	const BMessage* entriesToOpen, const entry_ref* preferredApp)
@@ -1738,6 +1771,9 @@ SearchForSignatureEntryList::CanOpenWithFilter(const Model* appModel,
 	}
 
 	if (FSInTrashDir(appModel->EntryRef()))
+		return false;
+
+	if (IsTrackerAddOnOnly(appModel))
 		return false;
 
 	if (ShowAllApplications()) {
