@@ -415,7 +415,8 @@ Compositor::_Run()
 			continue;
 		}
 #endif
-		if (!fUsesRetrace) {
+		const bool explicitUpdates = fDesktop->HWInterface()->ShowsUpdatesOnly();
+		if (!fUsesRetrace && !explicitUpdates) {
 			_WaitForFrame();
 
 			bool wobbling = false;
@@ -432,7 +433,10 @@ Compositor::_Run()
 			continue;
 		}
 
-		// With a retrace, the frame is built first and only copied to the
+		if (explicitUpdates)
+			_WaitForFrame();
+
+		// With a hardware retrace, the frame is built first and copied to the
 		// screen in the vertical blank. Building it takes longer than the
 		// blank lasts, so building it after the retrace left the top of the
 		// screen to tear; the copy alone runs ahead of the scanout.
@@ -443,21 +447,8 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
-		// A frame that changes nothing on the screen doesn't wait: a
-		// display that only has a retrace when it is updated may not have
-		// one for it.
-		if (present.CountRects() > 0 || wobbling) {
+		if (!explicitUpdates && (present.CountRects() > 0 || wobbling))
 			_WaitForFrame();
-
-			// A screen that only shows updates doesn't tear while one is
-			// drawn: what changed while waiting goes with this frame, rather
-			// than with the next one, a whole update later.
-			if (fDesktop->HWInterface()->ShowsUpdatesOnly()
-				&& fDesktop->LockSingleWindow()) {
-				_CompositeDamage(&present);
-				fDesktop->UnlockSingleWindow();
-			}
-		}
 		_Present(present);
 		_FinishFrame();
 
@@ -488,11 +479,29 @@ Compositor::_WaitForFrame()
 		fReportedPacing = true;
 	}
 
-	if (!fUsesRetrace) {
-		if (system_time() < fNextFrame)
-			snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
-		fNextFrame = system_time() + kFrameInterval;
+	// On an explicit-update display the retrace acknowledges the last
+	// transfer. It can arrive long before the next refresh. Gather damage
+	// until that refresh before composing once, so a small independent
+	// update cannot consume the frame ahead of a moving window.
+	bigtime_t interval = kFrameInterval;
+	if (fUsesRetrace) {
+		if (!fDesktop->HWInterface()->ShowsUpdatesOnly())
+			return;
+
+		display_mode mode = {};
+		fDesktop->HWInterface()->GetMode(&mode);
+		const display_timing& timing = mode.timing;
+		if (timing.pixel_clock > 0 && timing.h_total > 0 && timing.v_total > 0) {
+			interval = (bigtime_t)timing.h_total * timing.v_total * 1000
+				/ timing.pixel_clock;
+			interval = max_c(4000, min_c(interval, 50000));
+		}
 	}
+
+	bigtime_t now = system_time();
+	if (now < fNextFrame)
+		snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
+	fNextFrame = max_c(now, fNextFrame) + interval;
 }
 
 
