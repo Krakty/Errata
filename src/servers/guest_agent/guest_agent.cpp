@@ -611,7 +611,7 @@ static std::string
 interface_short_name(const std::string& name)
 {
 	static const char kPrefix[] = "/dev/net/";
-	if (name.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0)
+	if (strncmp(name.c_str(), kPrefix, sizeof(kPrefix) - 1) != 0)
 		return name;
 
 	std::string rest = name.substr(sizeof(kPrefix) - 1);
