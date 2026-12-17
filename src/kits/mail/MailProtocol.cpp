@@ -13,6 +13,7 @@
 #include <Autolock.h>
 #include <Directory.h>
 #include <E-mail.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <Node.h>
 #include <NodeInfo.h>
@@ -295,6 +296,88 @@ BMailProtocol::_LoadFilter(const BMailAddOnSettings& settings)
 }
 
 
+/*!	Moves the mail \a file, at \a ref, to \a name in \a target on another
+	volume, where BEntry::MoveTo() fails with B_CROSS_DEVICE_LINK: copies the
+	data, the attributes and the permissions into a new file, removes the
+	original, and points \a file at the copy, at the same position, so that
+	the caller can go on writing the mail and its attributes.
+	Returns B_FILE_EXISTS if \a name already exists in \a target. On any
+	error the mail stays where it was.
+*/
+static status_t
+move_mail_across_volumes(const entry_ref& ref, BFile& file,
+	BDirectory& target, const char* name)
+{
+	BFile copy;
+	status_t status = target.CreateFile(name, &copy, true);
+	if (status != B_OK)
+		return status;
+
+	const size_t kBufferSize = 64 * 1024;
+	char* buffer = (char*)malloc(kBufferSize);
+	if (buffer == NULL)
+		status = B_NO_MEMORY;
+
+	off_t offset = 0;
+	while (status == B_OK) {
+		ssize_t bytesRead = file.ReadAt(offset, buffer, kBufferSize);
+		if (bytesRead <= 0) {
+			if (bytesRead < 0)
+				status = bytesRead;
+			break;
+		}
+		ssize_t bytesWritten = copy.WriteAt(offset, buffer, bytesRead);
+		if (bytesWritten != bytesRead)
+			status = bytesWritten < 0 ? bytesWritten : B_IO_ERROR;
+		offset += bytesRead;
+	}
+
+	char attributeName[B_ATTR_NAME_LENGTH];
+	file.RewindAttrs();
+	while (status == B_OK && file.GetNextAttrName(attributeName) == B_OK) {
+		attr_info info;
+		status = file.GetAttrInfo(attributeName, &info);
+		if (status != B_OK)
+			break;
+
+		char* data = (char*)malloc(info.size > 0 ? info.size : 1);
+		if (data == NULL) {
+			status = B_NO_MEMORY;
+			break;
+		}
+		ssize_t bytesRead = file.ReadAttr(attributeName, info.type, 0, data,
+			info.size);
+		ssize_t bytesWritten = bytesRead;
+		if (bytesRead >= 0) {
+			bytesWritten = copy.WriteAttr(attributeName, info.type, 0, data,
+				bytesRead);
+		}
+		free(data);
+		if (bytesRead != info.size || bytesWritten != bytesRead) {
+			status = bytesRead < 0 ? bytesRead
+				: bytesWritten < 0 ? bytesWritten : B_IO_ERROR;
+		}
+	}
+	free(buffer);
+
+	mode_t permissions;
+	if (status == B_OK && file.GetPermissions(&permissions) == B_OK)
+		copy.SetPermissions(permissions);
+
+	if (status == B_OK)
+		status = BEntry(&ref).Remove();
+	if (status != B_OK) {
+		BEntry(&target, name).Remove();
+		return status;
+	}
+
+	off_t position = file.Position();
+	file = copy;
+	file.Seek(position, SEEK_SET);
+	return B_OK;
+}
+
+
 BMailFilterAction
 BMailProtocol::_ProcessHeaderFetched(entry_ref& ref, BFile& file,
 	BMessage& attributes)
@@ -334,11 +417,14 @@ BMailProtocol::_ProcessHeaderFetched(entry_ref& ref, BFile& file,
 			if (uniqueNumber > 1)
 				workerName << "_" << uniqueNumber;
 
-			// TODO: support copying to another device!
 			// Rename() alone kept the mail in its folder; the filter asked
-			// for another directory.
+			// for another directory, which may be on another volume.
 			BEntry entry(&ref);
 			status = entry.MoveTo(&newParent, workerName);
+			if (status == B_CROSS_DEVICE_LINK) {
+				status = move_mail_across_volumes(ref, file, newParent,
+					workerName);
+			}
 
 			uniqueNumber++;
 		} while (status == B_FILE_EXISTS);

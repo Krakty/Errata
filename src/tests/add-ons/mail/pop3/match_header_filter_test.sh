@@ -16,7 +16,12 @@
 #    RFC 2047 encoded subject) must end up in Spam, mails 2 and 4 (spam only
 #    in the body) in the inbox;
 #  - plain text "spam" (matches anywhere in the field), action "Set flags
-#    to" "S": only mails 1 and 3 get MAIL:filter_flags.
+#    to" "S": only mails 1 and 3 get MAIL:filter_flags;
+#  - "*spam*", action "Move to" a folder on a second volume (a BFS image
+#    mounted on /match_header_test): BEntry::MoveTo() cannot move across
+#    volumes, so the mail has to be copied there with its attributes.
+#    Mails 1 and 3 must end up there, complete and with their MAIL:
+#    attributes, and nothing of them may stay in the inbox.
 #
 # Needs pop3_test_server.py (in this directory) running, reachable at
 # <server> <port> (from a QEMU guest, the host is 10.0.2.2), and
@@ -97,8 +102,51 @@ run_account spam flags S
 check "flags: mails in the inbox" "$(mails_in "$dest")" "1 2 3 4"
 check "flags: mails with MAIL:filter_flags" "$(flagged_in "$dest")" "1 3"
 
+# a folder on a second volume
+image=/boot/home/match_header_test_$$.img
+mountpoint=/match_header_test
+release() {
+	# Tracker looks at a new volume for a moment; retry until it lets go.
+	for _ in $(seq 10); do
+		df $mountpoint 2> /dev/null | grep -q match_header_test || return 0
+		unmount $mountpoint 2> /dev/null && return 0
+		sleep 1
+	done
+}
+dd if=/dev/zero of="$image" bs=1M count=16 2> /dev/null
+mkfs -q -t bfs "$image" match_header_test > /dev/null \
+	|| { echo "setup failed: mkfs"; exit 2; }
+mkdir -p $mountpoint
+mount "$image" $mountpoint || { echo "setup failed: mount"; exit 2; }
+mkdir -p $mountpoint/Spam
+
+run_account "*spam*" move "$mountpoint/Spam"
+check "move to another volume: mails in the inbox" "$(mails_in "$dest")" \
+	"2 4"
+check "move to another volume: mails there" \
+	"$(mails_in "$mountpoint/Spam")" "1 3"
+complete=""
+for f in "$mountpoint"/Spam/*; do
+	[ -f "$f" ] || continue
+	n=$(grep -ao "Message [0-9]\." "$f" | head -1 | tr -dc 0-9)
+	subject=$(catattr -d MAIL:subject "$f" 2> /dev/null)
+	type=$(catattr -d BEOS:TYPE "$f" 2> /dev/null)
+	echo "     $mountpoint/Spam: mail $n, MAIL:subject \"$subject\"," \
+		"BEOS:TYPE $type, $(stat -c %s "$f") bytes"
+	if [ -n "$subject" ] && [ "$type" = "text/x-email" ] \
+			&& grep -q "^Message-ID: <pop3-test-$n@" "$f"; then
+		complete="$complete $n"
+	fi
+done
+check "move to another volume: complete, with attributes" \
+	"$(echo $(echo $complete | tr ' ' '\n' | sort -n))" "1 3"
+
 $tool quit > /dev/null 2>&1
 $tool remove $name > /dev/null
 rm -rf "$dest"
+sleep 2
+release
+rmdir $mountpoint 2> /dev/null
+rm -f "$image"
 echo "$failures failure(s)"
 [ $failures -eq 0 ]
