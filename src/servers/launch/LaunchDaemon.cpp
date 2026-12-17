@@ -14,6 +14,7 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -569,6 +570,7 @@ struct _DeferredRestart {
 	LaunchDaemon*	daemon;
 	BString			name;
 	bigtime_t		delay;
+	uint32			generation;
 };
 
 
@@ -582,6 +584,7 @@ deferred_restart_thread(void* data)
 
 	BMessage message(kMsgRestartJob);
 	message.AddString("name", restart->name);
+	message.AddUInt32("generation", restart->generation);
 	status_t status = restart->daemon->PostMessage(&message);
 	if (status != B_OK) {
 		fprintf(stderr, "launch_daemon: could not post deferred restart "
@@ -636,7 +639,30 @@ LaunchDaemon::MessageReceived(BMessage* message)
 						static const bigtime_t kMinRestartInterval = 1000000;
 						bigtime_t elapsed
 							= system_time() - job->LastLaunchTime();
-						if (elapsed >= kMinRestartInterval) {
+
+						// On top of that, a service that keeps exiting soon
+						// after its launch (one that can't run at all, like
+						// Tracker without a display) is relaunched after
+						// longer and longer delays, up to a minute, instead
+						// of once a second forever.
+						RestartBackoff::Change change;
+						bigtime_t delay
+							= job->RestartBackoff().Exited(elapsed, &change);
+						if (change == RestartBackoff::kStarted) {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" exited "
+								"%.1f s after its launch, relaunching it with "
+								"increasing delays\n", job->Name(),
+								elapsed / 1000000.0);
+						} else if (change == RestartBackoff::kCapped) {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" keeps "
+								"exiting, relaunching it every %d s\n",
+								job->Name(), (int)(RestartBackoff::kMaxDelay
+									/ 1000000));
+						}
+						if (delay < kMinRestartInterval - elapsed)
+							delay = kMinRestartInterval - elapsed;
+
+						if (delay <= 0) {
 							_LaunchJob(job);
 						} else {
 							_DeferredRestart* restart
@@ -644,7 +670,9 @@ LaunchDaemon::MessageReceived(BMessage* message)
 							if (restart != NULL) {
 								restart->daemon = this;
 								restart->name = job->Name();
-								restart->delay = kMinRestartInterval - elapsed;
+								restart->delay = delay;
+								restart->generation
+									= job->RestartBackoff().Generation();
 
 								thread_id thread = spawn_thread(
 									deferred_restart_thread,
@@ -771,7 +799,11 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				break;
 
 			Job* job = FindJob(name);
-			if (job != NULL && !job->IsRunning()) {
+			if (job != NULL && !job->IsRunning()
+				&& message->GetUInt32("generation", 0)
+					== job->RestartBackoff().Generation()) {
+				// (a restart scheduled before the backoff was reset, by an
+				// explicit start, is stale)
 				// The throttle delay means real time passed since the
 				// B_TEAM_DELETED handler decided to defer this -- shutdown
 				// could have started in the meantime, same check as there.
@@ -995,6 +1027,8 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 	}
 
 	job->SetEnabled(true);
+	// an explicit start by the user ends any restart backoff
+	job->RestartBackoff().Reset();
 	_LaunchJob(job, FORCE_NOW);
 
 	BMessage reply((uint32)B_OK);
@@ -1402,6 +1436,10 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		info.SetBool("running", job->IsRunning());
 		info.SetBool("launched", job->IsLaunched());
 		info.SetBool("service", job->IsService());
+		if (job->RestartBackoff().IsBackingOff()) {
+			info.SetInt64("restart backoff",
+				job->RestartBackoff().Delay());
+		}
 
 		if (job->Target() != NULL)
 			info.SetString("target", job->Target()->Name());
