@@ -32,6 +32,7 @@ class EventStream;
 class Overlay;
 class RenderingBuffer;
 class ServerBitmap;
+class Compositor;
 
 
 // RenkuOS: collects the parts of the screen that changed, for a client that
@@ -148,6 +149,8 @@ public:
 	// cursor handling (these do their own Read/Write locking)
 			ServerCursorReference Cursor() const;
 			ServerCursorReference CursorAndDragBitmap() const;
+				void				SetCursorCompositor(Compositor* compositor);
+			void				NotifyScreenChanged(const BRegion& damage);
 	virtual	void				SetCursor(ServerCursor* cursor);
 	virtual	void				SetCursorVisible(bool visible);
 			bool				IsCursorVisible();
@@ -316,6 +319,7 @@ protected:
 			ObjectDeleter<buffer_clip>
 								fCursorAreaBackup;
 	mutable	BLocker				fFloatingOverlaysLock;
+			Compositor*			fCursorCompositor;
 			bool				fFramePending;
 			BRegion				fPendingCursorDamage;
 

@@ -46,6 +46,9 @@ public:
 			const std::vector<Corner>&
 								Corners() const { return fCorners; }
 
+			uint32				ShadowRevision() const { return fShadowRevision; }
+			uint8*				ShadowMask() const
+									{ return fMask.empty() ? NULL : &fMask[0]; }
 			bool				HasShadow() const { return fHasShadow; }
 			bool				IsGlow() const { return fIsGlow; }
 			rgb_color			GlowColor() const { return fGlowColor; }
@@ -85,6 +88,8 @@ private:
 			std::vector<Corner>	fCorners;
 			std::vector<BRect>	fShadowRects;
 			BRect				fShadowFrame;
+			uint32				fShadowRevision;
+	mutable	std::vector<uint8>	fMask;
 			BRect				fBounds;
 };
 

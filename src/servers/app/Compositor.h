@@ -114,6 +114,11 @@ private:
 			void				_InitGPU();
 			void				_ShutdownGPU();
 			bool				_DrawGPU(const BRegion& damage);
+			bool				_CompleteGPU();
+			void				_ReadGPU();
+			void				_StopScanout();
+			bool				fScanning;
+			bool				fSubmitted;
 #endif
 
 			struct Wobble;

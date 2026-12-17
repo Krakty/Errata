@@ -42,7 +42,7 @@ static const bigtime_t kFrameInterval = 16667;
 static const int32 kMaxDrawThreads = 8;
 static const int32 kBandsPerThread = 2;
 static const int32 kMinBandHeight = 16;
-static const int64 kMinBandedPixels = 256 * 256;
+static const int64 kMinBandedPixels = 512 * 512;
 
 // How long to wait for an application to zoom its window
 static const bigtime_t kZoomTimeout = 500000;
@@ -119,6 +119,8 @@ static const int32 kBlurReach = GlassBlur::kReach;
 Compositor::Compositor(Desktop* desktop)
 	:
 #ifdef HAVE_GPU_COMPOSITOR
+	fScanning(false),
+	fSubmitted(false),
 	fGPU(NULL),
 #endif
 	fDesktop(desktop),
@@ -268,6 +270,9 @@ Compositor::Flush()
 {
 	if (fDesktop->LockSingleWindow()) {
 		_CompositeDamage();
+#ifdef HAVE_GPU_COMPOSITOR
+		_ReadGPU();
+#endif
 		fDesktop->UnlockSingleWindow();
 	}
 }
@@ -279,6 +284,9 @@ Compositor::ScreenTaken()
 	{
 		// _Composite() looks at the owner of the screen with this held.
 		BAutolock _(fLock);
+#ifdef HAVE_GPU_COMPOSITOR
+		_StopScanout();
+#endif
 	}
 
 	// The application draws to the first page.
@@ -325,6 +333,31 @@ Compositor::_Run()
 		if (status != B_OK)
 			break;
 
+#ifdef HAVE_GPU_COMPOSITOR
+		if (fSubmitted) {
+			if (!_CompleteGPU())
+				continue;
+			_FinishFrame();
+			BAutolock locker(fDamageLock);
+			if (!fWakePending)
+				continue;
+		}
+		if (fGPU != NULL) {
+			if (system_time() < fNextFrame)
+				snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
+			fNextFrame = system_time() + kFrameInterval;
+			if (fDesktop->LockSingleWindow()) {
+				bool wobbling = _StepWobbles();
+				_CompositeDamage();
+				fDesktop->UnlockSingleWindow();
+				if (!fSubmitted || _CompleteGPU())
+					_FinishFrame();
+				if (wobbling)
+					_ScheduleFrame();
+			}
+			continue;
+		}
+#endif
 		if (!fUsesRetrace) {
 			_WaitForFrame();
 
@@ -420,8 +453,10 @@ Compositor::_CompositeDamage(BRegion* present)
 		fMoved.MakeEmpty();
 		fWakePending = false;
 		frame = ++fFrame;
-		if (find_thread(NULL) == fThread)
-			fInFrame.swap(fRequests);
+		if (find_thread(NULL) == fThread) {
+			fInFrame.insert(fInFrame.end(), fRequests.begin(), fRequests.end());
+			fRequests.clear();
+		}
 	}
 
 	// A window with direct access draws to its buffer on its own, and doesn't
@@ -731,9 +766,17 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// what is in between, like the desktop or a shadow.
 	bool cursorLocked = interface->LockFloatingOverlays();
 #ifdef HAVE_GPU_COMPOSITOR
-	if (!_DrawGPU(screenDamage))
+	if (_DrawGPU(screenDamage)) {
+		interface->NotifyScreenChanged(changed);
+		if (cursorLocked)
+			interface->UnlockFloatingOverlays();
+		interface->UnlockParallelAccess();
+		Composite(held);
+		return;
+	}
+	_StopScanout();
 #endif
-		_DrawBands(screenDamage);
+	_DrawBands(screenDamage);
 
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
@@ -1641,6 +1684,8 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 		}
 	}
 
+	uint8* cache = shape.ShadowMask();
+	int32 pitch = shape.ShadowFrame().IntegerWidth() + 1;
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
 		clipping_rect rect = region.RectAtInt(i);
@@ -1671,50 +1716,58 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
 			for (int32 x = 0; x < width; x++) {
 				const int32 px = rect.left + x;
-				uint32 alpha = 0;
-				for (size_t k = 0; k < rects.size(); k++) {
-					int32 top = (int32)rects[k].top;
-					int32 bottom = (int32)rects[k].bottom;
-					uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
-					uint32 value = columns[k * width + x] * rowValue;
+				uint8* cached = cache != NULL ? cache
+					+ (y - (int32)shape.ShadowFrame().top) * pitch
+					+ px - (int32)shape.ShadowFrame().left : NULL;
+				uint32 keep = cached != NULL ? *cached : 0;
+				if (keep == 0) {
+					uint32 alpha = 0;
+					for (size_t k = 0; k < rects.size(); k++) {
+						int32 top = (int32)rects[k].top;
+						int32 bottom = (int32)rects[k].bottom;
+						uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
+						uint32 value = columns[k * width + x] * rowValue;
 
-					bool rounded = false;
-					for (int32 c = 0; c < rowCornerCount; c++) {
-						const ShadowCorner& corner
-							= shadowCorners[rowCorners[c]];
-						int32 dx = corner.left
-							? corner.centerX - px : px - corner.centerX;
-						if (corner.rect != k || dx < 0)
-							continue;
+						bool rounded = false;
+						for (int32 c = 0; c < rowCornerCount; c++) {
+							const ShadowCorner& corner
+								= shadowCorners[rowCorners[c]];
+							int32 dx = corner.left
+								? corner.centerX - px : px - corner.centerX;
+							if (corner.rect != k || dx < 0)
+								continue;
 
-						int32 dy = corner.top
-							? corner.centerY - y : y - corner.centerY;
-						// Between two steps of the profile, or the curve
-						// would come out in steps.
-						float distance = corner.radius
-							- sqrtf((float)(dx * dx + dy * dy));
-						int32 below = (int32)floorf(distance);
-						uint32 fraction = (uint32)((distance - below) * 256);
-						uint32 edge = (EDGE(below) * (256 - fraction)
-							+ EDGE(below + 1) * fraction) >> 8;
-						int32 alongX = corner.left
-							? (int32)rects[k].right - px
-							: px - (int32)rects[k].left;
-						int32 alongY = corner.top
-							? bottom - y : y - top;
-						uint32 cornerValue
-							= corner.edgeAtRadius * EDGE(alongX) / 255
-							* (edge * EDGE(alongY) / 255);
-						if (!rounded || cornerValue < value)
-							value = cornerValue;
-						rounded = true;
+							int32 dy = corner.top
+								? corner.centerY - y : y - corner.centerY;
+							// Between two steps of the profile, or the curve
+							// would come out in steps.
+							float distance = corner.radius
+								- sqrtf((float)(dx * dx + dy * dy));
+							int32 below = (int32)floorf(distance);
+							uint32 fraction = (uint32)((distance - below) * 256);
+							uint32 edge = (EDGE(below) * (256 - fraction)
+								+ EDGE(below + 1) * fraction) >> 8;
+							int32 alongX = corner.left
+								? (int32)rects[k].right - px
+								: px - (int32)rects[k].left;
+							int32 alongY = corner.top
+								? bottom - y : y - top;
+							uint32 cornerValue
+								= corner.edgeAtRadius * EDGE(alongX) / 255
+								* (edge * EDGE(alongY) / 255);
+							if (!rounded || cornerValue < value)
+								value = cornerValue;
+							rounded = true;
+						}
+
+						if (value > alpha)
+							alpha = value;
 					}
 
-					if (value > alpha)
-						alpha = value;
+					keep = 255 - (alpha / 255) * strength / 255;
+					if (cached != NULL)
+						*cached = keep;
 				}
-
-				uint32 keep = 255 - (alpha / 255) * strength / 255;
 				if (mask) {
 					dst[0] = isGlow ? glow.blue : 0;
 					dst[1] = isGlow ? glow.green : 0;

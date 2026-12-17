@@ -35,7 +35,8 @@ WindowShape::WindowShape()
 	:
 	fHasShadow(false),
 	fIsGlow(false),
-	fGlowColor(make_color(0, 0, 0))
+	fGlowColor(make_color(0, 0, 0)),
+	fShadowRevision(0)
 {
 }
 
@@ -48,6 +49,27 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 	if (shape == fShape && hasShadow == fHasShadow && isGlow == fIsGlow
 		&& glowColor == fGlowColor && fullRegion == fFullRegion) {
 		return false;
+	}
+
+	// Translation leaves the shadow profile unchanged. Each drawing band
+	// owns separate rows of the mask while the window lock pins the shape.
+	bool translated = hasShadow && fHasShadow && !shape.empty()
+		&& shape.size() == fShape.size() && isGlow == fIsGlow
+		&& glowColor == fGlowColor;
+	if (translated) {
+		BPoint delta = shape[0].rect.LeftTop() - fShape[0].rect.LeftTop();
+		for (size_t i = 0; i < shape.size(); i++) {
+			Decorator::ShapeRect old = fShape[i];
+			old.rect.OffsetBy(delta);
+			if (!(old == shape[i])) {
+				translated = false;
+				break;
+			}
+		}
+	}
+	if (!translated) {
+		fShadowRevision++;
+		fMask.clear();
 	}
 
 	fShape = shape;
@@ -122,6 +144,10 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 		}
 		fShadowFrame.InsetBy(-kShadowMargin, -kShadowMargin);
 		fBounds = fBounds | fShadowFrame;
+		int64 size = (int64)(fShadowFrame.IntegerWidth() + 1)
+			* (fShadowFrame.IntegerHeight() + 1);
+		if (!translated && size > 0 && size <= 1024 * 1024)
+			fMask.resize(size, 0);
 	}
 
 	return true;
