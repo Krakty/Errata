@@ -312,6 +312,19 @@ draw_on_page(uint32 page, uint32 drawing)
 }
 
 
+//! How long drawing waits for a copy before it sleeps in the driver.
+static const bigtime_t kCopySpinTime = 200;
+
+
+static inline void
+cpu_relax()
+{
+#if defined(__i386__) || defined(__x86_64__)
+	__builtin_ia32_pause();
+#endif
+}
+
+
 /*!	Drawing is counted in the info shared with the driver, which app_server
 	does for every change it shows: the driver is only called when its
 	update thread waits for drawing to end, or drawing has to wait for it.
@@ -329,17 +342,32 @@ virtio_gpu_accelerant_draw_on_display_page(uint32 page, bool drawing)
 	}
 
 	if (drawing) {
-		atomic_add(&shared->page_drawers, 1);
-		if (atomic_get(&shared->copy_exclusive) == 0) {
-			atomic_add(&shared->draw_starts, 1);
-			return B_OK;
+		bigtime_t spinUntil = 0;
+		while (true) {
+			atomic_add(&shared->page_drawers, 1);
+			if (atomic_get(&shared->copy_exclusive) == 0) {
+				atomic_add(&shared->draw_starts, 1);
+				return B_OK;
+			}
+			// The driver copies the page alone.
+			if (atomic_add(&shared->page_drawers, -1) == 1
+				&& atomic_get(&shared->drawers_awaited) != 0) {
+				draw_on_page(page, VIRTIO_GPU_DRAWING_ENDED);
+			}
+
+			// The copy is over in a moment, mostly: waiting for it here
+			// spares sleeping in the driver, and being woken, which takes
+			// longer than the copy. It's waited for in the driver once it
+			// takes longer than that.
+			if (spinUntil == 0)
+				spinUntil = system_time() + kCopySpinTime;
+			while (atomic_get(&shared->copy_exclusive) != 0
+				&& system_time() < spinUntil) {
+				cpu_relax();
+			}
+			if (atomic_get(&shared->copy_exclusive) != 0)
+				return draw_on_page(page, VIRTIO_GPU_DRAWING_BEGINS);
 		}
-		// The driver copies the page alone: wait for it there.
-		if (atomic_add(&shared->page_drawers, -1) == 1
-			&& atomic_get(&shared->drawers_awaited) != 0) {
-			draw_on_page(page, VIRTIO_GPU_DRAWING_ENDED);
-		}
-		return draw_on_page(page, VIRTIO_GPU_DRAWING_BEGINS);
 	}
 
 	if (atomic_add(&shared->page_drawers, -1) == 1

@@ -187,8 +187,15 @@ typedef struct {
 													// much of it there is
 													// is counted in
 													// sharedInfo
-	bool					exclusiveWaited;		// drawing waited for
-													// that copy
+	virtio_gpu_pending_update	drawnUpdates[VIRTIO_GPU_MAX_PENDING_UPDATES];
+													// what was drawn while
+													// the update thread
+													// copied
+	bigtime_t				copiedUntil;			// when the newest
+													// update it copies came
+	bool					copyPostponed;			// the copy was drawn
+													// on by a new change:
+													// it waits for that
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 
