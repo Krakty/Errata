@@ -384,6 +384,21 @@ index f717c4e..771c91f 100644
 -   if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
 +   if (whandle->type == WINSYS_HANDLE_TYPE_FD ||
 +       whandle->type == WINSYS_HANDLE_TYPE_KMS) {
+diff --git a/src/util/u_process.c b/src/util/u_process.c
+index 6846acd..71b9b7c 100644
+--- a/src/util/u_process.c
++++ b/src/util/u_process.c
+@@ -163,2 +163,8 @@ __getProgramName()
+-   get_image_info(B_CURRENT_TEAM, &info);
+-   return strdup(info.name);
++   int32 cookie = 0;
++   while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++      if (info.type == B_APP_IMAGE) {
++         const char *slash = strrchr(info.name, '/');
++         return strdup(slash ? slash + 1 : info.name);
++      }
++   }
++   return strdup("");
 diff --git a/src/vulkan/wsi/wsi_common_renku.cpp b/src/vulkan/wsi/wsi_common_renku.cpp
 index fe8e961..2c577f7 100644
 --- a/src/vulkan/wsi/wsi_common_renku.cpp
