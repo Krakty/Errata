@@ -36,6 +36,7 @@
 
 #include <Accelerant.h>
 #include <Autolock.h>
+#include <TLS.h>
 #include <Cursor.h>
 #include <Directory.h>
 #include <FindDirectory.h>
@@ -1562,8 +1563,20 @@ AccelerantHWInterface::CopyBackToFront(const BRect& frame)
 
 // What a thread copies to the screen in InvalidateRegion(), to be shown in
 // one update: InvalidateRegion() runs in parallel in the drawing threads.
-static __thread BRegion* sCollectedUpdates = NULL;
-static __thread int32 sCollectedPage = -1;
+struct CollectedUpdates {
+	BRegion region;
+	int32 page;
+};
+
+
+static const int32 sUpdateSlot = tls_allocate();
+
+
+static CollectedUpdates*
+current_updates()
+{
+	return sUpdateSlot >= 0 ? (CollectedUpdates*)tls_get(sUpdateSlot) : NULL;
+}
 
 
 /*!	Copies the region to the screen like Invalidate() does for each of its
@@ -1572,22 +1585,22 @@ static __thread int32 sCollectedPage = -1;
 status_t
 AccelerantHWInterface::InvalidateRegion(const BRegion& region)
 {
-	if (!fExplicitUpdates || sCollectedUpdates != NULL)
+	if (!fExplicitUpdates || sUpdateSlot < 0 || current_updates() != NULL)
 		return HWInterface::InvalidateRegion(region);
 
 	// What is copied to the screen is drawn on the page the display shows:
 	// it waits until all of it is there.
 	const int32 page = fFlipping ? fShownPage : 0;
 	_DrawOnDisplayPage(page, true);
-	BRegion collected;
-	sCollectedUpdates = &collected;
-	sCollectedPage = -1;
+	CollectedUpdates collected;
+	collected.page = -1;
+	tls_set(sUpdateSlot, &collected);
 	status_t status = HWInterface::InvalidateRegion(region);
-	sCollectedUpdates = NULL;
+	tls_set(sUpdateSlot, NULL);
 	_DrawOnDisplayPage(page, false);
 
-	if (collected.CountRects() > 0)
-		_UpdateDisplay(sCollectedPage, collected);
+	if (collected.region.CountRects() > 0)
+		_UpdateDisplay(collected.page, collected.region);
 	return status;
 }
 
@@ -1741,19 +1754,19 @@ AccelerantHWInterface::_UpdateDisplay(int32 page, const BRegion& region)
 	if (!fExplicitUpdates || region.CountRects() == 0)
 		return B_OK;
 
-	if (sCollectedUpdates != NULL) {
-		if (sCollectedPage < 0 || sCollectedPage == page) {
-			sCollectedPage = page;
-			sCollectedUpdates->Include(&region);
-			return B_OK;
+	CollectedUpdates* collected = current_updates();
+	if (collected != NULL) {
+		status_t status = B_OK;
+		if (collected->page >= 0 && collected->page != page) {
+			// Send the previous page without collecting it again.
+			tls_set(sUpdateSlot, NULL);
+			status = _UpdateDisplay(collected->page, collected->region);
+			tls_set(sUpdateSlot, collected);
+			collected->region.MakeEmpty();
 		}
-		// another page: what was collected goes first
-		BRegion collected(*sCollectedUpdates);
-		int32 collectedPage = sCollectedPage;
-		sCollectedUpdates->MakeEmpty();
-		sCollectedPage = page;
-		sCollectedUpdates->Include(&region);
-		return _UpdateDisplay(collectedPage, collected);
+		collected->page = page;
+		collected->region.Include(&region);
+		return status;
 	}
 
 	RenderingBuffer* front = fFrontBuffer.Get();
@@ -1777,15 +1790,15 @@ AccelerantHWInterface::_UpdateDisplay(int32 page, const BRegion& region)
 	int32 count = update.CountRects();
 	if (count == 0)
 		return B_OK;
-	if (count > kMaxRects) {
-		clipping_rect bounds = update.FrameInt();
-		rects[0] = { bounds.left, bounds.top, bounds.right, bounds.bottom };
+	bool useBounds = count > kMaxRects;
+	if (useBounds)
 		count = 1;
-	} else {
-		for (int32 i = 0; i < count; i++) {
-			clipping_rect rect = update.RectAtInt(i);
-			rects[i] = { rect.left, rect.top, rect.right, rect.bottom };
-		}
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = useBounds ? update.FrameInt() : update.RectAtInt(i);
+		rects[i].left = rect.left;
+		rects[i].top = rect.top;
+		rects[i].right = rect.right;
+		rects[i].bottom = rect.bottom;
 	}
 	return fAccUpdateDisplay(page, rects, count);
 }
@@ -1799,7 +1812,7 @@ void
 AccelerantHWInterface::_DrawOnDisplayPage(int32 page, bool drawing)
 {
 	if (fAccDrawOnDisplayPage != NULL && fExplicitUpdates
-		&& sCollectedUpdates == NULL) {
+		&& current_updates() == NULL) {
 		fAccDrawOnDisplayPage(page, drawing);
 	}
 }

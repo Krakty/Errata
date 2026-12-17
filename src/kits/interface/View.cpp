@@ -52,6 +52,7 @@
 
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
 #include <InterfacePrivate.h>
@@ -7400,13 +7401,20 @@ renku_commit_gpu_view(BView* view, int fd, uint32 handle, uint32 stride,
 }
 
 
+BPrivate::PortLink*
+BView::_ServerLink() const
+{
+	return fOwner->fLink;
+}
+
+
 status_t
 BView::Private::CommitGPU(port_id port, int fd, uint32 handle, uint32 stride,
 	uint32 width, uint32 height)
 {
 	if (!fView->_CheckOwnerLockAndSwitchCurrent())
 		return B_BAD_VALUE;
-	BPrivate::PortLink* link = fView->fOwner->fLink;
+	BPrivate::PortLink* link = fView->_ServerLink();
 	port_info info;
 	if (get_port_info(link->SenderPort(), &info) != B_OK)
 		return B_BAD_PORT_ID;
@@ -7433,8 +7441,9 @@ BView::Private::CommitSurface(const BBitmap* bitmap, clipping_rect damage,
 		return B_BAD_VALUE;
 	}
 
-	SurfaceCommit commit = { bitmap->_ServerToken(), damage, port, serial };
-	BPrivate::PortLink* link = fView->fOwner->fLink;
+	BBitmap::Private source(const_cast<BBitmap*>(bitmap));
+	SurfaceCommit commit = { source.ServerToken(), damage, port, serial };
+	BPrivate::PortLink* link = fView->_ServerLink();
 	link->StartMessage(AS_VIEW_COMMIT_SURFACE);
 	link->Attach<SurfaceCommit>(commit);
 	status_t reply;
