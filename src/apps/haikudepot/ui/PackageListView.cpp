@@ -620,7 +620,7 @@ PackageColumn::DrawField(BField* field, BRect rect, BView* parent)
 			BString ratingAsText = "-";
 
 			if (isRatingValid)
-				ratingAsText.SetToFormat("%.1f", ratingField->Rating());
+				ratingAsText = LocaleUtils::FormatRating(ratingField->Rating());
 
 			float ratingAsTextWidth = parent->StringWidth(ratingAsText);
 
