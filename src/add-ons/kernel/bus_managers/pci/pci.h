@@ -253,6 +253,7 @@ private:
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
 
+			void			_AddHostBridgeWindows(uint8 domain);
 			void			_AddHostBridgeRootBusses(uint8 domain);
 
 			void			_DiscoverBus(PCIBus *bus);

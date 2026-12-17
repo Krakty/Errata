@@ -637,6 +637,61 @@ PCI::InitBus(PCIBus *bus)
 }
 
 
+/*!	Gives the first root bus of \a domain the windows of the _CRS of its
+	ACPI host bridge, for a controller that provides none: the x86 one with
+	configuration mechanism 1 or 2 (no MCFG table, an i440fx say). Without
+	windows, the BARs the firmware assigned are kept as they are, but a hot
+	added device gets none. As the x86 controller does, the legacy memory
+	below 1 MB (VGA, BIOS) is left out, and so are the legacy ISA ports
+	below 0x1000: the _CRS of an i440fx starts its I/O at port 0, and a hot
+	added device, whose BARs read 0, would otherwise keep its I/O BAR there.
+*/
+void
+PCI::_AddHostBridgeWindows(uint8 domain)
+{
+	domain_data *data = _GetDomainData(domain);
+	if (data == NULL || domain != 0)
+		return;
+
+	pci_host_bridge *bridges
+		= new(std::nothrow) pci_host_bridge[PCI_ACPI_MAX_HOST_BRIDGES];
+	if (bridges == NULL)
+		return;
+	int32 count = pci_acpi_get_host_bridges(bridges,
+		PCI_ACPI_MAX_HOST_BRIDGES);
+
+	uint8 rootBus = data->bus->bus;
+	for (int32 i = 0; i < count; i++) {
+		const pci_host_bridge &bridge = bridges[i];
+		if (bridge.segment != 0 || bridge.base_bus != rootBus)
+			continue;
+
+		int32 added = 0;
+		for (int32 j = 0; j < bridge.range_count; j++) {
+			pci_resource_range range = bridge.ranges[j];
+			if (range.type == B_IO_MEMORY && range.pci_address < 0x100000)
+				continue;
+			if (range.type == B_IO_PORT && range.pci_address < 0x1000) {
+				uint64 end = range.pci_address + range.size;
+				if (end <= 0x1000)
+					continue;
+				range.host_address += 0x1000 - range.pci_address;
+				range.pci_address = 0x1000;
+				range.size = end - 0x1000;
+			}
+			data->ranges.Add(range);
+			added++;
+		}
+		dprintf("PCI: host bridge %s: the controller has no windows, using "
+			"the %" B_PRId32 " of its _CRS for bus %u\n", bridge.path, added,
+			rootBus);
+		break;
+	}
+
+	delete[] bridges;
+}
+
+
 /*!	Adds the root busses of the ACPI host bridges of \a domain that the
 	PCI controller does not know: it provides the configuration space of a
 	whole segment, but only the root bus of the first host bridge (a QEMU
@@ -813,6 +868,10 @@ PCI::AddController(pci_controller_module_info *controller,
 	fDomainCount++;
 
 	InitDomainData(data);
+#if defined(__i386__) || defined(__x86_64__)
+	if (data.ranges.Count() == 0)
+		_AddHostBridgeWindows(domain);
+#endif
 
 	// Add resource ranges provided by the PCI controller
 	// to bus 0. These ranges will later be split up and given to
