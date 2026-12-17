@@ -4512,9 +4512,14 @@ fault_read_ahead_window(PageFaultContext& context, VMVnodeCache* cache,
 		window = fault_next_read_ahead_window(state.window, context.advice);
 		start = faultPage;
 		end = faultPage + min_c(window, kMaxFaultSyncPages);
-	} else if (state.misses >= kMaxFaultReadAroundMisses) {
-		// Reading around doesn't pay off. Only note where we are, so that
-		// sequential access is still recognized.
+	} else if (state.window == 0
+		|| faultPage + kFaultReadAroundPages <= state.start
+		|| faultPage >= state.end + kFaultReadAroundPages
+		|| state.misses >= kMaxFaultReadAroundMisses) {
+		// Read around only once a fault near the last one shows locality, so
+		// that the scattered first faults of a program don't read pages it
+		// never uses, and not when reading around doesn't pay off. Only note
+		// where we are, so that sequential access is still recognized.
 		state.start = faultPage;
 		state.end = faultPage + 1;
 		state.window = 1;
