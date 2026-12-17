@@ -114,6 +114,11 @@ SimpleTest CtrlTabShortcutTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest TextViewGoalColumnTest :
+	TextViewGoalColumnTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
