@@ -157,8 +157,15 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 bool
 WindowShape::Contains(const BPoint& where) const
 {
+	return CoverageAt(where) >= 128;
+}
+
+
+uint8
+WindowShape::CoverageAt(const BPoint& where) const
+{
 	if (!fEdgeRegion.Contains(where))
-		return true;
+		return 255;
 
 	for (size_t i = 0; i < fCorners.size(); i++) {
 		const Corner& corner = fCorners[i];
@@ -167,7 +174,7 @@ WindowShape::Contains(const BPoint& where) const
 
 		const uint8* coverage = CoverageFor(corner.radius);
 		if (coverage == NULL)
-			return true;
+			return 255;
 
 		int32 column = (int32)(where.x - corner.frame.left);
 		int32 row = (int32)(where.y - corner.frame.top);
@@ -176,9 +183,9 @@ WindowShape::Contains(const BPoint& where) const
 		if (corner.kind == LEFT_BOTTOM || corner.kind == RIGHT_BOTTOM)
 			row = corner.radius - 1 - row;
 
-		return coverage[row * corner.radius + column] >= 128;
+		return coverage[row * corner.radius + column];
 	}
-	return true;
+	return 255;
 }
 
 

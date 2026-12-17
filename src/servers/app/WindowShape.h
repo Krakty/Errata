@@ -62,6 +62,7 @@ public:
 			// Whether a point of the window counts as part of it. Less than
 			// half of a pixel that is cut off doesn't.
 			bool				Contains(const BPoint& where) const;
+			uint8				CoverageAt(const BPoint& where) const;
 
 	// The share of each pixel of a corner that belongs to the window, 0 - 255.
 	// The radius * radius pixels are for the left top corner.

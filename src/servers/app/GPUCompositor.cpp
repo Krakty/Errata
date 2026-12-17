@@ -66,6 +66,7 @@ struct Compositor::GPU {
 
 	void Prune(Desktop* desktop);
 	bool Shadow(const BRegion& region, const WindowShape& shape);
+	void DrawNativeEdges(const BRegion& native, Window* window, uint8 alpha);
 	void UploadMask(const BRegion& missing, BPoint origin);
 	Texture* Bind(WindowBufferHWInterface* source, bool importing = false);
 	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
@@ -505,6 +506,32 @@ Compositor::GPU::Shadow(const BRegion& region, const WindowShape& shape)
 
 
 void
+Compositor::GPU::DrawNativeEdges(const BRegion& native, Window* window,
+	uint8 alpha)
+{
+	WindowBufferHWInterface* source = window->BufferInterface();
+	BRegion solid(native);
+	for (int32 j = 0; j < native.CountRects(); j++) {
+		clipping_rect r = native.RectAtInt(j);
+		for (int32 y = r.top; y <= r.bottom; y++) {
+			for (int32 x = r.left; x <= r.right; x++) {
+				uint8 cover = window->Shape().CoverageAt(BPoint(x, y));
+				if (cover == 255)
+					continue;
+				BRect pixel(x, y, x, y);
+				solid.Exclude(pixel);
+				if (cover != 0) {
+					Draw(BRegion(pixel), cover * alpha / 255,
+						false, source);
+				}
+			}
+		}
+	}
+	Draw(solid, alpha, false, source);
+}
+
+
+void
 Compositor::GPU::UploadMask(const BRegion& missing, BPoint origin)
 {
 	uint32 stride = mask->BytesPerRow();
@@ -827,6 +854,7 @@ Compositor::_CollectGPU()
 			gpu.reading.push_back(resource);
 			source->Import(local);
 			texture->imported.Include(local);
+			texture->edges.Exclude(local);
 			texture->valid.Include(local);
 			RequestFrame(surface.port, surface.handle,
 				BRegion(local.OffsetByCopy(source->Buffer().Frame().LeftTop())));
@@ -921,9 +949,21 @@ Compositor::_DrawGPU(const BRegion& damage)
 				}
 			}
 			GPU::Texture* entry = gpu.Bind(source);
+			BRegion edge(layer->edge);
+			if (entry != NULL && entry->imported.CountRects() != 0) {
+				// Imported texels are already in native channel order. Don't
+				// overwrite them with a CPU mask or draw them as BGRA. Only
+				// the fringe needs per-pixel coverage.
+				BRegion native(entry->imported);
+				BPoint origin = source->Buffer().Frame().LeftTop();
+				native.OffsetBy(origin.x, origin.y);
+				native.IntersectWith(&edge);
+				edge.Exclude(&native);
+				gpu.DrawNativeEdges(native, window, layer->alpha);
+			}
 			if (entry != NULL && !source->Buffer().HasScreenLayout()) {
 				BPoint origin = source->Buffer().Frame().LeftTop();
-				BRegion missing(layer->edge);
+				BRegion missing(edge);
 				missing.OffsetBy(-origin.x, -origin.y);
 				if (entry->edges.CountRects() > 0 && entry->edgeAlpha == layer->alpha
 					&& entry->edgeRevision == window->Shape().ShadowRevision()) {
@@ -940,10 +980,10 @@ Compositor::_DrawGPU(const BRegion& damage)
 					_BlendEdges(gpu.mask, window, missing, layer->alpha, true);
 					gpu.UploadMask(missing, origin);
 				}
-				gpu.Draw(layer->edge, 255, true, NULL, &origin);
+				gpu.Draw(edge, 255, true, NULL, &origin);
 			} else {
-				_BlendEdges(gpu.mask, window, layer->edge, layer->alpha, true);
-				gpu.Draw(layer->edge, 255, true);
+				_BlendEdges(gpu.mask, window, edge, layer->alpha, true);
+				gpu.Draw(edge, 255, true);
 			}
 		}
 		gpu.Draw(layer->opaque, layer->alpha, false, source);
