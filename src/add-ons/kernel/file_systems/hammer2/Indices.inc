@@ -289,6 +289,10 @@ InitIndices(Mount& volume)
 		return B_OK;
 	if (status != B_OK || volume.readOnly)
 		return status;
+	// A native writer advances the volume transaction without maintaining
+	// RenkuOS indexes. Rebuild before serving the first query or flush.
+	if (volume.root.inode.meta.reservedE8[2] != volume.header.modify_tid)
+		volume.dirty = true;
 	if (volume.indices->refs.count) {
 		for (size_t i = 0; i < volume.indices->refs.count; i++) {
 			Node* index;

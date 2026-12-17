@@ -46,6 +46,7 @@ struct CachedPage {
 struct Waiter {
 	Waiter* next;
 	sem_id done;
+	bool fileOnly;
 	status_t result;
 };
 #endif
@@ -851,12 +852,16 @@ Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 
 
 static status_t
-Commit(Mount& volume)
+Commit(Mount& volume, bool fileOnly, SealedWrite* batch = NULL)
 {
 	Key start = Now();
 	status_t status = UpdateIndices(volume);
 	volume.stats.indexTime += Now() - start;
-	return status == B_OK ? volume.Sync() : status;
+	if (status != B_OK)
+		return status;
+	if (volume.indices && (volume.dirty || (volume.pending && !fileOnly)))
+		volume.root.inode.meta.reservedE8[2] = volume.header.modify_tid + 1;
+	return volume.Sync(fileOnly, batch);
 }
 
 
@@ -875,8 +880,20 @@ Flusher(void* data)
 		Waiter* list = volume.waiters;
 		volume.waiters = NULL;
 		status_t result = volume.failure;
-		if (result == B_OK && volume.dirty) {
-			result = Commit(volume);
+		bool fileOnly = list != NULL;
+		for (Waiter* waiter = list; waiter && fileOnly; waiter = waiter->next)
+			fileOnly = waiter->fileOnly;
+		if (result == B_OK && (volume.dirty || volume.pending)) {
+			SealedWrite batch;
+			result = Commit(volume, fileOnly, &batch);
+			if (result == B_OK && volume.Writing()) {
+				// Readers still see the immutable write via ReadBlock. New
+				// writers can fill the next group while the device flushes.
+				recursive_lock_unlock(&volume.lock);
+				result = batch.Submit(volume.fd);
+				recursive_lock_lock(&volume.lock);
+				volume.CompleteWrite();
+			}
 			// A failed publication barrier leaves the durable slot unknown.
 			if (result == B_IO_ERROR) {
 				volume.failure = result;
@@ -896,21 +913,23 @@ Flusher(void* data)
 
 
 static status_t
-Sync(fs_volume* fs)
+Flush(fs_volume* fs, bool fileOnly)
 {
 #ifdef FS_SHELL
 	Locked guard(fs);
-	return Commit(guard.volume);
+	return Commit(guard.volume, false);
 #else
 	Waiter waiter;
 	{
 		Locked guard(fs);
 		Mount& volume = guard.volume;
-		if (!volume.dirty || volume.readOnly)
+		if (volume.readOnly || (!volume.Writing() && !volume.dirty
+			&& (!volume.pending || fileOnly)))
 			return volume.failure;
 		waiter.done = create_sem(0, "hammer2 commit");
 		if (waiter.done < 0)
 			return waiter.done;
+		waiter.fileOnly = fileOnly;
 		waiter.next = volume.waiters;
 		volume.waiters = &waiter;
 		volume.stats.requests++;
@@ -957,7 +976,14 @@ FileSync(fs_volume* fs, fs_vnode* vnode, bool)
 		if (status != B_OK)
 			return status;
 	}
-	return Sync(fs);
+	return Flush(fs, true);
+}
+
+
+static status_t
+Sync(fs_volume* fs)
+{
+	return Flush(fs, false);
 }
 
 

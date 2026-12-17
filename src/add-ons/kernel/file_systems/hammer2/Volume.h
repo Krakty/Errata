@@ -109,6 +109,20 @@ struct Node {
 };
 
 
+struct SealedWrite {
+	SealedWrite() : data(NULL), length(0), offset(0), writeTime(0), barrierTime(0) {}
+	~SealedWrite() { free(data); }
+
+	status_t Submit(int fd);
+
+	uint8_t* data;
+	size_t length;
+	Key offset;
+	Key writeTime;
+	Key barrierTime;
+};
+
+
 class Volume {
 public:
 	Volume(int fd, Key size);
@@ -116,7 +130,9 @@ public:
 
 	status_t Format(const char* label);
 	status_t Mount(const char* label, bool readOnly);
-	status_t Sync();
+	status_t Sync(bool fileOnly = false, SealedWrite* batch = NULL);
+	bool Writing() const { return fWriting != NULL; }
+	void CompleteWrite();
 	status_t TrackMount();
 	void Prune();
 	size_t CacheSize() const;
@@ -143,10 +159,14 @@ public:
 	Node root;
 	Node* cursors;
 	Counters stats;
+	bool pending;
 	bool readOnly;
 	bool dirty;
 
 private:
+	void _Remember(const Ref& ref, const void* bytes, size_t size);
+	status_t _RecoverRoots();
+	status_t _SealRoot(Key parent, SealedWrite* batch);
 	unsigned _NextSlot() const;
 	status_t _Drain();
 	void _Cache(Node* node);
@@ -168,7 +188,13 @@ private:
 	uint8_t fMark;
 	uint8_t* fUsed;
 	uint8_t* fBatch;
+	uint8_t* fRecent;
+	Ref fRecentRefs[16];
+	unsigned fReplace;
 	Key fBatchBase;
+	SealedWrite* fWriting;
+	Key fRootOffset;
+	Key fRecoveryEnd;
 	size_t fBatchSize;
 	uint8_t* fNext;
 	Ref* fLeaves;
