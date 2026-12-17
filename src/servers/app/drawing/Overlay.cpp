@@ -234,28 +234,32 @@ Overlay::SetColorSpace(uint32 colorSpace)
 		return;
 
 	uint8 colorShift = 0, greenShift = 0, alphaShift = 0;
+	bool hasAlpha = true;
 	rgb_color colorKey = fColor;
 
 	switch (colorSpace) {
 		case B_RGB15:
+			// 5 bits per colour, 1 bit of alpha
 			greenShift = colorShift = 3;
 			alphaShift = 7;
 			break;
 		case B_RGB16:
+			// 5-6-5 bits, no alpha (Haiku ticket #13038: this used to shift
+			// the 8 bit alpha by 8, which only gave the 0 intended here)
 			colorShift = 3;
 			greenShift = 2;
-			alphaShift = 8;
+			hasAlpha = false;
 			break;
 	}
 
 	fWindow.red.value = colorKey.red >> colorShift;
 	fWindow.green.value = colorKey.green >> greenShift;
 	fWindow.blue.value = colorKey.blue >> colorShift;
-	fWindow.alpha.value = colorKey.alpha >> alphaShift;
+	fWindow.alpha.value = hasAlpha ? colorKey.alpha >> alphaShift : 0;
 	fWindow.red.mask = 0xff >> colorShift;
 	fWindow.green.mask = 0xff >> greenShift;
 	fWindow.blue.mask = 0xff >> colorShift;
-	fWindow.alpha.mask = 0xff >> alphaShift;
+	fWindow.alpha.mask = hasAlpha ? 0xff >> alphaShift : 0;
 }
 
 
