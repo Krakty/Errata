@@ -50,6 +50,12 @@ const Key kMaxSize = 256 * kGiB;
 const Key kMinSize = 32 * 1024 * 1024;
 const Key kSeed = 0x4d617474446c6c6eULL;
 
+struct Counters {
+	Key commits, writes, writeTime, mapTime, barrierTime, headerTime;
+	Key indexTime, pageHits, pageMisses, cacheBytes, nodes, requests;
+};
+
+
 Key Now();
 Key NameKey(const char* name);
 status_t RandomID(hammer2_uuid& id);
@@ -63,6 +69,7 @@ struct Refs {
 	size_t Find(Key key) const;
 	status_t Insert(const Ref& ref);
 	void Remove(size_t index);
+	void Trim();
 
 	Ref* items;
 	size_t count;
@@ -86,10 +93,17 @@ struct Node {
 	Node();
 	void Init(Key id, Key parent, const char* name, int type, int mode);
 	void Changed();
+	bool IsMetadataDir() const
+	{
+		return inode.meta.reservedD8 == kAttributes || inode.meta.reservedD8 == kIndices;
+	}
 
 	Inode inode;
 	Refs refs;
+	Refs chains;
 	Node* next;
+	Node* hashNext;
+	unsigned pins;
 	void* cache;
 	bool dirty;
 };
@@ -103,13 +117,16 @@ public:
 	status_t Format(const char* label);
 	status_t Mount(const char* label, bool readOnly);
 	status_t Sync();
+	status_t TrackMount();
+	void Prune();
+	size_t CacheSize() const;
 	status_t Check(bool reclaim);
 	status_t Snapshot(const char* name, bool rollback);
 	status_t GetNode(Key id, Node*& node);
 	status_t Directory(Node& owner, bool indices, bool create, Node*& dir);
 	status_t Auxiliary(Node& dir, const char* name, Node*& node);
 	status_t DropAttributes(Node& owner);
-	status_t EntryName(const Ref& ref, char* buffer);
+	status_t EntryName(const Ref& ref, char* buffer, bool metadata = false);
 	status_t Lookup(Node& dir, const char* name, size_t& index);
 	status_t Link(Node& dir, const char* name, Node& node);
 	status_t Create(Node& dir, const char* name, int type, int mode, Node*& node);
@@ -124,12 +141,19 @@ public:
 	Header header;
 	Node super;
 	Node root;
+	Node* cursors;
+	Counters stats;
 	bool readOnly;
 	bool dirty;
 
 private:
-	status_t _Collect(Refs& refs, const Ref* array, size_t count, int depth);
-	status_t _Pack(Ref* target, const Ref* refs, size_t count, int depth);
+	unsigned _NextSlot() const;
+	status_t _Drain();
+	void _Cache(Node* node);
+	void _Trace(const Ref& ref);
+	void _TraceTree();
+	status_t _Collect(Node& node, const Ref* array, size_t count, int depth);
+	status_t _Pack(Node& node, Ref* target, const Ref* refs, size_t count, int depth);
 	status_t _Save(Node& node, Key key, Ref& ref);
 	status_t _Allocate(Ref& ref, const void* data, unsigned radix);
 	status_t _Mark(const Ref& ref, int depth, bool checkData);
@@ -141,7 +165,16 @@ private:
 	status_t _WriteData(Node& node, Key offset, char* bytes);
 
 	unsigned fSlot;
+	uint8_t fMark;
 	uint8_t* fUsed;
+	uint8_t* fBatch;
+	Key fBatchBase;
+	size_t fBatchSize;
+	uint8_t* fNext;
+	Ref* fLeaves;
+	bool fChanged[256];
+	uint8_t* fPinned;
+	Node* fNodes[1024];
 	size_t fCursor;
 	Key fVisits;
 	Ref fDedup[64];

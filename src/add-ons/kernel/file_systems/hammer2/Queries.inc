@@ -33,27 +33,67 @@ struct QueryPolicy {
 		Hammer2::Node file;
 		Key count;
 		Key cursor;
-		Key page;
 		uint32 type;
-		IndexRecord rows[kFanout];
+		IndexRecord* rows;
+		IndexRecord embedded;
+
+		~IndexIterator()
+		{
+			Hammer2::Node** link = &volume->cursors;
+			while (*link && *link != &file)
+				link = &(*link)->next;
+			if (*link)
+				*link = file.next;
+		}
 
 		status_t LoadPage(Key number, size_t entries)
 		{
-			if (number == page)
-				return B_OK;
-			page = ~Key(0);
 			size_t size = entries * sizeof(IndexRecord);
-			status_t status = volume->Read(file, number * kBlock, rows, size);
-			if (status != B_OK)
-				return status;
-			if (size != entries * sizeof(IndexRecord))
-				return B_BAD_DATA;
+			CachedPage* page = NULL;
+			if (file.inode.meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA) {
+				if (entries != 1 || number != 0 || file.inode.meta.size != size)
+					return B_BAD_DATA;
+				memcpy(&embedded, file.inode.u.data, size);
+				rows = &embedded;
+			} else {
+				Key offset = number * kBlock;
+				size_t i = file.refs.Find(offset);
+				if (i == file.refs.count || file.refs.items[i].key != offset)
+					return B_BAD_DATA;
+				const Ref& ref = file.refs.items[i];
+				for (size_t j = 0; j < 16; j++) {
+					CachedPage* cached = volume->pages[j];
+					if (cached && cached->length == size && cached->type == type
+						&& memcmp(&cached->ref, &ref, sizeof(ref)) == 0) {
+						volume->stats.pageHits++;
+						rows = (IndexRecord*)cached->data;
+						return B_OK;
+					}
+				}
+				volume->stats.pageMisses++;
+				CachedPage*& slot = volume->pages[volume->replace++ % 16];
+				if (!slot)
+					slot = new(std::nothrow) CachedPage;
+				if (!slot)
+					return B_NO_MEMORY;
+				page = slot;
+				page->length = 0;
+				page->ref = ref;
+				page->type = type;
+				rows = (IndexRecord*)page->data;
+				status_t status = volume->Read(file, offset, rows, size);
+				if (status != B_OK)
+					return status;
+				if (size != entries * sizeof(IndexRecord))
+					return B_BAD_DATA;
+			}
 			for (size_t i = 0; i < entries; i++) {
 				if (rows[i].type != type || rows[i].length > 255
 					|| rows[i].length < (uint32)KeySize(type))
 					return B_BAD_DATA;
 			}
-			page = number;
+			if (page)
+				page->length = size;
 			return B_OK;
 		}
 	};
@@ -117,7 +157,8 @@ struct QueryPolicy {
 			memcpy(it->file.refs.items, refs.items, bytes);
 			it->file.refs.count = it->file.refs.capacity = refs.count;
 		}
-		it->page = ~Key(0);
+		it->file.next = index.volume->cursors;
+		index.volume->cursors = &it->file;
 		it->cursor = 0;
 		it->type = IndexGetType(index);
 		it->count = m.reservedE8[1];

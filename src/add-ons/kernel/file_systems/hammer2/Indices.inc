@@ -250,7 +250,7 @@ UpdateIndices(Mount& volume)
 	Node& dir = *volume.indices;
 	for (size_t i = 0; i < dir.refs.count; i++) {
 		char name[256];
-		status_t status = volume.EntryName(dir.refs.items[i], name);
+		status_t status = volume.EntryName(dir.refs.items[i], name, true);
 		Node* node;
 		if (status == B_OK)
 			status = volume.Auxiliary(dir, name, node);

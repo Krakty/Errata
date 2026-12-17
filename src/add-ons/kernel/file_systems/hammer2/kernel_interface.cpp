@@ -32,20 +32,70 @@ static void LiveChange(fs_volume*, Node&, const char*, int);
 static void LiveEntry(fs_volume*, Node&, Key, const char*, Key = 0, const char* = NULL);
 
 
+// Query cursors hold immutable references. The shared leaf cache is
+// bounded independently of the number of queries and of volume size.
+struct CachedPage {
+	Ref ref;
+	size_t length;
+	uint32 type;
+	uint8 data[kBlock];
+};
+
+
+#ifndef FS_SHELL
+struct Waiter {
+	Waiter* next;
+	sem_id done;
+	status_t result;
+};
+#endif
+
+
 struct Mount : Volume {
 	Mount(int device, Key bytes) : Volume(device, bytes), indices(NULL), queries(NULL)
 	{
+		memset(pages, 0, sizeof(pages));
+		replace = 0;
+#ifndef FS_SHELL
+		wake = -1;
+		worker = -1;
+		waiters = NULL;
+		stopping = false;
+		failure = B_OK;
+#endif
 		recursive_lock_init(&lock, "hammer2 volume");
 		recursive_lock_init(&ioLock, "hammer2 cache I/O");
 	}
 
 	~Mount()
 	{
+#ifndef FS_SHELL
+		if (worker >= 0) {
+			recursive_lock_lock(&lock);
+			stopping = true;
+			recursive_lock_unlock(&lock);
+			release_sem(wake);
+			wait_for_thread(worker, NULL);
+		}
+		if (wake >= 0)
+			delete_sem(wake);
+#endif
+		for (size_t i = 0; i < 16; i++)
+			delete pages[i];
 		recursive_lock_destroy(&ioLock);
 		recursive_lock_destroy(&lock);
 		close(fd);
 	}
 
+#ifndef FS_SHELL
+	sem_id wake;
+	thread_id worker;
+	Waiter* waiters;
+	bool stopping;
+	status_t failure;
+#endif
+	CachedPage* pages[16];
+	unsigned replace;
 	Node* indices;
 	QueryCookie* queries;
 	recursive_lock lock;
@@ -146,6 +196,7 @@ GetNode(fs_volume* fs, ino_t id, fs_vnode* vnode, int* type, uint32* flags, bool
 		if (!node->cache)
 			return B_NO_MEMORY;
 	}
+	node->pins++;
 	vnode->private_node = node;
 	vnode->ops = &sNodeOps;
 	*type = Mode(*node);
@@ -155,13 +206,17 @@ GetNode(fs_volume* fs, ino_t id, fs_vnode* vnode, int* type, uint32* flags, bool
 
 
 static status_t
-PutNode(fs_volume*, fs_vnode* vnode, bool)
+PutNode(fs_volume* fs, fs_vnode* vnode, bool)
 {
 	Node& node = Private(vnode);
-	if (node.cache) {
+	if (node.cache)
 		file_cache_delete(node.cache);
-		node.cache = NULL;
-	}
+	Locked guard(fs);
+	node.cache = NULL;
+	if (node.pins)
+		node.pins--;
+	if (!node.pins && !node.inode.meta.nlinks)
+		guard.volume.dirty = true;
 	return B_OK;
 }
 
@@ -354,6 +409,7 @@ CreateEntry(fs_volume* fs, fs_vnode* vnode, const char* name, int type,
 		*id = m.inum;
 		status = new_vnode(fs, *id, node, &sNodeOps);
 		if (status == B_OK) {
+			node->pins++;
 			node->cache = file_cache_create(fs->id, *id, 0);
 			status = node->cache
 				? publish_vnode(fs, *id, node, &sNodeOps, Mode(*node), 0)
@@ -590,7 +646,7 @@ ReadDir(fs_volume* fs, fs_vnode* dir, void* cookie, struct dirent* entry,
 		if (i == node.refs.count || cursor == ~Key(0))
 			return B_OK;
 		const Ref& ref = node.refs.items[i];
-		status_t status = guard.volume.EntryName(ref, name);
+		status_t status = guard.volume.EntryName(ref, name, node.IsMetadataDir());
 		if (status != B_OK)
 			return status;
 		entry->d_ino = ref.embed.dirent.inum;
@@ -632,9 +688,28 @@ Link(fs_volume* fs, fs_vnode* parent, const char* name, fs_vnode* target)
 }
 
 
+// remove_vnode() only marks an existing vnode. Bring an idle vnode off
+// the VFS unused list so the final put destroys it. Neither operation may
+// wait for page I/O while holding the volume lock.
+struct RemovedVnode {
+	explicit RemovedVnode(fs_volume* volume) : fs(volume), id(0) {}
+	~RemovedVnode()
+	{
+		if (id && get_vnode(fs, id, NULL) == B_OK) {
+			remove_vnode(fs, id);
+			put_vnode(fs, id);
+		}
+	}
+
+	fs_volume* fs;
+	Key id;
+};
+
+
 static status_t
 Remove(fs_volume* fs, fs_vnode* vnode, const char* name, bool directory)
 {
+	RemovedVnode removed(fs);
 	Locked guard(fs);
 	Node& dir = Private(vnode);
 	status_t status = Access(fs, vnode, W_OK | X_OK);
@@ -664,7 +739,7 @@ Remove(fs_volume* fs, fs_vnode* vnode, const char* name, bool directory)
 	dir.Changed();
 	node->dirty = guard.volume.dirty = true;
 	if (--node->inode.meta.nlinks == 0)
-		remove_vnode(fs, id);
+		removed.id = id;
 	LiveEntry(fs, *node, 0, NULL, dir.inode.meta.inum, name);
 	notify_entry_removed(fs->id, dir.inode.meta.inum, name, id);
 	return B_OK;
@@ -689,6 +764,7 @@ static status_t
 Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 	const char* newName)
 {
+	RemovedVnode removed(fs);
 	Locked guard(fs);
 	Volume& volume = guard.volume;
 	Node& source = Private(from);
@@ -762,7 +838,7 @@ Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 	if (replaced) {
 		replaced->dirty = true;
 		if (--replaced->inode.meta.nlinks == 0)
-			remove_vnode(fs, replaced->inode.meta.inum);
+			removed.id = replaced->inode.meta.inum;
 		LiveEntry(fs, *replaced, 0, NULL, target.inode.meta.inum, newName);
 		notify_entry_removed(fs->id, target.inode.meta.inum, newName,
 			replaced->inode.meta.inum);
@@ -775,11 +851,100 @@ Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 
 
 static status_t
+Commit(Mount& volume)
+{
+	Key start = Now();
+	status_t status = UpdateIndices(volume);
+	volume.stats.indexTime += Now() - start;
+	return status == B_OK ? volume.Sync() : status;
+}
+
+
+#ifndef FS_SHELL
+static int32
+Flusher(void* data)
+{
+	Mount& volume = *(Mount*)data;
+	for (;;) {
+		acquire_sem_etc(volume.wake, 1, B_RELATIVE_TIMEOUT, 500000);
+		recursive_lock_lock(&volume.lock);
+		if (volume.stopping) {
+			recursive_lock_unlock(&volume.lock);
+			return B_OK;
+		}
+		Waiter* list = volume.waiters;
+		volume.waiters = NULL;
+		status_t result = volume.failure;
+		if (result == B_OK && volume.dirty) {
+			result = Commit(volume);
+			// A failed publication barrier leaves the durable slot unknown.
+			if (result == B_IO_ERROR) {
+				volume.failure = result;
+				volume.readOnly = true;
+			}
+		}
+		recursive_lock_unlock(&volume.lock);
+		while (list) {
+			Waiter* next = list->next;
+			list->result = result;
+			release_sem(list->done);
+			list = next;
+		}
+	}
+}
+#endif
+
+
+static status_t
 Sync(fs_volume* fs)
 {
+#ifdef FS_SHELL
 	Locked guard(fs);
-	status_t status = UpdateIndices(guard.volume);
-	return status == B_OK ? guard.volume.Sync() : status;
+	return Commit(guard.volume);
+#else
+	Waiter waiter;
+	{
+		Locked guard(fs);
+		Mount& volume = guard.volume;
+		if (!volume.dirty || volume.readOnly)
+			return volume.failure;
+		waiter.done = create_sem(0, "hammer2 commit");
+		if (waiter.done < 0)
+			return waiter.done;
+		waiter.next = volume.waiters;
+		volume.waiters = &waiter;
+		volume.stats.requests++;
+		if (!waiter.next)
+			release_sem(volume.wake);
+	}
+	// This stack entry must remain live through completion of both barriers.
+	while (acquire_sem(waiter.done) == B_INTERRUPTED) {
+	}
+	delete_sem(waiter.done);
+	return waiter.result;
+#endif
+}
+
+
+static status_t
+Ioctl(fs_volume* fs, fs_vnode*, void*, uint32 op, void* buffer, size_t length)
+{
+	if (op != 'H2st' || length != sizeof(Counters))
+		return B_DEV_INVALID_IOCTL;
+	Counters result;
+	{
+		Locked guard(fs);
+		Mount& volume = guard.volume;
+		result = volume.stats;
+		result.cacheBytes = volume.CacheSize() + sizeof(Mount) - sizeof(Volume);
+		for (size_t i = 0; i < 16; i++) {
+			if (volume.pages[i])
+				result.cacheBytes += sizeof(CachedPage);
+		}
+		for (Node* node = &volume.root; node; node = node->next)
+			result.nodes++;
+	}
+	return user_memcpy(buffer, &result, sizeof(result));
 }
 
 
@@ -856,6 +1021,23 @@ MountVolume(fs_volume* fs, const char* path, uint32 flags, const char* args,
 	status_t status = volume->Volume::Mount(label, ro);
 	if (status == B_OK)
 		status = InitIndices(*volume);
+	if (status == B_OK)
+		status = volume->TrackMount();
+#ifndef FS_SHELL
+	if (status == B_OK && !volume->readOnly) {
+		volume->wake = create_sem(0, "hammer2 flush");
+		if (volume->wake < 0)
+			status = volume->wake;
+		else {
+			volume->worker = spawn_kernel_thread(Flusher, "hammer2 flusher",
+				B_NORMAL_PRIORITY, volume);
+			if (volume->worker < 0)
+				status = volume->worker;
+			else
+				status = resume_thread(volume->worker);
+		}
+	}
+#endif
 	if (status == B_OK) {
 		fs->private_volume = volume;
 		fs->ops = &sVolumeOps;
@@ -941,7 +1123,7 @@ fs_volume_ops sVolumeOps = {
 fs_vnode_ops sNodeOps = {
 	Lookup, NULL, PutNode, PutNode,
 	CanPage, ReadPages, WritePages, NULL, NULL, NULL,
-	NULL, NULL, NULL, NULL, FileSync,
+	Ioctl, NULL, NULL, NULL, FileSync,
 	ReadLink, MakeSymlink, Link, Unlink, Rename,
 	Access, ReadStat, WriteStat, NULL,
 	Create, Open, Close, Close, Read, Write,
