@@ -2,3 +2,7 @@ SubDir HAIKU_TOP src tests apps webpositive ;
 
 SimpleTest QuitWithQueuedEventsTest : QuitWithQueuedEventsTest.cpp
 	: be [ TargetLibsupc++ ] ;
+
+SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
+	: be [ TargetLibsupc++ ] ;
+
