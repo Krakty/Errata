@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #20535: when a file that matched was changed so that it no longer
  * matches, TextSearch's live update kept it in the results. The update greps

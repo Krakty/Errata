@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #16360: TextSearch sometimes listed results without a file name,
  * which could not be opened. TextSearch runs several grep processes at once
