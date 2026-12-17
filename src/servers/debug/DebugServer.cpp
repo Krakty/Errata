@@ -42,6 +42,9 @@
 static const char* kDebuggerSignature = "application/x-vnd.Haiku-Debugger";
 static const int32 MSG_DEBUG_THIS_TEAM = 'dbtt';
 
+// how long the Debugger may take to take over a team
+static const bigtime_t kHandoverTimeout = 30000000;
+
 
 //#define TRACE_DEBUG_SERVER
 #ifdef TRACE_DEBUG_SERVER
@@ -223,7 +226,8 @@ public:
 	status_t PushMessage(DebugMessage *message);
 
 private:
-	status_t _PopMessage(DebugMessage *&message);
+	status_t _PopMessage(DebugMessage *&message,
+		bigtime_t deadline = B_INFINITE_TIMEOUT);
 
 	thread_id _EnterDebugger(bool saveReport);
 	status_t _SetupGDBArguments(BStringList &arguments, bool usingConsoled);
@@ -533,12 +537,17 @@ TeamDebugHandler::PushMessage(DebugMessage *message)
 
 
 status_t
-TeamDebugHandler::_PopMessage(DebugMessage *&message)
+TeamDebugHandler::_PopMessage(DebugMessage *&message, bigtime_t deadline)
 {
 	// acquire the semaphore
 	status_t error;
 	do {
-		error = acquire_sem(fMessageCountSem);
+		if (deadline == B_INFINITE_TIMEOUT)
+			error = acquire_sem(fMessageCountSem);
+		else {
+			error = acquire_sem_etc(fMessageCountSem, 1, B_ABSOLUTE_TIMEOUT,
+				deadline);
+		}
 	} while (error == B_INTERRUPTED);
 
 	if (error != B_OK)
@@ -1005,10 +1014,14 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 
 	// ask the user whether to debug or kill the team
 	if (_IsGUIServer()) {
-		// App server, input server, or registrar. We always debug those.
-		// if not specifically overridden.
+		// App server, input server, or registrar. Handing those to the
+		// Debugger on the console made the crashed thread wait, holding its
+		// locks, until someone typed there: a crash froze the display for
+		// good. Write a report and let them die, so that the launch_daemon
+		// restarts them, unless the settings ask for something else
+		// ("executable_actions { app_server debug }").
 		if (!explicitActionFound)
-			debugAction = kActionDebugTeam;
+			debugAction = kActionSaveReportTeam;
 	} else if (debugAction == kActionPromptUser && USE_GUI
 		&& _AreGUIServersAlive() && _InitGUI() == B_OK) {
 		// normal app -- tell the user
@@ -1025,6 +1038,10 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 			debugAction = kActionKillTeam;
 		}
 		_NotifyRegistrar(fTeam, false, debugAction != kActionKillTeam);
+	} else if (debugAction == kActionPromptUser) {
+		// There is nobody to ask (no GUI): don't leave the team waiting
+		// for an answer on the console.
+		debugAction = kActionSaveReportTeam;
 	}
 
 	return debugAction;
@@ -1233,15 +1250,29 @@ TeamDebugHandler::_HandlerThread()
 		_WriteCoreFile();
 		debugAction = kActionKillTeam;
 	} else if (debugAction == kActionSaveReportTeam
-		&& !_IsDebuggerAvailable()) {
+		&& (!_IsDebuggerAvailable() || _IsGUIServer()
+			|| !_AreGUIServersAlive())) {
+		// Write the report ourselves when the Debugger is missing, or when
+		// it can't run: it is an application, and needs the GUI servers.
 		_SaveReport();
 		debugAction = kActionKillTeam;
 	} else if ((debuggerThread = _EnterDebugger(
 			debugAction == kActionSaveReportTeam)) >= 0) {
-		// wait for the "handed over" or a "team deleted" message
+		// wait for the "handed over" or a "team deleted" message, but not
+		// forever: a Debugger that never takes over must not keep the team
+		// stopped (with whatever locks its crashed thread holds)
 		bool terminate = false;
+		bigtime_t deadline = system_time() + kHandoverTimeout;
 		do {
-			error = _PopMessage(message);
+			error = _PopMessage(message, deadline);
+			if (error == B_TIMED_OUT) {
+				debug_printf("debug_server: The debugger did not take over "
+					"team %" B_PRId32 " within %" B_PRId64 " s, killing it.\n",
+					fTeam, kHandoverTimeout / 1000000);
+				kill_thread(debuggerThread);
+				debugAction = kActionKillTeam;
+				break;
+			}
 			if (error != B_OK) {
 				debug_printf("TeamDebugHandler::_HandlerThread(): Failed to "
 					"pop message: %s", strerror(error));
