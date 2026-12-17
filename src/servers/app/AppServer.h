@@ -55,6 +55,8 @@ private:
 private:
 			BObjectList<Desktop> fDesktops;
 			BLocker				fDesktopLock;
+			bool				fDesktopAvailableNotified;
+			bool				fDesktopFailureLogged;
 };
 
 

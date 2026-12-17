@@ -39,4 +39,9 @@ SimpleTest service_restart_backoff_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest headless_desktop_jobs_test :
+	headless_desktop_jobs_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SubInclude HAIKU_TOP src tests servers launch tools ;

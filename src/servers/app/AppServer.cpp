@@ -13,6 +13,7 @@
 #include "AppServer.h"
 
 #include <syslog.h>
+#include <unistd.h>
 
 #include <AutoDeleter.h>
 #include <LaunchRoster.h>
@@ -36,6 +37,11 @@
 #endif
 
 
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+static const char* kDesktopAvailableEvent = "desktop_available";
+#endif
+
+
 // Globals
 port_id gAppServerPort;
 BTokenSpace gTokenSpace;
@@ -52,7 +58,9 @@ AppServer::AppServer(status_t* status)
 	:
 	SERVER_BASE("application/x-vnd.Haiku-app_server", "picasso", -1, false,
 		status),
-	fDesktopLock("AppServerDesktopLock")
+	fDesktopLock("AppServerDesktopLock"),
+	fDesktopAvailableNotified(false),
+	fDesktopFailureLogged(false)
 {
 	openlog("app_server", 0, LOG_DAEMON);
 
@@ -84,6 +92,13 @@ AppServer::AppServer(status_t* status)
 	// Inform the registrar we've (re)started.
 	BMessage request(kMsgAppServerStarted);
 	BRoster::Private().SendTo(&request, NULL, false);
+
+	// The desktop session (Tracker, Deskbar and so on) waits for this event:
+	// set up the desktop of the session's user now to find out whether there
+	// is a display to show one on.
+	BLaunchRoster().RegisterEvent(BMessenger(this), kDesktopAvailableEvent,
+		B_STICKY_EVENT);
+	_CreateDesktop(getuid(), NULL);
 #endif
 }
 
@@ -194,14 +209,26 @@ AppServer::_CreateDesktop(uid_t userID, const char* targetScreen)
 			status = B_NO_MEMORY;
 
 		if (status != B_OK) {
-			syslog(LOG_ERR, "Cannot initialize Desktop object: %s\n",
-				strerror(status));
+			// Without a display, every application that starts asks again;
+			// say it once.
+			if (!fDesktopFailureLogged) {
+				syslog(LOG_ERR, "Cannot initialize Desktop object: %s\n",
+					strerror(status));
+				fDesktopFailureLogged = true;
+			}
 			return NULL;
 		}
 	} catch (...) {
 		// there is obviously no memory left
 		return NULL;
 	}
+
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	if (!fDesktopAvailableNotified) {
+		BLaunchRoster().NotifyEvent(BMessenger(this), kDesktopAvailableEvent);
+		fDesktopAvailableNotified = true;
+	}
+#endif
 
 	return desktop.Detach();
 }

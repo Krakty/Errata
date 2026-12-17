@@ -10,7 +10,8 @@
 Target::Target(const char* name)
 	:
 	BaseJob(name),
-	fLaunched(false)
+	fLaunched(false),
+	fRequested(false)
 {
 }
 
@@ -26,6 +27,13 @@ void
 Target::SetLaunched(bool launched)
 {
 	fLaunched = launched;
+}
+
+
+void
+Target::SetRequested(bool requested)
+{
+	fRequested = requested;
 }
 
 

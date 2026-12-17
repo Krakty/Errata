@@ -546,11 +546,14 @@ LaunchDaemon::ReadyToRun()
 	_InitJobs(NULL);
 	_LaunchJobs(NULL);
 
-	// Launch run targets (ignores events)
+	// Launch run targets; those that wait for an event are launched when
+	// it triggers
 	for (int32 index = 0; index < fRunTargets.CountStrings(); index++) {
 		Target* target = FindTarget(fRunTargets.StringAt(index));
-		if (target != NULL)
+		if (target != NULL) {
+			target->SetRequested(true);
 			_LaunchJobs(target);
+		}
 	}
 
 	if (fUserMode)
@@ -838,7 +841,10 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			Target* target = FindTarget(name);
 			if (target != NULL) {
 				fLog.EventTriggered(target, event);
-				_LaunchJobs(target);
+				// The event only starts targets the session asked for;
+				// the run block picks one of first_boot and desktop.
+				if (target->IsRequested())
+					_LaunchJobs(target);
 				break;
 			}
 			break;
@@ -960,6 +966,7 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	if (message->FindMessage("data", &data) == B_OK)
 		target->AddData(data.GetString("name"), data);
 
+	target->SetRequested(true);
 	_LaunchJobs(target);
 
 	BMessage reply((uint32)B_OK);
@@ -2113,6 +2120,16 @@ LaunchDaemon::_ResolveExternalEvents(ExternalEventSource* eventSource,
 			iterator++) {
 		Event* externalEvent = Events::ResolveExternalEvent(iterator->second->Event(),
 			name, eventSource->Flags());
+		if (externalEvent != NULL)
+			eventSource->AddDestination(externalEvent);
+	}
+
+	// Targets can wait for an event as well (for example, the desktop
+	// target waits until the app_server has a desktop)
+	for (TargetMap::iterator iterator = fTargets.begin();
+			iterator != fTargets.end(); iterator++) {
+		Event* externalEvent = Events::ResolveExternalEvent(
+			iterator->second->Event(), name, eventSource->Flags());
 		if (externalEvent != NULL)
 			eventSource->AddDestination(externalEvent);
 	}

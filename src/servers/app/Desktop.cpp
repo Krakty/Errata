@@ -531,8 +531,14 @@ Desktop::Init()
 		fWorkspaces[0].StoredScreenConfiguration(),
 		fWorkspaces[0].CurrentScreenConfiguration());
 	if (status != B_OK) {
-		debug_printf("app_server: Failed to initialize virtual screen configuration: %s\n",
-			strerror(status));
+		// Without a display this fails for every application that starts;
+		// say it once.
+		static bool sReported = false;
+		if (!sReported) {
+			debug_printf("app_server: Failed to initialize virtual screen "
+				"configuration: %s\n", strerror(status));
+			sReported = true;
+		}
 		return status;
 	}
 
