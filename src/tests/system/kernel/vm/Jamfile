@@ -13,6 +13,7 @@ SimpleTest mmap_cut_busy_test : mmap_cut_busy_test.c ;
 SimpleTest mmap_invalid_tests : mmap_invalid_tests.cpp ;
 SimpleTest mmap_fixed_test : mmap_fixed_test.cpp ;
 SimpleTest mmap_read_self_test : mmap_read_self_test.cpp ;
+SimpleTest mmap_eof_test : mmap_eof_test.cpp ;
 
 SimpleTest madvise_test : madvise_test.cpp ;
 
