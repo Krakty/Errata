@@ -78,8 +78,6 @@ private:
 			struct font_mapping;
 
 			struct cached_font_file {
-				dev_t			device;
-				ino_t			node;
 				off_t			size;
 				bigtime_t		modified;
 				bool			used;

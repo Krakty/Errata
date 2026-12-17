@@ -735,8 +735,6 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 		return status;
 
 	cached_font_file cached;
-	cached.device = stat.st_dev;
-	cached.node = stat.st_ino;
 	cached.size = stat.st_size;
 	cached.modified = (bigtime_t)stat.st_mtim.tv_sec * 1000000
 		+ stat.st_mtim.tv_nsec / 1000;
@@ -745,8 +743,7 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 	FontScanCache::iterator found = fScanCache.find(path.Path());
 	if (found != fScanCache.end()) {
 		cached_font_file& file = found->second;
-		if (file.device == cached.device && file.node == cached.node
-			&& file.size == cached.size && file.modified == cached.modified) {
+		if (file.size == cached.size && file.modified == cached.modified) {
 			file.used = true;
 			return _AddCachedFont(directory, file, nodeRef, path.Path());
 		}
@@ -819,7 +816,7 @@ GlobalFontManager::_AddCachedFont(font_directory& directory,
 }
 
 
-static const int32 kScanCacheVersion = 1;
+static const int32 kScanCacheVersion = 2;
 
 
 static status_t
@@ -837,8 +834,10 @@ scan_cache_path(BPath& path)
 
 
 /*!	Loads what earlier scans found in the font files, see _AddFont(). It is
-	only used for font files that haven't changed since: same node, size and
-	modification time. FreeType's version is part of the key, too.
+	only used for font files that haven't changed since: the same size and
+	modification time, at the same path (node IDs of packaged files don't
+	stay the same across boots). FreeType's version is part of the key, too.
+	A cache file that can't be read is ignored: all font files are scanned.
 */
 void
 GlobalFontManager::_LoadScanCache()
@@ -868,8 +867,6 @@ GlobalFontManager::_LoadScanCache()
 			continue;
 
 		cached_font_file cached;
-		cached.device = fileArchive.GetInt32("device", -1);
-		cached.node = fileArchive.GetInt64("node", -1);
 		cached.size = fileArchive.GetInt64("size", -1);
 		cached.modified = fileArchive.GetInt64("modified", -1);
 		cached.used = false;
@@ -937,8 +934,6 @@ GlobalFontManager::_SaveScanCache()
 
 		BMessage fileArchive;
 		fileArchive.AddString("path", iterator->first);
-		fileArchive.AddInt32("device", cached.device);
-		fileArchive.AddInt64("node", cached.node);
 		fileArchive.AddInt64("size", cached.size);
 		fileArchive.AddInt64("modified", cached.modified);
 
