@@ -17,3 +17,4 @@ SubInclude HAIKU_TOP src tests apps stylededit ;
 SubInclude HAIKU_TOP src tests apps screen_blanker ;
 SubInclude HAIKU_TOP src tests apps terminal_replicant ;
 SubInclude HAIKU_TOP src tests apps webpositive ;
+SubInclude HAIKU_TOP src tests apps icon-o-matic ;
