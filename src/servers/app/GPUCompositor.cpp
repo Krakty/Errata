@@ -35,7 +35,8 @@
 	F(glShaderSource) F(glCompileShader) F(glAttachShader) F(glDeleteShader) \
 	F(glLinkProgram) F(glGetProgramiv) F(glUseProgram) F(glGetUniformLocation) \
 	F(glDeleteTextures) F(glUniform1i) F(glUniform2f) F(glUniform4f) \
-	F(glUniform4fv) F(glDrawArraysInstanced) F(glGenTextures) F(glBindTexture) \
+	F(glUniform1fv) F(glUniform4fv) F(glDrawArraysInstanced) \
+	F(glGenTextures) F(glBindTexture) \
 	F(glTexParameteri) F(glTexImage2D) F(glTexSubImage2D) F(glPixelStorei) \
 	F(glViewport) F(glEnable) F(glDisable) F(glBlendFuncSeparate) \
 	F(glScissor) F(glClearColor) F(glClear) F(glDrawArrays) F(glReadPixels)
@@ -58,15 +59,12 @@ struct Compositor::GPU {
 		BRegion edges;
 		uint8 edgeAlpha;
 		uint32 edgeRevision;
-		GLuint shadow;
-		uint32 shadowRevision;
-		BRegion shadowValid;
-		int32 shadowPixels;
 	};
 
 	typedef std::map<area_id, Texture> TextureMap;
 
 	void Prune(Desktop* desktop);
+	bool Shadow(const BRegion& region, const WindowShape& shape);
 	void UploadMask(const BRegion& missing, BPoint origin);
 	Texture* Bind(WindowBufferHWInterface* source, bool importing = false);
 	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
@@ -110,6 +108,10 @@ struct Compositor::GPU {
 	GLint rectLocation;
 	GLint alphaLocation;
 	GLint nativeLocation;
+	GLint shadowCount;
+	GLint shadowBoxes;
+	GLint shadowCorners;
+	GLint shadowColor;
 	MallocBuffer* mask;
 	bool reported;
 
@@ -236,8 +238,37 @@ Compositor::GPU::Init()
 		"uniform vec2 origin;\n"
 		"uniform vec2 alpha;\n"
 		"uniform bool nativeColor;\n"
+		"uniform int boxCount;\n"
+		"uniform vec4 boxes[4], corners[4], tint;\n"
+		"uniform float profile[33];\n"
 		"out vec4 color;\n"
+		"float edge(float d) {\n"
+		"  return profile[int(clamp(d + 16., 0., 32.))];\n"
+		"}\n"
+		"float shade(vec4 box, vec4 radius) {\n"
+		"  vec2 p = floor(gl_FragCoord.xy);\n"
+		"  vec2 a = p - box.xy, b = box.zw - p;\n"
+		"  vec2 d = min(a, b), farEdge = max(a, b);\n"
+		"  float r = a.y < b.y ? (a.x < b.x ? radius.x : radius.y)\n"
+		"                      : (a.x < b.x ? radius.z : radius.w);\n"
+		"  if (r > 0. && max(d.x, d.y) <= r) {\n"
+		"    float q = r - length(vec2(r) - d);\n"
+		"    float cov = floor(mix(edge(floor(q)), edge(floor(q)+1.),\n"
+		"                          floor(fract(q)*256.)/256.));\n"
+		"    return floor(edge(r)*edge(farEdge.x)/255.)\n"
+		"         * floor(cov*edge(farEdge.y)/255.);\n"
+		"  }\n"
+		"  return floor(edge(a.x)*edge(b.x)/255.)\n"
+		"       * floor(edge(a.y)*edge(b.y)/255.);\n"
+		"}\n"
 		"void main() {\n"
+		"  if (boxCount > 0) {\n"
+		"    float v = 0.;\n"
+		"    for (int i = 0; i < boxCount; i++)\n"
+		"      v = max(v, shade(boxes[i], corners[i]));\n"
+		"    color = vec4(tint.rgb, floor(floor(v/255.)*tint.a)/255.);\n"
+		"    return;\n"
+		"  }\n"
 		"  vec4 c = texelFetch(pixels, ivec2(gl_FragCoord.xy - origin), 0);\n"
 		"  color = vec4(nativeColor ? c.rgb : c.bgr, alpha.x + alpha.y * c.a);\n"
 		"}\n");
@@ -251,6 +282,17 @@ Compositor::GPU::Init()
 	rectLocation = glGetUniformLocation(program, "rects[0]");
 	alphaLocation = glGetUniformLocation(program, "alpha");
 	nativeLocation = glGetUniformLocation(program, "nativeColor");
+	shadowCount = glGetUniformLocation(program, "boxCount");
+	shadowBoxes = glGetUniformLocation(program, "boxes[0]");
+	shadowCorners = glGetUniformLocation(program, "corners[0]");
+	shadowColor = glGetUniformLocation(program, "tint");
+	if (WindowShape::ShadowMargin() == 15) {
+		float profile[33] = {};
+		for (int i = 0; i < 31; i++)
+			profile[i + 1] = WindowShape::ShadowProfile()[i];
+		profile[32] = 255;
+		glUniform1fv(glGetUniformLocation(program, "profile[0]"), 33, profile);
+	}
 	glDisable(GL_DITHER);
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
 		GL_ONE_MINUS_SRC_ALPHA);
@@ -337,8 +379,7 @@ Compositor::GPU::Prune(Desktop* desktop)
 		}
 
 		Texture& entry = it->second;
-		cachedPixels -= entry.width * entry.height + entry.shadowPixels;
-		glDeleteTextures(1, &entry.shadow);
+		cachedPixels -= entry.width * entry.height;
 		glDeleteTextures(1, &entry.name);
 		windows.erase(it++);
 	}
@@ -349,7 +390,6 @@ Compositor::GPU::Texture*
 Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 {
 	// Direct windows only cache explicitly committed GPU pixels.
-	// Coverage masks always use the screen-sized scratch texture.
 	if (source == NULL)
 		return NULL;
 
@@ -365,8 +405,7 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 	TextureMap::iterator it = windows.find(buffer.Area());
 	if (it != windows.end()
 		&& (it->second.width != width || it->second.height != height)) {
-		cachedPixels -= it->second.width * it->second.height + it->second.shadowPixels;
-		glDeleteTextures(1, &it->second.shadow);
+		cachedPixels -= it->second.width * it->second.height;
 		glDeleteTextures(1, &it->second.name);
 		windows.erase(it);
 		it = windows.end();
@@ -379,8 +418,6 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 
 		source->Import(BRect());
 		Texture& entry = windows[buffer.Area()];
-		entry.shadow = 0;
-		entry.shadowPixels = 0;
 		entry.width = width;
 		entry.height = height;
 		entry.revision = source->Revision();
@@ -408,6 +445,63 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 		entry.valid.Include(&entry.imported);
 	}
 	return &entry;
+}
+
+
+// Match _DrawShadow's edge profile and corner interpolation. More
+// complicated outlines and overlapping radii use the software mask.
+bool
+Compositor::GPU::Shadow(const BRegion& region, const WindowShape& shape)
+{
+	const std::vector<BRect>& boxes = shape.ShadowRects();
+	if (boxes.empty() || boxes.size() > 4 || WindowShape::ShadowMargin() != 15)
+		return false;
+
+	float bounds[4][4];
+	float radii[4][4] = {};
+	for (size_t i = 0; i < boxes.size(); i++) {
+		bounds[i][0] = (int32)boxes[i].left;
+		bounds[i][1] = (int32)boxes[i].top;
+		bounds[i][2] = (int32)boxes[i].right;
+		bounds[i][3] = (int32)boxes[i].bottom;
+	}
+
+	const std::vector<WindowShape::Corner>& corners = shape.Corners();
+	int32 offset = shape.IsGlow() ? 0 : WindowShape::ShadowOffset();
+	for (size_t c = 0; c < corners.size(); c++) {
+		const WindowShape::Corner& corner = corners[c];
+		if (!shape.EdgeRegion().Intersects(corner.frame))
+			continue;
+		BRect frame = corner.frame.OffsetByCopy(0, offset);
+		bool left = corner.kind == WindowShape::LEFT_TOP
+			|| corner.kind == WindowShape::LEFT_BOTTOM;
+		bool top = corner.kind == WindowShape::LEFT_TOP
+			|| corner.kind == WindowShape::RIGHT_TOP;
+		for (size_t i = 0; i < boxes.size(); i++) {
+			const BRect& box = boxes[i];
+			if (!box.Contains(frame)
+				|| (left ? box.left != frame.left : box.right != frame.right)
+				|| (top ? box.top != frame.top : box.bottom != frame.bottom)) {
+				continue;
+			}
+			if (box.Width() <= 2 * corner.radius || box.Height() <= 2 * corner.radius)
+				return false;
+			radii[i][corner.kind] = corner.radius;
+			break;
+		}
+	}
+
+	rgb_color color = shape.IsGlow() ? shape.GlowColor() : make_color(0, 0, 0);
+	float strength = shape.IsGlow() ? WindowShape::GlowAlpha() : WindowShape::ShadowAlpha();
+	glUniform4f(shadowColor, color.red / 255.f, color.green / 255.f,
+		color.blue / 255.f, strength / 255.f);
+	glUniform4fv(shadowBoxes, boxes.size(), bounds[0]);
+	glUniform4fv(shadowCorners, boxes.size(), radii[0]);
+	glUniform1i(shadowCount, boxes.size());
+	BPoint origin(0, 0);
+	Draw(region, 255, true, NULL, &origin);
+	glUniform1i(shadowCount, 0);
+	return true;
 }
 
 
@@ -802,45 +896,10 @@ Compositor::_DrawGPU(const BRegion& damage)
 		const Layer* layer = fLayers[i];
 		Window* window = layer->window;
 		WindowBufferHWInterface* source = window->BufferInterface();
-		if (layer->shadow.CountRects() > 0) {
-			const WindowShape& shape = window->Shape();
-			BRect frame = shape.ShadowFrame();
-			BPoint origin = frame.LeftTop();
-			int32 width = frame.IntegerWidth() + 1;
-			int32 height = frame.IntegerHeight() + 1;
-			GPU::Texture* entry = gpu.Bind(source);
-			if (entry != NULL && width <= (int32)gpu.mask->Width()
-				&& height <= (int32)gpu.mask->Height()
-				&& (uint64)width * height + gpu.cachedPixels - entry->shadowPixels
-					<= 16 * 1024 * 1024) {
-				if (entry->shadow == 0 || entry->shadowRevision != shape.ShadowRevision()) {
-					if (entry->shadow == 0)
-						gpu.glGenTextures(1, &entry->shadow);
-					gpu.glBindTexture(GL_TEXTURE_2D, entry->shadow);
-					gpu.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-					gpu.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-					gpu.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height,
-						0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-					entry->shadowRevision = shape.ShadowRevision();
-					entry->shadowValid.MakeEmpty();
-					gpu.cachedPixels += width * height - entry->shadowPixels;
-					entry->shadowPixels = width * height;
-				} else
-					gpu.glBindTexture(GL_TEXTURE_2D, entry->shadow);
-				BRegion missing(layer->shadow);
-				missing.OffsetBy(-origin.x, -origin.y);
-				missing.Exclude(&entry->shadowValid);
-				if (missing.CountRects() > 0) {
-					entry->shadowValid.Include(&missing);
-					missing.OffsetBy(origin.x, origin.y);
-					_DrawShadow(gpu.mask, window, missing, fShadowColumns, true);
-					gpu.UploadMask(missing, origin);
-				}
-				gpu.Draw(layer->shadow, 255, true, NULL, &origin);
-			} else {
-				_DrawShadow(gpu.mask, window, layer->shadow, fShadowColumns, true);
-				gpu.Draw(layer->shadow, 255, true);
-			}
+		if (layer->shadow.CountRects() > 0
+			&& !gpu.Shadow(layer->shadow, window->Shape())) {
+			_DrawShadow(gpu.mask, window, layer->shadow, fShadowColumns, true);
+			gpu.Draw(layer->shadow, 255, true);
 		}
 		gpu.Draw(layer->clear, layer->alpha, true, source);
 		if (layer->edge.CountRects() > 0) {
