@@ -49,6 +49,12 @@ FreezeTransformationCommand::FreezeTransformationCommand(
 	for (int32 i = 0; i < fCount; i++) {
 		if (!fShapes[i])
 			continue;
+		if (!_CanFreeze(fShapes[i])) {
+			// Leave this shape alone: resetting its transformation
+			// without transferring it onto its paths would move it.
+			fShapes[i] = NULL;
+			continue;
+		}
 		if (!fShapes[i]->IsIdentity())
 			initOk = true;
 		fShapes[i]->StoreTo(&fOriginalTransformations[
@@ -126,12 +132,12 @@ FreezeTransformationCommand::GetName(BString& name)
 
 // #pragma mark -
 
-// _ApplyTransformation
-void
-FreezeTransformationCommand::_ApplyTransformation(PathSourceShape* shape,
-									const Transformable& transform)
+// _CanFreeze
+bool
+FreezeTransformationCommand::_CanFreeze(PathSourceShape* shape)
 {
-	// apply inverse of old shape transformation to every assigned path
+	// The transformation can only be moved onto paths that no other shape
+	// uses, since those shapes would move as well.
 	int32 pathCount = shape->Paths()->CountItems();
 	for (int32 i = 0; i < pathCount; i++) {
 		VectorPath* path = shape->Paths()->ItemAtFast(i);
@@ -141,17 +147,27 @@ FreezeTransformationCommand::_ApplyTransformation(PathSourceShape* shape,
 			if (dynamic_cast<Shape*>(path->ListenerAtFast(j)))
 				shapes++;
 		}
-		// only freeze transformation of path if only one
-		// shape has it assigned
-		if (shapes == 1) {
-			path->ApplyTransform(transform);
-		} else {
-			printf("Not transfering transformation of \"%s\" onto "
-				   "path \"%s\", because %" B_PRId32 " other shapes "
-				   "have it assigned.\n", shape->Name(), path->Name(),
-				   shapes - 1);
+		if (shapes > 1) {
+			printf("Not freezing transformation of \"%s\", because path "
+				"\"%s\" is shared with %" B_PRId32 " other shapes.\n",
+				shape->Name(), path->Name(), shapes - 1);
+			return false;
 		}
 	}
+	return true;
+}
+
+// _ApplyTransformation
+void
+FreezeTransformationCommand::_ApplyTransformation(PathSourceShape* shape,
+									const Transformable& transform)
+{
+	// apply the transformation to every assigned path (none of them
+	// is shared with another shape, see _CanFreeze())
+	int32 pathCount = shape->Paths()->CountItems();
+	for (int32 i = 0; i < pathCount; i++)
+		shape->Paths()->ItemAtFast(i)->ApplyTransform(transform);
+
 	// take care of style too
 	if (shape->Style() && shape->Style()->Gradient()) {
 		// TODO: not if more than one shape have this style assigned!
