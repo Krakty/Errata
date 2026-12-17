@@ -6,3 +6,6 @@ SimpleTest QuitWithQueuedEventsTest : QuitWithQueuedEventsTest.cpp
 SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
+SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
+	: be [ TargetLibsupc++ ] ;
+
