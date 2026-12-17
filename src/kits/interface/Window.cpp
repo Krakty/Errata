@@ -806,7 +806,8 @@ BWindow::MessageReceived(BMessage* message)
 			fLink->Attach<uint32>((uint32)fLook);
 			fLink->Attach<uint32>((uint32)fFeel);
 			fLink->Attach<uint32>(fFlags);
-			fLink->Attach<uint32>(0);
+			fLink->Attach<uint32>(fWorkspaces);
+				// back on the workspaces it was on, not just the current one
 			fLink->Attach<int32>(_get_object_token_(this));
 			fLink->Attach<port_id>(fLink->ReceiverPort());
 			fLink->Attach<port_id>(fMsgPort);
@@ -1205,6 +1206,7 @@ FrameMoved(origin);
 				uint32 newWorkspace;
 				if (message->FindInt32("old", (int32*)&oldWorkspace) == B_OK
 					&& message->FindInt32("new", (int32*)&newWorkspace) == B_OK) {
+					fWorkspaces = newWorkspace;
 					_PropagateMessageToChildViews(message);
 					// call hook method
 					WorkspacesChanged(oldWorkspace, newWorkspace);
@@ -2406,6 +2408,7 @@ BWindow::SetWorkspaces(uint32 workspaces)
 		return;
 
 	if (Lock()) {
+		fWorkspaces = workspaces;
 		fLink->StartMessage(AS_SET_WORKSPACES);
 		fLink->Attach<uint32>(workspaces);
 		fLink->Flush();
@@ -2785,6 +2788,8 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 	window_feel feel, uint32 flags,	uint32 workspace, int32 bitmapToken)
 {
 	STRACE(("BWindow::InitData()\n"));
+
+	fWorkspaces = workspace;
 
 	if (be_app == NULL) {
 		debugger("You need a valid BApplication object before interacting with "
