@@ -158,14 +158,18 @@ InstallPackageProcess::RunInternal()
 		PackageManager(static_cast<BPackageInstallationLocation>(InstallLocation()));
 	ObjectDeleter<PackageManager> solverDeleter(packageManager);
 
+	// Remember the state before marking the package pending: it is restored
+	// when the installation is cancelled or fails.
+	PackageInfoRef package = FindPackageByName(fPackageName);
+	PackageState state = PackageUtils::State(package);
+
 	SetPackageState(fPackageName, PENDING);
 
 	packageManager->Init(BPackageManager::B_ADD_INSTALLED_REPOSITORIES
 		| BPackageManager::B_ADD_REMOTE_REPOSITORIES | BPackageManager::B_REFRESH_REPOSITORIES);
 
-
-	PackageInfoRef package = FindPackageByName(fPackageName);
-	PackageState state = PackageUtils::State(package);
+	// SetPackageState() replaced the model's package
+	package = FindPackageByName(fPackageName);
 
 	packageManager->SetCurrentActionPackage(package, true);
 	packageManager->AddProgressListener(this);
