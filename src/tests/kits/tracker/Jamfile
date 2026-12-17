@@ -8,3 +8,9 @@ SimpleTest MoveFailedCopyTest :
 
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest FilePanelOnScreenTest :
+	FilePanelOnScreenTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
