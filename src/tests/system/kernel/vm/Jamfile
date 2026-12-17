@@ -15,6 +15,8 @@ SimpleTest mmap_fixed_test : mmap_fixed_test.cpp ;
 SimpleTest mmap_read_self_test : mmap_read_self_test.cpp ;
 
 SimpleTest madvise_test : madvise_test.cpp ;
+SimpleTest mmap_private_fault_reserve_test
+	: mmap_private_fault_reserve_test.cpp ;
 
 SimpleTest reserved_areas_test : reserved_areas_test.cpp ;
 SimpleTest resize_area_tests : resize_area_tests.cpp ;
