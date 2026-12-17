@@ -247,6 +247,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fRealPivotPose(NULL),
 	fKeyRunner(NULL),
 	fDragMessage(NULL),
+	fPendingSelectMessage(NULL),
 	fCachedTypesList(NULL),
 	fFilterStrings(4),
 	fLastFilterStringCount(1),
@@ -302,6 +303,7 @@ BPoseView::~BPoseView()
 	delete fKeyRunner;
 	delete fBrokenLinks;
 	delete fDragMessage;
+	delete fPendingSelectMessage;
 	delete fCachedTypesList;
 
 	IconCache::sIconCache->Deleting(this);
@@ -1677,6 +1679,14 @@ BPoseView::AddPosesTask(void* castToParams)
 	if (lock.Lock()) {
 		view->ReturnDirentIterator(container);
 		view->fAddPosesThreads.erase(threadID);
+		if (view->fAddPosesThreads.empty()
+			&& view->fPendingSelectMessage != NULL) {
+			// All poses have been sent: select now. The message is queued
+			// behind the kAddNewPoses and kAddPosesCompleted messages.
+			lock.Target().SendMessage(view->fPendingSelectMessage);
+			delete view->fPendingSelectMessage;
+			view->fPendingSelectMessage = NULL;
+		}
 	} else
 		delete container;
 
@@ -6811,6 +6821,23 @@ BPoseView::SelectMatchingEntries(const BMessage* message)
 
 
 void
+BPoseView::SelectMatchingEntriesWhenAdded(const BMessage* message)
+{
+	if (!fAddPosesThreads.empty()) {
+		// The directory is still being read: the entries may not have a pose
+		// yet, and the list is sorted again when all poses are in, which
+		// would move the selection out of view. Select when the last
+		// add_poses thread is done.
+		delete fPendingSelectMessage;
+		fPendingSelectMessage = new BMessage(*message);
+		return;
+	}
+
+	SelectMatchingEntries(message);
+}
+
+
+void
 BPoseView::ShowSelectionWindow()
 {
 	Window()->PostMessage(kShowSelectionWindow);
@@ -8656,6 +8683,8 @@ BPoseView::SwitchDir(const entry_ref* newDirRef, AttributeStreamNode* node)
 	// will be allowed to add icons
 	fAddPosesThreads.clear();
 	fInsertedNodes.Clear();
+	delete fPendingSelectMessage;
+	fPendingSelectMessage = NULL;
 
 	delete fModel;
 	fModel = model;

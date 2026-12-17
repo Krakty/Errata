@@ -318,6 +318,7 @@ public:
 	void SelectAll();
 	void InvertSelection();
 	int32 SelectMatchingEntries(const BMessage*);
+	void SelectMatchingEntriesWhenAdded(const BMessage*);
 	void ShowSelectionWindow();
 	void ClearSelection();
 	void ShowSelection(bool);
@@ -775,6 +776,8 @@ private:
 	const BPose* fRealPivotPose;
 	BMessageRunner* fKeyRunner;
 	BMessage* fDragMessage;
+	BMessage* fPendingSelectMessage;
+		// kSelectMatchingEntries received while poses were being added
 	BStringList* fCachedTypesList;
 
 	struct SelectionRectInfo {
