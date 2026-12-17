@@ -262,6 +262,9 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 {
 	stage2_args args;
 	memset(&args, 0, sizeof(stage2_args));
+	// Leave room for HAMMER2 block references and decompression buffers
+	// alongside the unpacked system package directory.
+	args.heap_size = 3 * 1024 * 1024;
 
 	kImage = image;
 	kSystemTable = systemTable;

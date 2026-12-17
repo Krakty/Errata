@@ -23,6 +23,7 @@ struct Buffer {
 };
 
 
+#ifndef HAMMER2_BOOT
 Key
 Now()
 {
@@ -57,6 +58,7 @@ RandomID(hammer2_uuid& id)
 	id.bytes[8] = (id.bytes[8] & 63) | 0x80;
 	return B_OK;
 }
+#endif
 
 
 static status_t
@@ -71,6 +73,7 @@ ReadAt(int fd, Key offset, void* data, size_t bytes)
 }
 
 
+#ifndef HAMMER2_BOOT
 static status_t
 WriteAt(int fd, Key offset, const void* data, size_t bytes)
 {
@@ -94,6 +97,7 @@ Barrier(int fd)
 	return fsync(fd) == 0 ? B_OK : B_IO_ERROR;
 #endif
 }
+#endif
 
 
 static uint32_t
@@ -263,6 +267,7 @@ Node::Node()
 }
 
 
+#ifndef HAMMER2_BOOT
 void
 Node::Changed()
 {
@@ -291,6 +296,7 @@ Node::Init(Key id, Key parent, const char* name, int type, int mode)
 	Changed();
 	m.btime = m.ctime;
 }
+#endif
 
 
 Volume::Volume(int device, Key bytes)
@@ -410,12 +416,15 @@ Volume::Mount(const char* label, bool ro)
 	root.inode.filename[root.inode.meta.name_len] = 0;
 	readOnly = ro || root.inode.meta.pfs_subtype != 0
 		|| root.inode.meta.pfs_type != HAMMER2_PFSTYPE_MASTER;
+#ifndef HAMMER2_BOOT
 	if (!readOnly)
 		CHECK(_Map(false));
+#endif
 	return B_OK;
 }
 
 
+#ifndef HAMMER2_BOOT
 // Walk all PFS roots, including snapshots. A shared block stays allocated
 // until no current root reaches it. Never follow media pointers recursively
 // without bounding both depth and the total amount of work.
@@ -812,6 +821,7 @@ Volume::Format(const char* label)
 	}
 	return Barrier(fd);
 }
+#endif
 
 
 status_t
@@ -841,6 +851,7 @@ Volume::GetNode(Key id, Node*& node)
 }
 
 
+#ifndef HAMMER2_BOOT
 status_t
 Volume::Directory(Node& owner, bool indices, bool create, Node*& dir)
 {
@@ -923,6 +934,7 @@ Volume::DropAttributes(Node& owner)
 	dir->dirty = dirty = true;
 	return B_OK;
 }
+#endif
 
 
 status_t
@@ -962,6 +974,7 @@ Volume::Lookup(Node& dir, const char* name, size_t& index)
 }
 
 
+#ifndef HAMMER2_BOOT
 status_t
 Volume::Link(Node& dir, const char* name, Node& node)
 {
@@ -1037,6 +1050,7 @@ Volume::Create(Node& dir, const char* name, int type, int mode, Node*& node)
 	root.next = node;
 	return B_OK;
 }
+#endif
 
 
 status_t
@@ -1082,6 +1096,7 @@ Volume::_ReadData(Node& node, Key offset, char* bytes)
 }
 
 
+#ifndef HAMMER2_BOOT
 status_t
 Volume::_WriteData(Node& node, Key offset, char* bytes)
 {
@@ -1144,6 +1159,7 @@ Volume::_WriteData(Node& node, Key offset, char* bytes)
 		CHECK(node.refs.Insert(ref));
 	return B_OK;
 }
+#endif
 
 
 status_t
@@ -1172,6 +1188,7 @@ Volume::Read(Node& node, Key pos, void* buffer, size_t& length)
 }
 
 
+#ifndef HAMMER2_BOOT
 status_t
 Volume::Resize(Node& node, Key size)
 {
@@ -1312,5 +1329,7 @@ Volume::Snapshot(const char* name, bool rollback)
 	dirty = true;
 	return Sync();
 }
+#endif
+
 
 } // namespace Hammer2
