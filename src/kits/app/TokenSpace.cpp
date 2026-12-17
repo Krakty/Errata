@@ -13,6 +13,8 @@
 
 #include <PthreadMutexLocker.h>
 
+#include <new>
+
 
 namespace BPrivate {
 
@@ -34,12 +36,25 @@ BTokenSpace::BTokenSpace()
 	:
 	fNextToken(1)
 {
+	// fTokenMapStorage must have the size and alignment of the map it holds
+	(void)sizeof(char[sizeof(fTokenMapStorage) == sizeof(TokenMap) ? 1 : -1]);
+	(void)sizeof(char[__alignof__(fTokenMapStorage) == __alignof__(TokenMap) ? 1 : -1]);
+
 	fLock = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	new(fTokenMapStorage.data) TokenMap;
 }
 
 
 BTokenSpace::~BTokenSpace()
 {
+	// Like the looper list (see ~BLooperList()), the team's default token
+	// space must stay usable while the team exits: loopers in other threads
+	// and image fini functions still look up their handlers after exit() ran
+	// the static destructors. So it is never torn down.
+	if (this == &gDefaultTokens)
+		return;
+
+	_Map().~TokenMap();
 	pthread_mutex_destroy(&fLock);
 }
 
@@ -56,7 +71,7 @@ BTokenSpace::NewToken(int16 type, void* object)
 	try {
 		for (;;) {
 			int32 token = fNextToken;
-			bool done = fTokenMap.insert(std::make_pair(token, tokenInfo)).second;
+			bool done = _Map().insert(std::make_pair(token, tokenInfo)).second;
 			fNextToken = get_next_token(token);
 
 			if (done)
@@ -85,7 +100,7 @@ BTokenSpace::SetToken(int32 token, int16 type, void* object)
 	token_info tokenInfo = { type, object, NULL };
 
 	try {
-		fTokenMap[token] = tokenInfo;
+		_Map()[token] = tokenInfo;
 	} catch (std::bad_alloc& exception) {
 		return false;
 	}
@@ -103,11 +118,11 @@ BTokenSpace::RemoveToken(int32 token)
 {
 	PthreadMutexLocker locker(&fLock);
 
-	TokenMap::iterator iterator = fTokenMap.find(token);
-	if (iterator == fTokenMap.end())
+	TokenMap::iterator iterator = _Map().find(token);
+	if (iterator == _Map().end())
 		return false;
 
-	fTokenMap.erase(iterator);
+	_Map().erase(iterator);
 	return true;
 }
 
@@ -120,8 +135,8 @@ BTokenSpace::CheckToken(int32 token, int16 type) const
 {
 	PthreadMutexLocker locker(&fLock);
 
-	TokenMap::const_iterator iterator = fTokenMap.find(token);
-	if (iterator != fTokenMap.end() && iterator->second.type == type)
+	TokenMap::const_iterator iterator = _Map().find(token);
+	if (iterator != _Map().end() && iterator->second.type == type)
 		return true;
 
 	return false;
@@ -136,8 +151,8 @@ BTokenSpace::GetToken(int32 token, int16 type, void** _object) const
 
 	PthreadMutexLocker locker(&fLock);
 
-	TokenMap::const_iterator iterator = fTokenMap.find(token);
-	if (iterator == fTokenMap.end() || iterator->second.type != type)
+	TokenMap::const_iterator iterator = _Map().find(token);
+	if (iterator == _Map().end() || iterator->second.type != type)
 		return B_ENTRY_NOT_FOUND;
 
 	*_object = iterator->second.object;
@@ -153,8 +168,8 @@ BTokenSpace::SetHandlerTarget(int32 token, BDirectMessageTarget* target)
 
 	PthreadMutexLocker locker(&fLock);
 
-	TokenMap::iterator iterator = fTokenMap.find(token);
-	if (iterator == fTokenMap.end() || iterator->second.type != B_HANDLER_TOKEN)
+	TokenMap::iterator iterator = _Map().find(token);
+	if (iterator == _Map().end() || iterator->second.type != B_HANDLER_TOKEN)
 		return B_ENTRY_NOT_FOUND;
 
 	if (iterator->second.target != NULL)
@@ -176,8 +191,8 @@ BTokenSpace::AcquireHandlerTarget(int32 token, BDirectMessageTarget** _target)
 
 	PthreadMutexLocker locker(&fLock);
 
-	TokenMap::const_iterator iterator = fTokenMap.find(token);
-	if (iterator == fTokenMap.end() || iterator->second.type != B_HANDLER_TOKEN)
+	TokenMap::const_iterator iterator = _Map().find(token);
+	if (iterator == _Map().end() || iterator->second.type != B_HANDLER_TOKEN)
 		return B_ENTRY_NOT_FOUND;
 
 	if (iterator->second.target != NULL)
