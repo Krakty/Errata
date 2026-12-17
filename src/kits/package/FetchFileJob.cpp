@@ -13,9 +13,12 @@
 #include "FetchFileJob.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 
 #include <Path.h>
+#include <StringForSize.h>
+#include <Volume.h>
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 #	include <HttpRequest.h>
@@ -49,7 +52,8 @@ FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
 	fTargetEntry(targetEntry),
 	fTargetFile(&targetEntry, B_CREATE_FILE | B_WRITE_ONLY),
 	fError(B_ERROR),
-	fDownloadProgress(0.0)
+	fDownloadProgress(0.0),
+	fNoSpace(false)
 {
 }
 
@@ -129,6 +133,7 @@ FetchFileJob::Execute()
 			fResumeOffset = currentPosition;
 		}
 
+		fNoSpace = false;
 		thread_id thread = fUrlRequest->Run();
 		wait_for_thread(thread, NULL);
 
@@ -154,6 +159,12 @@ FetchFileJob::Execute()
 		retry = fError == B_IO_ERROR || fError == B_DEV_TIMEOUT
 			|| (stalled && progressed);
 	} while (retry);
+
+	if (fError == B_DEVICE_FULL && ErrorString().IsEmpty()) {
+		// The volume filled up while writing (the server did not say how
+		// large the file is, or other writers took the space meanwhile).
+		_CheckFreeSpace(-1);
+	}
 
 	if (fError == B_OK) {
 		result = FetchUtils::MarkDownloadComplete(fTargetFile);
@@ -183,19 +194,29 @@ FetchFileJob::DownloadProgress(BUrlRequest*, off_t bytesReceived,
 void
 FetchFileJob::HeadersReceived(BUrlRequest* request)
 {
-	if (fResumeOffset <= 0)
-		return;
-
-	// We asked for the rest of the file. A server that does not do ranges
-	// answers with the whole file (200 instead of 206 Partial Content):
-	// start over instead of appending it to what we already have.
 	const BHttpResult* httpResult
 		= dynamic_cast<const BHttpResult*>(&request->Result());
-	if (httpResult != NULL
+	if (httpResult == NULL)
+		return;
+
+	if (fResumeOffset > 0
 		&& httpResult->StatusCode() != B_HTTP_STATUS_PARTIAL_CONTENT) {
+		// We asked for the rest of the file. A server that does not do
+		// ranges answers with the whole file (200 instead of 206 Partial
+		// Content): start over instead of appending it to what we already
+		// have.
 		fTargetFile.SetSize(0);
 		fTargetFile.Seek(0, SEEK_SET);
 		fResumeOffset = 0;
+	}
+
+	// Do not start writing a file that cannot fit on the target volume: it
+	// would fill the volume up and then fail anyway (haiku#12435).
+	// Content-Length is what is still to come, also when resuming.
+	if (BHttpRequest::IsSuccessStatusCode(httpResult->StatusCode())
+		&& _CheckFreeSpace(httpResult->Length()) == B_DEVICE_FULL) {
+		fNoSpace = true;
+		request->Stop();
 	}
 }
 
@@ -203,6 +224,11 @@ FetchFileJob::HeadersReceived(BUrlRequest* request)
 void
 FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 {
+	if (fNoSpace) {
+		fError = B_DEVICE_FULL;
+		return;
+	}
+
 	fError = request->Status();
 
 	if (success) {
@@ -273,6 +299,51 @@ status_t
 FetchFileJob::Stop()
 {
 	return fUrlRequest->Stop();
+}
+
+
+/*!	Returns B_DEVICE_FULL and sets the error string when the volume of the
+	target file has less than \a bytesNeeded free bytes. With a negative
+	\a bytesNeeded, the volume is known to be full and only the error
+	string is set.
+*/
+status_t
+FetchFileJob::_CheckFreeSpace(off_t bytesNeeded)
+{
+	if (bytesNeeded == 0)
+		return B_OK;
+
+	struct stat st;
+	if (fTargetFile.GetStat(&st) != B_OK)
+		return B_OK;
+
+	BVolume volume(st.st_dev);
+	off_t freeBytes = volume.FreeBytes();
+	if (volume.InitCheck() != B_OK || freeBytes < 0)
+		return B_OK;
+	if (bytesNeeded > 0 && bytesNeeded <= freeBytes)
+		return B_OK;
+
+	char volumeName[B_FILE_NAME_LENGTH];
+	if (volume.GetName(volumeName) != B_OK)
+		strlcpy(volumeName, "?", sizeof(volumeName));
+
+	char neededBuffer[128];
+	char freeBuffer[128];
+	BString message;
+	if (bytesNeeded > 0) {
+		message.SetToFormat("Not enough free disk space on volume \"%s\" to "
+			"download %s: %s needed, %s free.\n", volumeName,
+			DownloadFileName(),
+			string_for_size(bytesNeeded, neededBuffer, sizeof(neededBuffer)),
+			string_for_size(freeBytes, freeBuffer, sizeof(freeBuffer)));
+	} else {
+		message.SetToFormat("Volume \"%s\" became full while downloading "
+			"%s (%s free).\n", volumeName, DownloadFileName(),
+			string_for_size(freeBytes, freeBuffer, sizeof(freeBuffer)));
+	}
+	SetErrorString(message);
+	return B_DEVICE_FULL;
 }
 
 
