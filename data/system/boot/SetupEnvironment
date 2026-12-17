@@ -3,7 +3,8 @@
 # to inherit
 #
 
-export HOME=/boot/home
+# The launch_daemon sets HOME from the user database (passwd); keep it.
+export HOME="${HOME:-/boot/home}"
 
 BUILDHOME=/boot/system/develop
 
