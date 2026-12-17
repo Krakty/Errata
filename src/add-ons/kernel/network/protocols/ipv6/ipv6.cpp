@@ -1134,8 +1134,14 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 
 	switch (option) {
 		case IPV6_JOIN_GROUP:
-		case MCAST_JOIN_SOURCE_GROUP:
 			status = filter.GetState(*groupAddr, interface, state, true);
+			break;
+
+		case MCAST_JOIN_SOURCE_GROUP:
+			// more sources can be added to a group joined before
+			filter.GetState(*groupAddr, interface, state, false);
+			if (state == NULL)
+				status = filter.GetState(*groupAddr, interface, state, true);
 			break;
 
 		case IPV6_LEAVE_GROUP:
