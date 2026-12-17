@@ -281,7 +281,11 @@ init_gdt_percpu(kernel_args* args, int cpu)
 	set_segment_descriptor(&gdt[KERNEL_TLS_SEGMENT],
 		(addr_t)&gCPU[cpu].arch.kernel_tls, sizeof(void*), DT_DATA_WRITEABLE,
 		DPL_KERNEL);
-	set_segment_descriptor(&gdt[USER_TLS_SEGMENT], 0, TLS_SIZE,
+	// The user TLS segment starts at the thread's TLS slots, its thread
+	// pointer. %fs addresses the slots, %gs the static TLS below them
+	// (variant II), with negative offsets that wrap around: the limit
+	// covers all 4 GB.
+	set_segment_descriptor(&gdt[USER_TLS_SEGMENT], 0, 0xffffffff,
 		DT_DATA_WRITEABLE, DPL_USER);
 
 	load_gdt(cpu);

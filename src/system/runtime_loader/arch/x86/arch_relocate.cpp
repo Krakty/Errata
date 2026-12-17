@@ -9,6 +9,7 @@
 
 
 #include "runtime_loader_private.h"
+#include "elf_tls.h"
 
 #include <runtime_loader.h>
 
@@ -91,6 +92,24 @@ relocate_rel(image_t *rootImage, image_t *image, Elf32_Rel *rel, int rel_len,
 			case R_386_TLS_DTPOFF32:
 				final_val = S;
 				break;
+			case R_386_TLS_TPOFF:
+			case R_386_TLS_TPOFF32:
+			{
+				// initial-exec: offset from the thread pointer to the
+				// variable in the static TLS, negative or positive
+				image_t* tlsImage = symbolImage != NULL ? symbolImage : image;
+				size_t staticOffset = TLSBlockTemplates::Get().StaticOffset(
+					tlsImage->dso_tls_id);
+				if (staticOffset == 0) {
+					FATAL("%s: initial-exec TLS reference into %s, which has "
+						"no static TLS\n", image->path, tlsImage->path);
+					return B_BAD_DATA;
+				}
+				final_val = S + A - staticOffset;
+				if (type == R_386_TLS_TPOFF32)
+					final_val = -final_val;
+				break;
+			}
 			default:
 				TRACE(("unhandled relocation type %d\n", ELF32_R_TYPE(rel[i].r_info)));
 				return B_NOT_ALLOWED;

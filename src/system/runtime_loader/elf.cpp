@@ -534,9 +534,9 @@ preload_addons()
 }
 
 
-#ifdef __x86_64__
-/*!	Makes static the TLS that the initial-exec references (R_X86_64_TPOFF64)
-	of \a image point into.
+#if defined(__x86_64__) || defined(__i386__)
+/*!	Makes static the TLS that the initial-exec references (R_X86_64_TPOFF64,
+	R_386_TLS_TPOFF and R_386_TLS_TPOFF32) of \a image point into.
 */
 static void
 assign_static_tls_of_references(image_t* rootImage, image_t* image)
@@ -544,20 +544,32 @@ assign_static_tls_of_references(image_t* rootImage, image_t* image)
 	SymbolLookupCache cache(image);
 
 	for (int pass = 0; pass < 2; pass++) {
+#ifdef __x86_64__
 		Elf64_Rela* rel = pass == 0 ? image->rela : (Elf64_Rela*)image->pltrel;
 		size_t length = pass == 0 ? image->rela_len : image->pltrel_len;
+#else
+		Elf32_Rel* rel = pass == 0 ? image->rel : image->pltrel;
+		size_t length = pass == 0 ? image->rel_len : image->pltrel_len;
+#endif
 		if (rel == NULL)
 			continue;
 
-		for (size_t i = 0; i < length / sizeof(Elf64_Rela); i++) {
+		for (size_t i = 0; i < length / sizeof(rel[0]); i++) {
+#ifdef __x86_64__
 			int type = ELF64_R_TYPE(rel[i].r_info);
 			if (type != R_X86_64_TPOFF64 && type != R_X86_64_TPOFF32)
 				continue;
+			int symIndex = ELF64_R_SYM(rel[i].r_info);
+#else
+			int type = ELF32_R_TYPE(rel[i].r_info);
+			if (type != R_386_TLS_TPOFF && type != R_386_TLS_TPOFF32)
+				continue;
+			int symIndex = ELF32_R_SYM(rel[i].r_info);
+#endif
 
 			image_t* tlsImage = image;
-			int symIndex = ELF64_R_SYM(rel[i].r_info);
 			if (symIndex != 0) {
-				Elf64_Addr symAddr;
+				addr_t symAddr;
 				image_t* symbolImage = NULL;
 				if (resolve_symbol(rootImage, image, SYMBOL(image, symIndex),
 						&cache, &symAddr, &symbolImage) != B_OK) {
@@ -601,7 +613,7 @@ assign_static_tls(image_t* programImage)
 		}
 	}
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__i386__)
 	for (image_t* image = get_loaded_images().head; image != NULL;
 			image = image->next) {
 		if ((image->flags & RFLAG_RELOCATED) == 0)
