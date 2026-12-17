@@ -29,6 +29,7 @@
 	- concurrent: the looper (EnqueueFetchBody()) and the worker
 	  (CheckMailboxesCommand) ask for the mailbox of the same folder at the
 	  same time; both must get the one that is the folder's listener.
+	- destroyed: deleting an IMAPFolder waits for its folder state thread.
 
 	Usage: imap_worker_mailbox_test [test ...]
 */
@@ -273,6 +274,25 @@ crash_handler(int signal, siginfo_t* info, void* context)
 
 
 // #pragma mark - helpers
+
+
+class TestListener : public FolderListener {
+public:
+	virtual uint32 MessageAdded(const MessageToken& fromToken,
+		const entry_ref& ref)
+	{
+		return 0;
+	}
+
+	virtual void MessageDeleted(const MessageToken& token)
+	{
+	}
+
+	virtual void MessageFlagsChanged(const MessageToken& token,
+		const entry_ref& ref, uint32 oldFlags, uint32 newFlags)
+	{
+	}
+};
 
 
 static void
@@ -549,6 +569,52 @@ test_concurrent(IMAPProtocol& protocol, const ::Settings& settings)
 }
 
 
+/*!	~IMAPFolder() waited for the folder state thread only while the first
+	read was running and the folder had a listener. A thread started by a
+	later SetListener() call, or one whose folder had no listener anymore,
+	went on reading the freed folder.
+*/
+static void
+test_destroyed(IMAPProtocol& protocol, const ::Settings& settings)
+{
+	sPhase = "destroyed: set up";
+	entry_ref directoryRef;
+	if (!make_folder("destroyed", 3000, directoryRef))
+		return;
+
+	TestListener listener;
+
+	// The mailboxes were redistributed (RemoveAllMailboxes()) after the
+	// folder state was read; then the account goes away.
+	sPhase = "destroyed: folder deleted after a redistribution";
+	IMAPFolder* folder = new IMAPFolder(protocol, "INBOX", directoryRef);
+	if (folder->Init() != B_OK) {
+		fail("IMAPFolder::Init() failed");
+		return;
+	}
+	folder->SetUIDValidity(kUIDValidity);
+	folder->SetListener(&listener);
+	wait_for_folder_state(*folder);
+	folder->SetListener(NULL);
+	delete folder;
+	snooze(1000000);
+
+	// The mailboxes were redistributed while the folder state was read for
+	// the first time.
+	sPhase = "destroyed: folder deleted while it is read the first time";
+	folder = new IMAPFolder(protocol, "INBOX", directoryRef);
+	if (folder->Init() != B_OK) {
+		fail("IMAPFolder::Init() failed");
+		return;
+	}
+	folder->SetUIDValidity(kUIDValidity);
+	folder->SetListener(&listener);
+	folder->SetListener(NULL);
+	delete folder;
+	snooze(1000000);
+}
+
+
 static bool
 selected(int argc, char** argv, const char* test)
 {
@@ -592,6 +658,7 @@ main(int argc, char** argv)
 		{ "init", &test_init },
 		{ "lifetime", &test_lifetime },
 		{ "concurrent", &test_concurrent },
+		{ "destroyed", &test_destroyed },
 	};
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
 		if (!selected(argc, argv, tests[i].name))

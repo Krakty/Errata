@@ -111,6 +111,7 @@ IMAPFolder::IMAPFolder(IMAPProtocol& protocol, const BString& mailboxName,
 	fLastUID(0),
 	fListener(NULL),
 	fLock("imap folder lock"),
+	fReadFolderStateThread(-1),
 	fFolderStateInitialized(false),
 	fQuitFolderState(false)
 {
@@ -120,12 +121,14 @@ IMAPFolder::IMAPFolder(IMAPProtocol& protocol, const BString& mailboxName,
 
 IMAPFolder::~IMAPFolder()
 {
+	// Stop the folder state thread if it still runs, and wait for it, also
+	// when the folder has no listener anymore.
 	BAutolock locker(fLock);
-	if (!fFolderStateInitialized && fListener != NULL) {
-		fQuitFolderState = true;
-		locker.Unlock();
+	fQuitFolderState = true;
+	locker.Unlock();
+
+	if (fReadFolderStateThread >= 0)
 		wait_for_thread(fReadFolderStateThread, NULL);
-	}
 }
 
 
