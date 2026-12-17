@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <syscalls.h>
+
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "dstcheck"
@@ -138,7 +140,12 @@ main(int argc, char **argv)
 		dst = tm.tm_isdst;
 	}
 
-	if (dst != tm.tm_isdst || argc > 1) {
+	// When the hardware clock keeps GMT, the system time doesn't depend on
+	// daylight saving time, so a switch can't have put the clock off.
+	bool rtcIsGMT = false;
+	_kern_get_real_time_clock_is_gmt(&rtcIsGMT);
+
+	if ((dst != tm.tm_isdst && !rtcIsGMT) || argc > 1) {
 		BApplication app("application/x-vnd.Haiku-cmd-dstconfig");
 
 		BString string;
