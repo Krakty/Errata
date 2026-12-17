@@ -4,6 +4,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <map>
 #include <new>
 #include <string.h>
@@ -95,7 +96,6 @@ struct Compositor::GPU {
 	void Cursor(HWInterface* interface);
 	void* vendor;
 	Import import;
-	void* library;
 	EGLDisplay display;
 	EGLConfig config;
 	EGLContext context;
@@ -129,7 +129,6 @@ Compositor::GPU::GPU()
 	cursorGeneration(-1),
 	vendor(NULL),
 	import(NULL),
-	library(NULL),
 	display(EGL_NO_DISPLAY),
 	context(EGL_NO_CONTEXT),
 	surface(EGL_NO_SURFACE),
@@ -153,8 +152,6 @@ Compositor::GPU::~GPU()
 	}
 	if (vendor != NULL)
 		dlclose(vendor);
-	if (library != NULL)
-		dlclose(library);
 }
 
 
@@ -172,7 +169,9 @@ Compositor::GPU::Attach(GLenum type, const char* source)
 bool
 Compositor::GPU::Init()
 {
-	library = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+	// GLVND owns process-wide dispatch state. Unloading it after a failed
+	// probe can call a finalizer in an already unloaded image.
+	static void* const library = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
 	if (library == NULL)
 		return false;
 
@@ -730,8 +729,17 @@ void
 Compositor::_InitGPU()
 {
 	fGPU = NULL;
-	if (access("/dev/gpu/virtio_gpu/0", F_OK) == 0
-		|| access("/dev/gpu/radeon_hd/0", F_OK) == 0) {
+	// The virtio render node is also published on 2D-only devices.
+	int has3D = 0;
+	int fd = open("/dev/gpu/virtio_gpu/0", O_RDWR);
+	if (fd >= 0) {
+		virtgpu_render_getparam request = { VIRTGPU_PARAM_3D_FEATURES,
+			(addr_t)&has3D };
+		if (ioctl(fd, VIRTGPU_RENDER_GETPARAM, &request, sizeof(request)) != 0)
+			has3D = 0;
+		close(fd);
+	}
+	if (has3D != 0 || access("/dev/gpu/radeon_hd/0", F_OK) == 0) {
 		fGPU = new(std::nothrow) GPU;
 		if (fGPU != NULL && !fGPU->Init())
 			_ShutdownGPU();
