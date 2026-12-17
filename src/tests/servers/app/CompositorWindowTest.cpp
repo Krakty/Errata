@@ -64,12 +64,15 @@ check_pixel(const char* step, int32 x, int32 y, rgb_color expected)
 static bool
 expect_event(port_id port, int32 code, uint32 serial, bigtime_t since)
 {
-	SurfaceEvent event;
-	int32 type;
-	if (read_port_etc(port, &type, &event, sizeof(event), B_RELATIVE_TIMEOUT,
-			1000000) != sizeof(event) || type != code || event.serial != serial
+	SurfaceEvent event = {};
+	int32 type = 0;
+	ssize_t bytes = read_port_etc(port, &type, &event, sizeof(event),
+		B_RELATIVE_TIMEOUT, 1000000);
+	if (bytes != sizeof(event) || type != code || event.serial != serial
 		|| event.status != B_OK || event.time < since) {
-		fprintf(stderr, "missing or invalid surface event %u\n", serial);
+		fprintf(stderr, "invalid event %u (got %u, type %x expected %x, "
+			"%ld bytes, status %d, delta %lld us)\n", serial, event.serial,
+			type, code, (long)bytes, event.status, (long long)(event.time - since));
 		return false;
 	}
 	printf("surface %u %s after %lld us\n", serial,
