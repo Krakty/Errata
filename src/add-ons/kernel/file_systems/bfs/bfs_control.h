@@ -37,6 +37,12 @@ struct bfs_freeze {
 	uint32			timeout;	/* in seconds, 1 - 3600 */
 };
 
+/* For tests, root only, on any file or directory of the volume: the next
+ * transaction that would be committed is aborted instead, and its operation
+ * fails with B_IO_ERROR. No parameter.
+ */
+#define BFS_IOCTL_FAIL_NEXT_TRANSACTION	14220
+
 struct update_boot_block {
 	uint32			offset;
 	const uint8*	data;
