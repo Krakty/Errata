@@ -17,3 +17,10 @@ UnitTestLib libmediaplayertest.so
 
 	: be textencoding [ TargetLibstdc++ ]
 ;
+
+UsePrivateHeaders app ;
+
+SimpleTest MediaPlayerNoFileKeysTest
+	: NoFileKeysTest.cpp
+	: be [ TargetLibsupc++ ]
+;
