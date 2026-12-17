@@ -113,6 +113,11 @@ SimpleTest ListViewTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest QuitWithoutHideTest :
+	QuitWithoutHideTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ScreenTest :
 	ScreenTest.cpp
 	: be
