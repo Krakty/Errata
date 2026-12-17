@@ -1212,6 +1212,8 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		free_etc(areaOldProtections, allocationFlags);
 	}
 
+	secondArea->fault_advice = area->fault_advice;
+
 	if (_secondArea != NULL)
 		*_secondArea = secondArea;
 
@@ -3444,6 +3446,8 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		free_etc(targetPageProtections, HEAP_DONT_LOCK_KERNEL_SPACE);
 		return status;
 	}
+
+	target->fault_advice = source->fault_advice;
 
 	if (targetPageProtections != NULL) {
 		target->page_protections = targetPageProtections;
@@ -7224,6 +7228,26 @@ dontneed_address_range(team_id team, addr_t address, addr_t size)
 }
 
 
+/*!	Sets how page faults in the areas of the given range read ahead (see
+	fault_read_ahead_window()). The advice applies to every area the range
+	touches, as a whole: unlike Linux, which splits its mappings for this, we
+	don't split areas for a hint.
+*/
+static void
+set_fault_advice(team_id team, addr_t address, addr_t size, uint32 advice)
+{
+	AddressSpaceWriteLocker locker;
+	if (locker.SetTo(team) != B_OK)
+		return;
+
+	for (VMAddressSpace::AreaRangeIterator it
+				= locker.AddressSpace()->GetAreaRangeIterator(address, size);
+			VMArea* area = it.Next();) {
+		area->fault_advice = advice;
+	}
+}
+
+
 status_t
 _user_memory_advice(void* _address, size_t size, uint32 advice)
 {
@@ -7241,6 +7265,8 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 		case MADV_NORMAL:
 		case MADV_SEQUENTIAL:
 		case MADV_RANDOM:
+			set_fault_advice(team_get_current_team_id(), address, size,
+				advice);
 			break;
 
 		case MADV_WILLNEED:

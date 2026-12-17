@@ -12,6 +12,8 @@
 
 #include <new>
 
+#include <sys/mman.h>
+
 #include <heap.h>
 #include <vm/VMAddressSpace.h>
 
@@ -28,6 +30,7 @@ VMArea::VMArea(VMAddressSpace* addressSpace, uint32 wiring, uint32 protection)
 	protection(protection),
 	protection_max(0),
 	wiring(wiring),
+	fault_advice(MADV_NORMAL),
 	memory_type(0),
 	cache(NULL),
 	cache_offset(0),
