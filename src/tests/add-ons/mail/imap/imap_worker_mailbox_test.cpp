@@ -24,6 +24,8 @@
 	Tests:
 	- init: a new worker enqueues the first check of its mailboxes, even in
 	  memory that is not zero (as from libroot_debug.so's guarded heap).
+	- lifetime: a FetchHeadersCommand that is queued when the worker gives up
+	  its mailboxes still uses its IMAPMailbox afterwards.
 
 	Usage: imap_worker_mailbox_test [test ...]
 */
@@ -284,6 +286,71 @@ fail(const char* format, ...)
 }
 
 
+static status_t
+write_uint32(BNode& node, const char* attribute, uint32 value)
+{
+	ssize_t written = node.WriteAttr(attribute, B_UINT32_TYPE, 0, &value,
+		sizeof(value));
+	return written == (ssize_t)sizeof(value) ? B_OK : B_IO_ERROR;
+}
+
+
+/*!	Creates a folder with \a count mail files with the attributes the folder
+	state thread reads, with the UIDs 1 to \a count.
+*/
+static status_t
+create_folder(const char* name, uint32 count, entry_ref& ref)
+{
+	BString path(kBaseDirectory);
+	path << "/" << name;
+	status_t status = create_directory(path.String(), 0755);
+	if (status != B_OK)
+		return status;
+
+	BNode folder(path.String());
+	write_uint32(folder, kUIDValidityAttribute, kUIDValidity);
+	write_uint32(folder, kLastUIDAttribute, count);
+
+	for (uint32 uid = 1; uid <= count; uid++) {
+		BString filePath(path);
+		filePath << "/mail-" << uid;
+		BFile file(filePath.String(),
+			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
+		status = file.InitCheck();
+		if (status != B_OK)
+			return status;
+
+		BString uidString;
+		uidString << uid;
+		file.WriteAttrString(kUIDAttribute, &uidString);
+		write_uint32(file, kUIDValidityAttribute, kUIDValidity);
+		write_uint32(file, kFlagsAttribute, IMAP::kSeen);
+	}
+	return get_ref_for_path(path.String(), &ref);
+}
+
+
+static bool
+make_folder(const char* name, uint32 files, entry_ref& ref)
+{
+	status_t status = create_folder(name, files, ref);
+	if (status != B_OK) {
+		fail("cannot create the folder %s: %s", name, strerror(status));
+		return false;
+	}
+	return true;
+}
+
+
+static void
+wait_for_folder_state(IMAPFolder& folder)
+{
+	// The folder state thread unlocks this when it is done.
+	mutex_lock(&folder.fFolderStateLock);
+	mutex_unlock(&folder.fFolderStateLock);
+}
+
+
 static void
 remove_all(const char* path)
 {
@@ -329,6 +396,67 @@ test_init(IMAPProtocol& protocol, const ::Settings& settings)
 }
 
 
+/*!	RemoveAllMailboxes() deleted the IMAPMailbox objects while commands of
+	the running check that use them were still queued: FetchHeadersCommand
+	asks its mailbox for the size of every message it stores.
+*/
+static void
+test_lifetime(IMAPProtocol& protocol, const ::Settings& settings)
+{
+	sPhase = "lifetime: set up";
+	const uint32 files = 20;
+	entry_ref directoryRef;
+	if (!make_folder("lifetime", files, directoryRef))
+		return;
+
+	IMAPFolder folder(protocol, "INBOX", directoryRef);
+	if (folder.Init() != B_OK) {
+		fail("IMAPFolder::Init() failed");
+		return;
+	}
+	folder.SetUIDValidity(kUIDValidity);
+
+	IMAPConnectionWorker worker(protocol, settings, true);
+	worker.AddMailbox(&folder);
+
+	// CheckMailboxesCommand: the mailbox learns the message sizes, and a
+	// FetchHeadersCommand is queued for the new messages
+	IMAPMailbox* mailbox = worker._MailboxFor(folder);
+	wait_for_folder_state(folder);
+
+	uint32 uid = files + 1;
+	mailbox->AddMessageEntry(0, uid, 0, 100000);
+	IMAP::MessageUIDList uids;
+	uids.push_back(uid);
+	FetchHeadersCommand* command = new FetchHeadersCommand(folder, *mailbox,
+		uids, settings.BodyFetchLimit());
+
+	// The subscribed folders change (CheckSubscribedFolders())
+	worker.RemoveAllMailboxes();
+	worker.AddMailbox(&folder);
+	wait_for_folder_state(folder);
+
+	// The header arrives
+	sPhase = "lifetime: FetchHeadersCommand after RemoveAllMailboxes()";
+	char header[] = "Subject: test\r\n\r\n";
+	BMemoryIO stream(header, sizeof(header) - 1);
+	size_t length = sizeof(header) - 1;
+	command->FetchData(IMAP::kFetchHeader | IMAP::kFetchFlags, stream,
+		length);
+	command->FetchedData(IMAP::kFetchHeader | IMAP::kFetchFlags, uid, 0);
+
+	if (!command->fFetchBodies.empty()) {
+		fail("the body of a message of 100000 bytes would be fetched (limit "
+			"%" B_PRId32 " bytes)", settings.BodyFetchLimit());
+	}
+	delete command;
+
+	sPhase = "lifetime: clean up";
+	worker.RemoveAllMailboxes();
+	wait_for_folder_state(folder);
+}
+
+
 static bool
 selected(int argc, char** argv, const char* test)
 {
@@ -370,6 +498,7 @@ main(int argc, char** argv)
 						const ::Settings& settings);
 	} tests[] = {
 		{ "init", &test_init },
+		{ "lifetime", &test_lifetime },
 	};
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
 		if (!selected(argc, argv, tests[i].name))
