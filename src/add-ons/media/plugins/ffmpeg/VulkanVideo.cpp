@@ -13,6 +13,8 @@
 #include <string.h>
 #include <syslog.h>
 
+#include <new>
+
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -47,6 +49,12 @@ static const bool kVulkanVideoDefault = true;
 
 // consecutive hardware decode errors before a stream goes to software
 static const int32 kMaxVulkanErrors = 8;
+
+// frames read back at once per stream, and the threads reading them back
+static const int32 kReadbackDepth = 4;
+static const int32 kReadbackWorkers = 2;
+
+static int32 readback_depth();
 
 
 static pthread_mutex_t sDeviceLock = PTHREAD_MUTEX_INITIALIZER;
@@ -370,6 +378,8 @@ AVCodecDecoder::_SetUpVulkanVideoContext()
 	// the GPU decodes; frame threads would only add latency and make the
 	// get_format() fallback asynchronous
 	fCodecContext->thread_count = 1;
+	// surfaces for the frames being read back
+	fCodecContext->extra_hw_frames = readback_depth() + 1;
 	fVulkanChosen = false;
 	fVulkanErrors = 0;
 }
@@ -406,8 +416,330 @@ AVCodecDecoder::_GetVulkanFormat(AVCodecContext* context,
 }
 
 
+/*!	Pools and scratch frame of one reader of Vulkan frames.  Each thread
+	that reads back has its own: a pool is recreated when the frame size
+	changes, which must not race with another thread.
+*/
+struct VulkanReadbackBuffers {
+	AVFrame*		scratch;
+	AVBufferPool*	pools[2];
+	int				poolSizes[2];
+
+	VulkanReadbackBuffers()
+		:
+		scratch(NULL)
+	{
+		for (int i = 0; i < 2; i++) {
+			pools[i] = NULL;
+			poolSizes[i] = 0;
+		}
+	}
+
+	~VulkanReadbackBuffers()
+	{
+		av_frame_free(&scratch);
+		for (int i = 0; i < 2; i++)
+			av_buffer_pool_uninit(&pools[i]);
+	}
+};
+
+
+/*!	Reads the Vulkan frame \a hardware back into system memory and puts the
+	result in \a frame (which must be empty): YUV420P for 8-bit 4:2:0 (the
+	software decoders' format; NV12 would take a conversion path with other
+	rounding), otherwise the transfer format (P010 for 10-bit).  Waits for
+	the GPU.
+*/
+static int
+read_back_vulkan_frame(AVFrame* frame, const AVFrame* hardware,
+	VulkanReadbackBuffers& buffers, pthread_mutex_t* transferLock = NULL)
+{
+	if (buffers.scratch == NULL) {
+		buffers.scratch = av_frame_alloc();
+		if (buffers.scratch == NULL)
+			return AVERROR(ENOMEM);
+	}
+	AVFrame* downloaded = buffers.scratch;
+	av_frame_unref(downloaded);
+
+	if (hardware->hw_frames_ctx == NULL)
+		return AVERROR(EINVAL);
+	const AVHWFramesContext* frames
+		= (const AVHWFramesContext*)hardware->hw_frames_ctx->data;
+	int error = get_pooled_frame(&buffers.pools[0], &buffers.poolSizes[0],
+		downloaded, frames->sw_format, hardware->width, hardware->height);
+	if (error >= 0) {
+		if (transferLock != NULL)
+			pthread_mutex_lock(transferLock);
+		error = av_hwframe_transfer_data(downloaded, hardware, 0);
+		if (transferLock != NULL)
+			pthread_mutex_unlock(transferLock);
+	}
+	if (error >= 0)
+		error = av_frame_copy_props(downloaded, hardware);
+	if (error < 0) {
+		av_frame_unref(downloaded);
+		return error;
+	}
+
+	if (downloaded->format == AV_PIX_FMT_NV12) {
+		error = nv12_to_yuv420p(frame, downloaded, &buffers.pools[1],
+			&buffers.poolSizes[1]);
+		av_frame_unref(downloaded);
+		if (error < 0)
+			av_frame_unref(frame);
+		return error;
+	}
+	av_frame_move_ref(frame, downloaded);
+	return 0;
+}
+
+
+// #pragma mark - VulkanReadback
+
+
+/*!	Reads decoded Vulkan frames back on worker threads, several at a time,
+	and hands them out in decoding order.  The decoding thread meanwhile
+	feeds the decoder and converts the frames already read back, so GPU
+	decoding, the transfers and the colour conversion overlap.
+*/
+class VulkanReadback {
+public:
+								VulkanReadback(int32 depth, int32 workers);
+								~VulkanReadback();
+
+			status_t			InitCheck() const { return fStatus; }
+			int32				Depth() const { return fDepth; }
+			int32				Count();
+
+			// takes the reference of hardware, which is left empty
+			void				Push(AVFrame* hardware);
+			// waits for the oldest frame; B_ERROR when it could not be read
+			// back
+			status_t			Pop(AVFrame* frame);
+			// drops every frame, read back or not
+			void				Clear();
+
+private:
+	enum {
+		kEmpty,
+		kQueued,
+		kReading,
+		kDone
+	};
+
+	struct Slot {
+		AVFrame*	hardware;
+		AVFrame*	frame;
+		int32		state;
+		int			error;
+	};
+
+	static	void*				_WorkerEntry(void* data);
+			void				_Worker();
+
+			pthread_mutex_t		fLock;
+			pthread_cond_t		fChanged;
+			pthread_mutex_t		fTransferLock;
+				// FFmpeg reads a frames context back through a pool of
+				// transfer command buffers as small as one, which it hands
+				// out without a lock: one transfer at a time
+			Slot*				fSlots;
+			int32				fDepth;
+			int32				fHead;
+				// oldest frame
+			int32				fCount;
+			int32				fNextToRead;
+			int32				fReading;
+			bool				fQuit;
+			pthread_t*			fThreads;
+			int32				fThreadCount;
+			status_t			fStatus;
+};
+
+
+VulkanReadback::VulkanReadback(int32 depth, int32 workers)
+	:
+	fSlots(NULL),
+	fDepth(depth),
+	fHead(0),
+	fCount(0),
+	fNextToRead(0),
+	fReading(0),
+	fQuit(false),
+	fThreads(NULL),
+	fThreadCount(0),
+	fStatus(B_NO_MEMORY)
+{
+	pthread_mutex_init(&fLock, NULL);
+	pthread_cond_init(&fChanged, NULL);
+	pthread_mutex_init(&fTransferLock, NULL);
+
+	fSlots = new(std::nothrow) Slot[depth];
+	fThreads = new(std::nothrow) pthread_t[workers];
+	if (fSlots == NULL || fThreads == NULL)
+		return;
+	for (int32 i = 0; i < depth; i++) {
+		fSlots[i].hardware = av_frame_alloc();
+		fSlots[i].frame = av_frame_alloc();
+		fSlots[i].state = kEmpty;
+		fSlots[i].error = 0;
+		if (fSlots[i].hardware == NULL || fSlots[i].frame == NULL)
+			return;
+	}
+	for (int32 i = 0; i < workers; i++) {
+		if (pthread_create(&fThreads[i], NULL, _WorkerEntry, this) != 0)
+			break;
+		fThreadCount++;
+	}
+	if (fThreadCount > 0)
+		fStatus = B_OK;
+}
+
+
+VulkanReadback::~VulkanReadback()
+{
+	pthread_mutex_lock(&fLock);
+	fQuit = true;
+	pthread_cond_broadcast(&fChanged);
+	pthread_mutex_unlock(&fLock);
+	for (int32 i = 0; i < fThreadCount; i++)
+		pthread_join(fThreads[i], NULL);
+
+	if (fSlots != NULL) {
+		for (int32 i = 0; i < fDepth; i++) {
+			av_frame_free(&fSlots[i].hardware);
+			av_frame_free(&fSlots[i].frame);
+		}
+	}
+	delete[] fSlots;
+	delete[] fThreads;
+	pthread_mutex_destroy(&fTransferLock);
+	pthread_cond_destroy(&fChanged);
+	pthread_mutex_destroy(&fLock);
+}
+
+
+int32
+VulkanReadback::Count()
+{
+	pthread_mutex_lock(&fLock);
+	int32 count = fCount;
+	pthread_mutex_unlock(&fLock);
+	return count;
+}
+
+
+void
+VulkanReadback::Push(AVFrame* hardware)
+{
+	pthread_mutex_lock(&fLock);
+	while (fCount == fDepth)
+		pthread_cond_wait(&fChanged, &fLock);
+	Slot& slot = fSlots[(fHead + fCount) % fDepth];
+	av_frame_move_ref(slot.hardware, hardware);
+	slot.state = kQueued;
+	slot.error = 0;
+	fCount++;
+	pthread_cond_broadcast(&fChanged);
+	pthread_mutex_unlock(&fLock);
+}
+
+
+status_t
+VulkanReadback::Pop(AVFrame* frame)
+{
+	pthread_mutex_lock(&fLock);
+	if (fCount == 0) {
+		pthread_mutex_unlock(&fLock);
+		return B_BAD_VALUE;
+	}
+	Slot& slot = fSlots[fHead];
+	while (slot.state != kDone)
+		pthread_cond_wait(&fChanged, &fLock);
+
+	status_t status = slot.error < 0 ? B_ERROR : B_OK;
+	av_frame_unref(frame);
+	if (status == B_OK)
+		av_frame_move_ref(frame, slot.frame);
+	av_frame_unref(slot.frame);
+	slot.state = kEmpty;
+	fHead = (fHead + 1) % fDepth;
+	fCount--;
+	fNextToRead--;
+	pthread_cond_broadcast(&fChanged);
+	pthread_mutex_unlock(&fLock);
+	return status;
+}
+
+
+void
+VulkanReadback::Clear()
+{
+	pthread_mutex_lock(&fLock);
+	// let the reads in progress finish: their frames reference the decoder
+	while (fReading > 0)
+		pthread_cond_wait(&fChanged, &fLock);
+	for (int32 i = 0; i < fDepth; i++) {
+		av_frame_unref(fSlots[i].hardware);
+		av_frame_unref(fSlots[i].frame);
+		fSlots[i].state = kEmpty;
+	}
+	fHead = 0;
+	fCount = 0;
+	fNextToRead = 0;
+	pthread_cond_broadcast(&fChanged);
+	pthread_mutex_unlock(&fLock);
+}
+
+
+/*static*/ void*
+VulkanReadback::_WorkerEntry(void* data)
+{
+	((VulkanReadback*)data)->_Worker();
+	return NULL;
+}
+
+
+/*!	Reads the queued frames back, the oldest first. */
+void
+VulkanReadback::_Worker()
+{
+	VulkanReadbackBuffers buffers;
+
+	pthread_mutex_lock(&fLock);
+	while (true) {
+		// fNextToRead counts from fHead: the oldest frame nobody reads yet
+		while (!fQuit && fNextToRead >= fCount)
+			pthread_cond_wait(&fChanged, &fLock);
+		if (fQuit)
+			break;
+
+		Slot& slot = fSlots[(fHead + fNextToRead) % fDepth];
+		fNextToRead++;
+		fReading++;
+		slot.state = kReading;
+		pthread_mutex_unlock(&fLock);
+
+		int error = read_back_vulkan_frame(slot.frame, slot.hardware, buffers,
+			&fTransferLock);
+
+		pthread_mutex_lock(&fLock);
+		av_frame_unref(slot.hardware);
+		slot.error = error;
+		slot.state = kDone;
+		fReading--;
+		pthread_cond_broadcast(&fChanged);
+	}
+	pthread_mutex_unlock(&fLock);
+}
+
+
+// #pragma mark - AVCodecDecoder read-back
+
+
 /*!	Reads a Vulkan frame in fRawDecodedPicture back into system memory
-	(NV12, or P010 for 10-bit streams) and puts it in its place.
+	(see read_back_vulkan_frame()) and puts it in its place.
 */
 status_t
 AVCodecDecoder::_DownloadVulkanFrame()
@@ -415,6 +747,11 @@ AVCodecDecoder::_DownloadVulkanFrame()
 	if (fRawDecodedPicture->format != AV_PIX_FMT_VULKAN)
 		return B_OK;
 
+	if (fReadbackBuffers == NULL) {
+		fReadbackBuffers = new(std::nothrow) VulkanReadbackBuffers;
+		if (fReadbackBuffers == NULL)
+			return B_NO_MEMORY;
+	}
 	if (fDownloadedFrame == NULL) {
 		fDownloadedFrame = av_frame_alloc();
 		if (fDownloadedFrame == NULL)
@@ -422,40 +759,115 @@ AVCodecDecoder::_DownloadVulkanFrame()
 	}
 
 	av_frame_unref(fDownloadedFrame);
-	int error = AVERROR(EINVAL);
-	if (fRawDecodedPicture->hw_frames_ctx != NULL) {
-		const AVHWFramesContext* frames
-			= (const AVHWFramesContext*)fRawDecodedPicture->hw_frames_ctx->data;
-		error = get_pooled_frame(&fVulkanFramePools[0],
-			&fVulkanFramePoolSizes[0], fDownloadedFrame, frames->sw_format,
-			fRawDecodedPicture->width, fRawDecodedPicture->height);
-	}
-	if (error >= 0)
-		error = av_hwframe_transfer_data(fDownloadedFrame, fRawDecodedPicture, 0);
-	if (error >= 0)
-		error = av_frame_copy_props(fDownloadedFrame, fRawDecodedPicture);
+	int error = read_back_vulkan_frame(fDownloadedFrame, fRawDecodedPicture,
+		*fReadbackBuffers);
+	av_frame_unref(fRawDecodedPicture);
 	if (error < 0) {
-		av_frame_unref(fDownloadedFrame);
 		fVulkanFailed = true;
 		return B_ERROR;
 	}
-
-	av_frame_unref(fRawDecodedPicture);
-	if (fDownloadedFrame->format == AV_PIX_FMT_NV12) {
-		// The software decoders give 8-bit 4:2:0 as planar YUV420P, and
-		// the color conversion takes another path for NV12 with other
-		// rounding.  Split the chroma plane so both paths produce the same
-		// pixels.
-		error = nv12_to_yuv420p(fRawDecodedPicture, fDownloadedFrame,
-			&fVulkanFramePools[1], &fVulkanFramePoolSizes[1]);
-		av_frame_unref(fDownloadedFrame);
-		if (error < 0) {
-			fVulkanFailed = true;
-			return B_ERROR;
-		}
-	} else
-		av_frame_move_ref(fRawDecodedPicture, fDownloadedFrame);
+	av_frame_move_ref(fRawDecodedPicture, fDownloadedFrame);
 	return B_OK;
+}
+
+
+/*!	How many frames a stream reads back at once (0: one at a time, on the
+	decoding thread); MEDIA_VULKAN_VIDEO_DEPTH overrides it.
+*/
+static int32
+readback_depth()
+{
+	const char* value = getenv("MEDIA_VULKAN_VIDEO_DEPTH");
+	if (value != NULL && value[0] != '\0') {
+		int32 depth = atoi(value);
+		return depth < 0 ? 0 : (depth > 16 ? 16 : depth);
+	}
+	return kReadbackDepth;
+}
+
+
+/*!	Decodes the next video frame into fRawDecodedPicture with up to
+	readback_depth() frames being read back meanwhile.  Returns like
+	_DecodeNextVideoFrame().
+*/
+status_t
+AVCodecDecoder::_DecodeNextVulkanVideoFrame()
+{
+	if (fVulkanReadback == NULL) {
+		int32 depth = readback_depth();
+		fVulkanReadback = new(std::nothrow) VulkanReadback(depth,
+			kReadbackWorkers);
+		if (fVulkanReadback == NULL)
+			return B_NO_MEMORY;
+		if (fVulkanReadback->InitCheck() != B_OK) {
+			delete fVulkanReadback;
+			fVulkanReadback = NULL;
+			return B_NO_MEMORY;
+		}
+	}
+
+	while (!fVulkanEndOfStream
+		&& fVulkanReadback->Count() < fVulkanReadback->Depth()) {
+		status_t status = _ReceiveVideoFrame();
+		if (status == B_LAST_BUFFER_ERROR) {
+			fVulkanEndOfStream = true;
+			break;
+		}
+		if (status != B_OK) {
+			if (fVulkanReadback->Count() > 0)
+				break;
+			return status;
+		}
+		if (fRawDecodedPicture->format != AV_PIX_FMT_VULKAN) {
+			// the stream went to software (the read-back queue was
+			// cleared): take this frame as it is
+			return _HandleNewVideoFrameAndUpdateSystemState();
+		}
+		fVulkanReadback->Push(fRawDecodedPicture);
+	}
+
+	if (fVulkanReadback->Count() == 0)
+		return B_LAST_BUFFER_ERROR;
+
+	if (fVulkanReadback->Pop(fRawDecodedPicture) != B_OK) {
+		fVulkanFailed = true;
+		if (_FallBackToSoftwareDecoding("Vulkan frame download failed")
+				!= B_OK)
+			return B_ERROR;
+		return _DecodeNextVideoFrame();
+	}
+	return _HandleNewVideoFrameAndUpdateSystemState();
+}
+
+
+/*!	Whether the next frame should come through _DecodeNextVulkanVideoFrame().
+*/
+bool
+AVCodecDecoder::_UseVulkanReadback()
+{
+	return fVulkanChosen && !fVulkanFailed && fCodecContext != NULL
+		&& fCodecContext->hw_device_ctx != NULL && readback_depth() > 0;
+}
+
+
+/*!	Drops the frames being read back, after a seek or a fallback. */
+void
+AVCodecDecoder::_ClearVulkanReadback()
+{
+	if (fVulkanReadback != NULL)
+		fVulkanReadback->Clear();
+	fVulkanEndOfStream = false;
+}
+
+
+/*!	Frees the read-back threads and buffers. */
+void
+AVCodecDecoder::_FreeVulkanReadback()
+{
+	delete fVulkanReadback;
+	fVulkanReadback = NULL;
+	delete fReadbackBuffers;
+	fReadbackBuffers = NULL;
 }
 
 
@@ -473,6 +885,8 @@ AVCodecDecoder::_FallBackToSoftwareDecoding(const char* reason)
 	}
 
 	fVulkanFailed = true;
+	// frames in flight reference the hardware context
+	_ClearVulkanReadback();
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
 			// fExtraData, which is ours
