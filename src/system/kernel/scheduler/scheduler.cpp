@@ -21,6 +21,7 @@
 #include <debug.h>
 #include <interrupts.h>
 #include <kernel.h>
+#include <kernel_stack_depth.h>
 #include <kscheduler.h>
 #include <listeners.h>
 #include <load_tracking.h>
@@ -400,6 +401,8 @@ reschedule(int32 nextState)
 
 	Thread* oldThread = thread_get_current_thread();
 	ThreadData* oldThreadData = oldThread->scheduler_data;
+
+	kernel_stack_depth_check(oldThread);
 
 	CPUSet oldThreadMask;
 	bool useOldThreadMask = false;

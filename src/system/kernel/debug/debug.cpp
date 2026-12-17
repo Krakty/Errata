@@ -33,6 +33,7 @@
 #include <frame_buffer_console.h>
 #include <interrupts.h>
 #include <kernel.h>
+#include <kernel_stack_depth.h>
 #include <ksystem_info.h>
 #include <safemode.h>
 #include <smp.h>
@@ -1831,6 +1832,8 @@ debug_init_post_modules(struct kernel_args* args)
 	register_kernel_daemon(check_pending_repeats, NULL, 10);
 
 	syslog_init_post_threads();
+
+	kernel_stack_depth_init();
 
 	// load kernel debugger addons
 
