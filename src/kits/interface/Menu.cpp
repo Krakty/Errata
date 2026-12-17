@@ -2126,6 +2126,11 @@ BMenu::_Track(int* action, long start)
 		if (!LockLooper())
 			break;
 
+		// The menu may have removed and deleted the item while it was
+		// unlocked (menus that update themselves while open do).
+		if (item != NULL && IndexOf(item) < 0)
+			item = NULL;
+
 		BMenuWindow* window = static_cast<BMenuWindow*>(Window());
 		BPoint screenLocation = ConvertToScreen(location);
 		if (window->CheckForScrolling(screenLocation)) {
@@ -2233,17 +2238,22 @@ BMenu::_Track(int* action, long start)
 			uint32 newButtons = buttons;
 
 			// If user doesn't move the mouse, loop here,
-			// so we don't interfere with keyboard menu navigation
+			// so we don't interfere with keyboard menu navigation.
+			// Only look at the item while the menu is locked, and only if
+			// it is still in the menu.
+			bool submenuToOpen = false;
 			do {
 				snooze(snoozeAmount);
 				if (!LockLooper())
 					break;
 				GetMouse(&newLocation, &newButtons, true);
+				if (item != NULL && IndexOf(item) < 0)
+					item = NULL;
+				submenuToOpen = item != NULL && item->Submenu() != NULL
+					&& item->Submenu()->Window() == NULL;
 				UnlockLooper();
 			} while (newLocation == location && newButtons == buttons
-				&& !(item != NULL && item->Submenu() != NULL
-					&& item->Submenu()->Window() == NULL)
-				&& fState == MENU_STATE_TRACKING);
+				&& !submenuToOpen && fState == MENU_STATE_TRACKING);
 
 			if (newLocation != location || newButtons != buttons) {
 				if (!releasedOnce && newButtons == 0 && buttons != 0)
@@ -2465,6 +2475,9 @@ BMenu::_UpdateStateClose(BMenuItem* item, const BPoint& where,
 				// to be executed next time
 		} else {
 			if (item != fSelected && LockLooper()) {
+				// the tracking loop let go of the lock since it found item
+				if (item != NULL && IndexOf(item) < 0)
+					item = NULL;
 				_SelectItem(item, false);
 				UnlockLooper();
 			}
