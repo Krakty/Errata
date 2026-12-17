@@ -43,6 +43,10 @@ static const size_t kAssemblyBufferSizeIncrement = 256;
 
 static const size_t kMaximumUtf8SequenceLength = 7;
 
+// Each level of nesting takes about 128 bytes of stack; 1000 levels fit
+// easily into the 256 KiB stack of a looper thread.
+static const uint32 kMaxNestingDepth = 1000;
+
 
 class JsonParseAssemblyBuffer {
 public:
@@ -194,7 +198,8 @@ public:
 		fLineNumber(1), // 1 is the first line
 		fPushbackChar(0),
 		fHasPushbackChar(false),
-		fAssemblyBuffer(new JsonParseAssemblyBuffer())
+		fAssemblyBuffer(new JsonParseAssemblyBuffer()),
+		fNestingDepth(0)
 	{
 	}
 
@@ -254,6 +259,25 @@ public:
 	}
 
 
+	/*! Enters an array or an object. The parser descends recursively, so
+		without a limit a deeply nested input overflows the stack of the
+		parsing thread.
+	*/
+	bool EnterNesting()
+	{
+		if (fNestingDepth >= kMaxNestingDepth)
+			return false;
+		fNestingDepth++;
+		return true;
+	}
+
+
+	void LeaveNesting()
+	{
+		fNestingDepth--;
+	}
+
+
 private:
 	BJsonEventListener*		fListener;
 	BDataIO*				fData;
@@ -262,6 +286,7 @@ private:
 	bool					fHasPushbackChar;
 	JsonParseAssemblyBuffer*
 							fAssemblyBuffer;
+	uint32					fNestingDepth;
 };
 
 
@@ -390,10 +415,19 @@ BJson::ParseAny(JsonParseContext& jsonParseContext)
 			return ParseString(jsonParseContext, B_JSON_STRING);
 
 		case '{':
-			return ParseObject(jsonParseContext);
-
 		case '[':
-			return ParseArray(jsonParseContext);
+		{
+			if (!jsonParseContext.EnterNesting()) {
+				jsonParseContext.Listener()->HandleError(B_BAD_DATA,
+					jsonParseContext.LineNumber(), "arrays and objects are"
+						" nested too deeply");
+				return false;
+			}
+			bool result = c == '{' ? ParseObject(jsonParseContext)
+				: ParseArray(jsonParseContext);
+			jsonParseContext.LeaveNesting();
+			return result;
+		}
 
 		case '+':
 		case '-':
