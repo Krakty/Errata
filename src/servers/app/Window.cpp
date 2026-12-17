@@ -1635,8 +1635,13 @@ Window::SetLook(window_look look, BRegion* updateRegion)
 		_ObeySizeLimits();
 	}
 
-	if (look == B_NO_BORDER_WINDOW_LOOK) {
-		// we don't need a decorator for this window
+	if (look == B_NO_BORDER_WINDOW_LOOK
+		&& fCurrentStack->CountWindows() == 1) {
+		// We don't need a decorator for this window. Don't delete the one
+		// a stack shares, though: the other windows still draw with it.
+		// A window without a border can't stay in a stack; Stack & Tile
+		// takes it out right after this, and it gets a stack of its own,
+		// without a decorator.
 		fCurrentStack->SetDecorator(NULL);
 	}
 }

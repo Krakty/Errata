@@ -277,6 +277,11 @@ SimpleTest MenuItemReplacedWhileTrackingTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest StackedWindowNoBorderTest :
+	StackedWindowNoBorderTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SubInclude HAIKU_TOP src tests kits interface bprintjob ;
 SubInclude HAIKU_TOP src tests kits interface bfont ;
 SubInclude HAIKU_TOP src tests kits interface bshelf ;
