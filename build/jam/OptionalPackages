@@ -140,6 +140,16 @@ if [ IsOptionalHaikuImagePackageAdded DevelopmentMin ]
 		nameFromMetaInfo
 		;
 
+	# haiku_devel requires the nghttp2 development files when
+	# libnetservices2 is built with HTTP/2 (see BuildFeatures).
+	if [ FIsBuildFeatureEnabled nghttp2 ] {
+		if $(container[1]) = system {
+			AddHaikuImageSystemPackages nghttp2_devel ;
+		} else {
+			AddHaikuImageDisabledPackages nghttp2_devel ;
+		}
+	}
+
 	if $(HAIKU_IS_BOOTSTRAP) != 1 {
 		AddPackageFilesToHaikuImage $(container)
 			:
