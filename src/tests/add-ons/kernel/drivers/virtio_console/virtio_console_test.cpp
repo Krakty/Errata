@@ -155,6 +155,11 @@ test_echo(const char* name)
 		out[i] = seed >> 16;
 	}
 
+	// Write without blocking: a blocking write() of more than the port's
+	// transmit buffers waits for the host to take them, while the host's
+	// echo waits for this side to read -- each would wait for the other.
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
 	bigtime_t start = system_time();
 	size_t written = 0;
 	size_t received = 0;
@@ -170,24 +175,27 @@ test_echo(const char* name)
 		}
 		if ((pfds.revents & POLLIN) != 0) {
 			ssize_t count = read(fd, in + received, kTotal - received);
-			if (count <= 0)
-				ok = false;
-			else
+			if (count > 0)
 				received += count;
+			else if (count == 0
+				|| (errno != EAGAIN && errno != B_WOULD_BLOCK))
+				ok = false;
 		}
 		if ((pfds.revents & POLLOUT) != 0 && written < kTotal) {
 			size_t chunk = std::min(step, kTotal - written);
 			ssize_t count = write(fd, out + written, chunk);
-			if (count <= 0)
-				ok = false;
-			else
+			if (count > 0)
 				written += count;
+			else if (count == 0
+				|| (errno != EAGAIN && errno != B_WOULD_BLOCK))
+				ok = false;
 			step = step * 2 + 1;
 			if (step > 100000)
 				step = 1;
 		}
 	}
 	bigtime_t elapsed = system_time() - start;
+	fcntl(fd, F_SETFL, flags);
 	check(ok && received == kTotal && memcmp(in, out, kTotal) == 0,
 		"4 MiB echoed intact (%zu bytes back, %.1f MiB/s)", received,
 		received / 1048576.0 / (elapsed / 1000000.0));
