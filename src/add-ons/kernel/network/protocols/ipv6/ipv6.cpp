@@ -214,6 +214,7 @@ struct ipv6_protocol : net_protocol {
 	uint8		multicast_time_to_live;
 	uint8		receive_hoplimit;
 	uint8		receive_pktinfo;
+	bool		multicast_loopback;
 	struct sockaddr* multicast_address; // for IPV6_MULTICAST_IF
 
 	IPv6MulticastFilter multicast_filter;
@@ -222,6 +223,10 @@ struct ipv6_protocol : net_protocol {
 
 static const int kDefaultTTL = IPV6_DEFHLIM;
 static const int kDefaultMulticastTTL = 1;
+static const bool kDefaultMulticastLoopback = true;
+	// RFC 3493 5.2: IPV6_MULTICAST_LOOP defaults to 1
+
+status_t ipv6_receive_data(net_buffer* buffer);
 
 
 extern net_protocol_module_info gIPv6Module;
@@ -1286,6 +1291,7 @@ ipv6_init_protocol(net_socket* socket)
 	protocol->multicast_time_to_live = kDefaultMulticastTTL;
 	protocol->receive_hoplimit = 0;
 	protocol->receive_pktinfo = 0;
+	protocol->multicast_loopback = kDefaultMulticastLoopback;
 	protocol->multicast_address = NULL;
 	return protocol;
 }
@@ -1415,8 +1421,23 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 			return get_int_option(value, *_length,
 				protocol->multicast_time_to_live);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			return get_int_option(value, *_length,
+				protocol->multicast_loopback ? 1 : 0);
+		}
+		if (option == IPV6_MULTICAST_IF) {
+			int index = 0;
+			if (protocol->multicast_address != NULL) {
+				net_interface* interface
+					= sDatalinkModule->get_interface_with_address(
+						protocol->multicast_address);
+				if (interface != NULL) {
+					index = interface->index;
+					sDatalinkModule->put_interface(interface);
+				}
+			}
+			return get_int_option(value, *_length, index);
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return get_int_option(value, *_length, protocol->time_to_live);
 		if (option == IPV6_V6ONLY) {
@@ -1457,7 +1478,52 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 	if (level == IPPROTO_IPV6) {
 		// TODO: support more of these options
 
+		if (option == IPV6_MULTICAST_IF && length == sizeof(unsigned int)) {
+			// RFC 3493 5.2: the option value is an interface index, 0
+			// selects the default interface.
+			unsigned int index;
+			if (user_memcpy(&index, value, sizeof(index)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			if (index == 0) {
+				delete protocol->multicast_address;
+				protocol->multicast_address = NULL;
+				return B_OK;
+			}
+
+			net_interface* interface = sDatalinkModule->get_interface(sDomain,
+				index);
+			if (interface == NULL)
+				return ENXIO;
+
+			// use the interface's (first) IPv6 address to send from
+			sockaddr_in6* address = NULL;
+			net_interface_address* interfaceAddress = NULL;
+			while (sDatalinkModule->get_next_interface_address(interface,
+					&interfaceAddress)) {
+				if (interfaceAddress->local == NULL
+					|| interfaceAddress->local->sa_family != AF_INET6) {
+					continue;
+				}
+				address = new(std::nothrow) sockaddr_in6;
+				if (address != NULL) {
+					memcpy(address, interfaceAddress->local,
+						sizeof(sockaddr_in6));
+				}
+				sDatalinkModule->put_interface_address(interfaceAddress);
+				break;
+			}
+			sDatalinkModule->put_interface(interface);
+
+			if (address == NULL)
+				return EADDRNOTAVAIL;
+
+			delete protocol->multicast_address;
+			protocol->multicast_address = (struct sockaddr*)address;
+			return B_OK;
+		}
 		if (option == IPV6_MULTICAST_IF) {
+			// The interface's address, as accepted before the index.
 			if (length != sizeof(struct in6_addr))
 				return B_BAD_VALUE;
 
@@ -1497,8 +1563,16 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 			return set_int_option(protocol->multicast_time_to_live,
 				value, length);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			int loopback;
+			status_t status = set_int_option(loopback, value, length);
+			if (status != B_OK)
+				return status;
+			if (loopback != 0 && loopback != 1)
+				return B_BAD_VALUE;
+			protocol->multicast_loopback = loopback != 0;
+			return B_OK;
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return set_int_option(protocol->time_to_live, value, length);
 		if (option == IPV6_V6ONLY) {
@@ -1572,8 +1646,8 @@ ipv6_bind(net_protocol* protocol, const sockaddr* _address)
 		return B_OK;
 	}
 
-	return B_ERROR;
-		// address is unknown on this host
+	// the address is not one of this host's
+	return EADDRNOTAVAIL;
 }
 
 
@@ -1699,6 +1773,32 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	char addrbuf[INET6_ADDRSTRLEN];
 	ip6_sprintf(&destination.sin6_addr, addrbuf);
 	TRACE_SK(protocol, "  SendRoutedData(): destination: %s", addrbuf);
+
+	if ((buffer->msg_flags & MSG_MCAST) != 0 && protocol != NULL
+		&& protocol->multicast_loopback
+		&& (interface->flags & IFF_LOOPBACK) == 0) {
+		// (on the loop interface the datagram comes back anyway)
+		// IPV6_MULTICAST_LOOP: also deliver a copy to this host, as received
+		// on the interface it is sent on (group memberships are per
+		// interface)
+		net_interface_address* address = NULL;
+		if (route->interface_address->local != NULL) {
+			address = sDatalinkModule->get_interface_address(
+				route->interface_address->local);
+		}
+		if (address != NULL && (address->interface->flags & IFF_UP) != 0) {
+			net_buffer* loopbackBuffer = gBufferModule->duplicate(buffer);
+			if (loopbackBuffer != NULL) {
+				sDatalinkModule->put_interface_address(
+					loopbackBuffer->interface_address);
+				loopbackBuffer->interface_address = address;
+				address = NULL;
+				if (ipv6_receive_data(loopbackBuffer) != B_OK)
+					gBufferModule->free(loopbackBuffer);
+			}
+		}
+		sDatalinkModule->put_interface_address(address);
+	}
 
 	uint32 mtu = route->mtu ? route->mtu : interface->device->mtu;
 	if (buffer->size > mtu) {
