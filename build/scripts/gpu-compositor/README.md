@@ -63,3 +63,26 @@ int64) followed by 800 rows of 1280 native 32-bit pixels. Preserve the
 scanout's row order and pixel format when comparing frames. The client
 records each SPICE invalidation or GL draw. It reports mapping counts on
 stderr and fails on an empty capture, a missed GL map or a write error.
+
+## Host display and pacing
+
+Use the RenkuOS QEMU 11.1.4-1.4 series through 96fce388c3. Patches
+0005 through 0007 keep one virtio flush together in SPICE, account
+for the horizontal offset of a blob scanout once, and keep the current
+D-Bus scanout active when the old page is released.
+
+The measured KVM domains use `ioeventfd=on` on virtio-vga or
+virtio-vga-gl. This routes queue notifications through KVM's eventfd
+mechanism. For a libvirt domain with an existing QEMU frontend override
+on the video device, add this property to that frontend.
+
+```xml
+<qemu:property name='ioeventfd' type='bool' value='true'/>
+```
+
+For multi-output testing, set `max_outputs` to 2 or 3 and request
+1024×768 on each output with QEMU D-Bus SetUIInfo. Check for a combined
+2048×768 or 3072×768 desktop. Disable the middle head on the three-head
+device, enable it again, resize, and drag a window through each boundary.
+Check both the source and destination at each crossing. The scanouts
+share the completed frame and presentation clock.
