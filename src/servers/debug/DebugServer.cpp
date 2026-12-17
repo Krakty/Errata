@@ -242,7 +242,7 @@ private:
 		const void *address, char *buffer, int32 bufferSize);
 	void _PrintStackTrace(thread_id thread, FILE* file = NULL);
 	void _NotifyAppServer(team_id team);
-	void _NotifyRegistrar(team_id team, bool openAlert, bool stopShutdown);
+	bool _NotifyRegistrar(team_id team, bool openAlert, bool stopShutdown);
 
 	status_t _InitGUI();
 
@@ -269,6 +269,10 @@ private:
 	debug_context			fDebugContext;
 	thread_id				fCrashedThread;
 	char					fCrashReason[512];
+	bool					fShuttingDown;
+		// the alert was opened during a shutdown
+	bool					fRegistrarWaiting;
+		// the registrar waits for this team until the action is done
 };
 
 
@@ -421,7 +425,9 @@ TeamDebugHandler::TeamDebugHandler(team_id team)
 	fMessageCountSem(-1),
 	fTeam(team),
 	fHandlerThread(-1),
-	fCrashedThread(-1)
+	fCrashedThread(-1),
+	fShuttingDown(false),
+	fRegistrarWaiting(false)
 {
 	fDebugContext.nub_port = -1;
 	fDebugContext.reply_port = -1;
@@ -883,7 +889,8 @@ TeamDebugHandler::_SaveReport()
 
 	fprintf(file, "Debug information for team %s (%" B_PRId32 "):\n",
 		fTeamInfo.args, fTeam);
-	fprintf(file, "Written by debug_server: the Debugger is not available.\n");
+	fprintf(file, "Written by debug_server: %s.\n", fShuttingDown
+		? "the system is shutting down" : "the Debugger is not available");
 
 	struct utsname name;
 	if (uname(&name) == 0) {
@@ -1026,7 +1033,7 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 		&& _AreGUIServersAlive() && _InitGUI() == B_OK) {
 		// normal app -- tell the user
 		_NotifyAppServer(fTeam);
-		_NotifyRegistrar(fTeam, true, false);
+		fShuttingDown = _NotifyRegistrar(fTeam, true, false);
 
 		DebugWindow *alert = new DebugWindow(fTeamInfo.args);
 
@@ -1037,7 +1044,17 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 			// Happens when closed by escape key
 			debugAction = kActionKillTeam;
 		}
-		_NotifyRegistrar(fTeam, false, debugAction != kActionKillTeam);
+
+		// Only debugging the team stops a shutdown. A report or a core
+		// file is written while the shutdown waits for this team, which
+		// is killed afterwards (see _HandlerThread()).
+		if (fShuttingDown && (debugAction == kActionSaveReportTeam
+				|| debugAction == kActionWriteCoreFile)) {
+			fRegistrarWaiting = true;
+		} else {
+			_NotifyRegistrar(fTeam, false,
+				debugAction == kActionDebugTeam);
+		}
 	} else if (debugAction == kActionPromptUser) {
 		// There is nobody to ask (no GUI): don't leave the team waiting
 		// for an answer on the console.
@@ -1187,7 +1204,10 @@ TeamDebugHandler::_NotifyAppServer(team_id team)
 }
 
 
-void
+/*!	Tells the registrar about the debugger alert of \a team. Returns whether
+	the system is shutting down.
+*/
+bool
 TeamDebugHandler::_NotifyRegistrar(team_id team, bool openAlert,
 	bool stopShutdown)
 {
@@ -1198,7 +1218,10 @@ TeamDebugHandler::_NotifyRegistrar(team_id team, bool openAlert,
 
 	BRoster::Private roster;
 	BMessage reply;
-	roster.SendTo(&notify, &reply, false);
+	if (roster.SendTo(&notify, &reply, false) != B_OK)
+		return false;
+
+	return reply.GetBool("shutting down", false);
 }
 
 
@@ -1250,10 +1273,12 @@ TeamDebugHandler::_HandlerThread()
 		_WriteCoreFile();
 		debugAction = kActionKillTeam;
 	} else if (debugAction == kActionSaveReportTeam
-		&& (!_IsDebuggerAvailable() || _IsGUIServer()
+		&& (!_IsDebuggerAvailable() || fShuttingDown || _IsGUIServer()
 			|| !_AreGUIServersAlive())) {
 		// Write the report ourselves when the Debugger is missing, or when
 		// it can't run: it is an application, and needs the GUI servers.
+		// During a shutdown, a Debugger started to write the report would
+		// be asked to quit with the other applications: write it here too.
 		_SaveReport();
 		debugAction = kActionKillTeam;
 	} else if ((debuggerThread = _EnterDebugger(
@@ -1307,6 +1332,11 @@ TeamDebugHandler::_HandlerThread()
 		} while (!terminate);
 	} else
 		debugAction = kActionKillTeam;
+
+	if (fRegistrarWaiting) {
+		// the report or core file is written, let the shutdown go on
+		_NotifyRegistrar(fTeam, false, false);
+	}
 
 	if (debugAction == kActionKillTeam) {
 		// kill the team
