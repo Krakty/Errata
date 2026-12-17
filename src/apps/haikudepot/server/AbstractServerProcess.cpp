@@ -450,7 +450,8 @@ AbstractServerProcess::ParseJsonFromFileWithListener(BJsonEventListener* listene
 status_t
 AbstractServerProcess::DownloadToLocalFileAtomically(const BPath& targetFilePath, const BUrl& url)
 {
-	BPath temporaryFilePath(tmpnam(NULL), NULL, true);
+	BPath temporaryFilePath;
+	StorageUtils::TemporaryPath(temporaryFilePath);
 	status_t result = DownloadToLocalFile(temporaryFilePath, url, 0, 0);
 
 	// if the data is coming in as .gz, but is not stored as .gz then
@@ -490,7 +491,9 @@ AbstractServerProcess::DownloadToLocalFileAtomically(const BPath& targetFilePath
 /*static*/ status_t
 AbstractServerProcess::_DeGzipInSitu(const BPath& path)
 {
-	const char* tmpPath = tmpnam(NULL);
+	BPath temporaryPath;
+	StorageUtils::TemporaryPath(temporaryPath);
+	const char* tmpPath = temporaryPath.Path();
 	status_t result = B_OK;
 
 	{
