@@ -19,14 +19,19 @@
 static int
 check(int mode, size_t size, int setFirst, const char* name, int closeIt)
 {
+	static char userBuffer[BUFSIZ];
 	char path[] = "/tmp/setvbuf_wide_test.XXXXXX";
+	char buffer[64] = {0};
+	FILE* file;
+	FILE* in;
+	size_t length;
+	int ok;
 	int fd = mkstemp(path);
 	if (fd < 0)
 		return 1;
 	close(fd);
 
-	static char userBuffer[BUFSIZ];
-	FILE* file = fopen(path, "w");
+	file = fopen(path, "w");
 	if (setFirst)
 		setvbuf(file, size < BUFSIZ ? userBuffer : NULL, mode, size);
 	fwprintf(file, L"hello\n");
@@ -38,15 +43,14 @@ check(int mode, size_t size, int setFirst, const char* name, int closeIt)
 	else
 		fflush(file);
 
-	char buffer[64] = {0};
-	FILE* in = fopen(path, "r");
-	size_t length = fread(buffer, 1, sizeof(buffer) - 1, in);
+	in = fopen(path, "r");
+	length = fread(buffer, 1, sizeof(buffer) - 1, in);
 	fclose(in);
 	unlink(path);
 	if (!closeIt)
 		fclose(file);
 
-	int ok = length == 14 && strcmp(buffer, "hello\ngoodbye\n") == 0;
+	ok = length == 14 && strcmp(buffer, "hello\ngoodbye\n") == 0;
 	printf("%s %s the first output, %s: %s\n", name,
 		setFirst ? "before" : "after", closeIt ? "fclose" : "fflush",
 		ok ? "all written" : "output lost");
@@ -58,7 +62,8 @@ int
 main()
 {
 	int failures = 0;
-	for (int setFirst = 0; setFirst < 2; setFirst++) {
+	int setFirst;
+	for (setFirst = 0; setFirst < 2; setFirst++) {
 		failures += check(_IONBF, 0, setFirst, "_IONBF", 1);
 		failures += check(_IONBF, 0, setFirst, "_IONBF", 0);
 		failures += check(_IOFBF, 4, setFirst, "_IOFBF 4 bytes", 1);
