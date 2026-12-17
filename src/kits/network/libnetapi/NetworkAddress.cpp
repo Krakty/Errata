@@ -162,6 +162,9 @@ BNetworkAddress::InitCheck() const
 void
 BNetworkAddress::Unset()
 {
+	// Clear all of the storage: Equals() and Flatten() look at as much of it
+	// as the length field says, which a caller may set through SockAddr().
+	memset(&fAddress, 0, sizeof(fAddress));
 	fAddress.ss_family = AF_UNSPEC;
 	fAddress.ss_len = 2;
 	fHostName = "";
