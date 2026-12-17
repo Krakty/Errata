@@ -31,6 +31,8 @@ SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 
+SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.c ;
+
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
 
