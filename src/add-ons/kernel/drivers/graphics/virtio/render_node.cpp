@@ -1593,6 +1593,8 @@ render_open(void* _info, const char* path, int openMode, void** _cookie)
 	if (client == NULL)
 		return B_NO_MEMORY;
 
+	virtio_gpu_read_test_settings(info);
+
 	client->info = info;
 	client->team = team_get_current_team_id();
 	client->contextId = atomic_add(&info->nextContextId, 1);

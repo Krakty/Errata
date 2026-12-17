@@ -7,6 +7,7 @@
 #include <new>
 #include <stddef.h>
 
+#include <driver_settings.h>
 #include <graphic_driver.h>
 
 #include <lock.h>
@@ -207,6 +208,124 @@ virtio_gpu_config_changed(void* cookie)
 	info->displayCondition.NotifyAll();
 }
 
+/*!	Takes the host's answer to \a request. Runs in interrupt context. */
+static void
+virtio_gpu_complete(virtio_gpu_driver_info* info, virtio_gpu_request* request,
+	bool& freed, bool& signalled)
+{
+	virtio_gpu_timeline* timeline = request->timeline;
+	if (timeline != NULL) {
+		// signalled in order per timeline; max() all the same
+		int64 seqno = request->seqno;
+		int64 completed = atomic_get64(&timeline->completed);
+		while (completed < seqno) {
+			int64 previous = atomic_test_and_set64(&timeline->completed,
+				seqno, completed);
+			if (previous == completed)
+				break;
+			completed = previous;
+		}
+		atomic_add(&timeline->pending, -1);
+		signalled = true;
+	}
+
+	if (request->detached) {
+		virtio_gpu_ctrl_hdr* response
+			= (virtio_gpu_ctrl_hdr*)request_response(info, request);
+		if (response->type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
+			atomic_add(&info->asyncErrors, 1);
+			ERROR("command %#" B_PRIx32 " failed: %#" B_PRIx32 "\n",
+				((virtio_gpu_ctrl_hdr*)request->slot)->type,
+				response->type);
+		}
+		InterruptsSpinLocker locker(info->poolLock);
+		request_put_locked(info, request);
+		freed = true;
+	} else if (atomic_test_and_set(&request->done,
+			VIRTIO_GPU_REQUEST_DONE, VIRTIO_GPU_REQUEST_PENDING)
+			== VIRTIO_GPU_REQUEST_ABANDONED) {
+		ERROR("command %#" B_PRIx32 " answered after its caller gave up\n",
+			((virtio_gpu_ctrl_hdr*)request->slot)->type);
+		atomic_add(&info->abandonedRequests, -1);
+		InterruptsSpinLocker locker(info->poolLock);
+		request_put_locked(info, request);
+		freed = true;
+	} else
+		request->condition.NotifyAll();
+}
+
+
+static void
+virtio_gpu_notify(virtio_gpu_driver_info* info, bool freed, bool signalled)
+{
+	if (freed)
+		info->poolCondition.NotifyAll();
+	if (signalled)
+		info->fenceCondition.NotifyAll();
+}
+
+
+static int32
+virtio_gpu_release_held_answer(timer* heldAnswer)
+{
+	virtio_gpu_driver_info* info
+		= (virtio_gpu_driver_info*)heldAnswer->user_data;
+	virtio_gpu_request* request = NULL;
+	for (int32 i = 0; i < VIRTIO_GPU_REQUEST_COUNT; i++) {
+		if (&info->requests[i].heldAnswer == heldAnswer) {
+			request = &info->requests[i];
+			break;
+		}
+	}
+	if (request == NULL)
+		return B_HANDLED_INTERRUPT;
+
+	request->answerHeld = false;
+	bool freed = false;
+	bool signalled = false;
+	virtio_gpu_complete(info, request, freed, signalled);
+	virtio_gpu_notify(info, freed, signalled);
+	return B_HANDLED_INTERRUPT;
+}
+
+
+/*!	Testing aid: with "hold_answers <command type>" and "hold_seconds <n>" in
+	the virtio_gpu driver settings, the answers to that command are passed on
+	only n seconds after the host gave them, as from a host that is slow or
+	stuck. Read when the render node is opened.
+*/
+void
+virtio_gpu_read_test_settings(virtio_gpu_driver_info* info)
+{
+	uint32 command = 0;
+	bigtime_t holdTime = 0;
+	void* handle = load_driver_settings("virtio_gpu");
+	if (handle != NULL) {
+		const char* value = get_driver_parameter(handle, "hold_answers", NULL,
+			NULL);
+		if (value != NULL)
+			command = strtoul(value, NULL, 0);
+		value = get_driver_parameter(handle, "hold_seconds", NULL, NULL);
+		if (value != NULL)
+			holdTime = (bigtime_t)strtoul(value, NULL, 0) * 1000000;
+		unload_driver_settings(handle);
+	}
+	if (holdTime <= 0)
+		command = 0;
+
+	if ((int32)command != atomic_get(&info->testHoldCommand)) {
+		if (command != 0) {
+			dprintf(DEVICE_NAME ": testing: answers to command %#" B_PRIx32
+				" held back for %" B_PRId64 " s\n", command,
+				holdTime / 1000000);
+		} else
+			dprintf(DEVICE_NAME ": testing: no answers held back\n");
+	}
+	info->testHoldTime = holdTime;
+	atomic_set(&info->testHoldCommand, (int32)command);
+}
+
+
 static void
 virtio_gpu_vqwait(void* driverCookie, void* cookie)
 {
@@ -221,44 +340,21 @@ virtio_gpu_vqwait(void* driverCookie, void* cookie)
 		if (request == NULL)
 			continue;
 
-		virtio_gpu_timeline* timeline = request->timeline;
-		if (timeline != NULL) {
-			// signalled in order per timeline; max() all the same
-			int64 seqno = request->seqno;
-			int64 completed = atomic_get64(&timeline->completed);
-			while (completed < seqno) {
-				int64 previous = atomic_test_and_set64(&timeline->completed,
-					seqno, completed);
-				if (previous == completed)
-					break;
-				completed = previous;
-			}
-			atomic_add(&timeline->pending, -1);
-			signalled = true;
+		int32 holdCommand = atomic_get(&info->testHoldCommand);
+		if (holdCommand != 0
+			&& ((virtio_gpu_ctrl_hdr*)request->slot)->type
+				== (uint32)holdCommand) {
+			request->answerHeld = true;
+			request->heldAnswer.user_data = info;
+			add_timer(&request->heldAnswer, &virtio_gpu_release_held_answer,
+				info->testHoldTime, B_ONE_SHOT_RELATIVE_TIMER);
+			continue;
 		}
 
-		if (request->detached) {
-			virtio_gpu_ctrl_hdr* response
-				= (virtio_gpu_ctrl_hdr*)request_response(info, request);
-			if (response->type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
-				atomic_add(&info->asyncErrors, 1);
-				ERROR("command %#" B_PRIx32 " failed: %#" B_PRIx32 "\n",
-					((virtio_gpu_ctrl_hdr*)request->slot)->type,
-					response->type);
-			}
-			InterruptsSpinLocker locker(info->poolLock);
-			request_put_locked(info, request);
-			freed = true;
-		} else {
-			atomic_set(&request->done, 1);
-			request->condition.NotifyAll();
-		}
+		virtio_gpu_complete(info, request, freed, signalled);
 	}
 
-	if (freed)
-		info->poolCondition.NotifyAll();
-	if (signalled)
-		info->fenceCondition.NotifyAll();
+	virtio_gpu_notify(info, freed, signalled);
 }
 
 
@@ -289,7 +385,7 @@ virtio_gpu_submit(virtio_gpu_driver_info* info, const void* cmd,
 	request->responseSize = answerSize;
 	request->responseInStaging = responseInStaging;
 	request->detached = response == NULL;
-	request->done = 0;
+	request->done = VIRTIO_GPU_REQUEST_PENDING;
 	request->timeline = timeline;
 	request->seqno = seqno;
 
@@ -356,19 +452,26 @@ virtio_gpu_submit(virtio_gpu_driver_info* info, const void* cmd,
 		return B_OK;
 
 	// A fenced command completes once the host GPU has finished it, which
-	// may take a while: sleep, don't spin.
-	bigtime_t start = system_time();
-	bool warned = false;
-	while (atomic_get(&request->done) == 0) {
+	// may take a while: sleep, don't spin. A host that never answers (its
+	// renderer failed to start, say) must not hang the caller: give up
+	// after VIRTIO_GPU_COMMAND_TIMEOUT and leave the request to the
+	// interrupt handler, which recycles it should the answer come after all.
+	const bigtime_t deadline = system_time() + VIRTIO_GPU_COMMAND_TIMEOUT;
+	while (atomic_get(&request->done) == VIRTIO_GPU_REQUEST_PENDING) {
 		ConditionVariableEntry entry;
 		request->condition.Add(&entry);
-		if (atomic_get(&request->done) != 0)
+		if (atomic_get(&request->done) != VIRTIO_GPU_REQUEST_PENDING)
 			break;
-		entry.Wait(B_RELATIVE_TIMEOUT, 1000000);
-		if (!warned && system_time() - start > 5000000) {
-			ERROR("command %#" B_PRIx32 " still pending after 5 s\n",
-				hdr->type);
-			warned = true;
+		entry.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+		if (system_time() < deadline)
+			continue;
+		if (atomic_test_and_set(&request->done, VIRTIO_GPU_REQUEST_ABANDONED,
+				VIRTIO_GPU_REQUEST_PENDING) == VIRTIO_GPU_REQUEST_PENDING) {
+			atomic_add(&info->abandonedRequests, 1);
+			ERROR("command %#" B_PRIx32 ": no answer from the host after %"
+				B_PRId64 " s, giving up\n", hdr->type,
+				(int64)(VIRTIO_GPU_COMMAND_TIMEOUT / 1000000));
+			return B_TIMED_OUT;
 		}
 	}
 
@@ -438,7 +541,9 @@ virtio_gpu_get_display_info(virtio_gpu_driver_info* info, uint32& width,
 
 	hdr.type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
 
-	virtio_gpu_send_cmd(info, &hdr, sizeof(hdr), &displayInfo, sizeof(displayInfo));
+	status_t status = virtio_gpu_send_cmd(info, &hdr, sizeof(hdr), &displayInfo, sizeof(displayInfo));
+	if (status != B_OK)
+		return status;
 
 	if (displayInfo.hdr.type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO) {
 		ERROR("failed getting display info\n");
@@ -464,7 +569,9 @@ virtio_gpu_get_edids(virtio_gpu_driver_info* info, int scanout)
 	getEdid.hdr.type = VIRTIO_GPU_CMD_GET_EDID;
 	getEdid.scanout = scanout;
 
-	virtio_gpu_send_cmd(info, &getEdid, sizeof(getEdid), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &getEdid, sizeof(getEdid), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.hdr.type != VIRTIO_GPU_RESP_OK_EDID) {
 		ERROR("failed getting edids %d\n", response.hdr.type);
@@ -492,7 +599,9 @@ virtio_gpu_create_2d(virtio_gpu_driver_info* info, int resourceId, int width, in
 	resource.width = width;
 	resource.height = height;
 
-	virtio_gpu_send_cmd(info, &resource, sizeof(resource), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &resource, sizeof(resource), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("viogpu_create_2d: failed %d\n", response.type);
@@ -513,7 +622,9 @@ virtio_gpu_unref(virtio_gpu_driver_info* info, int resourceId)
 	resource.hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
 	resource.resource_id = resourceId;
 
-	virtio_gpu_send_cmd(info, &resource, sizeof(resource), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &resource, sizeof(resource), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_unref: failed %d\n", response.type);
@@ -556,8 +667,10 @@ virtio_gpu_attach_backing(virtio_gpu_driver_info* info, int resourceId)
 	// Send only the entries in use, in their own descriptor.
 	size_t cmdSize = sizeof(backing.backing)
 		+ backing.backing.nr_entries * sizeof(backing.entries[0]);
-	virtio_gpu_send_cmd(info, &backing, cmdSize, &response, sizeof(response),
+	status = virtio_gpu_send_cmd(info, &backing, cmdSize, &response, sizeof(response),
 		sizeof(backing.backing));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_attach_backing failed: %d\n", response.type);
@@ -578,7 +691,9 @@ virtio_gpu_detach_backing(virtio_gpu_driver_info* info, int resourceId)
 	backing.hdr.type = VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING;
 	backing.resource_id = resourceId;
 
-	virtio_gpu_send_cmd(info, &backing, sizeof(backing), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &backing, sizeof(backing), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_detach_backing failed: %d\n", response.type);
@@ -603,7 +718,9 @@ virtio_gpu_set_scanout(virtio_gpu_driver_info* info, int scanoutId, int resource
 	set_scanout.r.width = width;
 	set_scanout.r.height = height;
 
-	virtio_gpu_send_cmd(info, &set_scanout, sizeof(set_scanout), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &set_scanout, sizeof(set_scanout), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_set_scanout failed %d\n", response.type);
@@ -626,8 +743,10 @@ virtio_gpu_transfer_to_host_2d(virtio_gpu_driver_info* info, int resourceId,
 	transferToHost.r.width = width;
 	transferToHost.r.height = height;
 
-	virtio_gpu_send_cmd(info, &transferToHost, sizeof(transferToHost), &response,
+	status_t status = virtio_gpu_send_cmd(info, &transferToHost, sizeof(transferToHost), &response,
 		sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_transfer_to_host_2d failed %d\n", response.type);
@@ -650,7 +769,9 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 	resourceFlush.r.width = width;
 	resourceFlush.r.height = height;
 
-	virtio_gpu_send_cmd(info, &resourceFlush, sizeof(resourceFlush), &response, sizeof(response));
+	status_t status = virtio_gpu_send_cmd(info, &resourceFlush, sizeof(resourceFlush), &response, sizeof(response));
+	if (status != B_OK)
+		return status;
 
 	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
 		ERROR("virtio_gpu_flush_resource failed %d\n", response.type);
@@ -784,8 +905,13 @@ virtio_gpu_read_capsets(virtio_gpu_driver_info* info)
 		struct virtio_gpu_resp_capset_info response = {};
 		request.hdr.type = VIRTIO_GPU_CMD_GET_CAPSET_INFO;
 		request.capset_index = i;
-		if (virtio_gpu_submit(info, &request, sizeof(request), NULL, 0, false,
-				&response, sizeof(response)) != B_OK
+		status_t status = virtio_gpu_submit(info, &request, sizeof(request),
+			NULL, 0, false, &response, sizeof(response));
+		if (status == B_TIMED_OUT) {
+			ERROR("no capset info from the host, 3D unavailable\n");
+			break;
+		}
+		if (status != B_OK
 			|| response.hdr.type != VIRTIO_GPU_RESP_OK_CAPSET_INFO) {
 			ERROR("capset %" B_PRIu32 ": no info\n", i);
 			continue;
@@ -859,6 +985,9 @@ virtio_gpu_init_requests(virtio_gpu_driver_info* info)
 	}
 
 	info->freeRequests = NULL;
+	info->abandonedRequests = 0;
+	info->testHoldCommand = 0;
+	info->testHoldTime = 0;
 	for (int32 i = VIRTIO_GPU_REQUEST_COUNT - 1; i >= 0; i--) {
 		virtio_gpu_request& request = info->requests[i];
 		request.slot = info->requestBuffer + i * VIRTIO_GPU_SLOT_SIZE;
@@ -866,6 +995,7 @@ virtio_gpu_init_requests(virtio_gpu_driver_info* info)
 			+ i * VIRTIO_GPU_SLOT_SIZE;
 		request.stagingFirst = -1;
 		request.stagingCount = 0;
+		request.answerHeld = false;
 		request.timeline = NULL;
 		request.condition.Init(&request, "virtio_gpu request");
 		request.next = info->freeRequests;
@@ -962,6 +1092,14 @@ virtio_gpu_uninit_hw(virtio_gpu_driver_info* info)
 {
 	CALLED();
 
+	for (int32 i = 0; i < VIRTIO_GPU_REQUEST_COUNT; i++) {
+		if (info->requests[i].answerHeld)
+			cancel_timer(&info->requests[i].heldAnswer);
+	}
+	if (info->abandonedRequests > 0) {
+		dprintf(DEVICE_NAME ": %" B_PRId32 " commands never answered, "
+			"reset\n", info->abandonedRequests);
+	}
 	info->virtio->free_interrupts(info->virtio_device);
 	mutex_destroy(&info->commandLock);
 	info->virtio->free_queues(info->virtio_device);

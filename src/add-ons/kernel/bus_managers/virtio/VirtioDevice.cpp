@@ -275,11 +275,13 @@ VirtioDevice::SetIndirectSize(uint16 maxEntries)
 void
 VirtioDevice::FreeQueues()
 {
-	if (fQueues != NULL)
-		_DestroyQueues(fQueueCount);
-
+	// Reset first: until then the device may still write to the rings and
+	// to the buffers of requests it has not answered.
 	fController->set_status(fCookie, VIRTIO_CONFIG_STATUS_RESET);
 	fController->set_status(fCookie, VIRTIO_CONFIG_STATUS_DRIVER);
+
+	if (fQueues != NULL)
+		_DestroyQueues(fQueueCount);
 }
 
 
