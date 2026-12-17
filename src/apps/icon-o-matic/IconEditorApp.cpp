@@ -125,9 +125,9 @@ IconEditorApp::MessageReceived(BMessage* message)
 		case MSG_OPEN:
 		{
 			BMessage openMessage(B_REFS_RECEIVED);
-			MainWindow* window;
-			if (message->FindPointer("window", (void**)&window) == B_OK)
-				openMessage.AddPointer("window", window);
+			BMessenger window;
+			if (message->FindMessenger("window", &window) == B_OK)
+				openMessage.AddMessenger("window", window);
 			bool referenceImage;
 			if (message->FindBool("reference image", &referenceImage) == B_OK)
 				openMessage.AddBool("reference image", referenceImage);
@@ -137,12 +137,12 @@ IconEditorApp::MessageReceived(BMessage* message)
 		}
 		case MSG_APPEND:
 		{
-			MainWindow* window;
-			if (message->FindPointer("window", (void**)&window) != B_OK)
+			BMessenger window;
+			if (message->FindMessenger("window", &window) != B_OK)
 				break;
 			BMessage openMessage(B_REFS_RECEIVED);
 			openMessage.AddBool("append", true);
-			openMessage.AddPointer("window", window);
+			openMessage.AddMessenger("window", window);
 			fOpenPanel->SetMessage(&openMessage);
 			fOpenPanel->Show();
 			break;
@@ -230,16 +230,24 @@ IconEditorApp::RefsReceived(BMessage* message)
 	bool referenceImage;
 	if (message->FindBool("reference image", &referenceImage) != B_OK)
 		referenceImage = false;
-	MainWindow* window;
-	if (message->FindPointer("window", (void**)&window) != B_OK)
-		window = NULL;
-	// When appending, we need to know a window.
-	if (append && window == NULL)
+	// The window that asked for the file panel may have been closed while
+	// the panel was open, so it is passed as a messenger and only used if
+	// it can still be locked.
+	MainWindow* window = NULL;
+	BMessenger windowMessenger;
+	if (message->FindMessenger("window", &windowMessenger) == B_OK
+		&& windowMessenger.LockTarget()) {
+		BLooper* looper;
+		windowMessenger.Target(&looper);
+		window = dynamic_cast<MainWindow*>(looper);
+		if (window == NULL)
+			looper->Unlock();
+	}
+	// When appending or adding a reference image, we need to know a window.
+	if ((append || referenceImage) && window == NULL)
 		return;
 	entry_ref ref;
 	if (append || referenceImage) {
-		if (!window->Lock())
-			return;
 		for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; i++) {
 			if (append)
 				window->Open(ref, true);
@@ -249,16 +257,19 @@ IconEditorApp::RefsReceived(BMessage* message)
 		window->Unlock();
 	} else {
 		for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; i++) {
-			if (window != NULL && i == 0) {
-				window->Lock();
+			if (window != NULL) {
+				// the first file goes into the window that asked for it
 				window->Open(ref, false);
 				window->Unlock();
+				window = NULL;
 			} else {
-				window = _NewWindow();
-				window->Open(ref, false);
-				window->Show();
+				MainWindow* newWindow = _NewWindow();
+				newWindow->Open(ref, false);
+				newWindow->Show();
 			}
 		}
+		if (window != NULL)
+			window->Unlock();
 	}
 
 	if (fOpenPanel != NULL && fSavePanel != NULL)
