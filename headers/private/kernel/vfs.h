@@ -52,6 +52,8 @@ typedef struct io_context {
 	struct vnode *cwd;
 	int32		ref_count;
 	uint32		table_size;
+	uint32		max_table_size;
+		// the hard limit of table_size (RLIMIT_NOFILE)
 	uint32		num_used_fds;
 	struct file_descriptor **fds;
 	struct select_info **select_infos;
