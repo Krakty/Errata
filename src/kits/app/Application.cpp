@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <Alert.h>
@@ -526,8 +527,16 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 
 #ifndef RUN_WITHOUT_APP_SERVER
 		// app server connection and IK initialization
-		if (initGUI)
+		if (initGUI) {
 			fInitError = _InitGUIContext();
+			if (fInitError != B_OK && _error == NULL) {
+				// Without an app_server desktop (no display, say) a GUI
+				// application can't run: say so, and don't report success.
+				syslog(LOG_ERR, "%s: cannot connect to the app_server: %s\n",
+					signature, strerror(fInitError));
+				exit(EXIT_FAILURE);
+			}
+		}
 #endif	// RUN_WITHOUT_APP_SERVER
 	}
 
@@ -1453,7 +1462,6 @@ BApplication::_ConnectToServer()
 		fServerLink->Read<team_id>(&serverTeam);
 	} else {
 		fServerLink->SetSenderPort(-1);
-		debugger("BApplication: couldn't obtain new app_server comm port");
 		return B_ERROR;
 	}
 	fServerLink->SetTargetTeam(serverTeam);
@@ -1487,8 +1495,15 @@ BApplication::_ReconnectToServer()
 	// the sender port belongs to the app_server
 	delete_port(fServerLink->ReceiverPort());
 
-	if (_ConnectToServer() != B_OK)
-		debugger("Can't reconnect to app server!");
+	status_t status = _ConnectToServer();
+	if (status != B_OK) {
+		// Log it instead of dropping into the debugger. Don't quit: the
+		// system servers (BServer) also get here when an app_server
+		// without a desktop starts, and they have to keep running.
+		syslog(LOG_ERR, "%s: cannot reconnect to the app_server: %s\n",
+			Name(), strerror(status));
+		return;
+	}
 
 	AutoLocker<BLooperList> listLock(gLooperList);
 	if (!listLock.IsLocked())
