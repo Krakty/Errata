@@ -356,19 +356,44 @@ Screenshot::_GetActiveWindowFrame()
 			foundActiveWindow = false;
 
 		if (foundActiveWindow) {
+			// The window list is sorted front to back, but the active window
+			// need not be in front (focus follows mouse, for one): find it by
+			// its frame.
+			BRect activeFrame;
+			bool haveActiveFrame = false;
+			if (!modalWindow) {
+				message.MakeEmpty();
+				message.what = B_GET_PROPERTY;
+				message.AddSpecifier("Frame");
+				message.AddSpecifier("Window", index);
+				reply.MakeEmpty();
+				haveActiveFrame = messenger.SendMessage(&message, &reply,
+						B_INFINITE_TIMEOUT, 50000) == B_OK
+					&& reply.FindRect("result", &activeFrame) == B_OK;
+			}
+
 			// Get the client_window_info of the active window
 			foundActiveWindow = false;
-			for (int i = 0; i < tokenCount; i++) {
-				token = tokens[i];
-				windowInfo = get_window_info(token);
-				if (windowInfo != NULL
-					&& windowInfo->feel != kMenuWindowFeel
-					&& !windowInfo->is_mini
-					&& !(windowInfo->show_hide_level > 0)) {
-					foundActiveWindow = true;
-					break;
+			for (int pass = haveActiveFrame ? 0 : 1; pass < 2; pass++) {
+				for (int i = 0; i < tokenCount; i++) {
+					token = tokens[i];
+					windowInfo = get_window_info(token);
+					if (windowInfo != NULL
+						&& windowInfo->feel != kMenuWindowFeel
+						&& !windowInfo->is_mini
+						&& !(windowInfo->show_hide_level > 0)
+						&& (pass == 1 || BRect(windowInfo->window_left,
+								windowInfo->window_top,
+								windowInfo->window_right,
+								windowInfo->window_bottom) == activeFrame)) {
+						foundActiveWindow = true;
+						break;
+					}
+					free(windowInfo);
 				}
-				free(windowInfo);
+				// without a match, fall back to the frontmost window
+				if (foundActiveWindow)
+					break;
 			}
 			if (foundActiveWindow)
 				break;

@@ -23,3 +23,4 @@ SubInclude HAIKU_TOP src tests apps text_search ;
 SubInclude HAIKU_TOP src tests apps webpositive ;
 SubInclude HAIKU_TOP src tests apps icon-o-matic ;
 SubInclude HAIKU_TOP src tests apps charactermap ;
+SubInclude HAIKU_TOP src tests apps screenshot ;
