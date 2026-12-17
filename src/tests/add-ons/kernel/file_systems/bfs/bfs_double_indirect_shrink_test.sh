@@ -12,11 +12,23 @@ volume=$work/mount
 mkdir "$volume"
 truncate -s 64M "$image"
 device=$(diskimage register "$image" | cut -d '"' -f 2)
+
+# The desktop may still be looking at a volume that was just mounted, which
+# makes an unmount fail with "busy" for a moment.
+unmount_volume()
+{
+	local try
+	for ((try = 0; try < 20; try++)); do
+		unmount "$volume" 2> /dev/null && return
+		sleep 0.5
+	done
+	unmount "$volume"
+}
 [[ $device == /dev/disk/virtual/files/*/raw ]] || exit 1
 trap 'diskimage unregister "$image"' EXIT
 mkfs -q -t bfs -o 'block_size 2048' "$device" ShrinkTest
 mount -t bfs "$device" "$volume"
-trap 'unmount "$volume" && diskimage unregister "$image"' EXIT
+trap 'unmount_volume && diskimage unregister "$image"' EXIT
 
 # Leave alternating holes too small for large contiguous allocations.
 printf -v hole '%6144s' ''
@@ -63,7 +75,7 @@ for length in 2097152 4096 137 0; do
 	fi
 
 	tail -c +$((cutoff + 1)) "$work/reference" >> "$file"
-	unmount "$volume"
+	unmount_volume
 	mount -t bfs "$device" "$volume"
 	cmp "$work/reference" "$file"
 	checkfs -c "$volume" > "$work/check"
@@ -72,7 +84,7 @@ for length in 2097152 4096 137 0; do
 		grep -q "^[[:space:]]*0 blocks $result" "$work/check"
 	done
 done
-unmount "$volume"
+unmount_volume
 trap - EXIT
 diskimage unregister "$image"
 rm "$image" "$work/reference" "$work/check"
