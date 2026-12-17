@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #17803: ShowImage's image cache is keyed by entry_ref. When a file
  * was replaced by another one of the same name, or rewritten, ShowImage kept
