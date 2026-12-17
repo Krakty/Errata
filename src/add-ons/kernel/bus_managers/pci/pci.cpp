@@ -3478,22 +3478,26 @@ PCI::_HighestBusNumber(PCIBus *current)
 
 
 /*!	Gives the empty secondary bus \a bus of a bridge with a hot plug slot on
-	a root bus (a PCIe Root Port) new bus numbers, when the firmware left it none spare for a bridge plugged
-	into the slot. The firmware numbers the busses one after the other, so
-	the numbers right after it belong to the next port; the new ones are
-	above all that are in use in the domain, as many as a hot added bridge
-	can be given (fHotplugReserve.busses_max, and one for itself).
+	a root bus (a PCIe Root Port) new bus numbers, when the firmware left it
+	none spare for a bridge plugged into the slot. The firmware numbers the
+	busses one after the other, so the numbers right after it belong to the
+	next port; the new ones are above all that are in use in the domain, as
+	many as a hot added bridge can be given (fHotplugReserve.busses_max, and
+	one for itself), but not above \a limit, the last bus number of the host
+	bridge, and none of the \a excluded ranges: those of other host bridges
+	(a QEMU pxb-pcie, say) whose busses the PCI tree does not know about.
 
 	This is refused, and B_NOT_ALLOWED returned, if there are devices on the
-	bus or the bridge is not on a root bus, and B_BUSY if there are no numbers left, or a device answers on
-	one of the new busses (a root bus the PCI tree does not know about, say).
-	Busses beyond those the MCFG table covers have no extended configuration
+	bus or the bridge is not on a root bus, and B_BUSY if there are no
+	numbers left, or a device answers on one of the new busses. Busses
+	beyond those the MCFG table covers have no extended configuration
 	space; on QEMU q35 it covers all 256.
 
 	\a _first and \a _last are set to the numbers a bridge on \a bus can use.
 */
 status_t
-PCI::HotplugRenumberBus(PCIBus *bus, uint8 *_first, uint8 *_last)
+PCI::HotplugRenumberBus(PCIBus *bus, const pci_bus_range *excluded,
+	int32 excludedCount, uint8 limit, uint8 *_first, uint8 *_last)
 {
 	PCIDev *port = bus->parent;
 	if (port == NULL || bus->child != NULL || !_IsHotplugBridge(port))
@@ -3507,10 +3511,32 @@ PCI::HotplugRenumberBus(PCIBus *bus, uint8 *_first, uint8 *_last)
 
 	uint32 secondary = (uint32)_HighestBusNumber(fDomainData[bus->domain].bus)
 		+ 1;
-	uint32 subordinate = min_c(secondary + 1 + fHotplugReserve.busses_max,
-		255);
-	if (secondary + 1 > subordinate)
+	uint32 subordinate;
+	while (true) {
+		subordinate = min_c(secondary + 1 + fHotplugReserve.busses_max,
+			(uint32)limit);
+		bool moved = false;
+		for (int32 i = 0; i < excludedCount; i++) {
+			if (excluded[i].last < secondary || excluded[i].first > subordinate)
+				continue;
+			if (excluded[i].first > secondary + 1) {
+				// room for at least one bridge below it
+				subordinate = excluded[i].first - 1;
+			} else {
+				secondary = (uint32)excluded[i].last + 1;
+				moved = true;
+				break;
+			}
+		}
+		if (!moved)
+			break;
+	}
+	if (secondary + 1 > subordinate) {
+		dprintf("PCI: hotplug: %02x:%02x.%u: no bus numbers left to renumber "
+			"its bus with (the host bridge ends at %u)\n", port->bus,
+			port->device, port->function, limit);
 		return B_BUSY;
+	}
 
 	int maxBusDevices = fDomainData[bus->domain].max_bus_devices;
 	for (uint32 number = secondary; number <= subordinate; number++) {
