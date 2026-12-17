@@ -322,7 +322,7 @@ InstallPackageProcess::_UpdateDescription()
 
 	if (fPackagesToDownloadCount > 1) {
 		BString index;
-		index << std::max(1, std::min(started, fPackagesToDownloadCount));
+		index << std::max((int32)1, std::min(started, fPackagesToDownloadCount));
 		BString count;
 		count << fPackagesToDownloadCount;
 		description = B_TRANSLATE("Installing \"%PackageName%\" (downloading %Index% of %Count%)");
