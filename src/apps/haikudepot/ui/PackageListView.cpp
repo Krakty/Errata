@@ -1110,8 +1110,13 @@ PackageListView::PackageListView(Model* model)
 
 	float widthWithPlacboVersion = spacing + StringWidth("8.2.3176-2");
 		// average sort of version length as model
+	float widthWithLongVersion = spacing + StringWidth("r1~beta6_hrev99999_9999-1");
+		// the user can widen the column so that the long versions of the
+		// system packages are shown in full
 	AddColumn(new PackageColumn(fModel, B_TRANSLATE("Version"), widthWithPlacboVersion,
-				  widthWithPlacboVersion, widthWithPlacboVersion + (50 * scale), B_TRUNCATE_MIDDLE),
+				  widthWithPlacboVersion,
+				  std::max(widthWithPlacboVersion + (50 * scale), widthWithLongVersion),
+				  B_TRUNCATE_MIDDLE),
 		kVersionColumn);
 
 	float widthWithPlaceboDate
