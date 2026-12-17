@@ -530,11 +530,14 @@ void
 socket_free(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
-	socket->first_info->free(socket->first_protocol);
 
 	// Let the lower protocols drop what they keep for the socket as well
 	// (like the IPv4 multicast memberships, that refer to the protocols
-	// above them), before any protocol of the socket is deleted.
+	// above them), before any protocol of the socket is deleted. Do it
+	// before the endpoint protocol is freed: once it is, the endpoint may
+	// end on its own (a TCP connection in its last state), and if it ever
+	// released the socket's last reference, the protocols went with it
+	// while this still walked them.
 	net_protocol* protocol = socket->first_protocol->next;
 	while (protocol != NULL) {
 		if (protocol->module->free != NULL)
@@ -542,6 +545,7 @@ socket_free(net_socket* _socket)
 		protocol = protocol->next;
 	}
 
+	socket->first_info->free(socket->first_protocol);
 	socket->ReleaseReference();
 }
 
