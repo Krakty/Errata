@@ -1697,7 +1697,10 @@ BrowserWindow::TitleChanged(const BString& title, BWebView* view)
 	if (tabIndex < 0)
 		return;
 
-	fTabManager->SetTabLabel(tabIndex, title);
+	BString label = _PageTitle(title, view);
+	if (label.Length() == 0)
+		label = B_TRANSLATE("New tab");
+	fTabManager->SetTabLabel(tabIndex, label);
 
 	if (view != CurrentWebView())
 		return;
@@ -1889,24 +1892,35 @@ BrowserWindow::AuthenticationChallenge(BString message, BString& inOutUser,
 void
 BrowserWindow::_UpdateTitle(const BString& title)
 {
-	BString windowTitle;
-
-	if (title.Length() > 0)
-		windowTitle = title;
-	else {
-		BWebView* webView = CurrentWebView();
-		if (webView != NULL) {
-			BString url = webView->MainFrameURL();
-			int32 leafPos = url.FindLast('/');
-			url.Remove(0, leafPos + 1);
-			windowTitle = url;
-		}
-	}
-
+	BString windowTitle = _PageTitle(title, CurrentWebView());
 	if (windowTitle.Length() > 0)
 		windowTitle << " - ";
 	windowTitle << kApplicationName;
 	SetTitle(windowTitle.String());
+}
+
+
+/*!	Returns what to call the page of \a view in its tab and in the window
+	title: its \a title, or for a page without one (a plain text file, a
+	page whose <title> has not arrived yet) the last component of its URL,
+	or the whole URL when that component is empty. Returns an empty string
+	for a blank page.
+*/
+BString
+BrowserWindow::_PageTitle(const BString& title, BWebView* view) const
+{
+	if (title.Length() > 0 || view == NULL)
+		return title;
+
+	BString url = view->MainFrameURL();
+	if (url == "about:blank")
+		return BString();
+
+	BString leaf(url);
+	leaf.Remove(0, url.FindLast('/') + 1);
+	if (leaf.Length() > 0)
+		return leaf;
+	return url;
 }
 
 

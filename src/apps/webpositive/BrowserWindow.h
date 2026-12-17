@@ -171,6 +171,8 @@ private:
 
 private:
 			void				_UpdateTitle(const BString &title);
+			BString				_PageTitle(const BString& title,
+									BWebView* view) const;
 			void				_UpdateTabGroupVisibility();
 			bool				_TabGroupShouldBeVisible() const;
 			bool				_IsShutDown() const;
