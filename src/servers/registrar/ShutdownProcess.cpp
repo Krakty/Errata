@@ -744,9 +744,6 @@ ShutdownProcess::Init(BMessage* request)
 	if (fInternalEventSemaphore < 0)
 		RETURN_ERROR(fInternalEventSemaphore);
 
-	// init the app server connection
-	fHasGUI = Registrar::App()->InitGUIContext() == B_OK;
-
 	// start watching application quits
 	status_t error = fRoster->AddWatcher(this);
 	if (error != B_OK) {
@@ -1310,6 +1307,11 @@ ShutdownProcess::_WorkerDoShutdown()
 	bool synchronous;
 	if (fRequest->FindBool("synchronous", &synchronous) == B_OK && !synchronous)
 		_SendReply(B_OK);
+
+	// During desktop startup app_server can be waiting for the registrar
+	// to launch input_server. Connect on the shutdown worker so the
+	// registrar's message loop can still complete that launch.
+	fHasGUI = Registrar::App()->InitGUIContext() == B_OK;
 
 	// ask the user to confirm the shutdown, if desired
 	bool askUser;
