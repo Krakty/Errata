@@ -38,6 +38,35 @@ validate_http_token_string(const std::string_view& string)
 }
 
 
+/*!
+	\brief The HTTP proxy a BHttpSession sends its requests through (see BHttpSession::SetProxy()).
+
+	\a authorization is the complete Proxy-Authorization field value ("Basic ..."), or empty to
+	send none.
+*/
+struct HttpProxySettings {
+	BString host;
+	uint16 port = 0;
+	BString authorization;
+};
+
+
+/*!
+	\brief Two behaviours of the old BHttpRequest (libnetservices) that BHttpSession does not copy.
+
+	For https through a proxy, the old kit resolved the origin's name itself, although only the
+	proxy needs it, and sent the request inside the CONNECT tunnel in absolute form. BHttpSession
+	gives the name to the proxy in the CONNECT request, so it never reaches the local resolver,
+	and sends the origin form to the origin (RFC 9112, section 3.2.1). Set these to \c true for
+	the old behaviour.
+*/
+static constexpr bool kProxyResolveOriginLocally = false;
+static constexpr bool kProxyAbsoluteFormInTunnel = false;
+
+
+BString build_basic_http_header(const BString& username, const BString& password);
+
+
 } // namespace Network
 
 } // namespace BPrivate

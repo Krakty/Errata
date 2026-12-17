@@ -179,8 +179,8 @@ struct BHttpRequest::Data {
 /*!
 	\brief Build basic authentication header
 */
-static inline BString
-build_basic_http_header(const BString& username, const BString& password)
+BString
+BPrivate::Network::build_basic_http_header(const BString& username, const BString& password)
 {
 	BString basicEncode, result;
 	basicEncode << username << ":" << password;
@@ -461,13 +461,25 @@ BHttpRequest::RewindBody() noexcept
 /*!
 	\brief Private method used by HttpSerializer::SetTo() to serialize the header data into a
 		buffer.
+
+	With a \a proxy, an http request has the absolute form (RFC 9112, section 3.2.2), written
+	the way the old BHttpRequest wrote it, and the Proxy-Authorization field if the proxy has
+	credentials. An https request goes through a CONNECT tunnel to the origin and is unchanged.
 */
 void
-BHttpRequest::SerializeHeaderTo(HttpBuffer& buffer) const
+BHttpRequest::SerializeHeaderTo(HttpBuffer& buffer, const HttpProxySettings* proxy) const
 {
+	bool toProxy = proxy != nullptr
+		&& (fData->url.Protocol() == "http" || kProxyAbsoluteFormInTunnel);
+
 	// Method & URL
-	//	TODO: proxy
 	buffer << fData->method.Method() << " "sv;
+	if (toProxy) {
+		buffer << std::string_view(fData->url.Protocol().String()) << "://"sv
+			<< std::string_view(fData->url.Host().String());
+		if (fData->url.HasPort())
+			buffer << ":"sv << std::to_string(fData->url.Port());
+	}
 	if (fData->url.HasPath() && fData->url.Path().Length() > 0)
 		buffer << std::string_view(fData->url.Path().String());
 	else
@@ -504,6 +516,12 @@ BHttpRequest::SerializeHeaderTo(HttpBuffer& buffer) const
 		BString authorization = build_basic_http_header(
 			fData->authentication->username, fData->authentication->password);
 		outputFields.AddField("Authorization"sv, std::string_view(authorization.String()));
+	}
+
+	if (toProxy && fData->url.Protocol() == "http" && !proxy->authorization.IsEmpty()) {
+		// Only for the proxy: never inside a tunnel, where the origin would see it
+		outputFields.AddField(
+			"Proxy-Authorization"sv, std::string_view(proxy->authorization.String()));
 	}
 
 	if (fData->requestBody) {

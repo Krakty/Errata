@@ -38,9 +38,11 @@
 
 #include "HttpBuffer.h"
 #include "HttpParser.h"
+#include "HttpPrivate.h"
 #include "HttpResultPrivate.h"
 #include "HttpSerializer.h"
 #include "NetServicesPrivate.h"
+#include "ProxyTunnelSocket.h"
 
 using namespace std::literals;
 using namespace BPrivate::Network;
@@ -63,7 +65,8 @@ struct CounterDeleter {
 class BHttpSession::Request
 {
 public:
-	Request(BHttpRequest&& request, BBorrow<BDataIO> target, BMessenger observer);
+	Request(BHttpRequest&& request, BBorrow<BDataIO> target, BMessenger observer,
+		std::optional<HttpProxySettings> proxy = std::nullopt);
 
 	Request(Request& original, const Redirect& redirect);
 
@@ -88,6 +91,7 @@ public:
 
 	// HTTP/2
 	bool IsSecure() const { return fRequest.Url().Protocol() == "https"; }
+	bool HasProxy() const noexcept { return fProxy.has_value(); }
 	bool NegotiatedHttp2() const noexcept;
 	std::unique_ptr<BSocket> TakeSocket() noexcept { return std::move(fSocket); }
 	std::unique_ptr<int32, CounterDeleter> TakeCounter() noexcept
@@ -146,6 +150,9 @@ private:
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
 
+	// Proxy, as the session had it set when the request was executed
+	std::optional<HttpProxySettings> fProxy;
+
 	// HTTP/2 connection the request is a stream on, if any
 	std::shared_ptr<Http2Connection> fHttp2;
 	int fRetries = 0;
@@ -165,6 +172,7 @@ public:
 	void Cancel(int32 identifier);
 	void SetMaxConnectionsPerHost(size_t maxConnections);
 	void SetMaxHosts(size_t maxConnections);
+	void SetProxy(std::optional<HttpProxySettings> proxy);
 
 private:
 		// Thread functions
@@ -189,6 +197,7 @@ private:
 	std::list<BHttpSession::Request> fControlQueue;
 	std::deque<BHttpSession::Request> fDataQueue;
 	std::vector<int32> fCancelList;
+	std::optional<HttpProxySettings> fProxy;
 
 	// data owned by the controlThread
 	using Host = std::pair<BString, int>;
@@ -848,10 +857,10 @@ BHttpSession::Impl::~Impl() noexcept
 BHttpResult
 BHttpSession::Impl::Execute(BHttpRequest&& request, BBorrow<BDataIO> target, BMessenger observer)
 {
-	auto wRequest = Request(std::move(request), std::move(target), observer);
+	auto lock = AutoLocker<BLocker>(fLock);
+	auto wRequest = Request(std::move(request), std::move(target), observer, fProxy);
 
 	auto retval = BHttpResult(wRequest.Result());
-	auto lock = AutoLocker<BLocker>(fLock);
 	fControlQueue.push_back(std::move(wRequest));
 	release_sem(fControlQueueSem);
 	return retval;
@@ -889,6 +898,14 @@ BHttpSession::Impl::SetMaxConnectionsPerHost(size_t maxConnections)
 			__PRETTY_FUNCTION__, "MaxConnectionsPerHost must be between 1 and INT32_MAX");
 	}
 	fMaxConnectionsPerHost.store(maxConnections, std::memory_order_relaxed);
+}
+
+
+void
+BHttpSession::Impl::SetProxy(std::optional<HttpProxySettings> proxy)
+{
+	auto lock = AutoLocker<BLocker>(fLock);
+	fProxy = std::move(proxy);
 }
 
 
@@ -945,7 +962,7 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 						impl->fHttp2Hosts[host] = connection;
 						impl->fHttp1Hosts.erase(host);
 						learned = true;
-					} else if (request.IsSecure()) {
+					} else if (request.IsSecure() && !request.HasProxy()) {
 						auto lock = AutoLocker<BLocker>(impl->fLock);
 						learned = impl->fHttp1Hosts.insert(request.GetHost()).second;
 					}
@@ -1372,7 +1389,7 @@ BHttpSession::Impl::GetRequestsForControlThread()
 	fControlQueue.remove_if([this, &requests, &opening](auto& request) {
 		auto host = request.GetHost();
 #ifdef NGHTTP2_ENABLED
-		if (request.IsSecure()) {
+		if (request.IsSecure() && !request.HasProxy()) {
 			// Requests to a host with an HTTP/2 connection go there as another stream; they do not
 			// count against the connection limit.
 			auto connection = fHttp2Hosts.find(host);
@@ -1480,11 +1497,57 @@ BHttpSession::SetMaxHosts(size_t maxConnections)
 }
 
 
+/*!
+	\brief Send the requests executed from now on through the HTTP proxy at \a host:\a port.
+
+	This is the proxy of BUrlContext::SetProxy() in the old BHttpRequest: an http request goes
+	to the proxy in absolute form, an https request through a CONNECT tunnel, and the
+	certificate is checked against the origin server. The proxy resolves the origin's name.
+*/
+void
+BHttpSession::SetProxy(const BString& host, uint16 port)
+{
+	HttpProxySettings proxy;
+	proxy.host = host;
+	proxy.port = port;
+	fImpl->SetProxy(proxy);
+}
+
+
+/*!
+	\brief Like SetProxy(host, port), with Basic credentials for the proxy (RFC 9110, section
+		11.7.2). They go in a Proxy-Authorization field to the proxy only: in the CONNECT
+		request for https, and in the request itself for http.
+*/
+void
+BHttpSession::SetProxy(const BString& host, uint16 port, const BString& username,
+	const BString& password)
+{
+	HttpProxySettings proxy;
+	proxy.host = host;
+	proxy.port = port;
+	proxy.authorization = build_basic_http_header(username, password);
+	fImpl->SetProxy(proxy);
+}
+
+
+/*!
+	\brief Connect directly to the servers for the requests executed from now on.
+*/
+void
+BHttpSession::ClearProxy()
+{
+	fImpl->SetProxy(std::nullopt);
+}
+
+
 // #pragma mark -- BHttpSession::Request (helpers)
-BHttpSession::Request::Request(BHttpRequest&& request, BBorrow<BDataIO> target, BMessenger observer)
+BHttpSession::Request::Request(BHttpRequest&& request, BBorrow<BDataIO> target, BMessenger observer,
+	std::optional<HttpProxySettings> proxy)
 	:
 	fRequest(std::move(request)),
-	fObserver(observer)
+	fObserver(observer),
+	fProxy(std::move(proxy))
 {
 	auto identifier = get_netservices_request_identifier();
 
@@ -1508,7 +1571,8 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 	:
 	fRequest(std::move(original.fRequest)),
 	fObserver(original.fObserver),
-	fResult(original.fResult)
+	fResult(original.fResult),
+	fProxy(original.fProxy)
 {
 	// update the original request with the new location
 	fRequest.SetUrl(redirect.url);
@@ -1579,8 +1643,21 @@ BHttpSession::Request::ResolveHostName()
 	else
 		port = 80;
 
-	// TODO: proxy
-	if (auto status = fRemoteAddress.SetTo(fRequest.Url().Host(), port); status != B_OK) {
+	if (fProxy) {
+		// Only the proxy's name is resolved: for https the proxy gets the origin's name in the
+		// CONNECT request, for http in the request line.
+		if (kProxyResolveOriginLocally && fRequest.Url().Protocol() == "https") {
+			BNetworkAddress origin;
+			if (auto status = origin.SetTo(fRequest.Url().Host(), port); status != B_OK) {
+				throw BNetworkRequestError(
+					"BNetworkAddress::SetTo()", BNetworkRequestError::HostnameError, status);
+			}
+		}
+		if (auto status = fRemoteAddress.SetTo(fProxy->host, fProxy->port); status != B_OK) {
+			throw BNetworkRequestError(
+				"BNetworkAddress::SetTo()", BNetworkRequestError::HostnameError, status);
+		}
+	} else if (auto status = fRemoteAddress.SetTo(fRequest.Url().Host(), port); status != B_OK) {
 		throw BNetworkRequestError(
 			"BNetworkAddress::SetTo()", BNetworkRequestError::HostnameError, status);
 	}
@@ -1597,27 +1674,42 @@ void
 BHttpSession::Request::OpenConnection()
 {
 	// Set up the socket
-	if (fRequest.Url().Protocol() == "https") {
-		// To do: secure socket with callbacks to check certificates
-		auto secureSocket = std::make_unique<BSecureSocket>();
-#ifdef NGHTTP2_ENABLED
-		// Offer HTTP/2 (RFC 9113, section 3.2); the server may choose either.
-		static const char* const kProtocols[] = {"h2", "http/1.1"};
-		secureSocket->SetALPNProtocols(kProtocols, 2);
-#endif
-		fSocket = std::move(secureSocket);
+	if (fRequest.Url().Protocol() == "https" && fProxy) {
+		// A TLS connection to the origin through the proxy's CONNECT tunnel
+		auto tunnel = std::make_unique<ProxyTunnelSocket>();
+		tunnel->SetTimeout(fRequest.Timeout());
+		int port = fRequest.Url().HasPort() ? fRequest.Url().Port() : 443;
+		if (auto status = tunnel->ConnectThrough(fRemoteAddress, fRequest.Url().Host(), port,
+				fProxy->authorization, fRequest.Timeout());
+			status != B_OK) {
+			throw BNetworkRequestError("ProxyTunnelSocket::ConnectThrough()",
+				BNetworkRequestError::NetworkError, status);
+		}
+		fSocket = std::move(tunnel);
 	} else {
-		fSocket = std::make_unique<BSocket>();
-	}
+		if (fRequest.Url().Protocol() == "https") {
+			// To do: secure socket with callbacks to check certificates
+			auto secureSocket = std::make_unique<BSecureSocket>();
+#ifdef NGHTTP2_ENABLED
+			// Offer HTTP/2 (RFC 9113, section 3.2); the server may choose either. Not through
+			// a proxy's tunnel: there the request stays HTTP/1.1.
+			static const char* const kProtocols[] = {"h2", "http/1.1"};
+			secureSocket->SetALPNProtocols(kProtocols, 2);
+#endif
+			fSocket = std::move(secureSocket);
+		} else {
+			fSocket = std::make_unique<BSocket>();
+		}
 
-	// Set timeout
-	fSocket->SetTimeout(fRequest.Timeout());
+		// Set timeout
+		fSocket->SetTimeout(fRequest.Timeout());
 
-	// Open connection
-	if (auto status = fSocket->Connect(fRemoteAddress); status != B_OK) {
-		// TODO: inform listeners that the connection failed
-		throw BNetworkRequestError(
-			"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
+		// Open connection (to the proxy for http with a proxy)
+		if (auto status = fSocket->Connect(fRemoteAddress); status != B_OK) {
+			// TODO: inform listeners that the connection failed
+			throw BNetworkRequestError(
+				"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
+		}
 	}
 
 	// Make the rest of the interaction non-blocking
@@ -1647,7 +1739,7 @@ BHttpSession::Request::TransferRequest()
 			__PRETTY_FUNCTION__, "Write request for object that is not in the Connected state");
 
 	if (!fSerializer.IsInitialized())
-		fSerializer.SetTo(fBuffer, fRequest);
+		fSerializer.SetTo(fBuffer, fRequest, fProxy ? &*fProxy : nullptr);
 
 	auto currentBytesWritten = fSerializer.Serialize(fBuffer, fSocket.get());
 

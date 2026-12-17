@@ -20,6 +20,7 @@ namespace Network {
 
 class BHttpRequest;
 class HttpBuffer;
+struct HttpProxySettings;
 
 using HttpTransferFunction = std::function<size_t(const std::byte*, size_t)>;
 
@@ -32,7 +33,8 @@ class HttpSerializer
 public:
 								HttpSerializer(){};
 
-			void				SetTo(HttpBuffer& buffer, const BHttpRequest& request);
+			void				SetTo(HttpBuffer& buffer, const BHttpRequest& request,
+									const HttpProxySettings* proxy = nullptr);
 			bool				IsInitialized() const noexcept;
 
 			size_t				Serialize(HttpBuffer& buffer, BDataIO* target);

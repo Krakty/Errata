@@ -1,0 +1,155 @@
+/*
+ * Copyright 2026, RenkuOS contributors.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include "ProxyTunnelSocket.h"
+
+#include <string.h>
+
+#include <NetworkAddress.h>
+
+
+using namespace BPrivate::Network;
+
+
+static const size_t kMaxReplySize = 4096;
+
+
+ProxyTunnelSocket::ProxyTunnelSocket()
+	:
+	BSecureSocket()
+{
+}
+
+
+/*!
+	\brief The CONNECT request for \a host and \a port.
+
+	Without \a authorization these are exactly the bytes BProxySecureSocket (and with it the old
+	BHttpRequest) sends: no header fields at all.
+*/
+/*static*/ BString
+ProxyTunnelSocket::ConnectRequest(const BString& host, uint16 port, const BString& authorization)
+{
+	BString target = host;
+	if (target.FindFirst(':') >= 0 && target[0] != '[')
+		target.Prepend("[").Append("]");
+
+	BString request;
+	request.SetToFormat("CONNECT %s:%d HTTP/1.0\r\n", target.String(), port);
+	if (!authorization.IsEmpty())
+		request << "Proxy-Authorization: " << authorization << "\r\n";
+	request << "\r\n";
+	return request;
+}
+
+
+/*!
+	\brief Check the proxy's reply to CONNECT, given up to the end of its header.
+
+	\returns B_OK for a 2xx status, B_BAD_VALUE for any other status (as BProxySecureSocket does)
+		and B_BAD_DATA for a malformed reply. The status is put into \a httpStatus if it could be
+		parsed.
+*/
+/*static*/ status_t
+ProxyTunnelSocket::ParseConnectReply(const char* reply, size_t length, int* httpStatus)
+{
+	const char* end = reply + length;
+	const char* lineEnd = NULL;
+	for (const char* p = reply; p + 1 < end; p++) {
+		if (p[0] == '\r' && p[1] == '\n') {
+			lineEnd = p;
+			break;
+		}
+	}
+	if (lineEnd == NULL)
+		return B_BAD_DATA;
+
+	// HTTP/<digits>.<digits> SP <three digit status> [SP reason]
+	if (lineEnd - reply < 12 || strncmp(reply, "HTTP/", 5) != 0)
+		return B_BAD_DATA;
+	const char* cursor = reply + 5;
+	if (*cursor < '0' || *cursor > '9')
+		return B_BAD_DATA;
+	while (cursor < lineEnd && *cursor >= '0' && *cursor <= '9')
+		cursor++;
+	if (cursor >= lineEnd || *cursor != '.')
+		return B_BAD_DATA;
+	cursor++;
+	if (cursor >= lineEnd || *cursor < '0' || *cursor > '9')
+		return B_BAD_DATA;
+	while (cursor < lineEnd && *cursor >= '0' && *cursor <= '9')
+		cursor++;
+	if (lineEnd - cursor < 4 || *cursor != ' '
+		|| cursor[1] < '0' || cursor[1] > '9'
+		|| cursor[2] < '0' || cursor[2] > '9'
+		|| cursor[3] < '0' || cursor[3] > '9'
+		|| (lineEnd - cursor > 4 && cursor[4] != ' ')) {
+		return B_BAD_DATA;
+	}
+
+	int status = (cursor[1] - '0') * 100 + (cursor[2] - '0') * 10 + cursor[3] - '0';
+	if (httpStatus != nullptr)
+		*httpStatus = status;
+	return status >= 200 && status <= 299 ? B_OK : B_BAD_VALUE;
+}
+
+
+/*!
+	\brief Connect to \a proxy, ask it for a tunnel to \a host:\a port, and set up TLS with the
+		origin through the tunnel.
+*/
+status_t
+ProxyTunnelSocket::ConnectThrough(const BNetworkAddress& proxy, const BString& host, uint16 port,
+	const BString& authorization, bigtime_t timeout)
+{
+	status_t status = InitCheck();
+	if (status != B_OK)
+		return status;
+
+	status = BSocket::Connect(proxy, timeout);
+	if (status != B_OK)
+		return status;
+
+	BString request = ConnectRequest(host, port, authorization);
+	for (int32 offset = 0; offset < request.Length();) {
+		ssize_t written = BSocket::Write(request.String() + offset, request.Length() - offset);
+		if (written <= 0) {
+			BSocket::Disconnect();
+			return written == 0 ? B_ERROR : written;
+		}
+		offset += written;
+	}
+
+	// Read the reply up to the end of its header, one byte at a time: what follows belongs to
+	// the TLS handshake. Bounded, so that a broken proxy cannot keep us reading.
+	char reply[kMaxReplySize + 1];
+	size_t length = 0;
+	while (true) {
+		if (length == kMaxReplySize) {
+			BSocket::Disconnect();
+			return B_BAD_DATA;
+		}
+		ssize_t bytesRead = BSocket::Read(reply + length, 1);
+		if (bytesRead <= 0) {
+			BSocket::Disconnect();
+			return bytesRead == 0 ? B_ERROR : bytesRead;
+		}
+		length++;
+		if (length >= 4 && memcmp(reply + length - 4, "\r\n\r\n", 4) == 0)
+			break;
+	}
+	reply[length] = '\0';
+
+	status = ParseConnectReply(reply, length);
+	if (status != B_OK) {
+		BSocket::Disconnect();
+		return status;
+	}
+
+	// Check the certificate against the origin's name: _SetupConnect() uses it for SNI and for
+	// verification.
+	return _SetupConnect(host.String());
+}

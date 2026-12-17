@@ -22,10 +22,11 @@ using namespace BPrivate::Network;
 	\brief Set the \a request to serialize, and load the initial data into the \a buffer.
 */
 void
-HttpSerializer::SetTo(HttpBuffer& buffer, const BHttpRequest& request)
+HttpSerializer::SetTo(HttpBuffer& buffer, const BHttpRequest& request,
+	const HttpProxySettings* proxy)
 {
 	buffer.Clear();
-	request.SerializeHeaderTo(buffer);
+	request.SerializeHeaderTo(buffer, proxy);
 	fState = HttpSerializerState::Header;
 
 	if (auto requestBody = request.RequestBody()) {
