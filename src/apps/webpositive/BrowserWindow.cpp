@@ -1248,8 +1248,17 @@ BrowserWindow::Archive(BMessage* archive, bool deep) const
 			continue;
 		}
 
+		// A page that failed to load (no network, unreachable server) leaves
+		// the main frame at about:blank: keep the URL that was asked for, so
+		// the session still has it.
+		BString url = view->MainFrameURL();
+		BString requestedURL = view->MainFrameRequestedURL();
+		if ((url.IsEmpty() || url == "about:blank")
+			&& !requestedURL.IsEmpty()) {
+			url = requestedURL;
+		}
 		if (status == B_OK)
-			status = archive->AddString("tab", view->MainFrameURL());
+			status = archive->AddString("tab", url);
 	}
 
 	return status;
