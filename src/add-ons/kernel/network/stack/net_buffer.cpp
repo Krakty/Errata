@@ -12,6 +12,7 @@
 
 #include <net_buffer.h>
 #include <slab/Slab.h>
+#include <smp.h>
 #include <tracing.h>
 
 #include <ByteOrder.h>
@@ -747,10 +748,59 @@ check_buffer_contents(net_buffer* buffer, size_t offset, net_buffer* source,
 #endif	// !PARANOID_BUFFER_CHECK
 
 
+// Retain a short burst of unused storage on each CPU. Unlike a return to
+// the slab this need not write the entire payload twice between packets.
+// Migration or preemption can put two callers on the same magazine. Never
+// wait for one of them: the slab remains the fallback in that case.
+template<size_t Capacity>
+struct header_magazine {
+	void* Take()
+	{
+		if (atomic_test_and_set(&busy, 1, 0) != 0)
+			return NULL;
+		void* object = count != 0 ? objects[--count] : NULL;
+		atomic_set(&busy, 0);
+		return object;
+	}
+
+	bool Put(void* object)
+	{
+		if (atomic_test_and_set(&busy, 1, 0) != 0)
+			return false;
+		bool stored = count < Capacity;
+		if (stored)
+			objects[count++] = object;
+		atomic_set(&busy, 0);
+		return stored;
+	}
+
+	void Drain(object_cache* cache)
+	{
+		while (count > 0)
+			object_cache_free(cache, objects[--count], 0);
+	}
+
+	int32 busy;
+	uint32 count;
+	void* objects[Capacity];
+};
+
+
+static struct {
+	header_magazine<32> buffers;
+	header_magazine<32> small;
+	header_magazine<8> large;
+} sHeaders[SMP_MAX_CPUS];
+
+
 static inline data_header*
 allocate_data_header(object_cache* cache)
 {
-	data_header* header = (data_header*)object_cache_alloc(cache, 0);
+	int cpu = smp_get_current_cpu();
+	data_header* header = (data_header*)(cache == sDataNodeCache
+		? sHeaders[cpu].small.Take() : sHeaders[cpu].large.Take());
+	if (header == NULL)
+		header = (data_header*)object_cache_alloc(cache, 0);
 	if (header == NULL)
 		return NULL;
 
@@ -777,7 +827,10 @@ allocate_net_buffer()
 
 	atomic_add(&sEverAllocatedNetBufferCount, 1);
 #endif
-	return (net_buffer_private*)object_cache_alloc(sNetBufferCache, 0);
+	void* buffer = sHeaders[smp_get_current_cpu()].buffers.Take();
+	if (buffer == NULL)
+		buffer = object_cache_alloc(sNetBufferCache, 0);
+	return (net_buffer_private*)buffer;
 }
 
 
@@ -788,7 +841,12 @@ free_data_header(data_header* header)
 	if (header != NULL)
 		atomic_add(&sAllocatedDataHeaderCount, -1);
 #endif
-	object_cache_free(header->cache, header, 0);
+	object_cache* cache = header->cache;
+	int cpu = smp_get_current_cpu();
+	bool stored = cache == sDataNodeCache
+		? sHeaders[cpu].small.Put(header) : sHeaders[cpu].large.Put(header);
+	if (!stored)
+		object_cache_free(cache, header, 0);
 }
 
 
@@ -799,7 +857,8 @@ free_net_buffer(net_buffer_private* buffer)
 	if (buffer != NULL)
 		atomic_add(&sAllocatedNetBufferCount, -1);
 #endif
-	object_cache_free(sNetBufferCache, buffer, 0);
+	if (!sHeaders[smp_get_current_cpu()].buffers.Put(buffer))
+		object_cache_free(sNetBufferCache, buffer, 0);
 }
 
 
@@ -2377,6 +2436,11 @@ std_ops(int32 op, ...)
 #if ENABLE_DEBUGGER_COMMANDS
 			remove_debugger_command("net_buffer", &dump_net_buffer);
 #endif
+			for (int i = 0; i < SMP_MAX_CPUS; i++) {
+				sHeaders[i].buffers.Drain(sNetBufferCache);
+				sHeaders[i].small.Drain(sDataNodeCache);
+				sHeaders[i].large.Drain(sLargeDataNodeCache);
+			}
 			delete_object_cache(sNetBufferCache);
 			delete_object_cache(sDataNodeCache);
 			delete_object_cache(sLargeDataNodeCache);
