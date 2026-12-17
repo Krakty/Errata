@@ -2743,23 +2743,38 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 
 
 /*!	Resumes the thread with the given ID, if it is suspended or about to
-	suspend itself. Unlike resume_thread() this leaves a thread that is running
+	suspend itself: it is suspended, has dequeued a stop signal and is on its
+	way to suspend, or has a stop signal pending (suspend_thread() followed by
+	wait_for_thread() is a common idiom; the stop signal is usually still
+	pending then). Unlike resume_thread() this leaves a thread that is running
 	or waiting alone.
 */
 static void
 resume_thread_if_suspended(thread_id id)
 {
-	Thread* thread = Thread::Get(id);
+	static const sigset_t kStopSignals = SIGNAL_TO_MASK(SIGSTOP)
+		| SIGNAL_TO_MASK(SIGTSTP) | SIGNAL_TO_MASK(SIGTTIN)
+		| SIGNAL_TO_MASK(SIGTTOU);
+
+	Thread* thread = Thread::GetAndLock(id);
 	if (thread == NULL)
 		return;
+	ThreadLocker threadLocker(thread, true);
 	BReference<Thread> threadReference(thread, true);
 
 	bool suspended;
 	{
-		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
+		// handle_signals() dequeues a stop signal and marks the thread as
+		// going to suspend with the team's signal lock held, so that the
+		// thread is always seen in one of the states below on its way.
+		InterruptsSpinLocker signalLocker(thread->team->signal_lock);
+		SpinLocker schedulerLocker(thread->scheduler_lock);
 		suspended = thread->state == B_THREAD_SUSPENDED
-			|| thread->going_to_suspend;
+			|| thread->going_to_suspend
+			|| (thread->AllPendingSignals() & kStopSignals) != 0;
 	}
+
+	threadLocker.Unlock();
 
 	if (suspended)
 		resume_thread(id);

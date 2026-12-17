@@ -1009,6 +1009,16 @@ handle_signals(Thread* thread)
 		ASSERT(signal != NULL);
 		SignalHandledCaller signalHandledCaller(signal);
 
+		// A stop signal is no longer pending, but the thread hasn't suspended
+		// yet: wait_for_thread() must still see that it is about to (see
+		// resume_thread_if_suspended()), and a resume_thread() meanwhile
+		// must not be lost.
+		bool stopping = signal->Number() <= MAX_SIGNAL_NUMBER
+			&& (SIGNAL_TO_MASK(signal->Number()) & STOP_SIGNALS) != 0
+			&& team->SignalActionFor(signal->Number()).sa_handler == SIG_DFL;
+		if (stopping)
+			thread_prepare_suspend();
+
 		locker.Unlock();
 
 		// get the action for the signal
@@ -1119,8 +1129,10 @@ handle_signals(Thread* thread)
 				{
 					// notify the debugger
 					if (debugSignal
-						&& !notify_debugger(thread, signal, handler, false))
+						&& !notify_debugger(thread, signal, handler, false)) {
+						thread->going_to_suspend = false;
 						continue;
+					}
 
 					// The terminal-sent stop signals are allowed to stop the
 					// process only, if it doesn't belong to an orphaned process
@@ -1129,6 +1141,7 @@ handle_signals(Thread* thread)
 					AutoLocker<ProcessGroup> groupLocker(team->group, true);
 					if (signal->Number() != SIGSTOP
 						&& team->group->IsOrphaned()) {
+						thread->going_to_suspend = false;
 						continue;
 					}
 
