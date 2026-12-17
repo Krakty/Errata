@@ -3676,6 +3676,10 @@ BWindow::_Switcher(int32 rawKey, uint32 modifiers, bool repeat)
 }
 
 
+static const uint32 kTabKey = 0x26;
+	// the key code of the Tab key
+
+
 /*!	Handles keyboard input before it gets forwarded to the target handler.
 	This includes shortcut evaluation, keyboard navigation, etc.
 
@@ -3721,7 +3725,9 @@ BWindow::_HandleKeyDown(BMessage* event)
 	}
 
 	// Deskbar's Switcher
-	if ((key == B_TAB || rawKey == 0x11) && (modifiers & B_CONTROL_KEY) != 0) {
+	// Test the key, not the byte: Ctrl+I also produces a tab byte.
+	if ((rawKey == kTabKey || rawKey == 0x11)
+		&& (modifiers & B_CONTROL_KEY) != 0) {
 		_Switcher(rawKey, modifiers, event->HasInt32("be:key_repeat"));
 		return true;
 	}
