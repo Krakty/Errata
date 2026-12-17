@@ -35,6 +35,11 @@
 
 #define VIRTIO_PCI_CONTROLLER_TYPE_NAME "virtio pci controller"
 
+// How long a device may take to reset, after the driver writes 0 to its
+// status. QEMU resets at once; a device that does not answer (a BAR that is
+// not decoded reads all ones) must not hang the thread that attaches it.
+#define VIRTIO_PCI_RESET_TIMEOUT	1000000
+
 typedef enum {
 	VIRTIO_IRQ_LEGACY,
 	VIRTIO_IRQ_MSI_X_SHARED,
@@ -350,33 +355,61 @@ get_status(void* cookie)
 }
 
 
+/*!	Resets the device: writes 0 to its status, and waits until it reads
+	back 0, at most VIRTIO_PCI_RESET_TIMEOUT. Returns B_TIMED_OUT, with the
+	last status in \a _status, when it does not.
+*/
+static status_t
+reset_device(virtio_pci_sim_info* bus, uint8* _status)
+{
+	volatile uint8* addr = NULL;
+	if (bus->virtio1) {
+		addr = (uint8*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, device_status));
+		*addr = 0;
+	} else
+		legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, 0);
+
+	bigtime_t deadline = system_time() + VIRTIO_PCI_RESET_TIMEOUT;
+	for (int32 tries = 0; ; tries++) {
+		uint8 status = addr != NULL
+			? *addr : legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
+		if (status == 0)
+			return B_OK;
+		if (system_time() >= deadline) {
+			*_status = status;
+			return B_TIMED_OUT;
+		}
+		if (tries < 1000)
+			cpu_pause();
+		else
+			snooze(1000);
+	}
+}
+
+
 static void
 set_status(void* cookie, uint8 status)
 {
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+	if (status == 0) {
+		uint8 last;
+		if (reset_device(bus, &last) != B_OK) {
+			ERROR("%02x:%02x.%u did not reset within %d ms (status %#x)\n",
+				bus->info.bus, bus->info.device, bus->info.function,
+				VIRTIO_PCI_RESET_TIMEOUT / 1000, last);
+		}
+		return;
+	}
+
 	if (bus->virtio1) {
 		volatile uint8 *addr = (uint8*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, device_status));
-		if (status == 0) {
-			*addr = 0;
-			while (*addr != 0)
-				cpu_pause();
-		} else {
-			uint8 old = 0;
-			if (status != 0)
-				old = *addr;
-			*addr = status | old;
-		}
+		*addr = status | *addr;
 	} else {
-		if (status == 0) {
-			legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, 0);
-			while (legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS) != 0)
-				cpu_pause();
-		} else {
-			uint8 old = legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
-			legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, status | old);
-		}
+		uint8 old = legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
+		legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, status | old);
 	}
 }
 
@@ -789,6 +822,21 @@ get_shared_memory_region(void* cookie, uint8 id, phys_addr_t* _address,
 //	#pragma mark -
 
 
+/*!	Unmaps the registers of \a bus, and deletes it. */
+static void
+free_bus(virtio_pci_sim_info* bus)
+{
+	// The registers are usually in a BAR other than the first one (BAR 4 on
+	// QEMU): an unused one does not end the list.
+	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
+		if (bus->registersArea[i] >= 0)
+			delete_area(bus->registersArea[i]);
+	}
+	delete[] bus->notifyOffsets;
+	delete bus;
+}
+
+
 static status_t
 init_bus(device_node* node, void** bus_cookie)
 {
@@ -832,10 +880,12 @@ init_bus(device_node* node, void** bus_cookie)
 		bool deviceCfgFound = false;
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_COMMON_CFG, &common,
 			sizeof(common)) != B_OK) {
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_ISR_CFG, &isr,
 			sizeof(isr)) != B_OK) {
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_DEVICE_CFG, &deviceCap,
@@ -846,6 +896,7 @@ init_bus(device_node* node, void** bus_cookie)
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_NOTIFY_CFG, &notify,
 			sizeof(notify)) != B_OK) {
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 
@@ -877,9 +928,22 @@ init_bus(device_node* node, void** bus_cookie)
 				barSize |= (uint64)pciInfo->u.h0.base_register_sizes[i] << 32;
 			}
 
+			if (barAddr == 0 || barSize == 0) {
+				ERROR("%02x:%02x.%u: BAR %" B_PRIuSIZE " with the registers is "
+					"not assigned, not attaching\n", pciInfo->bus,
+					pciInfo->device, pciInfo->function, index);
+				free_bus(bus);
+				return B_DEVICE_NOT_FOUND;
+			}
 			bus->registersArea[index] = map_physical_memory("Virtio PCI memory mapped registers",
 				barAddr, barSize, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 				(void**)&registers[index]);
+			if (bus->registersArea[index] < B_OK) {
+				status_t error = bus->registersArea[index];
+				bus->registersArea[index] = -1;
+				free_bus(bus);
+				return error;
+			}
 		}
 
 		bus->commonCfgAddr = registers[common.bar] + common.offset;
@@ -916,7 +980,7 @@ init_bus(device_node* node, void** bus_cookie)
 			}
 			if (barAddr == 0 || barSize == 0) {
 				ERROR("legacy registers BAR is not assigned\n");
-				delete bus;
+				free_bus(bus);
 				return B_DEVICE_NOT_FOUND;
 			}
 			bus->registersArea[0] = map_physical_memory(
@@ -925,7 +989,8 @@ init_bus(device_node* node, void** bus_cookie)
 				(void**)&bus->base_addr);
 			if (bus->registersArea[0] < B_OK) {
 				status_t error = bus->registersArea[0];
-				delete bus;
+				bus->registersArea[0] = -1;
+				free_bus(bus);
 				return error;
 			}
 			decode = PCI_command_memory;
@@ -940,7 +1005,16 @@ init_bus(device_node* node, void** bus_cookie)
 	}
 
 
-	set_status(bus, VIRTIO_CONFIG_STATUS_RESET);
+	// A device that does not reset, such as one whose register BAR is not
+	// decoded, is left alone: it stays unattached, and can still be removed.
+	uint8 lastStatus;
+	if (reset_device(bus, &lastStatus) != B_OK) {
+		ERROR("%02x:%02x.%u did not reset within %d ms (status %#x), not "
+			"attaching\n", pciInfo->bus, pciInfo->device, pciInfo->function,
+			VIRTIO_PCI_RESET_TIMEOUT / 1000, lastStatus);
+		free_bus(bus);
+		return B_TIMED_OUT;
+	}
 	set_status(bus, VIRTIO_CONFIG_STATUS_ACK);
 
 	TRACE("init_bus() %p node %p pci %p device %p\n", bus, node,
@@ -972,18 +1046,7 @@ uninit_bus(void* bus_cookie)
 	} else
 		remove_io_interrupt_handler(bus->irq, virtio_pci_interrupt, bus);
 
-	if (bus->virtio1) {
-		// The registers are usually in a BAR other than the first one (BAR 4
-		// on QEMU): an unused one does not end the list.
-		for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
-			if (bus->registersArea[i] >= 0)
-				delete_area(bus->registersArea[i]);
-		}
-		delete[] bus->notifyOffsets;
-	} else if (bus->legacyMmio)
-		delete_area(bus->registersArea[0]);
-
-	delete bus;
+	free_bus(bus);
 }
 
 
