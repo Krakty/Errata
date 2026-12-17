@@ -40,3 +40,7 @@ SimpleTest file_cache_read_race_test :
 
 SimpleTest file_cache_unlink_dirty_test :
 	file_cache_unlink_dirty_test.cpp ;
+
+
+SimpleTest file_cache_signal_write_test :
+	file_cache_signal_write_test.cpp ;
