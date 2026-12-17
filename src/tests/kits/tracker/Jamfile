@@ -8,3 +8,9 @@ SimpleTest MoveFailedCopyTest :
 
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest SymlinkNameTest :
+	SymlinkNameTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
