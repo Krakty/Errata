@@ -191,13 +191,17 @@ IMAPFolder::Init()
 void
 IMAPFolder::SetListener(FolderListener* listener)
 {
-	ASSERT(fListener == NULL);
+	ASSERT(fListener == NULL || listener == NULL);
 
 	fListener = listener;
 
-	// Initialize current state from actual folder
-	// TODO: this should be done in another thread
-	_InitializeFolderState();
+	// Initialize the current state from the actual folder, once: afterwards,
+	// the connection worker keeps it up to date. The worker resets and sets
+	// the listener again whenever it redistributes its mailboxes, and goes on
+	// storing and deleting messages; reading the folder again then added
+	// entries for files it had just deleted.
+	if (fReadFolderStateThread < 0)
+		_InitializeFolderState();
 }
 
 
@@ -663,10 +667,9 @@ IMAPFolder::_DeleteLocalMessage(uint32 uid)
 
 
 /*!	The folder maps are changed by the connection worker (messages stored and
-	deleted), and by the folder state thread (messages found on disk), which
-	SetListener() starts again whenever the worker's mailboxes are
-	redistributed, while the worker goes on. The following methods are the
-	only ones to change them, and the caller must hold fLock.
+	deleted), and by the folder state thread (messages found on disk), and
+	read by the mail_daemon looper. The following methods are the only ones
+	to change them, and the caller must hold fLock.
 */
 void
 IMAPFolder::_AddMessageRef(uint32 uid, const entry_ref& ref)

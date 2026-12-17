@@ -29,6 +29,8 @@
 	- concurrent: the looper (EnqueueFetchBody()) and the worker
 	  (CheckMailboxesCommand) ask for the mailbox of the same folder at the
 	  same time; both must get the one that is the folder's listener.
+	- stale: a folder state read that runs again while the worker deletes
+	  messages must not add entries for the deleted files.
 	- destroyed: deleting an IMAPFolder waits for its folder state thread.
 
 	Usage: imap_worker_mailbox_test [test ...]
@@ -569,6 +571,69 @@ test_concurrent(IMAPProtocol& protocol, const ::Settings& settings)
 }
 
 
+/*!	SetListener() started the folder state thread again on every call, also
+	after the folder state had been read. Such a thread read a file, and then
+	added it to the maps after the worker had deleted it.
+*/
+static void
+test_stale(IMAPProtocol& protocol, const ::Settings& settings)
+{
+	sPhase = "stale: set up";
+	const uint32 files = 500;
+	entry_ref directoryRef;
+	if (!make_folder("stale", files, directoryRef))
+		return;
+
+	TestListener listener;
+	IMAPFolder folder(protocol, "INBOX", directoryRef);
+	if (folder.Init() != B_OK) {
+		fail("IMAPFolder::Init() failed");
+		return;
+	}
+	folder.SetUIDValidity(kUIDValidity);
+	folder.SetListener(&listener);
+	wait_for_folder_state(folder);
+
+	// The worker redistributes its mailboxes while it deletes the messages
+	// that are gone from the server: hold the folder lock, so that a folder
+	// state thread stops right after it read the first file.
+	sPhase = "stale: folder state read again while messages are deleted";
+	folder.fLock.Lock();
+	folder.SetListener(NULL);
+
+	bigtime_t timeout = system_time() + 2000000;
+	while (folder.fLock.CountLockRequests() < 2 && system_time() < timeout)
+		snooze(1000);
+	bool restarted = folder.fLock.CountLockRequests() >= 2;
+
+	for (uint32 uid = 1; uid <= files; uid++)
+		folder._DeleteLocalMessage(uid);
+	folder.fLock.Unlock();
+	wait_for_folder_state(folder);
+	folder.SetListener(&listener);
+
+	int32 stale = 0;
+	BAutolock locker(folder.fLock);
+	IMAPFolder::UIDToRefMap::const_iterator iterator = folder.fRefMap.begin();
+	for (; iterator != folder.fRefMap.end(); iterator++) {
+		BEntry entry(&iterator->second);
+		if (!entry.Exists())
+			stale++;
+	}
+	locker.Unlock();
+
+	printf("     folder state read again: %s, %" B_PRIuSIZE " entries left\n",
+		restarted ? "yes" : "no", folder.fRefMap.size());
+	if (stale > 0) {
+		fail("%" B_PRId32 " entries refer to deleted files", stale);
+	}
+
+	sPhase = "stale: clean up";
+	folder.SetListener(NULL);
+	wait_for_folder_state(folder);
+}
+
+
 /*!	~IMAPFolder() waited for the folder state thread only while the first
 	read was running and the folder had a listener. A thread started by a
 	later SetListener() call, or one whose folder had no listener anymore,
@@ -658,6 +723,7 @@ main(int argc, char** argv)
 		{ "init", &test_init },
 		{ "lifetime", &test_lifetime },
 		{ "concurrent", &test_concurrent },
+		{ "stale", &test_stale },
 		{ "destroyed", &test_destroyed },
 	};
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
