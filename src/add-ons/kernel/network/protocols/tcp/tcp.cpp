@@ -492,6 +492,10 @@ tcp_options_length(tcp_segment_header& segment)
 net_protocol*
 tcp_init_protocol(net_socket* socket)
 {
+	// socket_send batches by the initial socket limit even after TCP's
+	// own queue grows. A 65535-byte batch leaves a separate one-byte
+	// send on a 64 KiB write. Keep common bulk writes together.
+	socket->send.buffer_size = 128 * 1024;
 	TCPEndpoint* protocol = new (std::nothrow) TCPEndpoint(socket);
 	if (protocol == NULL)
 		return NULL;
