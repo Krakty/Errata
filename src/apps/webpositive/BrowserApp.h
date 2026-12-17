@@ -72,6 +72,7 @@ private:
 			BrowserWindow* 		_FindWindowOnCurrentWorkspace();
 			void				_CreateNewTab(BrowserWindow* window,
 									const BString& url, bool select);
+			void				_RestartDownload(const BString& url);
 			void				_ShowWindow(const BMessage* message,
 									BWindow* window);
 

@@ -85,3 +85,6 @@ SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
 SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
+SimpleTest RestartDownloadTest : RestartDownloadTest.cpp
+	: be network [ TargetLibstdc++ ] ;
+

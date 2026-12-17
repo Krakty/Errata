@@ -328,6 +328,13 @@ BrowserApp::MessageReceived(BMessage* message)
 		_CreateNewWindow(url);
 		break;
 	}
+	case RESTART_DOWNLOAD_URL: {
+		BString url;
+		if (message->FindString("url", &url) != B_OK)
+			break;
+		_RestartDownload(url);
+		break;
+	}
 	case NEW_TAB: {
 		BrowserWindow* window;
 		if (message->FindPointer("window",
@@ -613,6 +620,37 @@ BrowserApp::_CreateNewWindow(const BString& url, bool fullscreen)
 		window->ToggleFullscreen();
 	window->Show();
 	return window;
+}
+
+
+/*!	Downloads \a url again, for "Restart" in the Downloads window. A download
+	needs the web context of a page: it is requested from the current page of
+	a browser window, preferably one on the current workspace. Only when
+	there is no browser window, a new one opens on the URL, which starts the
+	download as well.
+*/
+void
+BrowserApp::_RestartDownload(const BString& url)
+{
+	BrowserWindow* window = _FindWindowOnCurrentWorkspace();
+	for (int32 i = 0; window == NULL && WindowAt(i) != NULL; i++)
+		window = dynamic_cast<BrowserWindow*>(WindowAt(i));
+
+	BWebPage* page = NULL;
+	if (window != NULL && window->Lock()) {
+		BWebView* webView = window->CurrentWebView();
+		if (webView != NULL)
+			page = webView->WebPage();
+		window->Unlock();
+	}
+
+	if (page == NULL) {
+		_CreateNewWindow(url);
+		return;
+	}
+
+	// Pages are deleted in this thread, so the page is still there.
+	page->RequestDownload(url);
 }
 
 

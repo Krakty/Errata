@@ -443,14 +443,11 @@ DownloadProgressView::MessageReceived(BMessage* message)
 			// We can't create a download without a full web context (mainly
 			// because it needs to access the cookie jar), and when we get here
 			// the original context is long gone (possibly the browser was
-			// restarted). So we create a new window to restart the download
-			// in a fresh context.
-			// FIXME this has of course the huge downside of leaving the new
-			// window open with a blank page. I can't think of a better
-			// solution right now...
-			BMessage* request = new BMessage(NEW_WINDOW);
-			request->AddString("url", fURL);
-			be_app->PostMessage(request);
+			// restarted). The application requests the download from the page
+			// of a browser window, which has one.
+			BMessage request(RESTART_DOWNLOAD_URL);
+			request.AddString("url", fURL);
+			be_app->PostMessage(&request);
 			break;
 		}
 
