@@ -607,11 +607,23 @@ Model::CacheLocalizedName()
 {
 	if (!fLocalizedNameIsCached) {
 		fLocalizedNameIsCached = true;
+		fHasLocalizedName = false;
+
+		// A symbolic link shows the localized name of its target (as the
+		// links in Deskbar's menus do), but only while it has the target's
+		// name: a link the user named differently keeps that name.
+		if (IsSymLink()) {
+			BEntry target(&fEntryRef, true);
+			char targetName[B_FILE_NAME_LENGTH];
+			if (target.GetName(targetName) != B_OK
+				|| strcmp(targetName, fEntryRef.name) != 0) {
+				return;
+			}
+		}
+
 		if (BLocaleRoster::Default()->GetLocalizedFileName(
 				fLocalizedName, fEntryRef, true) == B_OK)
 			fHasLocalizedName = true;
-		else
-			fHasLocalizedName = false;
 	}
 }
 
