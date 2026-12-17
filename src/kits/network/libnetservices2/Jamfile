@@ -19,6 +19,15 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 		SubDirC++Flags -std=gnu++17 ;
 
+		if [ FIsBuildFeatureEnabled nghttp2 ] {
+			SubDirC++Flags -DNGHTTP2_ENABLED ;
+			UseBuildFeatureHeaders nghttp2 ;
+			Includes [ FGristFiles HttpSession.cpp ]
+				: [ BuildFeatureAttribute nghttp2 : headers ] ;
+				# Dependency needed to trigger downloading/unzipping the package
+				# before compiling the files.
+		}
+
 		StaticLibrary <$(architecture)>libnetservices2.a :
 			ErrorsExt.cpp
 			HttpBuffer.cpp

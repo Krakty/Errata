@@ -36,6 +36,7 @@ public:
 			std::optional<BString> GetNextLine();
 
 			size_t				RemainingBytes() const noexcept;
+			size_t				Append(const void* data, size_t size);
 
 			void				Flush() noexcept;
 			void				Clear() noexcept;

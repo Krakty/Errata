@@ -15,6 +15,14 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		TestServer.cpp
 
 		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ BuildFeatureAttribute nghttp2 : library ]
+		[ TargetLibstdc++ ]
+		;
+
+	SimpleTest http_session_fetch :
+		http_session_fetch.cpp
+		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ BuildFeatureAttribute nghttp2 : library ]
 		[ TargetLibstdc++ ]
 		;
 }

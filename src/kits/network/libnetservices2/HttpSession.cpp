@@ -12,6 +12,7 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include <AutoLocker.h>
@@ -30,6 +31,10 @@
 #include <SecureSocket.h>
 #include <Socket.h>
 #include <ZlibCompressionAlgorithm.h>
+
+#ifdef NGHTTP2_ENABLED
+#	include <nghttp2/nghttp2.h>
+#endif
 
 #include "HttpBuffer.h"
 #include "HttpParser.h"
@@ -81,6 +86,28 @@ public:
 	bool ReceiveResult();
 	void Disconnect() noexcept;
 
+	// HTTP/2
+	bool IsSecure() const { return fRequest.Url().Protocol() == "https"; }
+	bool NegotiatedHttp2() const noexcept;
+	std::unique_ptr<BSocket> TakeSocket() noexcept { return std::move(fSocket); }
+	std::unique_ptr<int32, CounterDeleter> TakeCounter() noexcept
+	{
+		return std::move(fConnectionCounter);
+	}
+	std::shared_ptr<Http2Connection> Connection() const noexcept { return fHttp2; }
+	void SetConnection(std::shared_ptr<Http2Connection> connection) noexcept
+	{
+		fHttp2 = std::move(connection);
+	}
+	bool MayRetry() noexcept { return fRetries++ < 2; }
+	void Http2Headers(std::vector<std::pair<BString, BString>>& headers) const;
+	bool HasRequestBody() const noexcept { return fRequest.RequestBody() != nullptr; }
+	ssize_t ReadRequestBody(uint8* buffer, size_t size, bool& end);
+	void Http2Started();
+	bool Http2Response(int status, const BString& fields);
+	bool Http2Data(const uint8* data, size_t size);
+	bool Http2End();
+
 	// Object information
 	int Socket() const noexcept { return fSocket->Socket(); }
 	int32 Id() const noexcept { return fResult->id; }
@@ -118,6 +145,13 @@ private:
 
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
+
+	// HTTP/2 connection the request is a stream on, if any
+	std::shared_ptr<Http2Connection> fHttp2;
+	int fRetries = 0;
+
+	bool _Parse(ssize_t bytesRead, bool readEnd);
+	bool _Http2Feed(const void* data, size_t size, bool readEnd);
 };
 
 
@@ -167,6 +201,19 @@ private:
 	// data owned by the dataThread
 	std::map<int, BHttpSession::Request> connectionMap;
 	std::vector<object_wait_info> objectList;
+
+	// HTTP/2 connections that new requests to a host can use (locked by fLock), and all open
+	// HTTP/2 connections by socket (owned by the dataThread)
+	std::map<Host, std::shared_ptr<Http2Connection>> fHttp2Hosts;
+	std::map<int, std::shared_ptr<Http2Connection>> fHttp2Sockets;
+	std::set<Host> fHttp1Hosts;
+		// https hosts that did not choose HTTP/2 the last time (locked by fLock)
+	std::deque<int32> fPendingCancels;
+		// cancelled requests that the data thread has not seen yet: they were between the
+		// control queue and the data queue, being connected (owned by the dataThread)
+
+	void _ProcessHttp2(std::shared_ptr<Http2Connection> connection, bool io, bool disconnected);
+	void _ForgetHttp2(const std::shared_ptr<Http2Connection>& connection);
 };
 
 
@@ -174,6 +221,586 @@ struct BHttpSession::Redirect {
 	BUrl url;
 	bool redirectToGet;
 };
+
+
+#ifdef NGHTTP2_ENABLED
+
+/*!
+	\brief An HTTP/2 connection (RFC 9113) that carries requests to one host as streams.
+
+	The framing, HPACK and flow control are done by nghttp2. The connection is created by the
+	control thread once TLS negotiated "h2" through ALPN; after that it is only used by the data
+	thread, so it needs no locking, except for fUsable, which the control thread reads to decide
+	whether new requests to the host can go to this connection.
+
+	Responses are handed to the request as an HTTP/1.1 status line, header fields and body, so
+	the request handles redirects, content encodings, events and errors the same way for both
+	protocols.
+*/
+class BHttpSession::Http2Connection
+{
+public:
+	using Host = std::pair<BString, int>;
+
+	// What happened to a request that left the connection
+	enum class Outcome { Done, Failed, Redirected, Retry };
+	struct Finished {
+		Request request;
+		Outcome outcome;
+		std::exception_ptr error;
+		std::optional<Redirect> redirect;
+	};
+
+	Http2Connection(std::unique_ptr<BSocket> socket, std::unique_ptr<int32, CounterDeleter> counter,
+		Host host);
+	~Http2Connection();
+
+	int Socket() const noexcept { return fSocket->Socket(); }
+	const Host& GetHost() const noexcept { return fHost; }
+	bool IsUsable() const noexcept { return fUsable.load(); }
+	bool IsDead() const noexcept { return fDead; }
+	bool WantsWrite() const noexcept;
+	size_t StreamCount() const noexcept { return fStreams.size(); }
+
+	void Submit(Request&& request);
+	void Process(bool disconnected);
+	bool Cancel(int32 identifier);
+	void CancelAbandoned();
+	void Fail(std::exception_ptr error);
+	std::vector<Finished> TakeFinished() { return std::move(fFinished); }
+
+private:
+	struct Stream {
+		Stream(Request&& request) : request(std::move(request)) {}
+		Request request;
+		int status = 0;
+		BString fields;
+		bool headersDone = false;
+		bool done = false;
+		std::exception_ptr error;
+		std::optional<Redirect> redirect;
+	};
+
+	void _Read();
+	void _Write();
+	void _Finish(int32 streamId, Outcome outcome, std::exception_ptr error = nullptr);
+	template<typename Function> void _Deliver(int32 streamId, Stream& stream, Function function);
+
+	static ssize_t _SendCallback(nghttp2_session*, const uint8_t*, size_t, int, void*);
+	static int _HeaderCallback(nghttp2_session*, const nghttp2_frame* frame, const uint8_t* name,
+		size_t nameLength, const uint8_t* value, size_t valueLength, uint8_t, void* data);
+	static int _FrameReceivedCallback(nghttp2_session*, const nghttp2_frame* frame, void* data);
+	static int _DataChunkCallback(nghttp2_session*, uint8_t flags, int32_t streamId,
+		const uint8_t* data, size_t length, void* userData);
+	static int _StreamCloseCallback(nghttp2_session*, int32_t streamId, uint32_t errorCode,
+		void* data);
+	static ssize_t _ReadBodyCallback(nghttp2_session*, int32_t streamId, uint8_t* buffer,
+		size_t length, uint32_t* flags, nghttp2_data_source*, void* data);
+
+private:
+	std::unique_ptr<BSocket> fSocket;
+	std::unique_ptr<int32, CounterDeleter> fCounter;
+	Host fHost;
+	nghttp2_session* fSession = nullptr;
+	std::atomic<bool> fUsable = true;
+	bool fDead = false;
+
+	std::map<int32, Stream> fStreams;
+	std::vector<Finished> fFinished;
+
+	// Bytes nghttp2 produced that the socket did not take yet. While there are any, they are
+	// written again unchanged, as TLS requires.
+	std::vector<uint8> fOutput;
+	size_t fOutputOffset = 0;
+};
+
+
+static constexpr int32 kHttp2StreamWindow = 1024 * 1024;
+static constexpr int32 kHttp2ConnectionWindow = 16 * 1024 * 1024;
+
+
+BHttpSession::Http2Connection::Http2Connection(std::unique_ptr<BSocket> socket,
+	std::unique_ptr<int32, CounterDeleter> counter, Host host)
+	:
+	fSocket(std::move(socket)),
+	fCounter(std::move(counter)),
+	fHost(std::move(host))
+{
+	nghttp2_session_callbacks* callbacks;
+	if (nghttp2_session_callbacks_new(&callbacks) != 0)
+		throw std::bad_alloc();
+	nghttp2_session_callbacks_set_send_callback(callbacks, _SendCallback);
+	nghttp2_session_callbacks_set_on_header_callback(callbacks, _HeaderCallback);
+	nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, _FrameReceivedCallback);
+	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, _DataChunkCallback);
+	nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, _StreamCloseCallback);
+	int result = nghttp2_session_client_new(&fSession, callbacks, this);
+	nghttp2_session_callbacks_del(callbacks);
+	if (result != 0)
+		throw std::bad_alloc();
+
+	// No server push; bigger windows than the 64 KiB default, so that one stream can use the
+	// bandwidth of a link with some latency.
+	nghttp2_settings_entry settings[] = {
+		{NGHTTP2_SETTINGS_ENABLE_PUSH, 0},
+		{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, kHttp2StreamWindow},
+	};
+	if (nghttp2_submit_settings(fSession, NGHTTP2_FLAG_NONE, settings, std::size(settings)) != 0
+		|| nghttp2_session_set_local_window_size(fSession, NGHTTP2_FLAG_NONE, 0,
+			kHttp2ConnectionWindow) != 0) {
+		nghttp2_session_del(fSession);
+		throw BRuntimeError(__PRETTY_FUNCTION__, "Cannot set up the HTTP/2 session");
+	}
+}
+
+
+BHttpSession::Http2Connection::~Http2Connection()
+{
+	nghttp2_session_del(fSession);
+	if (fSocket)
+		fSocket->Disconnect();
+}
+
+
+bool
+BHttpSession::Http2Connection::WantsWrite() const noexcept
+{
+	return fOutputOffset < fOutput.size() || nghttp2_session_want_write(fSession);
+}
+
+
+/*!
+	\brief Start \a request as a new stream. Called by the data thread.
+*/
+void
+BHttpSession::Http2Connection::Submit(Request&& request)
+{
+	if (fDead || !nghttp2_session_check_request_allowed(fSession)) {
+		// The server is going away; the request goes to a new connection.
+		fUsable.store(false);
+		fFinished.push_back(Finished{std::move(request), Outcome::Retry, nullptr, std::nullopt});
+		return;
+	}
+
+	std::vector<std::pair<BString, BString>> headers;
+	try {
+		request.Http2Headers(headers);
+	} catch (...) {
+		fFinished.push_back(
+			Finished{std::move(request), Outcome::Failed, std::current_exception(), std::nullopt});
+		return;
+	}
+
+	std::vector<nghttp2_nv> nva;
+	nva.reserve(headers.size());
+	for (auto& [name, value]: headers) {
+		nva.push_back(nghttp2_nv{
+			reinterpret_cast<uint8_t*>(const_cast<char*>(name.String())),
+			reinterpret_cast<uint8_t*>(const_cast<char*>(value.String())),
+			static_cast<size_t>(name.Length()), static_cast<size_t>(value.Length()),
+			NGHTTP2_NV_FLAG_NONE});
+	}
+
+	nghttp2_data_provider body;
+	body.source.ptr = nullptr;
+	body.read_callback = _ReadBodyCallback;
+	bool hasBody = request.HasRequestBody();
+
+	int32 streamId = nghttp2_submit_request(fSession, nullptr, nva.data(), nva.size(),
+		hasBody ? &body : nullptr, nullptr);
+	if (streamId < 0) {
+		// Most likely out of stream identifiers: this connection is used up.
+		fUsable.store(false);
+		fFinished.push_back(Finished{std::move(request), Outcome::Retry, nullptr, std::nullopt});
+		return;
+	}
+
+	auto [it, inserted] = fStreams.emplace(streamId, Stream(std::move(request)));
+	it->second.request.Http2Started();
+}
+
+
+/*!
+	\brief Read and write what the socket allows. Called by the data thread when the socket is
+		readable or writable, or got disconnected.
+*/
+void
+BHttpSession::Http2Connection::Process(bool disconnected)
+{
+	if (fDead)
+		return;
+
+	try {
+		_Read();
+		if (disconnected && !fDead)
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::NetworkError);
+		if (!fDead)
+			_Write();
+	} catch (...) {
+		Fail(std::current_exception());
+		return;
+	}
+
+	if (!nghttp2_session_want_read(fSession) && !WantsWrite()) {
+		// The session has ended: both sides sent GOAWAY, or nghttp2 ended it because of a
+		// protocol error by the server. Streams that are still open will not complete.
+		fUsable.store(false);
+		if (fStreams.empty())
+			fDead = true;
+		else {
+			try {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError, "The HTTP/2 connection was ended");
+			} catch (...) {
+				Fail(std::current_exception());
+			}
+		}
+	}
+}
+
+
+void
+BHttpSession::Http2Connection::_Read()
+{
+	uint8 buffer[16 * 1024];
+	while (true) {
+		ssize_t bytesRead = fSocket->Read(buffer, sizeof(buffer));
+		if (bytesRead == B_WOULD_BLOCK || bytesRead == B_INTERRUPTED)
+			return;
+		if (bytesRead == 0) {
+			// The server closed the connection. Streams that are still open have failed.
+			fUsable.store(false);
+			if (!fStreams.empty()) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::NetworkError, "Connection closed by the server");
+			}
+			fDead = true;
+			return;
+		}
+		if (bytesRead < 0) {
+			throw BNetworkRequestError(
+				__PRETTY_FUNCTION__, BNetworkRequestError::NetworkError, bytesRead);
+		}
+
+		ssize_t processed = nghttp2_session_mem_recv(fSession, buffer, bytesRead);
+		if (processed < 0) {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError,
+				nghttp2_strerror(processed));
+		}
+	}
+}
+
+
+void
+BHttpSession::Http2Connection::_Write()
+{
+	while (true) {
+		if (fOutputOffset == fOutput.size()) {
+			fOutput.clear();
+			fOutputOffset = 0;
+			int result = nghttp2_session_send(fSession);
+				// collects the frames through _SendCallback()
+			if (result != 0) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError, nghttp2_strerror(result));
+			}
+			if (fOutput.empty())
+				return;
+		}
+
+		ssize_t written = fSocket->Write(fOutput.data() + fOutputOffset,
+			fOutput.size() - fOutputOffset);
+		if (written == B_WOULD_BLOCK || written == B_INTERRUPTED)
+			return;
+		if (written <= 0) {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::NetworkError,
+				written == 0 ? B_IO_ERROR : written);
+		}
+		fOutputOffset += written;
+	}
+}
+
+
+/*!
+	\brief Cancel the request with \a identifier if it is a stream on this connection.
+*/
+bool
+BHttpSession::Http2Connection::Cancel(int32 identifier)
+{
+	for (auto& [streamId, stream]: fStreams) {
+		if (stream.request.Id() != identifier || stream.done)
+			continue;
+		nghttp2_submit_rst_stream(fSession, NGHTTP2_FLAG_NONE, streamId, NGHTTP2_CANCEL);
+		try {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+		} catch (...) {
+			_Finish(streamId, Outcome::Failed, std::current_exception());
+		}
+		return true;
+	}
+	return false;
+}
+
+
+/*!
+	\brief Reset the streams of requests whose result nobody waits for anymore.
+*/
+void
+BHttpSession::Http2Connection::CancelAbandoned()
+{
+	std::vector<int32> abandoned;
+	for (auto& [streamId, stream]: fStreams) {
+		if (!stream.done && stream.request.CanCancel())
+			abandoned.push_back(streamId);
+	}
+	for (auto streamId: abandoned) {
+		nghttp2_submit_rst_stream(fSession, NGHTTP2_FLAG_NONE, streamId, NGHTTP2_CANCEL);
+		_Finish(streamId, Outcome::Done);
+	}
+}
+
+
+/*!
+	\brief The connection failed: fail all of its requests with \a error.
+*/
+void
+BHttpSession::Http2Connection::Fail(std::exception_ptr error)
+{
+	fUsable.store(false);
+	fDead = true;
+	std::vector<int32> streams;
+	for (auto& [streamId, stream]: fStreams)
+		streams.push_back(streamId);
+	for (auto streamId: streams) {
+		auto& stream = fStreams.find(streamId)->second;
+		if (stream.done)
+			_Finish(streamId, Outcome::Done);
+		else if (stream.status == 0 && stream.request.MayRetry()) {
+			// Nothing came back for this one; it can go on a new connection, the same as when
+			// the server refuses a stream.
+			_Finish(streamId, Outcome::Retry);
+		} else
+			_Finish(streamId, Outcome::Failed, error);
+	}
+}
+
+
+void
+BHttpSession::Http2Connection::_Finish(int32 streamId, Outcome outcome, std::exception_ptr error)
+{
+	auto it = fStreams.find(streamId);
+	if (it == fStreams.end())
+		return;
+	auto& stream = it->second;
+	if (outcome == Outcome::Done && stream.redirect)
+		outcome = Outcome::Redirected;
+	else if (outcome == Outcome::Done && stream.error) {
+		outcome = Outcome::Failed;
+		error = stream.error;
+	}
+	fFinished.push_back(
+		Finished{std::move(stream.request), outcome, error, std::move(stream.redirect)});
+	fStreams.erase(it);
+}
+
+
+/*!
+	\brief Hand something to the request of a stream, and catch what the request throws, as it
+		cannot go through nghttp2. The stream is reset when the request is done before the
+		server finished it.
+*/
+template<typename Function>
+void
+BHttpSession::Http2Connection::_Deliver(int32 streamId, Stream& stream, Function function)
+{
+	if (stream.done)
+		return;
+	try {
+		stream.done = function();
+	} catch (const Redirect& redirect) {
+		stream.redirect = redirect;
+		stream.done = true;
+	} catch (...) {
+		stream.error = std::current_exception();
+		stream.done = true;
+	}
+	if (stream.done && nghttp2_session_get_stream_remote_close(fSession, streamId) == 0)
+		nghttp2_submit_rst_stream(fSession, NGHTTP2_FLAG_NONE, streamId, NGHTTP2_CANCEL);
+}
+
+
+/*static*/ ssize_t
+BHttpSession::Http2Connection::_SendCallback(nghttp2_session*, const uint8_t* data,
+	size_t length, int, void* userData)
+{
+	auto connection = static_cast<Http2Connection*>(userData);
+	if (connection->fOutput.size() >= 64 * 1024)
+		return NGHTTP2_ERR_WOULDBLOCK;
+	connection->fOutput.insert(connection->fOutput.end(), data, data + length);
+	return length;
+}
+
+
+/*static*/ int
+BHttpSession::Http2Connection::_HeaderCallback(nghttp2_session*, const nghttp2_frame* frame,
+	const uint8_t* name, size_t nameLength, const uint8_t* value, size_t valueLength, uint8_t,
+	void* data)
+{
+	auto connection = static_cast<Http2Connection*>(data);
+	if (frame->hd.type != NGHTTP2_HEADERS)
+		return 0;
+	auto it = connection->fStreams.find(frame->hd.stream_id);
+	if (it == connection->fStreams.end() || it->second.headersDone)
+		return 0;
+		// trailers are ignored
+
+	auto& stream = it->second;
+	std::string_view nameView(reinterpret_cast<const char*>(name), nameLength);
+	if (nameView == ":status") {
+		if (valueLength != 3)
+			return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+		stream.status = 0;
+		for (size_t i = 0; i < 3; i++) {
+			if (value[i] < '0' || value[i] > '9')
+				return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+			stream.status = stream.status * 10 + value[i] - '0';
+		}
+		return 0;
+	}
+	if (nameLength > 0 && name[0] == ':')
+		return 0;
+
+	// nghttp2 has checked the field (RFC 9113, section 8.2.1): no CR, LF or NUL.
+	stream.fields.Append(reinterpret_cast<const char*>(name), nameLength);
+	stream.fields.Append(": ");
+	stream.fields.Append(reinterpret_cast<const char*>(value), valueLength);
+	stream.fields.Append("\r\n");
+	return 0;
+}
+
+
+/*static*/ int
+BHttpSession::Http2Connection::_FrameReceivedCallback(nghttp2_session*,
+	const nghttp2_frame* frame, void* data)
+{
+	auto connection = static_cast<Http2Connection*>(data);
+
+	if (frame->hd.type == NGHTTP2_GOAWAY) {
+		// No new streams; streams above the last one the server will handle are closed by
+		// nghttp2 with REFUSED_STREAM and retried elsewhere.
+		connection->fUsable.store(false);
+		return 0;
+	}
+
+	auto it = connection->fStreams.find(frame->hd.stream_id);
+	if (it == connection->fStreams.end())
+		return 0;
+	auto& stream = it->second;
+	int32 streamId = frame->hd.stream_id;
+
+	if (frame->hd.type == NGHTTP2_HEADERS && !stream.headersDone) {
+		if (stream.status >= 100 && stream.status < 200) {
+			// informational response; the final one follows
+			stream.status = 0;
+			stream.fields = "";
+			return 0;
+		}
+		stream.headersDone = true;
+		connection->_Deliver(streamId, stream, [&stream]() {
+			return stream.request.Http2Response(stream.status, stream.fields);
+		});
+	}
+
+	if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA)
+		&& (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
+		connection->_Deliver(streamId, stream, [&stream]() { return stream.request.Http2End(); });
+	}
+	return 0;
+}
+
+
+/*static*/ int
+BHttpSession::Http2Connection::_DataChunkCallback(nghttp2_session*, uint8_t, int32_t streamId,
+	const uint8_t* data, size_t length, void* userData)
+{
+	auto connection = static_cast<Http2Connection*>(userData);
+	auto it = connection->fStreams.find(streamId);
+	if (it == connection->fStreams.end())
+		return 0;
+	auto& stream = it->second;
+	connection->_Deliver(streamId, stream,
+		[&stream, data, length]() { return stream.request.Http2Data(data, length); });
+	return 0;
+}
+
+
+/*static*/ int
+BHttpSession::Http2Connection::_StreamCloseCallback(nghttp2_session*, int32_t streamId,
+	uint32_t errorCode, void* data)
+{
+	auto connection = static_cast<Http2Connection*>(data);
+	auto it = connection->fStreams.find(streamId);
+	if (it == connection->fStreams.end())
+		return 0;
+	auto& stream = it->second;
+
+	if (stream.done) {
+		connection->_Finish(streamId, Outcome::Done);
+	} else if (errorCode == NGHTTP2_REFUSED_STREAM && stream.status == 0
+		&& stream.request.MayRetry()) {
+		// The server did not process the request (RFC 9113, section 8.7)
+		connection->_Finish(streamId, Outcome::Retry);
+	} else if (errorCode != NGHTTP2_NO_ERROR) {
+		try {
+			BString message;
+			message.SetToFormat("Stream reset by the server: %s",
+				nghttp2_http2_strerror(errorCode));
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError,
+				message);
+		} catch (...) {
+			connection->_Finish(streamId, Outcome::Failed, std::current_exception());
+		}
+	} else {
+		// Closed without END_STREAM having completed the response
+		connection->_Deliver(streamId, stream, [&stream]() { return stream.request.Http2End(); });
+		if (!stream.done) {
+			try {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError, "Incomplete HTTP/2 response");
+			} catch (...) {
+				stream.error = std::current_exception();
+			}
+		}
+		connection->_Finish(streamId, Outcome::Done);
+	}
+	return 0;
+}
+
+
+/*static*/ ssize_t
+BHttpSession::Http2Connection::_ReadBodyCallback(nghttp2_session*, int32_t streamId,
+	uint8_t* buffer, size_t length, uint32_t* flags, nghttp2_data_source*, void* data)
+{
+	auto connection = static_cast<Http2Connection*>(data);
+	auto it = connection->fStreams.find(streamId);
+	if (it == connection->fStreams.end())
+		return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+
+	bool end = false;
+	ssize_t bytesRead;
+	try {
+		bytesRead = it->second.request.ReadRequestBody(buffer, length, end);
+	} catch (...) {
+		it->second.error = std::current_exception();
+		it->second.done = true;
+		return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+	}
+	if (end)
+		*flags |= NGHTTP2_DATA_FLAG_EOF;
+	return bytesRead;
+}
+
+#endif // NGHTTP2_ENABLED
 
 
 // #pragma mark -- BHttpSession::Impl
@@ -211,8 +838,10 @@ BHttpSession::Impl::~Impl() noexcept
 	delete_sem(fControlQueueSem);
 	delete_sem(fDataQueueSem);
 	status_t threadResult;
-	wait_for_thread(fControlThread, &threadResult);
-		// The control thread waits for the data thread
+	while (wait_for_thread(fControlThread, &threadResult) == B_INTERRUPTED)
+		;
+		// The control thread waits for the data thread. A signal can interrupt the wait; the
+		// session must not go away while either thread still uses it.
 }
 
 
@@ -298,8 +927,34 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 		for (auto& request: requests) {
 			bool hasError = false;
 			try {
+#ifdef NGHTTP2_ENABLED
+				if (!request.Connection()) {
+#endif
 				request.ResolveHostName();
 				request.OpenConnection();
+#ifdef NGHTTP2_ENABLED
+					bool learned = false;
+					if (request.NegotiatedHttp2()) {
+						// The server speaks HTTP/2: the connection becomes one that carries
+						// this and later requests to the host as streams.
+						auto host = request.GetHost();
+						auto connection = std::make_shared<Http2Connection>(
+							request.TakeSocket(), request.TakeCounter(), host);
+						request.SetConnection(connection);
+						auto lock = AutoLocker<BLocker>(impl->fLock);
+						impl->fHttp2Hosts[host] = connection;
+						impl->fHttp1Hosts.erase(host);
+						learned = true;
+					} else if (request.IsSecure()) {
+						auto lock = AutoLocker<BLocker>(impl->fLock);
+						learned = impl->fHttp1Hosts.insert(request.GetHost()).second;
+					}
+					if (learned) {
+						// Requests that waited for what this connection negotiated can go now
+						release_sem(impl->fControlQueueSem);
+					}
+				}
+#endif
 			} catch (...) {
 				request.SetError(std::current_exception());
 				hasError = true;
@@ -323,8 +978,10 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 	// Clean up and make sure we are quitting
 	if (impl->fQuitting.load()) {
 		// First wait for the data thread to complete
+		// (again after a signal interrupted the wait)
 		status_t threadResult;
-		wait_for_thread(impl->fDataThread, &threadResult);
+		while (wait_for_thread(impl->fDataThread, &threadResult) == B_INTERRUPTED)
+			;
 		// Cancel all requests
 		for (auto& request: impl->fControlQueue) {
 			try {
@@ -341,9 +998,6 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 	// Cleanup: wait for data thread
 	return B_OK;
 }
-
-
-static constexpr uint16 EVENT_CANCELLED = 0x4000;
 
 
 /*static*/ status_t
@@ -381,28 +1035,75 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			while (!data->fDataQueue.empty()) {
 				auto request = std::move(data->fDataQueue.front());
 				data->fDataQueue.pop_front();
+
+				auto pending = std::find(data->fPendingCancels.begin(),
+					data->fPendingCancels.end(), request.Id());
+				if (pending != data->fPendingCancels.end()) {
+					// Cancelled while the control thread connected it
+					data->fPendingCancels.erase(pending);
+#ifdef NGHTTP2_ENABLED
+					if (auto connection = request.Connection()) {
+						// The HTTP/2 connection it opened can serve others
+						data->fHttp2Sockets.emplace(connection->Socket(), connection);
+					}
+#endif
+					request.Disconnect();
+					try {
+						throw BNetworkRequestError(
+							__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+					} catch (...) {
+						request.SetError(std::current_exception());
+					}
+					release_sem(data->fControlQueueSem);
+					continue;
+				}
+
+#ifdef NGHTTP2_ENABLED
+				if (auto connection = request.Connection()) {
+					// A stream on an HTTP/2 connection
+					data->fHttp2Sockets.emplace(connection->Socket(), connection);
+					request.SetConnection(nullptr);
+					connection->Submit(std::move(request));
+					continue;
+				}
+#endif
+
 				auto socket = request.Socket();
-
 				data->connectionMap.insert(std::make_pair(socket, std::move(request)));
-
-				// Add to objectList
-				data->objectList.push_back(
-					object_wait_info{socket, B_OBJECT_TYPE_FD, B_EVENT_WRITE});
 			}
 
 			for (auto id: data->fCancelList) {
-				// To cancel, we set a special event status on the
-				// object_wait_info list so that we can handle it below.
-				// Also: the first item in the waitlist is always the semaphore
-				// so the fun starts at offset 1.
-				size_t offset = 0;
-				for (auto it = data->connectionMap.cbegin(); it != data->connectionMap.cend();
+				bool found = false;
+				for (auto it = data->connectionMap.begin(); it != data->connectionMap.end();
 					it++) {
-					offset++;
-					if (it->second.Id() == id) {
-						data->objectList[offset].events = EVENT_CANCELLED;
-						break;
+					if (it->second.Id() != id)
+						continue;
+					auto& request = it->second;
+					request.Disconnect();
+					try {
+						throw BNetworkRequestError(
+							__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+					} catch (...) {
+						request.SetError(std::current_exception());
 					}
+					data->connectionMap.erase(it);
+					release_sem(data->fControlQueueSem);
+						// wake up control thread; there may queued requests unblocked.
+					found = true;
+					break;
+				}
+#ifdef NGHTTP2_ENABLED
+				for (auto it = data->fHttp2Sockets.begin();
+					!found && it != data->fHttp2Sockets.end(); it++) {
+					found = it->second->Cancel(id);
+				}
+#endif
+				if (!found) {
+					// Either it is still being connected, or it has finished already. Keep a
+					// bounded number of these.
+					data->fPendingCancels.push_back(id);
+					if (data->fPendingCancels.size() > 256)
+						data->fPendingCancels.pop_front();
 				}
 			}
 			data->fCancelList.clear();
@@ -413,12 +1114,27 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		}
 
 		// Process all objects that are ready
-		bool resizeObjectList = false;
 		for (auto& item: data->objectList) {
-			if (item.type != B_OBJECT_TYPE_FD)
+			if (item.type != B_OBJECT_TYPE_FD || item.events == 0)
 				continue;
+
+#ifdef NGHTTP2_ENABLED
+			if (auto connection = data->fHttp2Sockets.find(item.object);
+				connection != data->fHttp2Sockets.end()) {
+				data->_ProcessHttp2(connection->second, true,
+					(item.events & (B_EVENT_DISCONNECTED | B_EVENT_INVALID)) != 0);
+				continue;
+			}
+#endif
+
+			auto found = data->connectionMap.find(item.object);
+			if (found == data->connectionMap.end()) {
+				// The request has ended (it was cancelled, for example) since the list was made
+				continue;
+			}
+			auto& request = found->second;
+
 			if ((item.events & B_EVENT_WRITE) == B_EVENT_WRITE) {
-				auto& request = data->connectionMap.find(item.object)->second;
 				auto error = false;
 				try {
 					request.TransferRequest();
@@ -430,13 +1146,11 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				// End failed writes
 				if (error) {
 					request.Disconnect();
-					data->connectionMap.erase(item.object);
+					data->connectionMap.erase(found);
 					release_sem(data->fControlQueueSem);
 						// wake up control thread; there may queued requests unblocked.
-					resizeObjectList = true;
 				}
 			} else if ((item.events & B_EVENT_READ) == B_EVENT_READ) {
-				auto& request = data->connectionMap.find(item.object)->second;
 				auto finished = false;
 				try {
 					if (request.CanCancel())
@@ -459,39 +1173,21 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				if (finished) {
 					// Clean up finished requests; including redirected requests
 					request.Disconnect();
-					data->connectionMap.erase(item.object);
+					data->connectionMap.erase(found);
 					release_sem(data->fControlQueueSem);
 						// wake up control thread; there may queued requests unblocked.
-					resizeObjectList = true;
 				}
 			} else if ((item.events & B_EVENT_DISCONNECTED) == B_EVENT_DISCONNECTED) {
-				auto& request = data->connectionMap.find(item.object)->second;
 				try {
 					throw BNetworkRequestError(
 						__PRETTY_FUNCTION__, BNetworkRequestError::NetworkError);
 				} catch (...) {
 					request.SetError(std::current_exception());
 				}
-				data->connectionMap.erase(item.object);
-				resizeObjectList = true;
-			} else if ((item.events & EVENT_CANCELLED) == EVENT_CANCELLED) {
-				auto& request = data->connectionMap.find(item.object)->second;
-				request.Disconnect();
-				try {
-					throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
-				} catch (...) {
-					request.SetError(std::current_exception());
-				}
-				data->connectionMap.erase(item.object);
+				data->connectionMap.erase(found);
 				release_sem(data->fControlQueueSem);
-					// wake up control thread; there may queued requests unblocked.
-				resizeObjectList = true;
-			} else if (item.events == 0) {
-				// No events for this item, skip
-				continue;
 			} else {
 				// Likely to be B_EVENT_INVALID. This should not happen
-				auto& request = data->connectionMap.find(item.object)->second;
 				request.SendMessage(UrlEvent::DebugMessage, [](BMessage& msg) {
 					msg.AddUInt32(UrlEventData::DebugType, UrlEventData::DebugError);
 					msg.AddString(UrlEventData::DebugMessage, "Unexpected event; socket deleted?");
@@ -501,20 +1197,40 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			}
 		}
 
-		// Reset objectList
+#ifdef NGHTTP2_ENABLED
+		// Hand back what new, cancelled or abandoned streams left behind
+		std::vector<std::shared_ptr<Http2Connection>> connections;
+		for (auto& [socket, connection]: data->fHttp2Sockets)
+			connections.push_back(connection);
+		for (auto& connection: connections)
+			data->_ProcessHttp2(connection, false, false);
+#endif
+
+		// Rebuild the objectList
 		data->objectList[0].events = B_EVENT_ACQUIRE_SEMAPHORE;
-		if (resizeObjectList)
-			data->objectList.resize(data->connectionMap.size() + 1);
+		data->objectList.resize(
+			data->connectionMap.size() + data->fHttp2Sockets.size() + 1);
 
 		auto i = 1;
 		for (auto it = data->connectionMap.cbegin(); it != data->connectionMap.cend(); it++) {
 			data->objectList[i].object = it->first;
+			data->objectList[i].type = B_OBJECT_TYPE_FD;
 			if (it->second.State() == Request::InitialState)
 				throw BRuntimeError(__PRETTY_FUNCTION__, "Invalid state of request");
 			else if (it->second.State() == Request::Connected)
 				data->objectList[i].events = B_EVENT_WRITE | B_EVENT_DISCONNECTED;
 			else
 				data->objectList[i].events = B_EVENT_READ | B_EVENT_DISCONNECTED;
+			i++;
+		}
+		for (auto& [socket, connection]: data->fHttp2Sockets) {
+			data->objectList[i].object = socket;
+			data->objectList[i].type = B_OBJECT_TYPE_FD;
+			data->objectList[i].events = B_EVENT_READ | B_EVENT_DISCONNECTED;
+#ifdef NGHTTP2_ENABLED
+			if (connection->WantsWrite())
+				data->objectList[i].events |= B_EVENT_WRITE;
+#endif
 			i++;
 		}
 	}
@@ -528,12 +1244,104 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				it->second.SetError(std::current_exception());
 			}
 		}
+#ifdef NGHTTP2_ENABLED
+		for (auto& [socket, connection]: data->fHttp2Sockets) {
+			try {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+			} catch (...) {
+				connection->Fail(std::current_exception());
+			}
+			for (auto& finished: connection->TakeFinished()) {
+				if (finished.outcome != Http2Connection::Outcome::Done) {
+					try {
+						throw BNetworkRequestError(
+							__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+					} catch (...) {
+						finished.request.SetError(std::current_exception());
+					}
+				}
+			}
+		}
+		data->fHttp2Sockets.clear();
+		auto lock = AutoLocker<BLocker>(data->fLock);
+		data->fHttp2Hosts.clear();
+#endif
 	} else {
 		throw BRuntimeError(__PRETTY_FUNCTION__, "Unknown reason that the dataQueueSem is deleted");
 	}
 
 	return B_OK;
 }
+
+
+#ifdef NGHTTP2_ENABLED
+
+/*!
+	\brief Let \a connection read and write (if \a io), then deal with the requests that left
+		it. Runs on the data thread.
+*/
+void
+BHttpSession::Impl::_ProcessHttp2(std::shared_ptr<Http2Connection> connection, bool io,
+	bool disconnected)
+{
+	if (io)
+		connection->Process(disconnected);
+	connection->CancelAbandoned();
+
+	auto finishedRequests = connection->TakeFinished();
+	for (auto& finished: finishedRequests) {
+		switch (finished.outcome) {
+			case Http2Connection::Outcome::Done:
+				break;
+			case Http2Connection::Outcome::Failed:
+				finished.request.SetError(finished.error);
+				break;
+			case Http2Connection::Outcome::Redirected:
+			{
+				auto lock = AutoLocker<BLocker>(fLock);
+				fControlQueue.emplace_back(finished.request, *finished.redirect);
+				break;
+			}
+			case Http2Connection::Outcome::Retry:
+			{
+				// The server did not process it; send it again, on another connection
+				finished.request.SendMessage(UrlEvent::DebugMessage, [](BMessage& msg) {
+					msg.AddUInt32(UrlEventData::DebugType, UrlEventData::DebugWarning);
+					msg.AddString(UrlEventData::DebugMessage,
+						"HTTP/2 stream refused; the request is sent again");
+				});
+				auto lock = AutoLocker<BLocker>(fLock);
+				fControlQueue.push_back(std::move(finished.request));
+				break;
+			}
+		}
+	}
+	if (!finishedRequests.empty())
+		release_sem(fControlQueueSem);
+
+	if (!connection->IsUsable())
+		_ForgetHttp2(connection);
+	if (connection->IsDead()) {
+		fHttp2Sockets.erase(connection->Socket());
+		release_sem(fControlQueueSem);
+			// the connection counted against the host's connection limit
+	}
+}
+
+
+/*!
+	\brief New requests no longer go to \a connection.
+*/
+void
+BHttpSession::Impl::_ForgetHttp2(const std::shared_ptr<Http2Connection>& connection)
+{
+	auto lock = AutoLocker<BLocker>(fLock);
+	auto it = fHttp2Hosts.find(connection->GetHost());
+	if (it != fHttp2Hosts.end() && it->second == connection)
+		fHttp2Hosts.erase(it);
+}
+
+#endif // NGHTTP2_ENABLED
 
 
 /*!
@@ -560,8 +1368,29 @@ BHttpSession::Impl::GetRequestsForControlThread()
 
 	// Process the list of pending requests and review if they can be started.
 	auto lock = AutoLocker<BLocker>(fLock);
-	fControlQueue.remove_if([this, &requests](auto& request) {
+	std::set<Host> opening;
+	fControlQueue.remove_if([this, &requests, &opening](auto& request) {
 		auto host = request.GetHost();
+#ifdef NGHTTP2_ENABLED
+		if (request.IsSecure()) {
+			// Requests to a host with an HTTP/2 connection go there as another stream; they do not
+			// count against the connection limit.
+			auto connection = fHttp2Hosts.find(host);
+			if (connection != fHttp2Hosts.end() && connection->second->IsUsable()) {
+				request.SetConnection(connection->second);
+				requests.emplace_back(std::move(request));
+				return true;
+			}
+
+			// Unless the host is known to choose HTTP/1.1, open one connection and see what it
+			// negotiates before opening more (RFC 9113, section 9.1).
+			if (fHttp1Hosts.find(host) == fHttp1Hosts.end()) {
+				if (opening.find(host) != opening.end())
+					return false;
+				opening.insert(host);
+			}
+		}
+#endif
 		auto it = fConnectionCount.find(host);
 		if (it != fConnectionCount.end()) {
 			if (static_cast<size_t>(atomic_get(std::addressof(it->second)))
@@ -770,7 +1599,13 @@ BHttpSession::Request::OpenConnection()
 	// Set up the socket
 	if (fRequest.Url().Protocol() == "https") {
 		// To do: secure socket with callbacks to check certificates
-		fSocket = std::make_unique<BSecureSocket>();
+		auto secureSocket = std::make_unique<BSecureSocket>();
+#ifdef NGHTTP2_ENABLED
+		// Offer HTTP/2 (RFC 9113, section 3.2); the server may choose either.
+		static const char* const kProtocols[] = {"h2", "http/1.1"};
+		secureSocket->SetALPNProtocols(kProtocols, 2);
+#endif
+		fSocket = std::move(secureSocket);
 	} else {
 		fSocket = std::make_unique<BSocket>();
 	}
@@ -843,8 +1678,19 @@ BHttpSession::Request::ReceiveResult()
 	if (bytesRead == B_WOULD_BLOCK || bytesRead == B_INTERRUPTED)
 		return false;
 
-	auto readEnd = bytesRead == 0;
+	return _Parse(bytesRead, bytesRead == 0);
+}
 
+
+/*!
+	\brief Parse the response in fBuffer, after \a bytesRead more bytes arrived. \a readEnd
+		means that no more will come.
+
+	\returns \c true if the request is complete, or false if there is more.
+*/
+bool
+BHttpSession::Request::_Parse(ssize_t bytesRead, bool readEnd)
+{
 	// Parse the content in the buffer
 	switch (fParser.State()) {
 		case HttpInputStreamState::StatusLine:
@@ -1042,7 +1888,213 @@ BHttpSession::Request::ReceiveResult()
 void
 BHttpSession::Request::Disconnect() noexcept
 {
-	fSocket->Disconnect();
+	if (fSocket)
+		fSocket->Disconnect();
+}
+
+
+// #pragma mark -- BHttpSession::Request (HTTP/2)
+
+
+/*!
+	\brief Whether TLS negotiated HTTP/2 through ALPN for the connection.
+*/
+bool
+BHttpSession::Request::NegotiatedHttp2() const noexcept
+{
+#ifdef NGHTTP2_ENABLED
+	auto secureSocket = dynamic_cast<BSecureSocket*>(fSocket.get());
+	return secureSocket != nullptr && secureSocket->ALPNProtocol() == "h2";
+#else
+	return false;
+#endif
+}
+
+
+/*!
+	\brief The request header for HTTP/2: the pseudo-header fields (RFC 9113, section 8.3.1)
+		and the fields of the HTTP/1.1 request, without the ones that are specific to an
+		HTTP/1.1 connection (section 8.2.2), with lower case names.
+*/
+void
+BHttpSession::Request::Http2Headers(std::vector<std::pair<BString, BString>>& headers) const
+{
+	BString header = fRequest.HeaderToString();
+	int32 lineEnd = header.FindFirst("\r\n");
+	if (lineEnd < 0)
+		throw BRuntimeError(__PRETTY_FUNCTION__, "Invalid request header");
+
+	// "METHOD target HTTP/1.1"
+	BString requestLine;
+	header.CopyInto(requestLine, 0, lineEnd);
+	int32 firstSpace = requestLine.FindFirst(' ');
+	int32 lastSpace = requestLine.FindLast(' ');
+	if (firstSpace <= 0 || lastSpace <= firstSpace)
+		throw BRuntimeError(__PRETTY_FUNCTION__, "Invalid request line");
+	BString method, path;
+	requestLine.CopyInto(method, 0, firstSpace);
+	requestLine.CopyInto(path, firstSpace + 1, lastSpace - firstSpace - 1);
+
+	std::vector<std::pair<BString, BString>> fields;
+	BString authority;
+	int32 position = lineEnd + 2;
+	while (true) {
+		lineEnd = header.FindFirst("\r\n", position);
+		if (lineEnd < 0 || lineEnd == position)
+			break;
+		BString line;
+		header.CopyInto(line, position, lineEnd - position);
+		position = lineEnd + 2;
+
+		int32 colon = line.FindFirst(':');
+		if (colon <= 0)
+			continue;
+		BString name, value;
+		line.CopyInto(name, 0, colon);
+		line.CopyInto(value, colon + 1, line.Length() - colon - 1);
+		name.ToLower();
+		value.Trim();
+
+		if (name == "host") {
+			authority = value;
+			continue;
+		}
+		if (name == "connection" || name == "keep-alive" || name == "proxy-connection"
+			|| name == "transfer-encoding" || name == "upgrade"
+			|| (name == "te" && value.ICompare("trailers") != 0)) {
+			continue;
+		}
+		fields.emplace_back(name, value);
+	}
+
+	headers.clear();
+	headers.emplace_back(":method", method);
+	headers.emplace_back(":scheme", fRequest.Url().Protocol());
+	headers.emplace_back(":authority", authority);
+	headers.emplace_back(":path", path);
+	headers.insert(headers.end(), fields.begin(), fields.end());
+}
+
+
+/*!
+	\brief Read up to \a size bytes of the request body into \a buffer for a DATA frame.
+		\a end is set when the whole body has been read.
+*/
+ssize_t
+BHttpSession::Request::ReadRequestBody(uint8* buffer, size_t size, bool& end)
+{
+	auto body = fRequest.RequestBody();
+	end = false;
+	if (body == nullptr || body->input == nullptr) {
+		end = true;
+		return 0;
+	}
+
+	if (body->size) {
+		off_t remaining = *body->size - fSerializer.BodyBytesTransferred();
+		if (remaining <= 0) {
+			end = true;
+			return 0;
+		}
+		if ((off_t)size > remaining)
+			size = remaining;
+	}
+
+	ssize_t bytesRead = body->input->Read(buffer, size);
+	if (bytesRead < 0) {
+		throw BNetworkRequestError(
+			__PRETTY_FUNCTION__, BNetworkRequestError::SystemError, bytesRead);
+	}
+	if (bytesRead == 0) {
+		if (body->size) {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__,
+				BNetworkRequestError::SystemError, "The request body is shorter than its size");
+		}
+		end = true;
+		return 0;
+	}
+
+	fSerializer.AddBodyBytesTransferred(bytesRead);
+	SendMessage(UrlEvent::UploadProgress, [this](BMessage& msg) {
+		msg.AddInt64(UrlEventData::NumBytes, fSerializer.BodyBytesTransferred());
+		if (auto totalSize = fSerializer.BodyBytesTotal())
+			msg.AddInt64(UrlEventData::TotalBytes, totalSize.value());
+	});
+	if (body->size && fSerializer.BodyBytesTransferred() == *body->size)
+		end = true;
+	return bytesRead;
+}
+
+
+/*!
+	\brief The request was sent as a stream on an HTTP/2 connection.
+*/
+void
+BHttpSession::Request::Http2Started()
+{
+	if (fRequestStatus == InitialState)
+		SendMessage(UrlEvent::ConnectionOpened);
+		// For a request that opened the connection, OpenConnection() said so already
+	if (auto body = fRequest.RequestBody())
+		fSerializer.SetBodySize(body->size);
+	fRequestStatus = RequestSent;
+}
+
+
+/*!
+	\brief The response header arrived on the HTTP/2 stream.
+*/
+bool
+BHttpSession::Request::Http2Response(int status, const BString& fields)
+{
+	if (status < 200 || status > 999) {
+		throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError,
+			"Invalid :status in the HTTP/2 response");
+	}
+	BString header;
+	header.SetToFormat("HTTP/1.1 %03d \r\n", status);
+	header << fields << "\r\n";
+	return _Http2Feed(header.String(), header.Length(), false);
+}
+
+
+bool
+BHttpSession::Request::Http2Data(const uint8* data, size_t size)
+{
+	return _Http2Feed(data, size, false);
+}
+
+
+/*!
+	\brief The server ended the HTTP/2 stream.
+*/
+bool
+BHttpSession::Request::Http2End()
+{
+	return _Http2Feed(nullptr, 0, true);
+}
+
+
+bool
+BHttpSession::Request::_Http2Feed(const void* data, size_t size, bool readEnd)
+{
+	auto bytes = static_cast<const uint8*>(data);
+	size_t offset = 0;
+	do {
+		size_t appended = fBuffer.Append(bytes + offset, size - offset);
+		offset += appended;
+		bool end = readEnd && offset == size;
+		if (_Parse(appended, end))
+			return true;
+		if (appended == 0 && offset < size) {
+			// The parser could not use anything from a full buffer
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError,
+				"Response header too large");
+		}
+		if (end)
+			break;
+	} while (offset < size);
+	return false;
 }
 
 
