@@ -74,6 +74,14 @@ private:
 };
 
 
+// The tag identifies the interpretation of the reserved inode words.
+// No user-visible directory entry points to these auxiliary directories.
+const Key kOwner = 0x52454e4b554f5301ULL;
+const Key kAttributes = kOwner + 1;
+const Key kAttribute = kOwner + 2;
+const Key kIndices = kOwner + 3;
+const Key kIndex = kOwner + 4;
+
 struct Node {
 	Node();
 	void Init(Key id, Key parent, const char* name, int type, int mode);
@@ -98,6 +106,9 @@ public:
 	status_t Check(bool reclaim);
 	status_t Snapshot(const char* name, bool rollback);
 	status_t GetNode(Key id, Node*& node);
+	status_t Directory(Node& owner, bool indices, bool create, Node*& dir);
+	status_t Auxiliary(Node& dir, const char* name, Node*& node);
+	status_t DropAttributes(Node& owner);
 	status_t EntryName(const Ref& ref, char* buffer);
 	status_t Lookup(Node& dir, const char* name, size_t& index);
 	status_t Link(Node& dir, const char* name, Node& node);

@@ -127,6 +127,9 @@ GetNode(fs_volume* fs, ino_t id, fs_vnode* vnode, int* type, uint32* flags, bool
 	status_t result = guard.volume.GetNode(id, node);
 	if (result != B_OK)
 		return result;
+	if (node->inode.meta.reservedD8 >= kAttributes
+		&& node->inode.meta.reservedD8 <= kIndex)
+		return B_ENTRY_NOT_FOUND;
 	if (!Mode(*node))
 		return B_NOT_SUPPORTED;
 	if (S_ISREG(Mode(*node))) {
@@ -593,6 +596,9 @@ ReadDir(fs_volume* fs, fs_vnode* dir, void* cookie, struct dirent* entry,
 }
 
 
+#include "Attributes.inc"
+
+
 static status_t
 Link(fs_volume* fs, fs_vnode* parent, const char* name, fs_vnode* target)
 {
@@ -633,6 +639,11 @@ Remove(fs_volume* fs, fs_vnode* vnode, const char* name, bool directory)
 		return B_DIRECTORY_NOT_EMPTY;
 	if (node->inode.meta.nlinks == 0)
 		return B_BAD_DATA;
+	if (node->inode.meta.nlinks == 1) {
+		status = guard.volume.DropAttributes(*node);
+		if (status != B_OK)
+			return status;
+	}
 	dir.refs.Remove(index);
 	dir.Changed();
 	node->dirty = guard.volume.dirty = true;
@@ -713,6 +724,17 @@ Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 			target.refs.Insert(old);
 		return result;
 	}
+	if (replaced && replaced->inode.meta.nlinks == 1) {
+		result = volume.DropAttributes(*replaced);
+		if (result != B_OK) {
+			size_t added;
+			if (volume.Lookup(target, newName, added) == B_OK)
+				target.refs.Remove(added);
+			node->inode.meta.nlinks--;
+			target.refs.Insert(old);
+			return result;
+		}
+	}
 	source.refs.Remove(source.refs.Find(sourceKey));
 	source.Changed();
 	node->inode.meta.nlinks--;
@@ -769,7 +791,8 @@ Info(fs_volume* fs, struct fs_info* info)
 {
 	Locked guard(fs);
 	Volume& volume = guard.volume;
-	info->flags = B_FS_IS_PERSISTENT | B_FS_SUPPORTS_NODE_MONITORING
+	info->flags = B_FS_IS_PERSISTENT | B_FS_HAS_ATTR | B_FS_HAS_MIME
+		| B_FS_SUPPORTS_NODE_MONITORING
 		| (volume.readOnly ? B_FS_IS_READONLY : 0);
 	info->block_size = kUnit;
 	info->io_size = kBlock;
@@ -896,7 +919,10 @@ fs_vnode_ops sNodeOps = {
 	ReadLink, MakeSymlink, Link, Unlink, Rename,
 	Access, ReadStat, WriteStat, NULL,
 	Create, Open, Close, Close, Read, Write,
-	MakeDir, RemoveDir, OpenDir, Close, FreeDir, ReadDir, RewindDir
+	MakeDir, RemoveDir, OpenDir, Close, FreeDir, ReadDir, RewindDir,
+	OpenAttrDir, Close, FreeDir, ReadAttrDir, RewindAttrDir,
+	CreateAttr, OpenAttr, Close, FreeAttr, ReadAttr, WriteAttr,
+	ReadAttrStat, WriteAttrStat, RenameAttr, RemoveAttr
 };
 
 

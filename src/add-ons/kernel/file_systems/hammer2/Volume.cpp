@@ -842,6 +842,90 @@ Volume::GetNode(Key id, Node*& node)
 
 
 status_t
+Volume::Directory(Node& owner, bool indices, bool create, Node*& dir)
+{
+	hammer2_inode_meta& m = owner.inode.meta;
+	dir = NULL;
+	if (m.reservedD8 != 0 && m.reservedD8 != kOwner)
+		return B_NOT_SUPPORTED;
+	unsigned word = indices ? 1 : 0;
+	Key tag = indices ? kIndices : kAttributes;
+	if (m.reservedD8 == kOwner && m.reservedE8[word]) {
+		CHECK(GetNode(m.reservedE8[word], dir));
+		const hammer2_inode_meta& d = dir->inode.meta;
+		if (d.reservedD8 != tag || d.iparent != m.inum
+			|| d.type != HAMMER2_OBJTYPE_DIRECTORY)
+			return B_BAD_DATA;
+		return B_OK;
+	}
+	if (!create)
+		return B_ENTRY_NOT_FOUND;
+	if (readOnly)
+		return B_READ_ONLY_DEVICE;
+	if (m.reservedD8 == 0 && (m.reservedE8[0] || m.reservedE8[1] || m.reservedE8[2]))
+		return B_NOT_SUPPORTED;
+	Key id = root.inode.meta.pfs_inum;
+	if (id < 2 || id >= HAMMER2_DIRHASH_VISIBLE - 1
+		|| (root.refs.Find(id) < root.refs.count && root.refs.items[root.refs.Find(id)].key == id))
+		return B_BAD_DATA;
+	dir = new(std::nothrow) Node;
+	if (!dir)
+		return B_NO_MEMORY;
+	dir->Init(id, m.inum, indices ? "indices" : "attributes",
+		HAMMER2_OBJTYPE_DIRECTORY, 0700);
+	dir->inode.meta.reservedD8 = tag;
+	dir->next = root.next;
+	root.next = dir;
+	root.inode.meta.pfs_inum++;
+	m.reservedD8 = kOwner;
+	m.reservedE8[word] = id;
+	owner.dirty = dirty = true;
+	return B_OK;
+}
+
+
+status_t
+Volume::Auxiliary(Node& dir, const char* name, Node*& node)
+{
+	size_t index;
+	CHECK(Lookup(dir, name, index));
+	CHECK(GetNode(dir.refs.items[index].embed.dirent.inum, node));
+	const hammer2_inode_meta& m = node->inode.meta;
+	Key tag = dir.inode.meta.reservedD8 == kIndices ? kIndex : kAttribute;
+	if (m.reservedD8 != tag || m.iparent != dir.inode.meta.inum
+		|| m.type != HAMMER2_OBJTYPE_REGFILE)
+		return B_BAD_DATA;
+	return B_OK;
+}
+
+
+status_t
+Volume::DropAttributes(Node& owner)
+{
+	if (owner.inode.meta.reservedD8 != kOwner || !owner.inode.meta.reservedE8[0])
+		return B_OK;
+	Node* dir;
+	CHECK(Directory(owner, false, false, dir));
+	for (size_t i = 0; i < dir->refs.count; i++) {
+		Node* value;
+		CHECK(GetNode(dir->refs.items[i].embed.dirent.inum, value));
+		if (value->inode.meta.reservedD8 != kAttribute
+			|| value->inode.meta.iparent != dir->inode.meta.inum)
+			return B_BAD_DATA;
+	}
+	for (size_t i = 0; i < dir->refs.count; i++) {
+		Node* value;
+		CHECK(GetNode(dir->refs.items[i].embed.dirent.inum, value));
+		value->inode.meta.nlinks = 0;
+		value->dirty = true;
+	}
+	dir->inode.meta.nlinks = 0;
+	dir->dirty = dirty = true;
+	return B_OK;
+}
+
+
+status_t
 Volume::EntryName(const Ref& ref, char* buffer)
 {
 	size_t length = ref.embed.dirent.namlen;
@@ -1202,6 +1286,9 @@ Volume::Snapshot(const char* name, bool rollback)
 			return B_BAD_VALUE;
 		root.inode.u = copy.inode.u;
 		root.inode.meta.pfs_inum = copy.inode.meta.pfs_inum;
+		root.inode.meta.reservedD8 = copy.inode.meta.reservedD8;
+		memcpy(root.inode.meta.reservedE8, copy.inode.meta.reservedE8,
+			sizeof(root.inode.meta.reservedE8));
 		root.refs.count = 0;
 		for (size_t i = 0; i < copy.refs.count; i++)
 			CHECK(root.refs.Insert(copy.refs.items[i]));
