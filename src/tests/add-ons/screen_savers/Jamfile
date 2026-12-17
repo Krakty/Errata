@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests add-ons screen_savers ;
+
+SimpleTest NebulaClearTest :
+	NebulaClearTest.cpp
+	: be libscreensaver.so [ TargetLibsupc++ ]
+	;

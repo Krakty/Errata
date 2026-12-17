@@ -807,8 +807,13 @@ void
 Nebula::Draw(BView* view, int32)
 {
 	if (fStarted) {
+		// The view is scaled by fFactor (see StartSaver()), so its bounds
+		// have to be scaled back to clear all of it.
+		BRect bounds = view->Bounds();
+		bounds.right = (bounds.right + 1) / fFactor;
+		bounds.bottom = (bounds.bottom + 1) / fFactor;
 		view->SetHighColor(0, 0, 0, 0);
-		view->FillRect(view->Frame());
+		view->FillRect(bounds);
 		view->MovePenTo(0,
 			(view->Bounds().Height() / fFactor - 1 - gHeight) / 2);
 
