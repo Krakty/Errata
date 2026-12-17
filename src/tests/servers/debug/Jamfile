@@ -3,9 +3,15 @@ SubDir HAIKU_TOP src tests servers debug ;
 AddSubDirSupportedPlatforms libbe_test ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src servers debug ] ;
-UsePrivateHeaders shared ;
+UsePrivateHeaders app shared ;
+UsePrivateSystemHeaders ;
 
 Application crashing_app : crashing_app.cpp ;
+
+SimpleTest gui_server_crash_restart_test :
+	gui_server_crash_restart_test.cpp
+	: be [ TargetLibsupc++ ]
+;
 
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers debug ] ;
 SimpleTest DebugWindow :
