@@ -4155,6 +4155,9 @@ BWindow::_GetDecoratorSize(float* _borderWidth, float* _tabHeight) const
 		BRect tabRect;
 		if (settings.FindRect("tab frame", &tabRect) == B_OK)
 			tabHeight = tabRect.Height();
+		else
+			tabHeight = 0.0;
+				// a window without a tab
 		settings.FindFloat("border width", &borderWidth);
 	} else {
 		// probably no-border window look
