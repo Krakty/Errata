@@ -43,11 +43,11 @@ SimpleTest SecureSocketTest : SecureSocketTest.cpp
 SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
+SimpleTest tcp_close_churn_test : tcp_close_churn_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SubInclude HAIKU_TOP src tests kits net cookie ;
 HaikuSubInclude libnetapi ;
 SubInclude HAIKU_TOP src tests kits net netservices2 ;
 SubInclude HAIKU_TOP src tests kits net service ;
 SubInclude HAIKU_TOP src tests kits net urlRequest ;
-
-SimpleTest tcp_close_churn_test : tcp_close_churn_test.c
-	: $(TARGET_NETWORK_LIBS) ;
