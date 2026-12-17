@@ -439,6 +439,9 @@ Team::Team(team_id id, bool kernel)
 	group_id = session_id = -1;
 	group = NULL;
 
+	executable_device = -1;
+	executable_node = -1;
+
 	num_threads = 0;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
@@ -1722,6 +1725,27 @@ team_create_thread_start(void* args)
 }
 
 
+/*!	Remembers the file \a path refers to as the executable of \a team.
+	A relative \a path is resolved in the current team's context, which
+	is the one that load_image() or exec() is called from.
+*/
+static void
+set_team_executable(Team* team, const char* path)
+{
+	struct stat st;
+	dev_t device = -1;
+	ino_t node = -1;
+	if (vfs_read_stat(-1, path, true, &st, false) == B_OK) {
+		device = st.st_dev;
+		node = st.st_ino;
+	}
+
+	TeamLocker teamLocker(team);
+	team->executable_device = device;
+	team->executable_node = node;
+}
+
+
 static thread_id
 load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	int32 envCount, int32 priority, team_id parentID, uint32 flags,
@@ -1809,6 +1833,7 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	set_team_executable(team, path);
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -2036,6 +2061,7 @@ exec_team_args(struct team_arg* teamArgs)
 	teamLocker.Unlock();
 
 	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
+	set_team_executable(team, path);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2236,6 +2262,8 @@ fork_team(void)
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
+	team->executable_device = parentTeam->executable_device;
+	team->executable_node = parentTeam->executable_node;
 
 	team->commpage_address = parentTeam->commpage_address;
 
