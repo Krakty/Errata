@@ -3,15 +3,13 @@
 #include "Compositor.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <map>
 #include <new>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 #include <virtio/virtgpu_render.h>
-
-#include "HWInterface.h"
 
 #include <Autolock.h>
 #include <SurfaceProtocol.h>
@@ -20,6 +18,7 @@
 #include <GLES3/gl3.h>
 
 #include "Desktop.h"
+#include "HWInterface.h"
 #include "MallocBuffer.h"
 #include "Window.h"
 #include "WindowBuffer.h"
@@ -35,10 +34,11 @@
 	F(glGetString) F(glGetError) F(glCreateProgram) F(glCreateShader) \
 	F(glShaderSource) F(glCompileShader) F(glAttachShader) F(glDeleteShader) \
 	F(glLinkProgram) F(glGetProgramiv) F(glUseProgram) F(glGetUniformLocation) \
-	F(glDeleteTextures) F(glUniform1i) F(glUniform2f) F(glUniform4f) F(glGenTextures) F(glBindTexture) \
+	F(glDeleteTextures) F(glUniform1i) F(glUniform2f) F(glUniform4f) \
+	F(glUniform4fv) F(glDrawArraysInstanced) F(glGenTextures) F(glBindTexture) \
 	F(glTexParameteri) F(glTexImage2D) F(glTexSubImage2D) F(glPixelStorei) \
 	F(glViewport) F(glEnable) F(glDisable) F(glBlendFuncSeparate) \
-	F(glCopyTexSubImage2D) F(glScissor) F(glClearColor) F(glClear) F(glDrawArrays) F(glReadPixels)
+	F(glScissor) F(glClearColor) F(glClear) F(glDrawArrays) F(glReadPixels)
 
 
 struct Compositor::GPU {
@@ -55,6 +55,9 @@ struct Compositor::GPU {
 		int32 revision;
 		BRegion valid;
 		BRegion imported;
+		BRegion edges;
+		uint8 edgeAlpha;
+		uint32 edgeRevision;
 		GLuint shadow;
 		uint32 shadowRevision;
 		BRegion shadowValid;
@@ -64,6 +67,7 @@ struct Compositor::GPU {
 	typedef std::map<area_id, Texture> TextureMap;
 
 	void Prune(Desktop* desktop);
+	void UploadMask(const BRegion& missing, BPoint origin);
 	Texture* Bind(WindowBufferHWInterface* source, bool importing = false);
 	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 		WindowBufferHWInterface* source = NULL, BPoint* maskOrigin = NULL);
@@ -81,15 +85,15 @@ struct Compositor::GPU {
 		unsigned, unsigned, unsigned, sem_id, void**);
 	typedef void (*Release)(void*);
 	Release release;
-	typedef int (*Scanout)(virtgpu_render_present*);
+	typedef int (*Scanout)(virtgpu_render_present*, const clipping_rect*);
+	typedef void (*Submit)();
+	Submit submit;
 	Scanout scanout;
 	virtgpu_render_present page;
 	int fd;
-	GLuint savedCursor;
 	GLuint pointer;
 	int32 cursorGeneration;
 	BRect cursorArea;
-	void RestoreCursor();
 	void Cursor(HWInterface* interface);
 	void* vendor;
 	Import import;
@@ -219,9 +223,10 @@ Compositor::GPU::Init()
 	program = glCreateProgram();
 	Attach(GL_VERTEX_SHADER,
 		"#version 300 es\n"
-		"uniform vec4 rect;\n"
+		"uniform vec4 rects[32];\n"
 		"void main() {\n"
 		"  vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);\n"
+		"  vec4 rect = rects[gl_InstanceID];\n"
 		"  gl_Position = vec4(rect.xy + p * rect.zw, 0., 1.);\n"
 		"}\n");
 	Attach(GL_FRAGMENT_SHADER,
@@ -243,7 +248,7 @@ Compositor::GPU::Init()
 		return false;
 	glUseProgram(program);
 	originLocation = glGetUniformLocation(program, "origin");
-	rectLocation = glGetUniformLocation(program, "rect");
+	rectLocation = glGetUniformLocation(program, "rects[0]");
 	alphaLocation = glGetUniformLocation(program, "alpha");
 	nativeLocation = glGetUniformLocation(program, "nativeColor");
 	glDisable(GL_DITHER);
@@ -251,16 +256,16 @@ Compositor::GPU::Init()
 		GL_ONE_MINUS_SRC_ALPHA);
 	vendor = dlopen("/boot/system/add-ons/opengl/egl_vendor.d/libEGL_mesa.so.0",
 		RTLD_NOW | RTLD_LOCAL);
-	if (vendor != NULL)
+	if (vendor != NULL) {
 		import = (Import)dlsym(vendor, "renkuImportSurface");
-	if (vendor != NULL)
-		scanout = (Scanout)dlsym(vendor, "renkuScanout");
-	if (vendor != NULL)
+		scanout = (Scanout)dlsym(vendor, "renkuBeginScanout");
+		submit = (Submit)dlsym(vendor, "renkuEndScanout");
 		release = (Release)dlsym(vendor, "renkuReleaseSurface");
-	if (scanout == NULL || release == NULL || import == NULL)
+	}
+	if (scanout == NULL || submit == NULL || release == NULL || import == NULL)
 		return false;
-	debug_printf("app_server: GLES compositor renderer %s%s\n", renderer,
-		import != NULL ? " with GPU import" : "");
+	debug_printf("app_server: GLES compositor renderer %s with GPU import\n",
+		renderer);
 	return glGetError() == GL_NO_ERROR;
 }
 
@@ -294,10 +299,6 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 		glBindTexture(GL_TEXTURE_2D, pointer);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glGenTextures(1, &savedCursor);
-		glBindTexture(GL_TEXTURE_2D, savedCursor);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		glGenTextures(1, &texture);
 		glBindTexture(GL_TEXTURE_2D, texture);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -310,9 +311,6 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
 		GL_UNSIGNED_BYTE, NULL);
 	cursorArea = BRect();
-	glBindTexture(GL_TEXTURE_2D, savedCursor);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
-		GL_UNSIGNED_BYTE, NULL);
 	glViewport(0, 0, width, height);
 	return glGetError() == GL_NO_ERROR;
 }
@@ -401,10 +399,30 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 	int32 revision = source->Revision();
 	if (entry.revision != revision) {
 		entry.revision = revision;
-		source->GetImported(entry.imported);
-		entry.valid = entry.imported;
+		BRect written;
+		source->TakeDamage(entry.imported, written);
+		if (written.IsValid()) {
+			entry.valid.Exclude(written);
+			entry.edges.Exclude(written);
+		}
+		entry.valid.Include(&entry.imported);
 	}
 	return &entry;
+}
+
+
+void
+Compositor::GPU::UploadMask(const BRegion& missing, BPoint origin)
+{
+	uint32 stride = mask->BytesPerRow();
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+	for (int32 j = 0; j < missing.CountRects(); j++) {
+		clipping_rect r = missing.RectAtInt(j);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, r.left - origin.x,
+			r.top - origin.y, r.right - r.left + 1, r.bottom - r.top + 1,
+			GL_RGBA, GL_UNSIGNED_BYTE, (uint8*)mask->Bits()
+				+ r.top * stride + r.left * 4);
+	}
 }
 
 
@@ -430,10 +448,13 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 	if (cached != NULL) {
 		upload.OffsetBy(-origin.x, -origin.y);
 		upload.Exclude(&cached->valid);
-		if (upload.CountRects() > 1 && cached->imported.CountRects() == 0) {
+		if (upload.CountRects() > 1) {
 			BRect bounds = upload.Frame();
-			if (bounds.Width() * bounds.Height() < 8192)
+			if (bounds.Width() * bounds.Height() < 8192
+				&& !cached->edges.Intersects(bounds)
+				&& !cached->imported.Intersects(bounds)) {
 				upload.Set(bounds);
+			}
 		}
 		if (!source->Buffer().HasScreenLayout())
 			cached->valid.Include(&upload);
@@ -473,44 +494,47 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 		if (part.CountRects() == 0)
 			continue;
 		glUniform1i(nativeLocation, pass);
-		for (int32 i = 0; i < part.CountRects(); i++) {
-			clipping_rect r = part.RectAtInt(i);
-			int32 width = r.right - r.left + 1;
-			int32 height = r.bottom - r.top + 1;
-			glUniform4f(rectLocation, sx * r.left - 1, sy * r.top - 1,
-				sx * width, sy * height);
-			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		float rects[32][4];
+		for (int32 i = 0; i < part.CountRects();) {
+			int32 count = min_c(32, part.CountRects() - i);
+			for (int32 j = 0; j < count; j++) {
+				clipping_rect r = part.RectAtInt(i++);
+				rects[j][0] = sx * r.left - 1;
+				rects[j][1] = sy * r.top - 1;
+				rects[j][2] = sx * (r.right - r.left + 1);
+				rects[j][3] = sy * (r.bottom - r.top + 1);
+			}
+			glUniform4fv(rectLocation, count, rects[0]);
+			glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
 		}
 	}
 }
 
 
-// Leave the pointer in the retained image until a change actually touches
-// it. Its backing never leaves the GPU, even for a moving pointer.
+// Each render target has its own copy of the cursor. A partial repaint
+// touching it must restore the whole footprint before blending it again.
 void
-Compositor::GPU::RestoreCursor()
+Compositor::_IncludeCursor(BRegion& damage)
 {
-	if (!cursorArea.IsValid())
+	HWInterface* hw = fDesktop->HWInterface();
+	if (!hw->LockFloatingOverlays())
 		return;
-
-	float sx = 2.0f / mask->Width(), sy = 2.0f / mask->Height();
-	glUniform4f(rectLocation, sx * cursorArea.left - 1, sy * cursorArea.top - 1,
-		sx * (cursorArea.IntegerWidth() + 1), sy * (cursorArea.IntegerHeight() + 1));
-	glUniform2f(originLocation, cursorArea.left, cursorArea.top);
-	glUniform2f(alphaLocation, 0, 1);
-	glBindTexture(GL_TEXTURE_2D, savedCursor);
-	glUniform1i(nativeLocation, true);
-	glDisable(GL_BLEND);
-	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-	cursorArea = BRect();
+	ServerCursorReference cursor = hw->CursorAndDragBitmap();
+	if (cursor && hw->IsCursorVisible()) {
+		BPoint origin = hw->CursorPosition() - cursor->GetHotSpot();
+		BRect area = cursor->Bounds().OffsetToCopy(origin);
+		if (damage.Intersects(area) || !fSnapshots.empty())
+			damage.Include(area);
+	}
+	if (!fSnapshots.empty() && damage.CountRects() == 0)
+		damage.Include(BRect(0, 0, 0, 0));
+	hw->UnlockFloatingOverlays();
 }
 
 
 void
 Compositor::GPU::Cursor(HWInterface* interface)
 {
-	if (cursorArea.IsValid())
-		return;
 	ServerCursorReference cursor = interface->CursorAndDragBitmap();
 	if (!cursor || !interface->IsCursorVisible())
 		return;
@@ -520,8 +544,6 @@ Compositor::GPU::Cursor(HWInterface* interface)
 		return;
 	int32 w = cursorArea.IntegerWidth() + 1;
 	int32 h = cursorArea.IntegerHeight() + 1;
-	glBindTexture(GL_TEXTURE_2D, savedCursor);
-	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cursorArea.left, cursorArea.top, w, h);
 	glBindTexture(GL_TEXTURE_2D, pointer);
 	if (cursorGeneration != interface->CursorGeneration()) {
 		cursorGeneration = interface->CursorGeneration();
@@ -545,17 +567,11 @@ Compositor::GPU::Cursor(HWInterface* interface)
 void
 Compositor::_ReadGPU()
 {
-	BAutolock locker(fLock);
-	if (!fScanning || fGPU == NULL)
-		return;
 	GPU& gpu = *fGPU;
 	HWInterface* hw = fDesktop->HWInterface();
-	if (!hw->LockExclusiveAccess())
-		return;
 	RenderingBuffer* target = hw->FrontBuffer();
 	if (target != NULL && target->Width() == gpu.mask->Width()
 		&& target->Height() == gpu.mask->Height()) {
-		gpu.RestoreCursor();
 		gpu.glPixelStorei(GL_PACK_ROW_LENGTH, target->BytesPerRow() / 4);
 		gpu.glReadPixels(0, 0, target->Width(), target->Height(), GL_RGBA,
 			GL_UNSIGNED_BYTE, target->Bits());
@@ -565,7 +581,6 @@ Compositor::_ReadGPU()
 				std::swap(p[0], p[2]);
 		}
 	}
-	hw->UnlockExclusiveAccess();
 }
 
 
@@ -578,25 +593,34 @@ Compositor::_StopScanout()
 	virtgpu_render_present reset = {};
 	ioctl(fGPU->fd, VIRTGPU_RENDER_PRESENT, &reset, sizeof(reset));
 	fScanning = false;
-	fSubmitted = false;
+	fPageBehind.MakeEmpty();
 	Composite(BRegion((BRect)fGPU->mask->Bounds()));
 }
 
 
-bool
+status_t
 Compositor::_CompleteGPU()
 {
 	BAutolock locker(fLock);
-	if (!fSubmitted)
-		return true;
 	GPU& gpu = *fGPU;
+	if (!fScanning) {
+		// ScreenTaken() returned to the framebuffer after the interrupt
+		// was armed. Retire the old page without putting it back on screen.
+		virtgpu_render_wait wait = { gpu.page.handle, VIRTGPU_WAIT_NOWAIT };
+		if (ioctl(gpu.fd, VIRTGPU_RENDER_WAIT, &wait, sizeof(wait)) != 0
+			&& errno == B_BUSY) {
+			return B_WOULD_BLOCK;
+		}
+		fSubmitted = false;
+		return B_CANCELED;
+	}
 	if (ioctl(gpu.fd, VIRTGPU_RENDER_PRESENT, &gpu.page, sizeof(gpu.page)) != 0) {
 		if (errno == B_WOULD_BLOCK)
-			return false;
+			return B_WOULD_BLOCK;
 		debug_printf("app_server: scanout failed %s, fd %d, id %u, stride %u\n",
 			strerror(errno), gpu.fd, gpu.page.handle, gpu.page.stride);
 		_ShutdownGPU();
-		return true;
+		return B_ERROR;
 	}
 	if (!gpu.reported) {
 		debug_printf("app_server: GPU scanout %ux%u, stride %u, resource %u\n",
@@ -604,7 +628,7 @@ Compositor::_CompleteGPU()
 		gpu.reported = true;
 	}
 	fSubmitted = false;
-	return true;
+	return B_OK;
 }
 
 
@@ -620,13 +644,13 @@ Compositor::_InitGPU()
 	}
 	if (fGPU == NULL)
 		debug_printf("app_server: using CPU compositor\n");
-
 }
 
 
 void
 Compositor::_ShutdownGPU()
 {
+	fSubmitted = false;
 	_StopScanout();
 	_RetireGPU();
 	if (fGPU != NULL) {
@@ -749,8 +773,20 @@ Compositor::_DrawGPU(const BRegion& damage)
 		return false;
 	}
 
-	if (gpu.cursorArea.IsValid() && damage.Intersects(gpu.cursorArea))
-		gpu.RestoreCursor();
+	// Both pages are render targets. Redraw the damage missed by this
+	// page, preserving only the pieces currently held by an updating view.
+	BRegion keep(fPageBehind);
+	BRegion bounds((BRect)gpu.mask->Bounds());
+	keep.IntersectWith(&bounds);
+	keep.Exclude(&damage);
+	clipping_rect keepRect = keep.FrameInt();
+	gpu.page.ready = fWakeSem;
+	gpu.fd = gpu.scanout(&gpu.page, keep.CountRects() != 0 ? &keepRect : NULL);
+	if (gpu.fd < 0) {
+		debug_printf("app_server: could not export GPU page\n");
+		_ShutdownGPU();
+		return false;
+	}
 	gpu.Prune(fDesktop);
 	gpu.glEnable(GL_SCISSOR_TEST);
 	gpu.glClearColor(fBandColor.red / 255.0f, fBandColor.green / 255.0f,
@@ -798,15 +834,7 @@ Compositor::_DrawGPU(const BRegion& damage)
 					entry->shadowValid.Include(&missing);
 					missing.OffsetBy(origin.x, origin.y);
 					_DrawShadow(gpu.mask, window, missing, fShadowColumns, true);
-					uint32 stride = gpu.mask->BytesPerRow();
-					gpu.glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
-					for (int32 j = 0; j < missing.CountRects(); j++) {
-						clipping_rect r = missing.RectAtInt(j);
-						gpu.glTexSubImage2D(GL_TEXTURE_2D, 0, r.left - origin.x,
-							r.top - origin.y, r.right - r.left + 1, r.bottom - r.top + 1,
-							GL_RGBA, GL_UNSIGNED_BYTE, (uint8*)gpu.mask->Bits()
-								+ r.top * stride + r.left * 4);
-					}
+					gpu.UploadMask(missing, origin);
 				}
 				gpu.Draw(layer->shadow, 255, true, NULL, &origin);
 			} else {
@@ -825,19 +853,44 @@ Compositor::_DrawGPU(const BRegion& damage)
 					return false;
 				}
 			}
-			_BlendEdges(gpu.mask, window, layer->edge, layer->alpha, true);
-			gpu.Draw(layer->edge, 255, true);
+			GPU::Texture* entry = gpu.Bind(source);
+			if (entry != NULL && !source->Buffer().HasScreenLayout()) {
+				BPoint origin = source->Buffer().Frame().LeftTop();
+				BRegion missing(layer->edge);
+				missing.OffsetBy(-origin.x, -origin.y);
+				if (entry->edges.CountRects() > 0 && entry->edgeAlpha == layer->alpha
+					&& entry->edgeRevision == window->Shape().ShadowRevision()) {
+					missing.Exclude(&entry->edges);
+				} else {
+					entry->valid.Exclude(&entry->edges);
+					entry->edges.MakeEmpty();
+				}
+				if (missing.CountRects() != 0) {
+					entry->edgeAlpha = layer->alpha;
+					entry->edgeRevision = window->Shape().ShadowRevision();
+					entry->edges.Include(&missing);
+					missing.OffsetBy(origin.x, origin.y);
+					_BlendEdges(gpu.mask, window, missing, layer->alpha, true);
+					gpu.UploadMask(missing, origin);
+				}
+				gpu.Draw(layer->edge, 255, true, NULL, &origin);
+			} else {
+				_BlendEdges(gpu.mask, window, layer->edge, layer->alpha, true);
+				gpu.Draw(layer->edge, 255, true);
+			}
 		}
 		gpu.Draw(layer->opaque, layer->alpha, false, source);
 	}
-	gpu.page.ready = fWakeSem;
-	gpu.Cursor(fDesktop->HWInterface());
-	gpu.fd = gpu.scanout(&gpu.page);
-	if (gpu.fd < 0) {
-		debug_printf("app_server: could not export GPU page\n");
-		_ShutdownGPU();
-		return false;
+	if (!fSnapshots.empty())
+		_ReadGPU();
+	HWInterface* hw = fDesktop->HWInterface();
+	ServerCursorReference cursor = hw->CursorAndDragBitmap();
+	if (cursor && hw->IsCursorVisible()
+		&& damage.Intersects(cursor->Bounds().OffsetToCopy(
+			hw->CursorPosition() - cursor->GetHotSpot()))) {
+		gpu.Cursor(hw);
 	}
+	gpu.submit();
 	fScanning = true;
 	fSubmitted = true;
 	fDesktop->HWInterface()->SetCursorCompositor(this);

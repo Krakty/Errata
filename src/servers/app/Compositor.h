@@ -114,13 +114,15 @@ private:
 			void				_InitGPU();
 			void				_ShutdownGPU();
 			bool				_DrawGPU(const BRegion& damage);
-			bool				_CompleteGPU();
+			status_t			_CompleteGPU();
 			void				_ReadGPU();
+			void				_IncludeCursor(BRegion& damage);
 			void				_CollectGPU();
 			bool				_HasPendingGPU() const;
 			void				_RetireGPU();
-			std::vector<sem_id>	fSnapshots;
 			void				_StopScanout();
+			BRegion				fPageBehind;
+			std::vector<sem_id>	fSnapshots;
 			bool				fScanning;
 			bool				fSubmitted;
 #endif
@@ -156,7 +158,7 @@ private:
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
-			void				_FinishFrame();
+			void				_FinishFrame(status_t status = B_OK);
 			void				_Present(const BRegion& region);
 
 	static	status_t			_HelperEntry(void* data);

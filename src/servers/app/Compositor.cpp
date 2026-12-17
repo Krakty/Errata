@@ -248,14 +248,14 @@ Compositor::RequestFrame(port_id port, uint32 serial, const BRegion& damage)
 
 
 void
-Compositor::_FinishFrame()
+Compositor::_FinishFrame(status_t status)
 {
 #ifdef HAVE_GPU_COMPOSITOR
 	_RetireGPU();
 #endif
 	bigtime_t time = system_time();
 	for (size_t i = 0; i < fInFrame.size(); i++)
-		fInFrame[i].Notify(B_OK, time);
+		fInFrame[i].Notify(status, time);
 	fInFrame.clear();
 }
 
@@ -353,9 +353,10 @@ Compositor::_Run()
 
 #ifdef HAVE_GPU_COMPOSITOR
 		if (fSubmitted) {
-			if (!_CompleteGPU())
+			status_t completion = _CompleteGPU();
+			if (completion == B_WOULD_BLOCK)
 				continue;
-			_FinishFrame();
+			_FinishFrame(completion);
 			BAutolock locker(fLock);
 			BAutolock damage(fDamageLock);
 			if (!fWakePending && !_HasPendingGPU())
@@ -376,17 +377,17 @@ Compositor::_Run()
 				bool wobbling = _StepWobbles();
 				_CompositeDamage();
 				if (!fSnapshots.empty()) {
-					_ReadGPU();
 					for (size_t i = 0; i < fSnapshots.size(); i++)
 						release_sem(fSnapshots[i]);
 					fSnapshots.clear();
 				}
-				locker.Unlock();
-				fDesktop->UnlockSingleWindow();
 				if (fSubmitted)
 					fNextFrame = started + kFrameInterval;
-				if (!fSubmitted || _CompleteGPU())
-					_FinishFrame();
+				status_t completion = fSubmitted ? _CompleteGPU() : B_OK;
+				locker.Unlock();
+				fDesktop->UnlockSingleWindow();
+				if (completion != B_WOULD_BLOCK)
+					_FinishFrame(completion);
 				if (wobbling)
 					_ScheduleFrame();
 			}
@@ -510,7 +511,26 @@ Compositor::_CompositeDamage(BRegion* present)
 	}
 	damage.Include(&direct);
 
+#ifdef HAVE_GPU_COMPOSITOR
+	BRegion current;
+	if (fGPU != NULL && find_thread(NULL) == fThread
+		&& (damage.CountRects() > 0 || !fSnapshots.empty())) {
+		if (!fScanning && fGlass == 0) {
+			// Initialize both pages after a direct-screen or software frame.
+			RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+			if (target != NULL)
+				damage.Include((BRect)target->Bounds());
+		}
+		_IncludeCursor(damage);
+		current = damage;
+		damage.Include(&fPageBehind);
+	}
+#endif
 	_Composite(damage, moved, present);
+#ifdef HAVE_GPU_COMPOSITOR
+	if (find_thread(NULL) == fThread && fSubmitted)
+		fPageBehind = current;
+#endif
 
 	WindowList& all = fDesktop->AllWindows();
 	for (Window* window = all.FirstWindow(); window != NULL;

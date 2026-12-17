@@ -529,16 +529,20 @@ WindowBufferHWInterface::Import(const BRect& local)
 	BAutolock locker(fImportLock);
 	if (local.IsValid())
 		fImported.Include(local);
-	else
+	else {
 		fImported.MakeEmpty();
+		fWritten = BRect();
+	}
 }
 
 
 void
-WindowBufferHWInterface::GetImported(BRegion& local)
+WindowBufferHWInterface::TakeDamage(BRegion& imported, BRect& written)
 {
 	BAutolock locker(fImportLock);
-	local = fImported;
+	imported = fImported;
+	written = fWritten;
+	fWritten = BRect();
 }
 
 
@@ -547,8 +551,13 @@ WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
 	{
 		BAutolock locker(fImportLock);
+		// Damage is in screen coordinates until the window moves. Retain
+		// one bounding box in texture coordinates between uploads.
+		BPoint origin = fBuffer.Frame().LeftTop();
+		BRect frame = region.Frame().OffsetByCopy(-origin);
+		if (frame.IsValid())
+			fWritten = fWritten.IsValid() ? fWritten | frame : frame;
 		if (fImported.CountRects() > 0) {
-			BPoint origin = fBuffer.Frame().LeftTop();
 			BRegion local(region);
 			local.OffsetBy(-origin.x, -origin.y);
 			fImported.Exclude(&local);

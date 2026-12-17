@@ -113,7 +113,7 @@ public:
 			void				ReleaseBuffer() { fBuffer.Release(); }
 			const WindowBuffer&	Buffer() const { return fBuffer; }
 			void				Import(const BRect& local);
-			void				GetImported(BRegion& local);
+			void				TakeDamage(BRegion& imported, BRect& written);
 			int32				Revision() { return atomic_get(&fRevision); }
 
 	virtual	status_t			Shutdown();
@@ -159,6 +159,7 @@ private:
 			int32				fRevision;
 			BLocker				fImportLock;
 			BRegion				fImported;
+			BRect				fWritten;
 };
 
 
