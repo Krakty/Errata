@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, RenkuOS.
  * All rights reserved. Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	Decodes the first video track of a file through the Media Kit

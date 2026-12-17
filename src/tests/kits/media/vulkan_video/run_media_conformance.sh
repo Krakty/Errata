@@ -1,6 +1,7 @@
 #!/bin/sh
 # Copyright 2026, RenkuOS.
 # All rights reserved. Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Decodes each file through the Media Kit twice, with the ffmpeg plugin's
 # software path (MEDIA_VULKAN_VIDEO=0) and its Vulkan Video path

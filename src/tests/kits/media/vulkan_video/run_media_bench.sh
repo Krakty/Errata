@@ -1,6 +1,7 @@
 #!/bin/sh
 # Copyright 2026, RenkuOS.
 # All rights reserved. Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Compares the ffmpeg plugin's software and Vulkan Video paths per clip:
 #  - decode throughput through the Media Kit (media_video_md5 --bench,
