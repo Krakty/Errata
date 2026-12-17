@@ -52,13 +52,26 @@ main(int argc, char** argv)
 {
 	if (argc != 2)
 		return 2;
-	if (strcmp(argv[1], "crash") == 0) {
+	if (!strcmp(argv[1], "crash") || !strcmp(argv[1], "crash-sync")) {
 		write_record("stable", 159, 32);
 		puts("stable fsynced");
 		fflush(stdout);
 		for (unsigned i = 1; ; i++) {
 			write_record("staging", i, 16);
 			REQUIRE(rename("staging", "latest") == 0);
+			if (!strcmp(argv[1], "crash-sync")) {
+				// Publish the rename along with a small fsync. An external
+				// observer records the last acknowledged generation.
+				int fd = open("counter", O_CREAT | O_RDWR, 0644);
+				REQUIRE(fd >= 0);
+				uint32_t words[1024];
+				for (size_t j = 0; j < 1024; j++)
+					words[j] = i;
+				REQUIRE(write(fd, words, sizeof(words)) == sizeof(words));
+				REQUIRE(fsync(fd) == 0);
+				REQUIRE(close(fd) == 0);
+				printf("acknowledged %u\n", i);
+			}
 			printf("writing generation %u\n", i + 1);
 			fflush(stdout);
 		}
@@ -70,6 +83,16 @@ main(int argc, char** argv)
 		REQUIRE(fd >= 0 && read(fd, &generation, 4) == 4);
 		REQUIRE(close(fd) == 0);
 		verify_record("latest", generation, 16);
+		if (access("counter", F_OK) == 0) {
+			uint32_t words[1024];
+			fd = open("counter", O_RDONLY);
+			REQUIRE(fd >= 0 && read(fd, words, sizeof(words)) == sizeof(words));
+			REQUIRE(close(fd) == 0);
+			for (size_t j = 1; j < 1024; j++)
+				REQUIRE(words[j] == words[0]);
+			REQUIRE(words[0] <= generation);
+			printf("counter %u verified\n", words[0]);
+		}
 		printf("stable and published generation %u verified\n", generation);
 		return 0;
 	}
