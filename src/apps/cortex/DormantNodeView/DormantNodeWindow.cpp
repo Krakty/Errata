@@ -100,6 +100,15 @@ DormantNodeWindow::DormantNodeWindow(
 
 	// Add the ListView
 	AddChild(m_listView);
+
+	// The list is filled when it is attached: make the window wide enough
+	// for the longest name, the initial frame is too narrow for most of them
+	// at the default font size.
+	float width, height;
+	m_listView->GetPreferredSize(&width, &height);
+	width += B_V_SCROLL_BAR_WIDTH;
+	if (width > Bounds().Width())
+		ResizeTo(width, Bounds().Height());
 	_constrainToScreen();
 }
 
