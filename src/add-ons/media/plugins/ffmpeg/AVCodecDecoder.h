@@ -97,6 +97,7 @@ private:
 			status_t	_DecodeNextVideoFrame();
 			void		_ApplyEssentialVideoContainerPropertiesToContext();
 			status_t	_LoadNextChunkIfNeededAndAssignStartTime();
+			status_t	_SetExtraData(const void* data, size_t size);
 			status_t	_CopyChunkToChunkBufferAndAddPadding(const void* chunk,
 							size_t chunkSize);
 			status_t	_HandleNewVideoFrameAndUpdateSystemState();
