@@ -348,6 +348,18 @@ socket_free(struct file_descriptor *descriptor)
 }
 
 
+static status_t
+socket_write_stat(struct file_descriptor *descriptor, const struct stat *st,
+	int statMask)
+{
+	// A socket has no attributes of its own to change (those of a bound
+	// unix socket are its file's). Fail with a POSIX error, as the BSDs do,
+	// instead of B_UNSUPPORTED, which callers of fchmod(), fchown() and
+	// futimens() cannot know.
+	return EINVAL;
+}
+
+
 static struct fd_ops sSocketFDOps = {
 	&socket_close,
 	&socket_free,
@@ -363,7 +375,7 @@ static struct fd_ops sSocketFDOps = {
 	NULL,	// fd_read_dir
 	NULL,	// fd_rewind_dir
 	&socket_read_stat,
-	NULL,	// fd_write_stat
+	&socket_write_stat,
 };
 
 
