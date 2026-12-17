@@ -257,6 +257,13 @@ Registrar::_MessageReceived(BMessage *message)
 		}
 		case B_REG_TEAM_DEBUGGER_ALERT:
 		{
+			// The debug_server keeps a team that crashed during a shutdown
+			// until its report is written. Reply before forwarding the
+			// message: a forwarded message takes the reply duty along.
+			BMessage reply(B_REG_SUCCESS);
+			reply.AddBool("shutting down", fShutdownProcess != NULL);
+			message->SendReply(&reply);
+
 			if (fShutdownProcess != NULL)
 				fShutdownProcess->PostMessage(message);
 			break;
