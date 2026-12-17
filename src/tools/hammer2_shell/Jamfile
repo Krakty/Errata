@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tools hammer2_shell ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems hammer2 ] ;
+DEFINES += HAIKU_BUILD_COMPATIBILITY_H __STRICT_ANSI__ FS_SHELL ;
+SubDirC++Flags -std=c++11 -Wno-multichar -fno-rtti ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers build ] : true ;
+UsePrivateHeaders shared storage fs_shell ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers private ] : true ;
+
+BuildPlatformMergeObject <build>hammer2.o :
+	kernel_interface.cpp Volume.cpp QueryParserUtils.cpp xxhash.c hammer2_lz4.c ;
+BuildPlatformMain <build>hammer2_shell : :
+	<build>hammer2.o <build>fs_shell.a $(HOST_LIBSUPC++) $(HOST_LIBSTDC++)
+	$(HOST_LIBROOT) $(HOST_NETWORK_LIBS) z ;
+
+SEARCH on [ FGristFiles QueryParserUtils.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;

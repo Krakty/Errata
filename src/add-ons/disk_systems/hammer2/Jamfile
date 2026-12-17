@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src add-ons disk_systems hammer2 ;
+
+UsePrivateHeaders storage ;
+Addon <disk_system>hammer2 : Hammer2AddOn.cpp : be [ TargetLibsupc++ ] ;

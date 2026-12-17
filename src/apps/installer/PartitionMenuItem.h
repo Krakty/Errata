@@ -18,7 +18,8 @@ class PartitionMenuItem : public BMenuItem {
 public:
 								PartitionMenuItem(const char* name,
 									const char* label, const char* menuLabel,
-									BMessage* msg, partition_id id);
+									BMessage* msg, partition_id id,
+									bool requiresEFI = false);
 	virtual						~PartitionMenuItem();
 
 			partition_id		ID() const;
@@ -27,12 +28,14 @@ public:
 
 			void				SetIsValidTarget(bool isValidTarget);
 			bool				IsValidTarget() const;
+			bool				RequiresEFI() const { return fRequiresEFI; }
 
 private:
 			partition_id		fID;
 			char*				fMenuLabel;
 			char*				fName;
 			bool				fIsValidTarget;
+			bool				fRequiresEFI;
 };
 
 #endif // PARTITION_MENU_ITEM_H_

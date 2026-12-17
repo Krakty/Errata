@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src system boot loader file_systems hammer2 ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders shared storage ;
+UseBuildFeatureHeaders zlib ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel file_systems hammer2 ;
+SubDirC++Flags -fno-rtti -DHAMMER2_BOOT ;
+
+local platform ;
+for platform in [ MultiBootSubDirSetup ] {
+	on $(platform) {
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems hammer2 ] ;
+		BootStaticLibrary [ MultiBootGristFiles boot_hammer2 ] :
+			hammer2.cpp Volume.cpp hammer2_lz4.c xxhash.c ;
+		Includes [ FGristFiles Volume.cpp ] : [ BuildFeatureAttribute zlib : headers ] ;
+	}
+}

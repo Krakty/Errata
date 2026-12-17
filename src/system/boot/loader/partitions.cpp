@@ -56,6 +56,9 @@ static file_system_module_info *sFileSystemModules[] = {
 #ifdef BOOT_SUPPORT_FILE_SYSTEM_BFS
 	&gBFSFileSystemModule,
 #endif
+#ifdef BOOT_SUPPORT_FILE_SYSTEM_HAMMER2
+	&gHammer2FileSystemModule,
+#endif
 #ifdef BOOT_SUPPORT_FILE_SYSTEM_AMIGA_FFS
 	&gAmigaFFSFileSystemModule,
 #endif
