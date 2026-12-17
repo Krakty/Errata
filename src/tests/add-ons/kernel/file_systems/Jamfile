@@ -8,6 +8,7 @@ HaikuSubInclude fat ;
 HaikuSubInclude hammer2 ;
 HaikuSubInclude iso9660 ;
 HaikuSubInclude packagefs ;
+HaikuSubInclude ramfs ;
 HaikuSubInclude shared ;
 HaikuSubInclude udf ;
 HaikuSubInclude ufs2 ;

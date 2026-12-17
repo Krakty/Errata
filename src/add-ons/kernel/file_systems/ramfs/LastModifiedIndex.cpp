@@ -109,7 +109,11 @@ private:
 
 // constructor
 LastModifiedIndex::LastModifiedIndex(Volume *volume)
-	: Index(volume, "last_modified", B_INT32_TYPE, true, sizeof(time_t)),
+	: Index(volume, "last_modified",
+		// the keys are time_t: a query gives its value in the index's type,
+		// and a lookup with a key of another size finds nothing
+		sizeof(time_t) == sizeof(int64) ? B_INT64_TYPE : B_INT32_TYPE, true,
+		sizeof(time_t)),
 	  fNodes(new(nothrow) NodeTree),
 	  fIterators(new(nothrow) IteratorList)
 {
@@ -213,11 +217,18 @@ LastModifiedIndex::InternalGetIterator()
 AbstractIndexEntryIterator *
 LastModifiedIndex::InternalFind(const uint8 *key, size_t length)
 {
-	if (!key || length != sizeof(time_t))
+	if (!key)
+		return NULL;
+	time_t value;
+	if (length == sizeof(time_t))
+		value = *(const time_t*)key;
+	else if (length == sizeof(int32))
+		value = *(const int32*)key;
+	else
 		return NULL;
 	Iterator *iterator = new(nothrow) Iterator;
 	if (iterator) {
-		if (!iterator->SetTo(this, *(const time_t*)key)) {
+		if (!iterator->SetTo(this, value)) {
 			delete iterator;
 			iterator = NULL;
 		}
