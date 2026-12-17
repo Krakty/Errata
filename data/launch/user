@@ -9,7 +9,7 @@ service x-vnd.RenkuOS-vdagent {
 	# In every session, including under the first boot prompt.
 	env /system/boot/SetupEnvironment
 	launch /system/servers/vdagent
-	# not built with gcc 2
+	# only if the image has it
 	if file_exists /system/servers/vdagent
 	no_safemode
 }
