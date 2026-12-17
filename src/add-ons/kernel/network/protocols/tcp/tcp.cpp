@@ -692,6 +692,20 @@ tcp_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 }
 
 
+void
+tcp_read_segment(tcp_segment_header& segment, tcp_header& header,
+	net_buffer* buffer)
+{
+	uint16 headerLength = header.HeaderLength();
+	segment.sequence = header.Sequence();
+	segment.acknowledge = header.Acknowledge();
+	segment.advertised_window = header.AdvertisedWindow();
+	segment.urgent_offset = header.UrgentOffset();
+	process_options(segment, buffer, headerLength - sizeof(tcp_header));
+	gBufferModule->remove_header(buffer, headerLength);
+}
+
+
 status_t
 tcp_receive_data(net_buffer* buffer)
 {
@@ -731,22 +745,22 @@ tcp_receive_data(net_buffer* buffer)
 	//dump_tcp_header(header);
 	//gBufferModule->dump(buffer);
 
-	tcp_segment_header segment(header.flags);
-	segment.sequence = header.Sequence();
-	segment.acknowledge = header.Acknowledge();
-	segment.advertised_window = header.AdvertisedWindow();
-	segment.urgent_offset = header.UrgentOffset();
-	process_options(segment, buffer, headerLength - sizeof(tcp_header));
-
-	bufferHeader.Remove(headerLength);
-		// we no longer need to keep the header around
-
 	EndpointManager* endpointManager = endpoint_manager_for(domain);
 	if (endpointManager == NULL) {
 		TRACE(("  No endpoint manager!\n"));
 		return B_ERROR;
 	}
 
+	TCPEndpoint* endpoint = endpointManager->FindConnection(
+		buffer->destination, buffer->source);
+	if (endpoint != NULL && header.flags == TCP_FLAG_ACKNOWLEDGE
+		&& buffer->size == headerLength && endpoint->DeferAcknowledge(buffer)) {
+		gSocketModule->release_socket(endpoint->socket);
+		return B_OK;
+	}
+
+	tcp_segment_header segment(header.flags);
+	tcp_read_segment(segment, header, buffer);
 	int32 segmentAction;
 
 	// A TIME_WAIT endpoint retired by a new SYN asks for a REDISPATCH, which
@@ -754,8 +768,6 @@ tcp_receive_data(net_buffer* buffer)
 	do {
 		segmentAction = DROP;
 
-		TCPEndpoint* endpoint = endpointManager->FindConnection(
-			buffer->destination, buffer->source);
 		if (endpoint != NULL) {
 			segmentAction = endpoint->SegmentReceived(segment, buffer);
 
@@ -768,7 +780,12 @@ tcp_receive_data(net_buffer* buffer)
 				gSocketModule->release_socket(endpoint->socket);
 		} else if ((segment.flags & TCP_FLAG_RESET) == 0)
 			segmentAction = DROP | RESET;
-	} while ((segmentAction & REDISPATCH) != 0);
+
+		if ((segmentAction & REDISPATCH) == 0)
+			break;
+		endpoint = endpointManager->FindConnection(buffer->destination,
+			buffer->source);
+	} while (true);
 
 	if ((segmentAction & RESET) != 0) {
 		// send reset

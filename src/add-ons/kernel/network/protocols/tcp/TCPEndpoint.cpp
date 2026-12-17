@@ -36,6 +36,7 @@
 #include <team.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
+#include <util/atomic.h>
 #include <util/list.h>
 
 #include "EndpointManager.h"
@@ -439,6 +440,7 @@ state_needs_finish(int32 state)
 TCPEndpoint::TCPEndpoint(net_socket* socket)
 	:
 	ProtocolSocket(socket),
+	fPendingAck(NULL),
 	fManager(NULL),
 	fOptions(0),
 	fSendWindowShift(0),
@@ -883,6 +885,21 @@ TCPEndpoint::Shutdown(int direction)
 
 
 /*!	Puts data contained in \a buffer into send buffer */
+// Only the owner of fLock can open and close the slot. A receiver may
+// replace the marker with one checked, header-only ACK. The buffer itself
+// carries the options, so neither side needs to allocate or wait for a copy.
+static net_buffer sAcceptAck;
+
+
+bool
+TCPEndpoint::DeferAcknowledge(net_buffer* buffer)
+{
+	return atomic_pointer_get(&fPendingAck) == &sAcceptAck
+		&& atomic_pointer_test_and_set(&fPendingAck, buffer, &sAcceptAck)
+			== &sAcceptAck;
+}
+
+
 status_t
 TCPEndpoint::SendData(net_buffer *buffer)
 {
@@ -970,7 +987,25 @@ TCPEndpoint::SendData(net_buffer *buffer)
 	if ((flags & MSG_EOF) != 0)
 		_Disconnect(false);
 
-	_SendQueued(force);
+	if (fState != ESTABLISHED || force) {
+		_SendQueued(force);
+		return B_OK;
+	}
+
+	// Only publish for the final send, never across a condition wait.
+	// Process the ACK with the normal TCP state machine before dropping
+	// fLock. A second ACK takes the lock and therefore follows this one.
+	atomic_pointer_set(&fPendingAck, &sAcceptAck);
+	_SendQueued();
+	net_buffer* ack = atomic_pointer_get_and_set<net_buffer>(&fPendingAck, NULL);
+	if (ack != &sAcceptAck) {
+		NetBufferHeaderReader<tcp_header> header(ack);
+		tcp_segment_header segment(TCP_FLAG_ACKNOWLEDGE);
+		tcp_read_segment(segment, header.Data(), ack);
+		int32 action = _SegmentReceived(segment, ack);
+		ASSERT((action & (DROP | REDISPATCH | RESET)) == DROP);
+		gBufferModule->free(ack);
+	}
 
 	return B_OK;
 }
@@ -2319,6 +2354,22 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 {
 	MutexLocker locker(fLock);
 
+	int32 segmentAction = _SegmentReceived(segment, buffer);
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+
+		locker.Unlock();
+		if (gSocketModule->release_socket(socket))
+			segmentAction |= DELETED_ENDPOINT;
+	}
+
+	return segmentAction;
+}
+
+
+int32
+TCPEndpoint::_SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
+{
 	TRACE("SegmentReceived(): buffer %p (%" B_PRIu32 " bytes) address %s "
 		"to %s flags %#" B_PRIx8 ", seq %" B_PRIu32 ", ack %" B_PRIu32
 		", wnd %" B_PRIu32, buffer, buffer->size, PrintAddress(buffer->source),
@@ -2373,14 +2424,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
-	}
-
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-
-		locker.Unlock();
-		if (gSocketModule->release_socket(socket))
-			segmentAction |= DELETED_ENDPOINT;
 	}
 
 	return segmentAction;

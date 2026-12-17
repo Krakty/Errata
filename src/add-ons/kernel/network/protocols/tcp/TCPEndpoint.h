@@ -62,6 +62,7 @@ public:
 
 			status_t	DelayedAcknowledge();
 
+			bool		DeferAcknowledge(net_buffer* buffer);
 			int32		SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
 			status_t	ErrorReceived(net_error error, net_error_data* errorData,
@@ -142,6 +143,7 @@ private:
 	friend class	EndpointHashDefinition;
 
 	mutex			fLock;
+	net_buffer*		fPendingAck;
 	EndpointManager* fManager;
 	ConditionVariable
 					fReceiveCondition;
