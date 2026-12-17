@@ -422,6 +422,8 @@ PlaybackManager::DurationChanged()
 void
 PlaybackManager::SetCurrentFrame(int64 frame)
 {
+	if (!_LastState())
+		return;
 	if (CurrentFrame() == frame) {
 		NotifySeekHandled(frame);
 		return;
@@ -445,6 +447,8 @@ void
 PlaybackManager::SetPlayMode(int32 mode, bool continuePlaying)
 {
 //printf("PlaybackManager::SetPlayMode(%ld, %d)\n", mode, continuePlaying);
+	if (!_LastState())
+		return;
 	PlayingState* newState = new PlayingState(*_LastState());
 	newState->play_mode = mode;
 	// Jump to the playing start frame if we should not continue, where we
@@ -467,6 +471,8 @@ PlaybackManager::SetPlayMode(int32 mode, bool continuePlaying)
 void
 PlaybackManager::SetLoopMode(int32 mode, bool continuePlaying)
 {
+	if (!_LastState())
+		return;
 	PlayingState* newState = new PlayingState(*_LastState());
 	newState->loop_mode = mode;
 	// Jump to the playing start frame if we should not continue, where we
@@ -489,6 +495,8 @@ PlaybackManager::SetLoopMode(int32 mode, bool continuePlaying)
 void
 PlaybackManager::SetLoopingEnabled(bool enabled, bool continuePlaying)
 {
+	if (!_LastState())
+		return;
 	PlayingState* newState = new PlayingState(*_LastState());
 	newState->looping_enabled = enabled;
 	// Jump to the playing start frame if we should not continue, where we
@@ -548,6 +556,8 @@ int64
 PlaybackManager::FirstPlaybackRangeFrame()
 {
 	PlayingState* state = _StateAtFrame(CurrentFrame());
+	if (state == NULL)
+		return 0;
 	switch (state->loop_mode) {
 		case LOOPING_RANGE:
 			return state->start_frame;
@@ -568,6 +578,8 @@ int64
 PlaybackManager::LastPlaybackRangeFrame()
 {
 	PlayingState* state = _StateAtFrame(CurrentFrame());
+	if (state == NULL)
+		return 0;
 	switch (state->loop_mode) {
 		case LOOPING_RANGE:
 			return state->end_frame;
@@ -669,6 +681,12 @@ PlaybackManager::PlaylistFrameAtFrame(int64 frame, int32& playingDirection,
 {
 //TRACE("PlaybackManager::PlaylistFrameAtFrame(%lld)\n", frame);
 	PlayingState* state = _StateAtFrame(frame);
+	if (state == NULL) {
+		// Nothing was loaded yet (no Init()).
+		playingDirection = 0;
+		newState = false;
+		return 0;
+	}
 	newState = (state->activation_frame == frame);
 	playingDirection = _PlayingDirectionFor(state);
 //TRACE("playing state: activation frame: %lld, current frame: %lld, dir: %ld\n",
