@@ -43,6 +43,7 @@ struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 
 	DeviceHandlerList	receive_funcs;
 	recursive_lock		receive_lock;
+	recursive_lock		dispatch_lock;
 
 	thread_id			consumer_thread;
 	net_fifo			receive_queue;
