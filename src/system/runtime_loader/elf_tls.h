@@ -63,6 +63,7 @@ public:
 			bool		AssignStaticBlock(unsigned dso);
 			size_t		StaticOffset(unsigned dso) const;
 			status_t	InstallStaticBlocks();
+			status_t	UpdateStaticBlocks();
 
 private:
 	inline				TLSBlockTemplates();
@@ -74,6 +75,9 @@ private:
 			utility::vector<TLSBlockTemplate>	fTemplates;
 			utility::vector<unsigned>	fFreeDSOs;
 			size_t		fStaticSize;
+			size_t		fInstalledStaticSize;
+			size_t		fStaticReserve;
+								// 0 until InstallStaticBlocks()
 };
 
 
