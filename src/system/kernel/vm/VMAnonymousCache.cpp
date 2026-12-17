@@ -682,6 +682,12 @@ VMAnonymousCache::Adopt(VMCache* _source, off_t offset, off_t size,
 	off_t sourceEndPageIndex = (offset + size + B_PAGE_SIZE - 1) >> PAGE_SHIFT;
 	swap_block* swapBlock = NULL;
 
+	// Pages that are only in swap were committed when they were first
+	// touched, and that commitment has to come along with their swap slots:
+	// faulting them back in doesn't commit them again. Without it, a later
+	// Discard() lowered the commitment below the resident pages.
+	off_t swappedCommitment = 0;
+
 	WriteLocker locker(sSwapHashLock);
 
 	while (sourcePageIndex < sourceEndPageIndex
@@ -710,8 +716,11 @@ VMAnonymousCache::Adopt(VMCache* _source, off_t offset, off_t size,
 					swapBlock = (swap_block*)object_cache_alloc(sSwapBlockCache,
 						CACHE_DONT_WAIT_FOR_MEMORY
 							| CACHE_DONT_LOCK_KERNEL_SPACE);
-					if (swapBlock == NULL)
+					if (swapBlock == NULL) {
+						locker.Unlock();
+						_TakeSwappedCommitment(source, swappedCommitment);
 						return B_NO_MEMORY;
+					}
 
 					swapBlock->key.cache = this;
 					swapBlock->key.page_index
@@ -731,6 +740,11 @@ VMAnonymousCache::Adopt(VMCache* _source, off_t offset, off_t size,
 				continue;
 
 			ASSERT(swapBlock->swap_slots[blockIndex] == SWAP_SLOT_NONE);
+
+			// A page that is also resident brings its commitment along
+			// with it in VMCache::Adopt() below.
+			if (source->LookupPage(sourcePageIndex * B_PAGE_SIZE) == NULL)
+				swappedCommitment += B_PAGE_SIZE;
 
 			swapBlock->swap_slots[blockIndex] = slotIndex;
 			swapBlock->used++;
@@ -762,6 +776,8 @@ VMAnonymousCache::Adopt(VMCache* _source, off_t offset, off_t size,
 	}
 
 	locker.Unlock();
+
+	_TakeSwappedCommitment(source, swappedCommitment);
 
 	uint32 initialPageCount = page_count;
 	status_t status = VMCache::Adopt(source, offset, size, newOffset);
@@ -832,6 +848,24 @@ VMAnonymousCache::Commit(off_t size, int priority)
 
 	fCommittedSize = size;
 	return B_OK;
+}
+
+
+/*!	Moves the commitment of swapped out pages that Adopt() took over from
+	\a source. Both caches must be locked.
+*/
+void
+VMAnonymousCache::_TakeSwappedCommitment(VMAnonymousCache* source,
+	off_t commitment)
+{
+	if (!fCanOvercommit || commitment == 0)
+		return;
+
+	// The source can't have committed less, but don't make it go negative.
+	if (commitment > source->fCommittedSize)
+		commitment = source->fCommittedSize;
+	source->fCommittedSize -= commitment;
+	fCommittedSize += commitment;
 }
 
 
@@ -1117,9 +1151,16 @@ VMAnonymousCache::Fault(struct VMAddressSpace* aspace, off_t offset)
 
 	if (fCanOvercommit && LookupPage(offset) == NULL && !StoreHasPage(offset)) {
 		if (fPrecommittedPages == 0) {
-			// never commit more than needed
-			if (fCommittedSize / B_PAGE_SIZE > page_count)
+			// Never commit more than needed. The pages in swap are committed,
+			// too: they come back without committing again. Counting only
+			// the resident ones took their commitment for new pages, and a
+			// later Discard() took the commitment below the resident pages.
+			// (Pages both in memory and in swap count twice, which commits a
+			// bit more than needed rather than too little.)
+			if (fCommittedSize / B_PAGE_SIZE
+					> page_count + fAllocatedSwapSize / B_PAGE_SIZE) {
 				return B_BAD_HANDLER;
+			}
 
 			// try to commit additional memory
 			int priority = aspace == VMAddressSpace::Kernel()

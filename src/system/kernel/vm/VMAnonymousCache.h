@@ -98,6 +98,9 @@ private:
 									VMAnonymousCache* source);
 			void				_MergeSwapPages(VMAnonymousCache* source);
 
+			void				_TakeSwappedCommitment(
+									VMAnonymousCache* source,
+									off_t commitment);
 			void				_FreeSwapPageRange(off_t fromOffset,
 									off_t toOffset, bool skipBusyPages = true);
 			void				_ReleaseUnusedSwapReservation();
