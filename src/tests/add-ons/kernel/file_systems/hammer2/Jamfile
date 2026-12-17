@@ -7,6 +7,7 @@ SimpleTest hammer2_queries : hammer2_queries.cpp : be ;
 SimpleTest hammer2_query_bench : hammer2_query_bench.cpp ;
 SimpleTest hammer2_sync_bench : hammer2_sync_bench.c ;
 SimpleTest hammer2_retention : hammer2_retention.cpp ;
+SimpleTest hammer2_truncate : hammer2_truncate.c ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems hammer2 ] ;
 SimpleTest hammer2_stats : hammer2_stats.cpp ;

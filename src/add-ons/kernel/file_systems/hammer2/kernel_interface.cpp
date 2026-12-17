@@ -4,6 +4,7 @@
 
 #ifndef FS_SHELL
 #	include <dirent.h>
+#	include <file_cache.h>
 #	include <fs_cache.h>
 #	include <fs_info.h>
 #	include <fs_interface.h>
@@ -299,8 +300,13 @@ ChangeSize(fs_volume* fs, Node& node, off_t newSize)
 		if (status != B_OK)
 			return status;
 	}
-	status_t status = file_cache_set_size(node.cache, newSize);
-#ifndef FS_SHELL
+#ifdef FS_SHELL
+	(void)oldSize;
+	return file_cache_set_size(node.cache, newSize);
+#else
+	// The writer may already hold a batch of pages from the old file.
+	// Wait without the volume lock before those offsets can be reused.
+	status_t status = file_cache_set_size_wait(node.cache, newSize);
 	// A partially cached last page can still contain bytes from before a
 	// truncate. Full sparse pages are supplied by ReadPages as zeroes.
 	if (status == B_OK && oldSize < newSize && oldSize % B_PAGE_SIZE) {
@@ -309,10 +315,8 @@ ChangeSize(fs_volume* fs, Node& node, off_t newSize)
 			tail = newSize - oldSize;
 		status = file_cache_write(node.cache, NULL, oldSize, NULL, &tail);
 	}
-#else
-	(void)oldSize;
-#endif
 	return status;
+#endif
 }
 
 
@@ -511,10 +515,16 @@ Pages(fs_volume* fs, fs_vnode* vnode, off_t pos, const iovec* vecs,
 	*bytes = 0;
 	if (pos < 0 || !node.cache)
 		return B_BAD_VALUE;
-	if (Key(pos) >= node.inode.meta.size)
-		return B_OK;
-	if (left > node.inode.meta.size - pos)
-		left = node.inode.meta.size - pos;
+	Key available = Key(pos) < node.inode.meta.size ? node.inode.meta.size - pos : 0;
+	size_t discarded = 0;
+	if (left > available) {
+		// A queued page-out can span a concurrent truncate. Its suffix
+		// has been discarded by Resize. Retrying it as a short write
+		// would put the retired pages back on the dirty queue.
+		if (writing)
+			discarded = left - available;
+		left = available;
+	}
 	for (size_t i = 0; i < count && left; i++) {
 		size_t n = vecs[i].iov_len < left ? vecs[i].iov_len : left;
 		status_t status = writing
@@ -526,6 +536,8 @@ Pages(fs_volume* fs, fs_vnode* vnode, off_t pos, const iovec* vecs,
 		pos += n;
 		left -= n;
 	}
+	if (!left)
+		*bytes += discarded;
 	return B_OK;
 }
 
