@@ -1,0 +1,4 @@
+SubDir HAIKU_TOP src tests apps webpositive ;
+
+SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
+	: be [ TargetLibsupc++ ] ;

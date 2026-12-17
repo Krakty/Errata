@@ -243,7 +243,32 @@ private:
 enum {
 	MSG_SCROLL_TABS_LEFT	= 'stlt',
 	MSG_SCROLL_TABS_RIGHT	= 'strt',
-	MSG_OPEN_TAB_MENU		= 'otmn'
+	MSG_OPEN_TAB_MENU		= 'otmn',
+	MSG_SELECT_TAB_FROM_MENU	= 'sttm',
+	MSG_TAB_MENU_CLOSED		= 'tmcl'
+};
+
+
+// The tab menu is shown asynchronously, so the window keeps processing
+// messages (and the web page keeps drawing) while it is open. It deletes
+// itself when it closes and then tells its target.
+class TabMenu : public BPopUpMenu {
+public:
+	TabMenu(const BMessenger& target)
+		:
+		BPopUpMenu("tab menu", true, false),
+		fTarget(target)
+	{
+		SetAsyncAutoDestruct(true);
+	}
+
+	virtual ~TabMenu()
+	{
+		fTarget.SendMessage(MSG_TAB_MENU_CLOSED);
+	}
+
+private:
+	BMessenger fTarget;
 };
 
 
@@ -287,13 +312,21 @@ public:
 
 			case MSG_OPEN_TAB_MENU:
 			{
-				BPopUpMenu* tabMenu = new BPopUpMenu("tab menu", true, false);
+				BPopUpMenu* tabMenu = new(std::nothrow) TabMenu(
+					BMessenger(this));
+				if (tabMenu == NULL) {
+					fTabMenuButton->MenuClosed();
+					break;
+				}
 				int tabCount = fTabContainerView->GetLayout()->CountItems();
 				for (int i = 0; i < tabCount; i++) {
 					TabView* tab = fTabContainerView->TabAt(i);
 					if (tab != NULL) {
+						BMessage* selectMessage
+							= new BMessage(MSG_SELECT_TAB_FROM_MENU);
+						selectMessage->AddInt32("index", i);
 						BMenuItem* item = new(std::nothrow)
-							BMenuItem(tab->Label(), NULL);
+							BMenuItem(tab->Label(), selectMessage);
 						if (item != NULL) {
 							tabMenu->AddItem(item);
 							if (i == fTabContainerView->SelectedTabIndex())
@@ -301,6 +334,7 @@ public:
 						}
 					}
 				}
+				tabMenu->SetTargetForItems(this);
 
 				// Force layout to get the final menu size. InvalidateLayout()
 				// did not seem to work here.
@@ -313,19 +347,27 @@ public:
 				openPoint.x -= menuFrame.Width() - buttonFrame.Width();
 				openPoint.y += 2;
 
-				BMenuItem *selected = tabMenu->Go(openPoint, false, false,
-					ConvertToScreen(buttonFrame));
-				if (selected) {
-					selected->SetMarked(true);
-					int32 index = tabMenu->IndexOf(selected);
-					if (index != B_ERROR)
-						fTabContainerView->SelectTab(index);
-				}
-				fTabMenuButton->MenuClosed();
-				delete tabMenu;
-
+				// Asynchronous: Go() returns at once, a selected item sends
+				// MSG_SELECT_TAB_FROM_MENU and the menu sends
+				// MSG_TAB_MENU_CLOSED when it goes away.
+				tabMenu->Go(openPoint, true, false,
+					ConvertToScreen(buttonFrame), true);
 				break;
 			}
+
+			case MSG_SELECT_TAB_FROM_MENU:
+			{
+				int32 index;
+				if (message->FindInt32("index", &index) == B_OK
+					&& index < fTabContainerView->GetLayout()->CountItems()) {
+					fTabContainerView->SelectTab(index);
+				}
+				break;
+			}
+
+			case MSG_TAB_MENU_CLOSED:
+				fTabMenuButton->MenuClosed();
+				break;
 
 			default:
 				BGroupView::MessageReceived(message);
