@@ -34,6 +34,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)virtio_gpu_accelerant_update_display;
 		case B_SET_DISPLAY_UPDATES:
 			return (void*)virtio_gpu_accelerant_set_display_updates;
+		case B_DRAW_ON_DISPLAY_PAGE:
+			return (void*)virtio_gpu_accelerant_draw_on_display_page;
 
 		/* mode configuration */
 		case B_ACCELERANT_MODE_COUNT:

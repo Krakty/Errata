@@ -82,6 +82,7 @@ enum {
 	   (a virtual GPU) rather than the frame buffer itself */
 	B_UPDATE_DISPLAY = 0x500,			/* optional */
 	B_SET_DISPLAY_UPDATES,				/* optional, with B_UPDATE_DISPLAY */
+	B_DRAW_ON_DISPLAY_PAGE,				/* optional, with B_UPDATE_DISPLAY */
 
 	/* 3D acceleration */
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
@@ -345,6 +346,13 @@ typedef struct {
 typedef status_t (*update_display)(uint32 page,
 	const display_update_rect* rects, uint32 count);
 typedef status_t (*set_display_updates)(uint32 mode);
+
+/* The client is about to draw on page \a page where the display may be
+   copying from it, as the page it shows (\a drawing true), or is done with
+   that (\a drawing false). The driver doesn't copy from a page while it is
+   drawn on, and the call waits while the driver copies from it: the display
+   gets the updates whole, never one being drawn. */
+typedef status_t (*draw_on_display_page)(uint32 page, bool drawing);
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

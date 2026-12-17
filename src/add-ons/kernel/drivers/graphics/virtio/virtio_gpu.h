@@ -179,6 +179,10 @@ typedef struct {
 	int32					readPage;				// -1, or the page the device
 													// is being given
 	ConditionVariable		readCondition;
+	int32					pageDrawers;			// drawing on the page
+													// shown, which isn't
+													// read meanwhile
+	ConditionVariable		drawersCondition;
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 

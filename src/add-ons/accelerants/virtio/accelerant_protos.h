@@ -26,6 +26,8 @@ sem_id virtio_gpu_accelerant_retrace_semaphore(void);
 status_t virtio_gpu_accelerant_update_display(uint32 page,
 	const display_update_rect* rects, uint32 count);
 status_t virtio_gpu_accelerant_set_display_updates(uint32 mode);
+status_t virtio_gpu_accelerant_draw_on_display_page(uint32 page,
+	bool drawing);
 
 // modes & constraints
 uint32 virtio_gpu_accelerant_mode_count(void);
