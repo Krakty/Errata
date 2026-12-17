@@ -46,7 +46,7 @@ vdagent_run_tests()
 		check(parser.Next(message) && message.type == VD_AGENT_CLIPBOARD
 				&& message.protocol == VD_AGENT_PROTOCOL
 				&& message.data.size() == 5
-				&& memcmp(message.data.data(), text, 5) == 0,
+				&& memcmp(vector_data(message.data), text, 5) == 0,
 			"byte by byte parsing");
 		check(!parser.Next(message), "no extra message");
 	}
@@ -57,7 +57,7 @@ vdagent_run_tests()
 		for (size_t i = 0; i < data.size(); i++)
 			data[i] = (uint8)(i * 7);
 		std::vector<uint8> stream = vdagent_encode_message(
-			VD_AGENT_CLIPBOARD, data.data(), data.size());
+			VD_AGENT_CLIPBOARD, vector_data(data), data.size());
 		size_t total = sizeof(VDAgentMessageHeader) + data.size();
 		size_t chunks = (total + VD_AGENT_MAX_DATA_SIZE - 1)
 			/ VD_AGENT_MAX_DATA_SIZE;
@@ -71,7 +71,7 @@ vdagent_run_tests()
 		size_t step = 1;
 		while (offset < twice.size()) {
 			size_t take = std::min(step, twice.size() - offset);
-			parser.Add(twice.data() + offset, take);
+			parser.Add(vector_data(twice) + offset, take);
 			offset += take;
 			step = step * 3 + 1;
 		}
@@ -109,13 +109,13 @@ vdagent_run_tests()
 		stream.insert(stream.end(), client.begin() + firstPart, client.end());
 
 		VDAgentStreamParser parser;
-		parser.Add(stream.data(), stream.size());
+		parser.Add(vector_data(stream), stream.size());
 		VDAgentParsedMessage a;
 		VDAgentParsedMessage b;
 		check(parser.Next(a) && a.type == VD_AGENT_CLIENT_DISCONNECTED
 				&& parser.Next(b) && b.type == VD_AGENT_CLIPBOARD
 				&& b.data.size() == 6
-				&& memcmp(b.data.data(), "abcdef", 6) == 0,
+				&& memcmp(vector_data(b.data), "abcdef", 6) == 0,
 			"interleaved client and server chunks");
 	}
 
