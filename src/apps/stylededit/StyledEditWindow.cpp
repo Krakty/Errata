@@ -178,9 +178,11 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			break;
 		// File menu
 		case MENU_SAVE:
-			if (!fSaveMessage)
+			if (!fSaveMessage || fTextView->WasTruncated()) {
+				// A document truncated at a NUL byte must not be saved over
+				// its file without asking for a name
 				SaveAs();
-			else
+			} else
 				Save(fSaveMessage);
 			break;
 
@@ -1589,8 +1591,27 @@ StyledEditWindow::_LoadFile(entry_ref* ref, const char* forceEncoding)
 					|| (S_IWOTH & st.st_mode);
 		BVolume volume(ref->device);
 		editable = editable && !volume.IsReadOnly();
-		_SetReadOnly(!editable);
+		_SetReadOnly(!editable || fTextView->WasTruncated());
 		fFilePermissions = st.st_mode & S_IUMSK;
+	}
+
+	if (fTextView->WasTruncated()) {
+		// The text view only holds the text up to the first NUL byte: don't
+		// let it be edited, nor saved over the file, which would lose the
+		// rest.
+		char name[B_FILE_NAME_LENGTH];
+		if (entry.GetName(name) != B_OK)
+			strlcpy(name, B_TRANSLATE("???"), sizeof(name));
+
+		BString text = B_TRANSLATE("\"%filename%\" contains a null "
+			"character. StyledEdit can only show the text before it, so the "
+			"document was opened read-only.");
+		text.ReplaceFirst("%filename%", name);
+
+		BAlert* alert = new BAlert("Alert", text.String(), B_TRANSLATE("OK"),
+			NULL, NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		alert->SetShortcut(0, B_ESCAPE);
+		alert->Go(NULL);
 	}
 
 	// update alignment

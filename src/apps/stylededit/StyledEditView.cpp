@@ -12,6 +12,7 @@
 #include "Constants.h"
 #include "StyledEditView.h"
 
+#include <ByteOrder.h>
 #include <CharacterSet.h>
 #include <CharacterSetRoster.h>
 #include <DataIO.h>
@@ -21,13 +22,48 @@
 #include <Node.h>
 #include <Rect.h>
 #include <TranslationUtils.h>
+#include <TranslatorFormats.h>
+#include <TranslatorRoster.h>
 #include <UTF8.h>
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 
 using namespace BPrivate;
+
+
+/*!	Returns whether the text of the B_STYLED_TEXT_FORMAT stream in \a buffer
+	contains a NUL byte. BTextView stops inserting text at the first one, so
+	the rest of such a text would not be shown.
+*/
+static bool
+styled_text_contains_nul(const uint8* buffer, size_t length)
+{
+	TranslatorStyledTextStreamHeader streamHeader;
+	if (length < sizeof(streamHeader))
+		return false;
+	memcpy(&streamHeader, buffer, sizeof(streamHeader));
+
+	uint64 offset = (uint64)B_BENDIAN_TO_HOST_INT32(
+			streamHeader.header.header_size)
+		+ B_BENDIAN_TO_HOST_INT32(streamHeader.header.data_size);
+	TranslatorStyledTextTextHeader textHeader;
+	if (length < offset + sizeof(textHeader))
+		return false;
+	memcpy(&textHeader, buffer + offset, sizeof(textHeader));
+
+	offset += B_BENDIAN_TO_HOST_INT32(textHeader.header.header_size);
+	if (offset > length)
+		return false;
+
+	uint64 textSize = B_BENDIAN_TO_HOST_INT32(textHeader.header.data_size);
+	if (textSize > length - offset)
+		textSize = length - offset;
+
+	return memchr(buffer + offset, '\0', textSize) != NULL;
+}
 
 
 StyledEditView::StyledEditView(BRect viewFrame, BRect textBounds,
@@ -41,6 +77,7 @@ StyledEditView::StyledEditView(BRect viewFrame, BRect textBounds,
 
 	fMessenger = new BMessenger(handler);
 	fSuppressChanges = false;
+	fTruncated = false;
 
 	// disallow most control characters
 	for (uint32 i = 0; i < B_SPACE; ++i) {
@@ -118,9 +155,30 @@ StyledEditView::GetStyledText(BPositionIO* stream, const char* forceEncoding)
 	if (forceEncoding != NULL)
 		fEncoding = strcmp(forceEncoding, "auto") != 0 ? forceEncoding : "";
 
+	// Translate the stream here first, to find out whether its text contains
+	// a NUL byte: BTextView would silently drop everything after it.
+	BTranslatorRoster* roster = BTranslatorRoster::Default();
+	if (roster == NULL)
+		return B_ERROR;
+
+	BMessage config;
+	if (fEncoding.Length() > 0)
+		config.AddString("be:encoding", fEncoding.String());
+
+	BMallocIO styledText;
+	if (roster->Translate(stream, NULL, &config, &styledText,
+			B_STYLED_TEXT_FORMAT) != B_OK) {
+		return B_BAD_TYPE;
+	}
+
+	fTruncated = styled_text_contains_nul(
+		(const uint8*)styledText.Buffer(), styledText.BufferLength());
+
+	styledText.Seek(0, SEEK_SET);
+
 	fSuppressChanges = true;
-	status_t result = BTranslationUtils::GetStyledText(stream, this,
-		fEncoding.String());
+	status_t result = BTranslationUtils::GetStyledText(&styledText, this,
+		NULL, roster);
 	fSuppressChanges = false;
 
 	if (result != B_OK)

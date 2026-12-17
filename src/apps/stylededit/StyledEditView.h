@@ -37,6 +37,9 @@ public:
 			void		SetSuppressChanges(bool suppressChanges);
 			status_t	GetStyledText(BPositionIO* stream,
 							const char* forceEncoding = NULL);
+			bool		WasTruncated() const { return fTruncated; }
+								// the text read last had a NUL byte, so
+								// only the text before it was inserted
 			status_t	WriteStyledEditFile(BFile* file);
 
 			void 		SetEncoding(uint32 encoding);
@@ -47,6 +50,7 @@ private:
 
 			BMessenger*	fMessenger;
 			bool		fSuppressChanges;
+			bool		fTruncated;
 			BString		fEncoding;
 };
 
