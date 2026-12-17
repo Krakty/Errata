@@ -89,6 +89,11 @@ SimpleTest ControlLookTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest DeskbarExpandTest :
+	DeskbarExpandTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
