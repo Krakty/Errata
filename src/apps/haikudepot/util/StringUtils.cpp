@@ -58,3 +58,17 @@ StringUtils::_IsSpaceOrControl(char ch)
 {
 	return ch <= 32;
 }
+
+
+/*!	Replaces DOS ("\r\n") and old Mac OS ("\r") line breaks with "\n", the
+	only line break the text engine knows: a "\r" was kept as a character of
+	the text and a lone "\r" did not break the line.
+*/
+/*static*/ void
+StringUtils::InSituNormalizeLineBreaks(BString& value)
+{
+	if (value.FindFirst('\r') < 0)
+		return;
+	value.ReplaceAll("\r\n", "\n");
+	value.ReplaceAll('\r', '\n');
+}

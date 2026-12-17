@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <vector>
 
+#include "StringUtils.h"
+
 
 TextDocument::TextDocument()
 	:
@@ -129,13 +131,16 @@ status_t
 TextDocument::Replace(int32 textOffset, int32 length, const BString& text,
 	CharacterStyle characterStyle, ParagraphStyle paragraphStyle)
 {
-	TextDocumentRef document = NormalizeText(text, characterStyle,
+	BString normalizedText(text);
+	StringUtils::InSituNormalizeLineBreaks(normalizedText);
+
+	TextDocumentRef document = NormalizeText(normalizedText, characterStyle,
 		paragraphStyle);
 
 	if (!document.IsSet())
 		return B_NO_MEMORY;
 
-	if (document->Length() != text.CountChars())
+	if (document->Length() != normalizedText.CountChars())
 		return B_NO_MEMORY;
 
 	return Replace(textOffset, length, document);
@@ -443,7 +448,8 @@ TextDocument::NormalizeText(const BString& text,
 	Paragraph paragraph(paragraphStyle);
 
 	// Append TextSpans, splitting 'text' into Paragraphs at line breaks.
-	int32 length = text.CountChars();
+	// The offsets are in bytes, as FindFirst() returns them.
+	int32 length = text.Length();
 	int32 chunkStart = 0;
 	while (chunkStart < length) {
 		int32 chunkEnd = text.FindFirst('\n', chunkStart);
@@ -454,7 +460,7 @@ TextDocument::NormalizeText(const BString& text,
 			chunkEnd++; // the paragraph includes the `\n`
 
 		BString chunk;
-		text.CopyCharsInto(chunk, chunkStart, chunkEnd - chunkStart);
+		text.CopyInto(chunk, chunkStart, chunkEnd - chunkStart);
 		TextSpan span(chunk, characterStyle);
 
 		if (!paragraph.Append(span))
