@@ -4201,9 +4201,10 @@ forbid_page_faults()
 }
 
 
-/*!	Returns whether \a address lies in a shared file mapping, past the last
-	page of the file. POSIX wants SIGBUS for an access there, not SIGSEGV:
-	the mapping exists, but the object behind it ends before the address.
+/*!	Returns whether \a address lies in a file mapping, shared or private,
+	past the last page of the file. POSIX wants SIGBUS for an access there,
+	not SIGSEGV: the mapping exists, but the object behind it ends before the
+	address. The file's cache is the bottom one of the area's cache chain.
 */
 static bool
 fault_beyond_end_of_file(VMAddressSpace* addressSpace, addr_t address)
@@ -4213,11 +4214,18 @@ fault_beyond_end_of_file(VMAddressSpace* addressSpace, addr_t address)
 	bool beyond = false;
 	VMArea* area = addressSpace->LookupArea(address);
 	if (area != NULL) {
-		VMCache* cache = vm_area_get_locked_cache(area);
 		off_t offset = address - area->Base() + area->cache_offset;
+		VMCacheChainLocker cacheChainLocker;
+		cacheChainLocker.SetTo(vm_area_get_locked_cache(area));
+		cacheChainLocker.LockAllSourceCaches();
+
+		VMCache* cache = area->cache;
+		while (cache->source != NULL)
+			cache = cache->source;
 		beyond = cache->type == CACHE_TYPE_VNODE
 			&& offset >= PAGE_ALIGN(cache->virtual_end);
-		vm_area_put_locked_cache(cache);
+
+		cacheChainLocker.Unlock();
 	}
 
 	addressSpace->ReadUnlock();
@@ -4439,6 +4447,15 @@ fault_get_page(PageFaultContext& context)
 			break;
 
 		// The current cache does not contain the page we're looking for.
+
+		// A page that a file mapping has past the end of the file doesn't
+		// exist, also not as a zero page in a private mapping: the caller
+		// raises SIGBUS. Pages that were copied before the file shrank are
+		// found in the caches above.
+		if (cache->type == CACHE_TYPE_VNODE
+			&& context.cacheOffset >= PAGE_ALIGN(cache->virtual_end)) {
+			return B_BAD_ADDRESS;
+		}
 
 		// see if the backing store has it
 		if (cache->StoreHasPage(context.cacheOffset)) {

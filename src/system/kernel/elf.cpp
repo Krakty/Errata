@@ -2164,14 +2164,20 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 			size_t fileEnd = (programHeaders[i].p_vaddr % B_PAGE_SIZE)
 				+ programHeaders[i].p_filesz;
 
-			// We want to map with the rounded-up memsz directly. Since we're
-			// using a PRIVATE mapping, it's allowed to be larger than the file.
 			size_t memUpperBound = ROUNDUP(memEnd, B_PAGE_SIZE);
+
+			// Map only the pages that hold file data: a page of a file
+			// mapping that lies past the end of the file can't be accessed,
+			// not even in a private mapping. The rest of the bss gets an
+			// anonymous area right behind it.
+			size_t fileUpperBound = ROUNDUP(fileEnd, B_PAGE_SIZE);
+			if (fileUpperBound == 0)
+				fileUpperBound = B_PAGE_SIZE;
 
 			snprintf(regionName, B_OS_NAME_LENGTH, "%s_seg%drw", baseName, i);
 
 			id = vm_map_file(team->id, regionName, (void **)&regionAddress,
-				addressSpec, memUpperBound,
+				addressSpec, fileUpperBound,
 				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 				REGION_PRIVATE_MAP, false, fd,
 				ROUNDDOWN(programHeaders[i].p_offset, B_PAGE_SIZE));
@@ -2181,16 +2187,38 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 			}
 			mappedAreas[i] = id;
 
+			if (memUpperBound > fileUpperBound) {
+				snprintf(regionName, B_OS_NAME_LENGTH, "%s_bss%d", baseName,
+					i);
+
+				virtual_address_restrictions restrictions = {};
+				restrictions.address = regionAddress + fileUpperBound;
+				restrictions.address_specification = B_EXACT_ADDRESS;
+				physical_address_restrictions physicalRestrictions = {};
+				void* bssAddress;
+				area_id bssArea = vm_create_anonymous_area(team->id,
+					regionName, memUpperBound - fileUpperBound, B_NO_LOCK,
+					B_READ_AREA | B_WRITE_AREA | B_KERNEL_READ_AREA
+						| B_KERNEL_WRITE_AREA,
+					0, 0, &restrictions, &physicalRestrictions, true,
+					&bssAddress);
+				if (bssArea < B_OK) {
+					dprintf("error creating the bss area: %s!\n",
+						strerror(bssArea));
+					return B_NOT_AN_EXECUTABLE;
+				}
+			}
+
 			imageInfo.basic_info.data = regionAddress;
 			imageInfo.basic_info.data_size = memUpperBound;
 
 			image->data_region.start = (addr_t)regionAddress;
 			image->data_region.size = memUpperBound;
 
-			// clean garbage brought by mmap (the region behind the file,
+			// clean garbage brought by mmap (the rest of the last file page,
 			// at least parts of it are the bss and have to be zeroed)
 			addr_t start = (addr_t)regionAddress + fileEnd;
-			size_t amount = memUpperBound - fileEnd;
+			size_t amount = fileUpperBound - fileEnd;
 			memset((void *)start, 0, amount);
 		} else {
 			// assume ro/text segment
