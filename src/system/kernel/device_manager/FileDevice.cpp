@@ -77,7 +77,8 @@ struct FileDevice::Cookie {
 FileDevice::FileDevice()
 	:
 	fFD(-1),
-	fFileSize(0)
+	fFileSize(0),
+	fOpenCount(0)
 {
 }
 
@@ -188,6 +189,7 @@ FileDevice::Open(const char* path, int openMode, void** _cookie)
 		return B_NO_MEMORY;
 	}
 
+	atomic_add(&fOpenCount, 1);
 	*_cookie = cookie;
 	return B_OK;
 }
@@ -395,5 +397,6 @@ status_t
 FileDevice::Free(void* _cookie)
 {
 	delete (Cookie*)_cookie;
+	atomic_add(&fOpenCount, -1);
 	return B_OK;
 }

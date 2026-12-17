@@ -46,12 +46,15 @@ public:
 	virtual	status_t		Close(void* cookie);
 	virtual	status_t		Free(void* cookie);
 
+			int32			OpenCount() const { return fOpenCount; }
+
 private:
 	struct Cookie;
 
 private:
 	int						fFD;
 	off_t					fFileSize;
+	int32					fOpenCount;
 };
 
 
