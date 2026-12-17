@@ -47,3 +47,19 @@ devices. Exercise GLTeapot and check the direct swap counts. For RADV
 use the installed Radeon ICD with the windowed Renku surface test.
 The EGL scanout entry points and the render node grants are private to
 these builds. The client bitmap path remains available without a GPU.
+
+## Capture on a Linux SPICE host
+
+Use a single 1280×800 output and a local test domain with SPICE graphics.
+Select the render node used by QEMU for the accelerated test. For example,
+
+```sh
+cc -O2 -Wall capture.c -o capture $(pkg-config --cflags --libs spice-client-glib-2.0 gbm libvirt)
+COMPOSITOR_RENDER_NODE=/dev/dri/renderD129 ./capture renkuos-comp-virgl test.raw 13200
+```
+
+Each record holds a host monotonic timestamp in microseconds (native
+int64) followed by 800 rows of 1280 native 32-bit pixels. Preserve the
+scanout's row order and pixel format when comparing frames. The client
+records each SPICE invalidation or GL draw. It reports mapping counts on
+stderr and fails on an empty capture, a missed GL map or a write error.
