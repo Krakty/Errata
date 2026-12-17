@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 
 class _EXPORT BMailComponent;
@@ -139,6 +140,25 @@ BMailComponent::SetHeaderField(const char* key, const char* value,
 }
 
 
+/*!	Returns whether a MIME header parameter value must be a quoted string:
+	when it is empty, or has a character that is not allowed in a token
+	(RFC 2045: white space, control and non-ASCII characters, and tspecials).
+*/
+static bool
+needs_quoting(const char* value)
+{
+	if (value[0] == '\0')
+		return true;
+
+	for (const unsigned char* c = (const unsigned char*)value; *c != '\0';
+			c++) {
+		if (*c <= ' ' || *c >= 127 || strchr("()<>@,;:\\\"/[]?=", *c) != NULL)
+			return true;
+	}
+	return false;
+}
+
+
 void
 BMailComponent::SetHeaderField(const char* key, BMessage* structure,
 	bool replace_existing)
@@ -168,9 +188,19 @@ BMailComponent::SetHeaderField(const char* key, BMessage* structure,
 
 		structure->FindString(name, &sub_val);
 		value << name << '=';
-		if (BString(sub_val).FindFirst(' ') > 0)
-			value << '\"' << sub_val << "\"; ";
-		else
+		if (needs_quoting(sub_val)) {
+			// A quoted string also keeps the parameter name out of the
+			// RFC 2047 encoded word that a non-ASCII value gets when the
+			// header is rendered: name="=?utf-8?q?...?=" instead of
+			// =?utf-8?q?name=3D...?=, which no mail reader understands.
+			value << '\"';
+			for (const char* c = sub_val; *c != '\0'; c++) {
+				if (*c == '\"' || *c == '\\')
+					value << '\\';
+				value << *c;
+			}
+			value << "\"; ";
+		} else
 			value << sub_val << "; ";
 	}
 
@@ -214,9 +244,17 @@ BMailComponent::HeaderField(const char* key, BMessage* structure,
 	// parenthesis like this, which can appear anywhere white space is: (header comment)
 
 	while (end < string.Length()) {
-		end = string.FindFirst(';', i);
-		if (end < 0)
-			end = string.Length();
+		// find the next ';' outside of a quoted string
+		bool quoted = false;
+		for (end = i; end < string.Length(); end++) {
+			char c = string.ByteAt(end);
+			if (quoted && c == '\\' && end + 1 < string.Length())
+				end++;
+			else if (c == '\"')
+				quoted = !quoted;
+			else if (!quoted && c == ';')
+				break;
+		}
 
 		string.CopyInto(sub_cat, i, end - i);
 		i = end + 1;
@@ -242,10 +280,14 @@ BMailComponent::HeaderField(const char* key, BMessage* structure,
 			// Remove leading spaces from part after the equals sign.
 			while (isspace (end_piece.ByteAt(0)))
 				end_piece.Remove (0 /* index */, 1 /* number of chars */);
-			// Remove quote marks.
+			// Remove quote marks, and the backslash of quoted pairs.
 			if (end_piece.ByteAt(0) == '\"') {
 				end_piece.Remove(0, 1);
 				end_piece.Truncate(end_piece.Length() - 1);
+				for (int32 h = 0; h < end_piece.Length(); h++) {
+					if (end_piece.ByteAt(h) == '\\')
+						end_piece.Remove(h, 1);
+				}
 			}
 			sub_cat.ToLower();
 			structure->AddString(sub_cat.String(), end_piece.String());

@@ -13,3 +13,9 @@ SimpleTest account_without_addon_test :
 
 	: be [ TargetLibstdc++ ] mail
 ;
+
+SimpleTest attachment_name_test :
+	attachment_name_test.cpp
+
+	: be [ TargetLibsupc++ ] mail
+;
