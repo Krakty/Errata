@@ -48,6 +48,9 @@
 struct ipv6_datalink_protocol : net_datalink_protocol {
 	sockaddr_dl	hardware_address;
 	in6_addr	local_address;
+	net_interface_address* multicast_route_address;
+		// the address the interface's ff00::/8 route was added with, or
+		// NULL if it has none
 };
 
 
@@ -407,6 +410,10 @@ ndp_init()
 	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
 		&value, sizeof(value));
 	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
+		&value, sizeof(value));
+	// our own solicitations need not come back to us
+	value = 0;
+	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_LOOP,
 		&value, sizeof(value));
 
 	mutex_init(&sCacheLock, "ndp cache");
@@ -831,6 +838,43 @@ ndp_receive_data(net_buffer* buffer)
 }
 
 
+/*!	Sends a neighbor solicitation out on the interface of \a protocol.
+	It goes to a solicited-node multicast address, which must not need a
+	route: there is none for multicast unless one was added by hand (and
+	which interface it would choose is arbitrary). Without that the
+	solicitation failed with ENETUNREACH, and no neighbor could be resolved,
+	no link-local address ever reached.
+*/
+static status_t
+ndp_send_solicitation(ipv6_datalink_protocol* protocol, net_buffer* buffer)
+{
+	if (sIPv6Protocol == NULL)
+		return B_NO_MEMORY;
+
+	sockaddr_in6 local;
+	ipv6_to_sockaddr(&local, protocol->local_address);
+	net_interface_address* address
+		= sDatalinkModule->get_interface_address((sockaddr*)&local);
+	if (address == NULL)
+		return ENETUNREACH;
+	if (address->interface != protocol->interface) {
+		sDatalinkModule->put_interface_address(address);
+		return ENETUNREACH;
+	}
+
+	// A route to the link: not a host route to our own address, that one
+	// is local and would loop the packet back.
+	net_route route;
+	memset(&route, 0, sizeof(route));
+	route.interface_address = address;
+
+	status_t status = sIPv6Module->send_routed_data(sIPv6Protocol, &route,
+		buffer);
+	sDatalinkModule->put_interface_address(address);
+	return status;
+}
+
+
 static void
 ndp_timer(struct net_timer* timer, void* data)
 {
@@ -899,7 +943,8 @@ ndp_timer(struct net_timer* timer, void* data)
 				break;
 
 			// we're trying to resolve the address, so keep sending requests
-			status_t status = sIPv6Module->send_data(sIPv6Protocol, request);
+			status_t status = ndp_send_solicitation(
+				(ipv6_datalink_protocol*)entry->protocol, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
 
@@ -968,13 +1013,6 @@ ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
 		return B_NO_MEMORY;
 	}
 
-	// this does not work, because multicast for now is only looped back!
-#if FIXME
-	// hack: set to use the correct interface by setting socket option
-	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_IF,
-		&source->sin6_addr, sizeof(in6_addr));
-#endif
-
 	net_buffer* clone = gBufferModule->clone(buffer, true);
 	if (clone == NULL) {
 		entry->ScheduleRemoval();
@@ -983,8 +1021,9 @@ ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
 
 	// send the ICMPv6 packet out
 	TRACE(("Sending Neighbor Solicitation\n"));
-	status = sIPv6Module->send_data(sIPv6Protocol, clone);
+	status = ndp_send_solicitation(protocol, clone);
 	if (status < B_OK) {
+		gBufferModule->free(clone);
 		entry->ScheduleRemoval();
 		return status;
 	}
@@ -1023,6 +1062,7 @@ ipv6_datalink_init(net_interface* interface, net_domain* domain,
 
 	memset(&protocol->hardware_address, 0, sizeof(sockaddr_dl));
 	memset(&protocol->local_address, 0, sizeof(in6_addr));
+	protocol->multicast_route_address = NULL;
 	*_protocol = protocol;
 	return B_OK;
 }
@@ -1085,6 +1125,102 @@ ipv6_datalink_send_data(net_datalink_protocol* _protocol, net_buffer* buffer)
 
 
 
+/*!	Fills in \a route as the multicast route (ff00::/8) through
+	\a address' interface.
+*/
+static void
+multicast_route_for(net_route& route, sockaddr_in6& destination,
+	sockaddr_in6& mask, net_interface_address* address)
+{
+	memset(&destination, 0, sizeof(sockaddr_in6));
+	destination.sin6_family = AF_INET6;
+	destination.sin6_len = sizeof(sockaddr_in6);
+	destination.sin6_addr.s6_addr[0] = 0xff;
+	mask = destination;
+
+	memset(&route, 0, sizeof(net_route));
+	route.destination = (sockaddr*)&destination;
+	route.mask = (sockaddr*)&mask;
+	route.flags = 0;
+	route.interface_address = address;
+}
+
+
+/*!	Gives the interface a multicast route (ff00::/8), as Linux and the BSDs
+	do for every interface that can do IPv6, so that multicast can be sent
+	and received on it (and neighbor discovery and joins on interface 0
+	find an interface) without a route set up by hand. The route belongs
+	to one of the interface's IPv6 addresses, not \a exclude, as a route
+	needs one; it goes away with it, see multicast_route_remove().
+	\a preferred is an IPv6 address being added to the interface, whose
+	local address may not be set yet.
+*/
+static bool
+multicast_route_add_with(ipv6_datalink_protocol* protocol,
+	net_interface_address* address)
+{
+	net_route route;
+	sockaddr_in6 destination;
+	sockaddr_in6 mask;
+	multicast_route_for(route, destination, mask, address);
+	status_t status = sDatalinkModule->add_route(address->domain, &route);
+	if (status != B_OK && status != B_FILE_EXISTS) {
+		dprintf("ipv6_datagram: could not add the multicast route to %s: "
+			"%s\n", protocol->interface->name, strerror(status));
+		return false;
+	}
+
+	// the route keeps its own reference to the address
+	protocol->multicast_route_address = address;
+	return true;
+}
+
+
+static void
+multicast_route_add(ipv6_datalink_protocol* protocol,
+	net_interface_address* exclude = NULL,
+	net_interface_address* preferred = NULL)
+{
+	if (protocol->multicast_route_address != NULL)
+		return;
+	if (preferred != NULL && multicast_route_add_with(protocol, preferred))
+		return;
+
+	net_interface_address* address = NULL;
+	while (sDatalinkModule->get_next_interface_address(protocol->interface,
+			&address)) {
+		if (address == exclude || address->local == NULL
+			|| address->local->sa_family != AF_INET6)
+			continue;
+
+		if (multicast_route_add_with(protocol, address)) {
+			sDatalinkModule->put_interface_address(address);
+			return;
+		}
+	}
+}
+
+
+/*!	Removes the interface's multicast route if it belongs to \a address,
+	or to any address if that is NULL.
+*/
+static void
+multicast_route_remove(ipv6_datalink_protocol* protocol,
+	net_interface_address* address = NULL)
+{
+	net_interface_address* routeAddress = protocol->multicast_route_address;
+	if (routeAddress == NULL || (address != NULL && address != routeAddress))
+		return;
+
+	net_route route;
+	sockaddr_in6 destination;
+	sockaddr_in6 mask;
+	multicast_route_for(route, destination, mask, routeAddress);
+	sDatalinkModule->remove_route(routeAddress->domain, &route);
+	protocol->multicast_route_address = NULL;
+}
+
+
 static status_t
 ipv6_datalink_up(net_datalink_protocol* _protocol)
 {
@@ -1101,15 +1237,21 @@ ipv6_datalink_up(net_datalink_protocol* _protocol)
 		return status;
 	}
 
+	multicast_route_add(protocol);
 	return B_OK;
 }
 
 
 static void
-ipv6_datalink_down(net_datalink_protocol *protocol)
+ipv6_datalink_down(net_datalink_protocol* _protocol)
 {
+	ipv6_datalink_protocol* protocol = (ipv6_datalink_protocol*)_protocol;
+
+	// the interface's routes go away when it goes down
+	multicast_route_remove(protocol);
+
 	// remove local NDP entries from the cache
-	ndp_remove_local((ipv6_datalink_protocol*)protocol);
+	ndp_remove_local(protocol);
 
 	protocol->next->module->interface_down(protocol->next);
 }
@@ -1134,37 +1276,18 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 					if (status != B_OK)
 						return status;
 
-					// add IPv6 multicast route (ff00::/8)
-					sockaddr_in6 socketAddress;
-					memset(&socketAddress, 0, sizeof(sockaddr_in6));
-					socketAddress.sin6_family = AF_INET6;
-					socketAddress.sin6_len = sizeof(sockaddr_in6);
-					socketAddress.sin6_addr.s6_addr[0] = 0xff;
-
-					net_route route;
-					memset(&route, 0, sizeof(net_route));
-					route.destination = (sockaddr*)&socketAddress;
-					route.mask = (sockaddr*)&socketAddress;
-					route.flags = 0;
-					sDatalinkModule->add_route(address->domain, &route);
+					multicast_route_add(protocol, NULL, address);
 				}
 
 				if (oldAddress != NULL && oldAddress->sa_family == AF_INET6) {
 					ndp_remove_local_entry(protocol, oldAddress, true);
 
-					// remove IPv6 multicast route (ff00::/8)
-					sockaddr_in6 socketAddress;
-					memset(&socketAddress, 0, sizeof(sockaddr_in6));
-					socketAddress.sin6_family = AF_INET6;
-					socketAddress.sin6_len = sizeof(sockaddr_in6);
-					socketAddress.sin6_addr.s6_addr[0] = 0xff;
-
-					net_route route;
-					memset(&route, 0, sizeof(net_route));
-					route.destination = (sockaddr*)&socketAddress;
-					route.mask = (sockaddr*)&socketAddress;
-					route.flags = 0;
-					sDatalinkModule->remove_route(address->domain, &route);
+					if (newAddress == NULL) {
+						// the address is removed, and with it the routes it
+						// has: move the multicast route to another one
+						multicast_route_remove(protocol, address);
+						multicast_route_add(protocol, address);
+					}
 				}
 			}
 			break;

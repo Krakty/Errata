@@ -161,6 +161,16 @@ UnixBufferQueue::Writable() const
 }
 
 
+bool
+UnixBufferQueue::IsEmpty() const
+{
+	// An empty datagram is a message without any bytes in the ring buffer.
+	if (fType == UnixFifoType::Datagram)
+		return fDatagrams.IsEmpty();
+	return Readable() == 0;
+}
+
+
 status_t
 UnixBufferQueue::Read(UnixRequest& request)
 {
@@ -453,7 +463,7 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 	TRACE("[%" B_PRId32 "] %p->UnixFifo::Read(%p, %ld, %" B_PRIdBIGTIME ") %d\n",
 		find_thread(NULL), this, vecs, vecCount, timeout, peek);
 
-	if (IsReadShutdown() && fBuffer.Readable() == 0)
+	if (IsReadShutdown() && fBuffer.IsEmpty())
 		RETURN_ERROR(UNIX_FIFO_SHUTDOWN);
 
 	UnixRequest request(vecs, vecCount, NULL, address, peek);
@@ -466,7 +476,7 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 	fReaders.Remove(&request);
 	fReadRequested -= request.TotalSize();
 
-	if (firstInQueue && !fReaders.IsEmpty() && fBuffer.Readable() > 0
+	if (firstInQueue && !fReaders.IsEmpty() && !fBuffer.IsEmpty()
 			&& !IsReadShutdown()) {
 		// There's more to read, other readers, and we were first in the queue.
 		// So we need to notify the others.
@@ -524,8 +534,9 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 		fWriteCondition.NotifyAll();
 	}
 
-	if (request.BytesTransferred() > 0 && !fReaders.IsEmpty()
-			&& !IsReadShutdown()) {
+	bool wroteMessage = request.BytesTransferred() > 0
+		|| (fType == UnixFifoType::Datagram && error == B_OK);
+	if (wroteMessage && !fReaders.IsEmpty() && !IsReadShutdown()) {
 		// We've written something and there are readers. Notify them.
 		fReadCondition.NotifyAll();
 	}
@@ -590,7 +601,7 @@ UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 		RETURN_ERROR(B_WOULD_BLOCK);
 
 	while (fReaders.Head() != &request
-		&& !(IsReadShutdown() && fBuffer.Readable() == 0)) {
+		&& !(IsReadShutdown() && fBuffer.IsEmpty())) {
 		ConditionVariableEntry entry;
 		fReadCondition.Add(&entry);
 
@@ -603,7 +614,7 @@ UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 			RETURN_ERROR(error);
 	}
 
-	if (fBuffer.Readable() == 0) {
+	if (fBuffer.IsEmpty()) {
 		if (IsReadShutdown())
 			RETURN_ERROR(UNIX_FIFO_SHUTDOWN);
 
@@ -616,7 +627,7 @@ UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 
 	// wait for any data to become available
 // TODO: Support low water marks!
-	while (fBuffer.Readable() == 0
+	while (fBuffer.IsEmpty()
 			&& !IsReadShutdown() && !IsWriteShutdown()) {
 		ConditionVariableEntry entry;
 		fReadCondition.Add(&entry);
@@ -630,7 +641,7 @@ UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 			RETURN_ERROR(error);
 	}
 
-	if (fBuffer.Readable() == 0) {
+	if (fBuffer.IsEmpty()) {
 		if (IsReadShutdown())
 			RETURN_ERROR(UNIX_FIFO_SHUTDOWN);
 		if (IsWriteShutdown())
@@ -667,13 +678,14 @@ UnixFifo::_Write(UnixRequest& request, bigtime_t timeout)
 	if (IsReadShutdown())
 		RETURN_ERROR(EPIPE);
 
-	if (request.TotalSize() == 0)
+	// An empty datagram is still a message to queue.
+	if (request.TotalSize() == 0 && fType != UnixFifoType::Datagram)
 		return 0;
 
 	status_t error = B_OK;
 	const size_t minimumWrite = _MinimumWritableSize(request);
 
-	while (error == B_OK && request.BytesRemaining() > 0) {
+	do {
 		// wait for any space to become available
 		while (error == B_OK && fBuffer.Writable() < minimumWrite
 				&& !IsWriteShutdown() && !IsReadShutdown()) {
@@ -699,7 +711,7 @@ UnixFifo::_Write(UnixRequest& request, bigtime_t timeout)
 
 		if (request.BytesTransferred() >= (ssize_t)minimumWrite)
 			break;
-	}
+	} while (error == B_OK && request.BytesRemaining() > 0);
 
 	RETURN_ERROR(error);
 }
@@ -713,7 +725,7 @@ UnixFifo::_WriteNonBlocking(UnixRequest& request)
 	if (fWriters.Head() != &request || fBuffer.Writable() < _MinimumWritableSize(request))
 		RETURN_ERROR(B_WOULD_BLOCK);
 
-	if (request.TotalSize() == 0)
+	if (request.TotalSize() == 0 && fType != UnixFifoType::Datagram)
 		return 0;
 
 	// Write as much as we can.

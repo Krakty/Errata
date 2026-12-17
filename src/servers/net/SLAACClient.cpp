@@ -809,6 +809,21 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 	if (bytes < (ssize_t)sizeof(struct nd_router_advert))
 		return B_BAD_VALUE;
 
+	const uint8* data = buffer;
+	ssize_t length = bytes;
+	bool haveHeader = length >= 40 && (data[0] >> 4) == 6;
+	if (haveHeader)
+		hopLimit = data[7];
+
+	// The raw socket gets every ICMPv6 message for this host (echo replies,
+	// errors, the solicitations of others), not only router advertisements:
+	// skip the others before checking them as one.
+	const uint8* message = haveHeader ? data + 40 : data;
+	ssize_t messageLength = haveHeader ? length - 40 : length;
+	if (messageLength < (ssize_t)sizeof(struct nd_router_advert)
+		|| message[0] != ND_ROUTER_ADVERT)
+		return B_BAD_VALUE;
+
 	// RFC 4861 section 6.1.2: a router advertisement comes from a link-local
 	// address with hop limit 255, so it cannot have been routed here.
 	if (!IN6_IS_ADDR_LINKLOCAL(&from.sin6_addr)) {
@@ -817,11 +832,6 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 		return B_BAD_VALUE;
 	}
 
-	const uint8* data = buffer;
-	ssize_t length = bytes;
-	bool haveHeader = length >= 40 && (data[0] >> 4) == 6;
-	if (haveHeader)
-		hopLimit = data[7];
 	if (hopLimit != 255) {
 		if (hopLimit >= 0) {
 			syslog(LOG_INFO, "slaac %s: RA ignored: hop limit %d\n", Device(),

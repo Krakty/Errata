@@ -299,6 +299,14 @@ Volume::Init(const node_ref& rootDirectoryRef, node_ref& _packageRootRef)
 status_t
 Volume::InitPackages(Listener* listener)
 {
+#ifdef PACKAGE_DAEMON_TEST_DELAY_WATCHING
+	// Test builds only: widen the window between the mount and the start
+	// of the node monitoring, in which package files can be added unseen.
+	INFORM("Volume::InitPackages(): test build, delaying watching by %d us\n",
+		(int)PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+	snooze(PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+#endif
+
 	// node-monitor the volume's packages directory
 	status_t error = watch_node(&PackagesDirectoryRef(), B_WATCH_DIRECTORY,
 		BMessenger(this));
@@ -940,6 +948,14 @@ Volume::_QueueNodeMonitorEvent(const BString& name, bool wasCreated)
 void
 Volume::_ScheduleNodeMonitorEventHandling(bigtime_t delay)
 {
+#ifdef PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE
+	// Test builds only: send the message this many microseconds before the
+	// handling time, as if it had arrived early. Used by
+	// src/tests/servers/package/node_monitor_liveness_test.cpp.
+	if (delay > PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE)
+		delay -= PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE;
+#endif
+
 	BMessage message(kHandleNodeMonitorEvents);
 	status_t error = BMessageRunner::StartSending(this, &message, delay, 1);
 	if (error == B_OK) {
@@ -1228,8 +1244,7 @@ Volume::_GetActivePackages(int fd)
 	_DumpState(fLatestState);
 #endif
 
-	if (fAllPackagesAssumedActive)
-		_HandlePackagesAddedBeforeWatching(request);
+	_HandlePackagesAddedBeforeWatching(request);
 
 	// check whether that matches the expected state
 	if (_CheckActivePackagesMatchLatestState(request)) {
@@ -1302,7 +1317,13 @@ Volume::_HandlePackagesAddedBeforeWatching(
 				break;
 			}
 		}
-		if (!active)
+		// With an activation file, the packages it does not list were not
+		// activated by packagefs either (unless it named a package that is
+		// gone, then packagefs activates all): a stale file, or packages
+		// copied in while the volume was not mounted. Unless the latest state
+		// has them active (a transaction for the next boot), no event will
+		// come for them either.
+		if (!active && (fAllPackagesAssumedActive || !package->IsActive()))
 			addedPackages.AddItem(package);
 	}
 

@@ -3,6 +3,19 @@ SubDir HAIKU_TOP src servers package ;
 UsePrivateSystemHeaders ;
 UsePrivateHeaders app interface shared storage ;
 
+# Test builds only, see src/tests/servers/package/node_monitor_liveness_test.cpp:
+# jam -sPACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE=<microseconds> ...
+if $(PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE) {
+	SubDirC++Flags
+		-DPACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE=$(PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE) ;
+}
+# ... and src/tests/servers/package/unwatched_package_activation_test.cpp:
+# jam -sPACKAGE_DAEMON_TEST_DELAY_WATCHING=<microseconds> ...
+if $(PACKAGE_DAEMON_TEST_DELAY_WATCHING) {
+	SubDirC++Flags
+		-DPACKAGE_DAEMON_TEST_DELAY_WATCHING=$(PACKAGE_DAEMON_TEST_DELAY_WATCHING) ;
+}
+
 Application package_daemon
 	:
 	CommitTransactionHandler.cpp
