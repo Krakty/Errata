@@ -79,6 +79,8 @@ struct rx_queue {
 	::virtio_queue		queue;
 	uint16				index;
 
+	mutex				lock;
+	sem_id				done;
 	rx_slot*			slots;
 	uint16*				freeSlots;
 	uint16				freeCount;
@@ -150,6 +152,7 @@ struct virtio_net_driver_info {
 	mutex					rxLock;
 	sem_id					rxDone;
 	uint32					rxNext;
+	int32					splitRx;
 	bool					rxPosted;
 	int32					closed;
 
@@ -581,20 +584,28 @@ rx_queue_receive(rx_queue* queue)
 
 
 static status_t
-virtio_net_receive(virtio_net_driver_info* info, net_buffer** _buffer)
+virtio_net_receive(virtio_net_driver_info* info, net_buffer** _buffer,
+	rx_queue* selected = NULL)
 {
-	CALLED();
-
-	MutexLocker locker(info->rxLock);
+	// Older stacks poll all rings in turn. In queue mode, a reader only
+	// touches its own ring and sleeps on its own completion semaphore.
+	const uint32 first = selected != NULL ? selected->index : 0;
+	const uint32 end = selected != NULL ? first + 1 : info->pairsCount;
+	const sem_id done = selected != NULL ? selected->done : info->rxDone;
+	MutexLocker locker(selected != NULL ? selected->lock : info->rxLock);
 
 	while (true) {
 		if (atomic_get(&info->closed) != 0)
 			return B_FILE_ERROR;
+		if (selected == NULL && atomic_get(&info->splitRx) != 0)
+			return B_NOT_ALLOWED;
 
-		// take packets from the queues in turn
-		for (uint32 i = 0; i < info->pairsCount; i++) {
-			rx_queue* queue = &info->rxQueues[info->rxNext];
-			info->rxNext = (info->rxNext + 1) % info->pairsCount;
+		for (uint32 i = first; i < end; i++) {
+			rx_queue* queue = selected;
+			if (queue == NULL) {
+				queue = &info->rxQueues[info->rxNext];
+				info->rxNext = (info->rxNext + 1) % info->pairsCount;
+			}
 
 			net_buffer* buffer = rx_queue_receive(queue);
 			if (buffer != NULL) {
@@ -604,35 +615,27 @@ virtio_net_receive(virtio_net_driver_info* info, net_buffer** _buffer)
 			}
 		}
 
-		// Nothing left: refill the rings and wait for an interrupt. Free
-		// what was sent meanwhile, as senders only do it when they send
-		// again.
-		for (uint32 i = 0; i < info->pairsCount; i++) {
+		bool starved = false;
+		for (uint32 i = first; i < end; i++) {
 			tx_queue* txQueue = &info->txQueues[i];
 			if (mutex_trylock(&txQueue->lock) == B_OK) {
 				tx_queue_reclaim(txQueue);
 				mutex_unlock(&txQueue->lock);
 			}
-		}
-
-		bool starved = false;
-		for (uint32 i = 0; i < info->pairsCount; i++)
 			starved |= rx_queue_refill(&info->rxQueues[i], true);
-
+		}
 		if (info->nonblocking)
 			return B_WOULD_BLOCK;
 
 		bool pending = false;
-		for (uint32 i = 0; i < info->pairsCount; i++) {
-			if (info->virtio->queue_enable_interrupt(
-					info->rxQueues[i].queue)) {
+		for (uint32 i = first; i < end; i++) {
+			if (info->virtio->queue_enable_interrupt(info->rxQueues[i].queue))
 				pending = true;
-			}
 		}
 
 		if (!pending) {
 			locker.Unlock();
-			status_t status = acquire_sem_etc(info->rxDone, 1,
+			status_t status = acquire_sem_etc(done, 1,
 				B_CAN_INTERRUPT | (starved ? B_RELATIVE_TIMEOUT : 0),
 				starved ? RX_WAIT_TIMEOUT : 0);
 			if (status != B_OK && status != B_TIMED_OUT
@@ -640,14 +643,9 @@ virtio_net_receive(virtio_net_driver_info* info, net_buffer** _buffer)
 				return status;
 			}
 			locker.Lock();
-
-			// consume the other releases of this round
-			int32 count;
-			if (get_sem_count(info->rxDone, &count) == B_OK && count > 0)
-				acquire_sem_etc(info->rxDone, count, B_RELATIVE_TIMEOUT, 0);
 		}
 
-		for (uint32 i = 0; i < info->pairsCount; i++)
+		for (uint32 i = first; i < end; i++)
 			info->virtio->queue_disable_interrupt(info->rxQueues[i].queue);
 	}
 }
@@ -662,7 +660,8 @@ virtio_net_rxDone(void* driverCookie, void* cookie)
 	// The reader thread processes the queue, and enables the interrupt again
 	// when it is done.
 	info->virtio->queue_disable_interrupt(queue->queue);
-	release_sem_etc(info->rxDone, 1, B_DO_NOT_RESCHEDULE);
+	sem_id done = atomic_get(&info->splitRx) != 0 ? queue->done : info->rxDone;
+	release_sem_etc(done, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -917,6 +916,10 @@ init_rx_queue(virtio_net_driver_info* info, rx_queue* queue, uint16 index)
 	queue->info = info;
 	queue->index = index;
 	queue->partial = NULL;
+	queue->done = create_sem(0, "virtio net rx queue");
+	if (queue->done < 0)
+		return queue->done;
+	mutex_init(&queue->lock, "virtio net rx queue");
 	queue->slotCount = info->virtio->queue_size(queue->queue);
 	queue->slots = new(std::nothrow) rx_slot[queue->slotCount]();
 	queue->freeSlots = new(std::nothrow) uint16[queue->slotCount];
@@ -943,6 +946,10 @@ free_queue_buffers(virtio_net_driver_info* info)
 	if (info->rxQueues != NULL) {
 		for (uint32 i = 0; i < info->maxPairs; i++) {
 			rx_queue& queue = info->rxQueues[i];
+			if (queue.done >= 0) {
+				delete_sem(queue.done);
+				mutex_destroy(&queue.lock);
+			}
 			if (queue.slots != NULL) {
 				for (uint16 j = 0; j < queue.slotCount; j++) {
 					if (queue.slots[j].buffer != NULL)
@@ -1120,6 +1127,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 	}
 	for (uint32 i = 0; i < maxPairs; i++) {
 		memset((void*)&info->rxQueues[i], 0, sizeof(rx_queue));
+		info->rxQueues[i].done = -1;
 		info->rxQueues[i].queue = virtioQueues[i * 2];
 	}
 	info->txQueues = new(std::nothrow) tx_queue[maxPairs];
@@ -1296,8 +1304,10 @@ virtio_net_close(void* cookie)
 	// wake up the reader and waiting senders
 	atomic_set(&info->closed, 1);
 	release_sem_etc(info->rxDone, 1, B_DO_NOT_RESCHEDULE);
-	for (uint32 i = 0; i < info->pairsCount; i++)
+	for (uint32 i = 0; i < info->pairsCount; i++) {
+		release_sem_etc(info->rxQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
 		release_sem_etc(info->txQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
+	}
 
 	return B_OK;
 }
@@ -1493,6 +1503,28 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (!IS_KERNEL_ADDRESS(buffer))
 				return B_BAD_ADDRESS;
 			return virtio_net_send(info, (net_buffer*)buffer);
+
+		case ETHER_GET_RX_QUEUES:
+		{
+			if (!IS_KERNEL_ADDRESS(buffer) || length != sizeof(uint32))
+				return B_BAD_VALUE;
+			MutexLocker locker(info->rxLock);
+			atomic_set(&info->splitRx, 1);
+			*(uint32*)buffer = info->pairsCount;
+			return B_OK;
+		}
+
+		case ETHER_RECEIVE_QUEUE:
+		{
+			if (!IS_KERNEL_ADDRESS(buffer) || length != sizeof(ether_receive_queue))
+				return B_BAD_VALUE;
+			ether_receive_queue* request = (ether_receive_queue*)buffer;
+			if (request->index >= info->pairsCount
+				|| atomic_get(&info->splitRx) == 0)
+				return B_BAD_VALUE;
+			return virtio_net_receive(info, &request->buffer,
+				&info->rxQueues[request->index]);
+		}
 
 		case ETHER_RECEIVE_NET_BUFFER:
 			if (buffer == NULL || length == 0)

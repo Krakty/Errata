@@ -26,9 +26,17 @@ typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;
 typedef DoublyLinkedList<net_device_monitor,
 	DoublyLinkedListCLink<net_device_monitor> > DeviceMonitorList;
 
+struct device_reader {
+	struct net_device_interface* interface;
+	thread_id			thread;
+	uint32				index;
+};
+
+
 struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	struct net_device*	device;
-	thread_id			reader_thread;
+	device_reader*		readers;
+	uint32				reader_count;
 	uint32				up_count;
 		// a device can be brought up by more than one interface
 	int32				ref_count;
@@ -42,6 +50,7 @@ struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	DeviceMonitorList	monitor_funcs;
 
 	DeviceHandlerList	receive_funcs;
+	rw_lock				handler_lock;
 	recursive_lock		receive_lock;
 
 	thread_id			consumer_thread;
