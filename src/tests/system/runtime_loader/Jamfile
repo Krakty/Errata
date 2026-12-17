@@ -11,3 +11,12 @@ SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
 SimpleTest pie_tls_test : pie_tls_test.cpp : [ TargetLibstdc++ ] ;
 ObjectC++Flags pie_tls_test.cpp : -fPIE ;
 LINKFLAGS on pie_tls_test = [ on pie_tls_test return $(LINKFLAGS) ] -pie ;
+
+# Loads copies of a library with dynamic TLS while other threads use dynamic
+# TLS, and reuses the DSO slot of an unloaded library. The module must be next
+# to the program, or its path given as the first argument.
+Addon tls_dlopen_threads_module.so : tls_dlopen_threads_module.c ;
+SimpleTest tls_dlopen_threads_test : tls_dlopen_threads_test.c ;
+MakeLocate tls_dlopen_threads_module.so
+	: [ on tls_dlopen_threads_test return $(LOCATE) ] ;
+Depends tls_dlopen_threads_test : tls_dlopen_threads_module.so ;

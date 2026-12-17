@@ -502,6 +502,9 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	size_t			static_tls_size;	// protected by fLock
 		// initial contents of the static TLS block of every new thread,
 		// copied below its TLS slots; set by the runtime loader
+	size_t			static_tls_reserve;	// protected by fLock
+		// room for static TLS every new thread gets, at least
+		// static_tls_size, so that libraries loaded later can still use it
 
 	void*			commpage_address;
 
