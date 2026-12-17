@@ -248,7 +248,7 @@ MainWindow::MessageReceived(BMessage* message)
 			if (modifiers() & B_SHIFT_KEY) {
 				// We want the icon appended to this window.
 				message->AddBool("append", true);
-				message->AddPointer("window", this);
+				message->AddMessenger("window", BMessenger(this));
 			}
 			be_app->PostMessage(message);
 			break;
@@ -312,7 +312,7 @@ MainWindow::MessageReceived(BMessage* message)
 				openingReferenceImage = false;
 
 			if (emptyDocument || openingReferenceImage)
-				message->AddPointer("window", this);
+				message->AddMessenger("window", BMessenger(this));
 
 			be_app->PostMessage(message);
 			break;
@@ -1279,7 +1279,7 @@ MainWindow::_CreateMenuBar()
 		new BMessage(MSG_OPEN), 'O');
 	fileMenu->AddItem(item);
 	BMessage* appendMessage = new BMessage(MSG_APPEND);
-	appendMessage->AddPointer("window", this);
+	appendMessage->AddMessenger("window", BMessenger(this));
 	item = new BMenuItem(B_TRANSLATE("Append" B_UTF8_ELLIPSIS),
 		appendMessage, 'O', B_SHIFT_KEY);
 	fileMenu->AddItem(item);
