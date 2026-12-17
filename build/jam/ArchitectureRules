@@ -152,6 +152,15 @@ rule ArchitectureSetup architecture
 	# TODO: Temporary work-around. Should be defined in the compiler specs
 	HAIKU_LINKFLAGS_$(architecture) += -Xlinker --no-undefined ;
 
+	# Give user images a DT_GNU_HASH table (with its Bloom filter) for the
+	# runtime loader, and keep the DT_HASH table for anything that reads only
+	# that (core dumps, older tools). The kernel, its add-ons and the boot
+	# loader stay SysV only (see below). The legacy gcc 2 binutils do not
+	# know the option.
+	if $(HAIKU_CC_IS_LEGACY_GCC_$(architecture)) != 1 {
+		HAIKU_LINKFLAGS_$(architecture) += -Xlinker --hash-style=both ;
+	}
+
 	# private shared kernel/libroot headers
 	HAIKU_PRIVATE_SYSTEM_HEADERS_$(architecture)
 		= [ PrivateHeaders $(DOT) system system/arch/$(cpu) ] ;
