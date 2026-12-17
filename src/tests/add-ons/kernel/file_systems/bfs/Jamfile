@@ -8,6 +8,15 @@ SimpleTest bfs_checkfs_concurrent_test :
 	bfs_checkfs_concurrent_test.c
 ;
 
+SimpleTest bfs_file_map_regrow_test :
+	bfs_file_map_regrow_test.c
+;
+
+SimpleTest bfs_rewrite_soak :
+	bfs_rewrite_soak.c
+	: be
+;
+
 SimpleTest bfs_concurrent_grow_test :
 	bfs_concurrent_grow_test.c
 ;
