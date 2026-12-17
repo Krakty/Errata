@@ -2497,12 +2497,28 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_PASTE:
-			FSClipboardPaste(TargetModel());
-			break;
-
 		case kPasteLinksFromClipboard:
-			FSClipboardPaste(TargetModel(), kCreateLink);
+		{
+			// Paste from a folder's context menu goes into that folder
+			// ("refs", see BContainerWindow::ShowContextMenu()).
+			Model* target = TargetModel();
+			Model* folder = NULL;
+			entry_ref ref;
+			if (message->FindRef("refs", &ref) == B_OK) {
+				folder = new(std::nothrow) Model(&ref, true);
+				if (folder != NULL && folder->InitCheck() == B_OK
+					&& folder->IsDirectory()) {
+					target = folder;
+				}
+			}
+
+			if (target != NULL) {
+				FSClipboardPaste(target, message->what == B_PASTE
+					? 0 : kCreateLink);
+			}
+			delete folder;
 			break;
+		}
 
 		case B_CANCEL:
 			if (FSClipboardHasRefs())
