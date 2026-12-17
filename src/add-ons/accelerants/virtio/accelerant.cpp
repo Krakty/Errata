@@ -241,13 +241,51 @@ virtio_gpu_accelerant_update_display(uint32 page, const display_update_rect* rec
 }
 
 
-status_t
-virtio_gpu_accelerant_draw_on_display_page(uint32 page, bool drawing)
+static status_t
+draw_on_page(uint32 page, uint32 drawing)
 {
-	virtio_gpu_draw_on_page draw = { page, drawing ? 1u : 0u };
+	virtio_gpu_draw_on_page draw = { page, drawing };
 	if (ioctl(gInfo->device, VIRTIO_GPU_DRAW_ON_PAGE, &draw, sizeof(draw))
 			!= 0) {
 		return errno;
+	}
+	return B_OK;
+}
+
+
+/*!	Drawing is counted in the info shared with the driver, which app_server
+	does for every change it shows: the driver is only called when its
+	update thread waits for drawing to end, or drawing has to wait for it.
+	The driver sets copy_exclusive before it looks at page_drawers, and
+	drawing counts itself before it looks at copy_exclusive, each with a
+	full barrier: one of the two sees the other.
+*/
+status_t
+virtio_gpu_accelerant_draw_on_display_page(uint32 page, bool drawing)
+{
+	virtio_gpu_shared_info* shared = gInfo->shared_info;
+	if (!gInfo->explicit_updates) {
+		return draw_on_page(page, drawing
+			? VIRTIO_GPU_DRAWING_BEGINS : VIRTIO_GPU_DRAWING_ENDS);
+	}
+
+	if (drawing) {
+		atomic_add(&shared->page_drawers, 1);
+		if (atomic_get(&shared->copy_exclusive) == 0) {
+			atomic_add(&shared->draw_starts, 1);
+			return B_OK;
+		}
+		// The driver copies the page alone: wait for it there.
+		if (atomic_add(&shared->page_drawers, -1) == 1
+			&& atomic_get(&shared->drawers_awaited) != 0) {
+			draw_on_page(page, VIRTIO_GPU_DRAWING_ENDED);
+		}
+		return draw_on_page(page, VIRTIO_GPU_DRAWING_BEGINS);
+	}
+
+	if (atomic_add(&shared->page_drawers, -1) == 1
+		&& atomic_get(&shared->drawers_awaited) != 0) {
+		return draw_on_page(page, VIRTIO_GPU_DRAWING_ENDED);
 	}
 	return B_OK;
 }
@@ -260,6 +298,7 @@ virtio_gpu_accelerant_set_display_updates(uint32 mode)
 			sizeof(mode)) != 0) {
 		return errno;
 	}
+	gInfo->explicit_updates = mode == B_DISPLAY_UPDATES_EXPLICIT;
 	return B_OK;
 }
 

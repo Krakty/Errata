@@ -1835,34 +1835,54 @@ AccelerantHWInterface::_UpdateDisplay(int32 page, const BRegion& region)
 	RenderingBuffer* front = fFrontBuffer.Get();
 	if (front == NULL)
 		return B_NO_INIT;
-	clipping_rect screen = { 0, 0, (int32)front->Width() - 1,
-		(int32)front->Height() - 1 };
+	const int32 right = (int32)front->Width() - 1;
+	const int32 bottom = (int32)front->Height() - 1;
 
-	// The drawing buffer of a turned screen is turned on its way to the
-	// frame buffer: all of the page is sent, rarely as it happens.
-	BRegion update(region);
-	BRegion screenRegion;
-	screenRegion.Set(screen);
-	if (fRotation != 0)
-		update = screenRegion;
-	else
-		update.IntersectWith(&screenRegion);
-
+	// This comes with almost everything drawn: the rectangles are clipped
+	// to the screen one by one rather than as regions, which allocate.
 	const int32 kMaxRects = 64;
 	display_update_rect rects[kMaxRects];
-	int32 count = update.CountRects();
+	int32 count = 0;
+	if (fRotation != 0) {
+		// The drawing buffer of a turned screen is turned on its way to
+		// the frame buffer: all of the page is sent, rarely as it happens.
+		rects[0].left = 0;
+		rects[0].top = 0;
+		rects[0].right = right;
+		rects[0].bottom = bottom;
+		count = 1;
+	} else {
+		// what all of them cover, should there be too many
+		display_update_rect bounds;
+		bounds.left = right + 1;
+		bounds.top = bottom + 1;
+		bounds.right = -1;
+		bounds.bottom = -1;
+		const int32 regionCount = region.CountRects();
+		for (int32 i = 0; i < regionCount; i++) {
+			const clipping_rect rect = region.RectAtInt(i);
+			display_update_rect clipped;
+			clipped.left = max_c(rect.left, 0);
+			clipped.top = max_c(rect.top, 0);
+			clipped.right = min_c(rect.right, right);
+			clipped.bottom = min_c(rect.bottom, bottom);
+			if (clipped.left > clipped.right || clipped.top > clipped.bottom)
+				continue;
+			if (count < kMaxRects)
+				rects[count] = clipped;
+			count++;
+			bounds.left = min_c(bounds.left, clipped.left);
+			bounds.top = min_c(bounds.top, clipped.top);
+			bounds.right = max_c(bounds.right, clipped.right);
+			bounds.bottom = max_c(bounds.bottom, clipped.bottom);
+		}
+		if (count > kMaxRects) {
+			rects[0] = bounds;
+			count = 1;
+		}
+	}
 	if (count == 0)
 		return B_OK;
-	bool useBounds = count > kMaxRects;
-	if (useBounds)
-		count = 1;
-	for (int32 i = 0; i < count; i++) {
-		clipping_rect rect = useBounds ? update.FrameInt() : update.RectAtInt(i);
-		rects[i].left = rect.left;
-		rects[i].top = rect.top;
-		rects[i].right = rect.right;
-		rects[i].bottom = rect.bottom;
-	}
 	return fAccUpdateDisplay(page, rects, count);
 }
 

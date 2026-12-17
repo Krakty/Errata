@@ -202,14 +202,13 @@ typedef struct {
 	int32					readPage;				// -1, or the page the device
 													// is being given
 	ConditionVariable		readCondition;
-	int32					pageDrawers;			// drawing on the page
-													// shown: a copy made
-													// meanwhile is redone
-	ConditionVariable		drawersCondition;
-	uint32					drawStarts;				// times drawing on it
-													// began
-	bool					copyExclusive;			// drawing on it waits
-													// for the copy
+	ConditionVariable		drawersCondition;		// drawing on the page
+													// shown ended; how
+													// much of it there is
+													// is counted in
+													// sharedInfo
+	bool					exclusiveWaited;		// drawing waited for
+													// that copy
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 

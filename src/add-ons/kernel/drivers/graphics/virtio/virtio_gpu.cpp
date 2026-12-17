@@ -865,10 +865,10 @@ static void
 virtio_gpu_pages_read(virtio_gpu_driver_info* info)
 {
 	InterruptsSpinLocker locker(info->updateLock);
-	if (info->readPage < 0 && !info->copyExclusive)
+	if (info->readPage < 0 && atomic_get(&info->sharedInfo->copy_exclusive) == 0)
 		return;
 	info->readPage = -1;
-	info->copyExclusive = false;
+	atomic_set(&info->sharedInfo->copy_exclusive, 0);
 	locker.Unlock();
 	info->readCondition.NotifyAll();
 }
@@ -880,7 +880,7 @@ virtio_gpu_pages_read(virtio_gpu_driver_info* info)
 	means it has read the pages, too. Called by the update thread.
 
 	With \a drawStarts, the copy is only shown if nobody drew on the page
-	while it was made: \a drawStarts is what info->drawStarts was before,
+	while it was made: \a drawStarts is what draw_starts was before,
 	and nobody may have been drawing then. Returns \c false if somebody
 	did; the display is left as it was.
 
@@ -964,7 +964,9 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	bool drawnOn = false;
 	if (mirror && drawStarts != NULL) {
 		InterruptsSpinLocker locker(info->updateLock);
-		drawnOn = info->pageDrawers > 0 || info->drawStarts != *drawStarts;
+		virtio_gpu_shared_info* shared = info->sharedInfo;
+		drawnOn = atomic_get(&shared->page_drawers) > 0
+			|| (uint32)atomic_get(&shared->draw_starts) != *drawStarts;
 	}
 	if (mirror)
 		virtio_gpu_pages_read(info);
@@ -1113,6 +1115,7 @@ virtio_update_thread(void *arg)
 	bigtime_t lastFlip = 0;
 	bigtime_t lastShown = 0;
 	int32 redone = 0;
+	bool stayExclusive = false;
 	while (info->updateThreadRunning) {
 		InterruptsSpinLocker locker(info->updateLock);
 		if (info->explicitOwner == NULL) {
@@ -1176,20 +1179,27 @@ virtio_update_thread(void *arg)
 		// there: the copy waits for it, a refresh at most. That catches a
 		// client that draws on the page it shows, as app_server does
 		// without a compositor.
+		// The client counts its drawing itself, and only wakes this
+		// thread when it ends while drawers_awaited says it waits.
+		virtio_gpu_shared_info* shared = info->sharedInfo;
 		bigtime_t drawnBy = system_time() + info->frameInterval;
-		while (info->pageDrawers > 0 && info->explicitOwner != NULL
-			&& info->updateThreadRunning) {
+		while (atomic_get(&shared->page_drawers) > 0
+			&& info->explicitOwner != NULL && info->updateThreadRunning) {
 			ConditionVariableEntry entry;
 			info->drawersCondition.Add(&entry);
+			atomic_get_and_set(&shared->drawers_awaited, 1);
+			if (atomic_get(&shared->page_drawers) <= 0)
+				break;
 			locker.Unlock();
 			status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT, drawnBy);
 			locker.Lock();
 			if (status == B_TIMED_OUT)
 				break;
 		}
+		atomic_set(&shared->drawers_awaited, 0);
 
 		// Always defer a flip if the shown page is still being drawn.
-		if (flip && info->pageDrawers > 0)
+		if (flip && atomic_get(&info->sharedInfo->page_drawers) > 0)
 			continue;
 
 		// Everything is copied from the newest page. What an older update
@@ -1203,16 +1213,31 @@ virtio_update_thread(void *arg)
 			updates[i].page = page;
 		info->pendingCount = 0;
 		info->readPage = page;
-		const uint32 drawStarts = info->drawStarts;
-		const bool drawnOn = info->pageDrawers > 0;
+		const uint32 drawStarts = atomic_get(&shared->draw_starts);
+		const bool drawnOn = atomic_get(&shared->page_drawers) > 0;
 		// A copy is first made while drawing goes on. If it was drawn on
 		// meanwhile, as when a client draws all the time, the next one
 		// keeps drawing from starting until it is made: once a refresh at
 		// most, and only for as long as the copy takes. Nobody draws as it
-		// starts, so nobody waits for a drawer that waits for it.
-		const bool exclusive = redone > 0 && !drawnOn;
-		info->copyExclusive = exclusive;
+		// starts, so nobody waits for a drawer that waits for it. As long
+		// as drawing keeps waiting for such copies, the next one is made
+		// so at once, rather than after one that would be drawn on too.
+		// The client may begin drawing as the flag is set: either it sees
+		// the flag and waits, or this sees it drawing and doesn't wait.
+		bool exclusive = (redone > 0 || stayExclusive) && !drawnOn;
+		bool exclusiveAbandoned = false;
+		info->exclusiveWaited = false;
+		if (exclusive) {
+			atomic_get_and_set(&shared->copy_exclusive, 1);
+			if (atomic_get(&shared->page_drawers) > 0) {
+				atomic_set(&shared->copy_exclusive, 0);
+				exclusive = false;
+				exclusiveAbandoned = true;
+			}
+		}
 		locker.Unlock();
+		if (exclusiveAbandoned)
+			info->readCondition.NotifyAll();
 
 		const bigtime_t start = system_time();
 		if (!virtio_gpu_show_updates(info, updates, count, true,
@@ -1224,6 +1249,12 @@ virtio_update_thread(void *arg)
 			continue;
 		}
 		redone = 0;
+		if (exclusive) {
+			locker.Lock();
+			stayExclusive = info->exclusiveWaited;
+			locker.Unlock();
+		} else
+			stayExclusive = false;
 		lastUpdate = start;
 		if (flip)
 			lastFlip = lastUpdate;
@@ -1293,25 +1324,42 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 	update thread doesn't copy from the framebuffer while it does. The client
 	only waits for a copy that it drew on before: that one is made again,
 	and drawing waits for it.
+	The client counts its drawing in the shared info itself, and only calls
+	this to wait for such a copy, or to wake the update thread when it waits
+	for drawing to end: drawing on every change shouldn't cost a call into
+	the kernel.
 */
 static status_t
 virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
-	virtio_gpu_handle* handle, bool drawing)
+	virtio_gpu_handle* handle, uint32 drawing)
 {
 	InterruptsSpinLocker locker(info->updateLock);
 	if (info->explicitOwner != handle)
 		return B_NOT_ALLOWED;
 
-	if (!drawing) {
-		if (info->pageDrawers > 0 && --info->pageDrawers == 0) {
+	virtio_gpu_shared_info* shared = info->sharedInfo;
+	if (drawing == VIRTIO_GPU_DRAWING_ENDED) {
+		locker.Unlock();
+		info->drawersCondition.NotifyAll();
+		return B_OK;
+	}
+	if (drawing == VIRTIO_GPU_DRAWING_ENDS) {
+		const int32 drawers = atomic_add(&shared->page_drawers, -1);
+		if (drawers <= 0)
+			atomic_add(&shared->page_drawers, 1);
+		else if (drawers == 1) {
 			locker.Unlock();
 			info->drawersCondition.NotifyAll();
 		}
 		return B_OK;
 	}
+	if (drawing != VIRTIO_GPU_DRAWING_BEGINS)
+		return B_BAD_VALUE;
 
 	bigtime_t timeout = system_time() + 100000;
-	while (info->copyExclusive && info->explicitOwner == handle) {
+	while (atomic_get(&shared->copy_exclusive) != 0
+		&& info->explicitOwner == handle) {
+		info->exclusiveWaited = true;
 		ConditionVariableEntry entry;
 		info->readCondition.Add(&entry);
 		locker.Unlock();
@@ -1321,8 +1369,8 @@ virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
 		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
 			break;
 	}
-	info->pageDrawers++;
-	info->drawStarts++;
+	atomic_add(&shared->page_drawers, 1);
+	atomic_add(&shared->draw_starts, 1);
 	return B_OK;
 }
 
@@ -1343,8 +1391,8 @@ virtio_gpu_set_display_updates(virtio_gpu_driver_info* info,
 		if (info->explicitOwner != NULL && info->explicitOwner != handle)
 			return B_NOT_ALLOWED;
 		info->explicitOwner = NULL;
-		info->pageDrawers = 0;
-		info->copyExclusive = false;
+		atomic_set(&info->sharedInfo->page_drawers, 0);
+		atomic_set(&info->sharedInfo->copy_exclusive, 0);
 	} else
 		return B_BAD_VALUE;
 	locker.Unlock();
@@ -1740,8 +1788,11 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 		info->readCondition.NotifyAll();
 	}
 	info->explicitOwner = NULL;
-	info->pageDrawers = 0;
-	info->copyExclusive = false;
+	if (info->sharedInfo != NULL) {
+		atomic_set(&info->sharedInfo->page_drawers, 0);
+		atomic_set(&info->sharedInfo->copy_exclusive, 0);
+	}
+	info->exclusiveWaited = false;
 	info->drawersCondition.NotifyAll();
 	if (info->retraceSem >= 0) {
 		delete_sem(info->retraceSem);
@@ -1883,8 +1934,11 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	info->updateCondition.Init(info, "virtio_gpu updates");
 	info->readCondition.Init(info, "virtio_gpu page read");
 	info->drawersCondition.Init(info, "virtio_gpu page drawn");
-	info->pageDrawers = 0;
-	info->copyExclusive = false;
+	info->sharedInfo->page_drawers = 0;
+	info->sharedInfo->draw_starts = 0;
+	info->sharedInfo->copy_exclusive = 0;
+	info->sharedInfo->drawers_awaited = 0;
+	info->exclusiveWaited = false;
 	info->firstPending = 0;
 	info->lastPending = 0;
 	info->pendingFlip = false;
@@ -2203,8 +2257,7 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&draw, buffer, sizeof(draw)) != B_OK) {
 				return B_BAD_ADDRESS;
 			}
-			return virtio_gpu_set_page_drawing(info, handle,
-				draw.drawing != 0);
+			return virtio_gpu_set_page_drawing(info, handle, draw.drawing);
 		}
 
 		case VIRTIO_GPU_WAIT_FOR_HOST_DISPLAY:
