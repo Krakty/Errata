@@ -39,6 +39,11 @@ SimpleTest ShutdownAfterRegistrarRestartTest
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest RelaunchAfterRegistrarRestartTest
+	: RelaunchAfterRegistrarRestartTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 
 # libbe_test related stuff
 
