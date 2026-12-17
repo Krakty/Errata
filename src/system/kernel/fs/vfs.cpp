@@ -1208,8 +1208,10 @@ restart:
 		nodeLocker.Unlock();
 		rw_lock_read_unlock(&sVnodeLock);
 		if (!canWait) {
-			dprintf("vnode %" B_PRIdDEV ":%" B_PRIdINO " is busy!\n",
-				mountID, vnodeID);
+			// The caller (the page writer) copes with that: a vnode on its
+			// way out can be busy for long, so don't flood the syslog.
+			TRACE(("vnode %" B_PRIdDEV ":%" B_PRIdINO " is busy!\n",
+				mountID, vnodeID));
 			return B_BUSY;
 		}
 		if (doNotWait || !retry_busy_vnode(tries, mountID, vnodeID))
