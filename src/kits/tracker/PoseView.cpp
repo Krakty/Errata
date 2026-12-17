@@ -10369,18 +10369,21 @@ BPoseView::CheckAutoScroll(BPoint mouseLoc, bool shouldScroll)
 void
 BPoseView::HandleAutoScroll()
 {
-	if (!fShouldAutoScroll)
-		return;
-
 	uint32 buttons;
 	BPoint mouseLoc;
 	GetMouse(&mouseLoc, &buttons);
 
 	if (buttons == 0) {
+		// The drag or the selection is over: back to the normal pulse
+		// rate, also in a view that does not scroll (the Desktop), whose
+		// window would otherwise keep pulsing every 20 ms.
 		fAutoScrollState = kAutoScrollOff;
 		Window()->SetPulseRate(500000);
 		return;
 	}
+
+	if (!fShouldAutoScroll)
+		return;
 
 	switch (fAutoScrollState) {
 		case kWaitForTransition:
