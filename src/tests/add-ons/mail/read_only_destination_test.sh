@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #12599: with the mail folder on a volume mounted read-only,
 # the mail_daemon kept fetching from the server and failed silently: the
