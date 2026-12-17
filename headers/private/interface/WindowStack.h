@@ -34,11 +34,19 @@ public:
 			bool				HasWindow(const BMessenger& window);
 
 private:
-			status_t			_AttachMessenger(const BMessenger& window);
-			status_t			_ReadMessenger(BMessenger& window);
-			status_t			_StartMessage(int32 what);
+								BWindowStack(const BWindowStack& other);
+			BWindowStack&		operator=(const BWindowStack& other);
 
-			BPrivate::PortLink*	fLink;
+			status_t			_AttachMessenger(BPrivate::PortLink* link,
+									const BMessenger& window);
+			status_t			_ReadMessenger(BPrivate::PortLink* link,
+									BMessenger& window);
+			status_t			_StartMessage(BPrivate::PortLink* link,
+									int32 what);
+
+			BMessenger*			fWindow;
+				// the window whose app_server link the stack uses (a
+				// pointer, so that the class keeps its size)
 };
 
 

@@ -24,15 +24,60 @@
 using namespace BPrivate;
 
 
+namespace {
+
+/*!	Locks the window whose app_server link a BWindowStack uses, if that
+	window still exists, for as long as the locker lives.
+*/
+class StackWindowLocker {
+public:
+	StackWindowLocker(const BMessenger* messenger)
+		:
+		fWindow(NULL)
+	{
+		if (messenger == NULL || !messenger->LockTarget())
+			return;
+
+		BLooper* looper = NULL;
+		messenger->Target(&looper);
+		fWindow = dynamic_cast<BWindow*>(looper);
+		if (fWindow == NULL && looper != NULL)
+			looper->Unlock();
+	}
+
+	~StackWindowLocker()
+	{
+		if (fWindow != NULL)
+			fWindow->Unlock();
+	}
+
+	BWindow* Window() const
+	{
+		return fWindow;
+	}
+
+private:
+	BWindow*	fWindow;
+};
+
+}	// namespace
+
+
+// The stack talks to the app_server through the link of the window it was
+// created for. That window may quit while the stack is still in use, so
+// keep a messenger to it instead of its link, and lock it for every call.
+
+
 BWindowStack::BWindowStack(BWindow* window)
+	:
+	fWindow(new(std::nothrow) BMessenger(window))
 {
-	fLink = window->fLink;
 }
 
 
 BWindowStack::~BWindowStack()
 {
-
+	delete fWindow;
 }
 
 
@@ -62,13 +107,17 @@ BWindowStack::AddWindowAt(const BWindow* window, int32 position)
 status_t
 BWindowStack::AddWindowAt(const BMessenger& window, int32 position)
 {
-	_StartMessage(kAddWindowToStack);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return B_BAD_VALUE;
+	PortLink* link = locker.Window()->fLink;
 
-	_AttachMessenger(window);
-	fLink->Attach<int32>(position);
+	_StartMessage(link, kAddWindowToStack);
+	_AttachMessenger(link, window);
+	link->Attach<int32>(position);
 
 	int32 code = B_ERROR;
-	if (fLink->FlushWithReply(code) != B_OK)
+	if (link->FlushWithReply(code) != B_OK)
 		return code;
 
 	return B_OK;
@@ -86,10 +135,15 @@ BWindowStack::RemoveWindow(const BWindow* window)
 status_t
 BWindowStack::RemoveWindow(const BMessenger& window)
 {
-	_StartMessage(kRemoveWindowFromStack);
-	_AttachMessenger(window);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return B_BAD_VALUE;
+	PortLink* link = locker.Window()->fLink;
 
-	if (fLink->Flush() != B_OK)
+	_StartMessage(link, kRemoveWindowFromStack);
+	_AttachMessenger(link, window);
+
+	if (link->Flush() != B_OK)
 		return B_ERROR;
 
 	return B_OK;
@@ -99,32 +153,42 @@ BWindowStack::RemoveWindow(const BMessenger& window)
 status_t
 BWindowStack::RemoveWindowAt(int32 position, BMessenger* window)
 {
-	_StartMessage(kRemoveWindowFromStackAt);
-	fLink->Attach<int32>(position);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return B_BAD_VALUE;
+	PortLink* link = locker.Window()->fLink;
+
+	_StartMessage(link, kRemoveWindowFromStackAt);
+	link->Attach<int32>(position);
 
 	int32 code = B_ERROR;
-	if (fLink->FlushWithReply(code) != B_OK)
+	if (link->FlushWithReply(code) != B_OK)
 		return code;
 
 	if (window == NULL)
 		return B_OK;
 
-	return _ReadMessenger(*window);
+	return _ReadMessenger(link, *window);
 }
 
 
 int32
 BWindowStack::CountWindows()
 {
-	_StartMessage(kCountWindowsOnStack);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return -1;
+	PortLink* link = locker.Window()->fLink;
+
+	_StartMessage(link, kCountWindowsOnStack);
 
 	int32 code = B_ERROR;
-	fLink->FlushWithReply(code);
+	link->FlushWithReply(code);
 	if (code != B_OK)
 		return -1;
 
 	int32 count;
-	if (fLink->Read<int32>(&count) != B_OK)
+	if (link->Read<int32>(&count) != B_OK)
 		return -1;
 
 	return count;
@@ -134,15 +198,20 @@ BWindowStack::CountWindows()
 status_t
 BWindowStack::WindowAt(int32 position, BMessenger& messenger)
 {
-	_StartMessage(kWindowOnStackAt);
-	fLink->Attach<int32>(position);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return B_BAD_VALUE;
+	PortLink* link = locker.Window()->fLink;
+
+	_StartMessage(link, kWindowOnStackAt);
+	link->Attach<int32>(position);
 
 	int32 code = B_ERROR;
-	fLink->FlushWithReply(code);
+	link->FlushWithReply(code);
 	if (code != B_OK)
 		return code;
 
-	return _ReadMessenger(messenger);
+	return _ReadMessenger(link, messenger);
 }
 
 
@@ -157,41 +226,46 @@ BWindowStack::HasWindow(const BWindow* window)
 bool
 BWindowStack::HasWindow(const BMessenger& window)
 {
-	_StartMessage(kStackHasWindow);
-	_AttachMessenger(window);
+	StackWindowLocker locker(fWindow);
+	if (locker.Window() == NULL)
+		return false;
+	PortLink* link = locker.Window()->fLink;
+
+	_StartMessage(link, kStackHasWindow);
+	_AttachMessenger(link, window);
 
 	int32 code = B_ERROR;
-	fLink->FlushWithReply(code);
+	link->FlushWithReply(code);
 	if (code != B_OK)
 		return false;
 
 	bool hasWindow;
-	if (fLink->Read<bool>(&hasWindow) != B_OK)
+	if (link->Read<bool>(&hasWindow) != B_OK)
 		return false;
-		
+
 	return hasWindow;
 }
 
 
 status_t
-BWindowStack::_AttachMessenger(const BMessenger& window)
+BWindowStack::_AttachMessenger(PortLink* link, const BMessenger& window)
 {
 	BMessenger::Private messengerPrivate(const_cast<BMessenger&>(window));
-	fLink->Attach<port_id>(messengerPrivate.Port());
-	fLink->Attach<int32>(messengerPrivate.Token());
-	return fLink->Attach<team_id>(messengerPrivate.Team());
+	link->Attach<port_id>(messengerPrivate.Port());
+	link->Attach<int32>(messengerPrivate.Token());
+	return link->Attach<team_id>(messengerPrivate.Team());
 }
 
 
 status_t
-BWindowStack::_ReadMessenger(BMessenger& window)
+BWindowStack::_ReadMessenger(PortLink* link, BMessenger& window)
 {
 	port_id port;
 	int32 token;
 	team_id team;
-	fLink->Read<port_id>(&port);
-	fLink->Read<int32>(&token);
-	status_t status = fLink->Read<team_id>(&team);
+	link->Read<port_id>(&port);
+	link->Read<int32>(&token);
+	status_t status = link->Read<team_id>(&team);
 	if (status != B_OK)
 		return status;
 	BMessenger::Private messengerPrivate(window);
@@ -201,10 +275,10 @@ BWindowStack::_ReadMessenger(BMessenger& window)
 
 
 status_t
-BWindowStack::_StartMessage(int32 what)
+BWindowStack::_StartMessage(PortLink* link, int32 what)
 {
-	fLink->StartMessage(AS_TALK_TO_DESKTOP_LISTENER);
-	fLink->Attach<int32>(kMagicSATIdentifier);
-	fLink->Attach<int32>(kStacking);
-	return fLink->Attach<int32>(what);
+	link->StartMessage(AS_TALK_TO_DESKTOP_LISTENER);
+	link->Attach<int32>(kMagicSATIdentifier);
+	link->Attach<int32>(kStacking);
+	return link->Attach<int32>(what);
 }
