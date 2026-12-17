@@ -55,6 +55,14 @@ service x-vnd.Haiku-notification_server {
 	on_demand
 }
 
+service x-vnd.RenkuOS-guest_agent {
+	# answers QEMU's guest agent on the virtio-serial port
+	# org.qemu.guest_agent.0, whenever the VM has one
+	launch /system/servers/guest_agent
+	no_safemode
+	legacy
+}
+
 service x-vnd.Haiku-power_daemon {
 	launch /system/servers/power_daemon
 	no_safemode

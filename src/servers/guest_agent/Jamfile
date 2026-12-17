@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src servers guest_agent ;
+
+SubDirSysHdrs $(HAIKU_TOP) headers compatibility bsd ;
+
+Application guest_agent :
+	guest_agent.cpp
+	: network [ TargetLibstdc++ ]
+;
