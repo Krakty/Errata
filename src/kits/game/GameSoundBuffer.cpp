@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <Autolock.h>
 #include <MediaRoster.h>
 #include <MediaAddOn.h>
 #include <MediaTheme.h>
@@ -65,7 +66,8 @@ GameSoundBuffer::GameSoundBuffer(const gs_audio_format * format)
 	fPanLeft(1.0),
 	fPanRight(1.0),
 	fGainRamp(NULL),
-	fPanRamp(NULL)
+	fPanRamp(NULL),
+	fLock("game sound buffer")
 {
 	fConnection = new Connection;
 	fNode = new GameProducer(this, format);
@@ -137,6 +139,8 @@ GameSoundBuffer::SetGain(float gain, bigtime_t duration)
 	if (gain < 0.0 || gain > 1.0)
 		return B_BAD_VALUE;
 
+	BAutolock _(fLock);
+
 	delete fGainRamp;
 	fGainRamp = NULL;
 
@@ -162,6 +166,8 @@ GameSoundBuffer::SetPan(float pan, bigtime_t duration)
 	if (pan < -1.0 || pan > 1.0)
 		return B_BAD_VALUE;
 
+	BAutolock _(fLock);
+
 	delete fPanRamp;
 	fPanRamp = NULL;
 
@@ -186,6 +192,8 @@ status_t
 GameSoundBuffer::GetAttributes(gs_attribute * attributes,
 	size_t attributeCount)
 {
+	BAutolock _(fLock);
+
 	for (size_t i = 0; i < attributeCount; i++) {
 		switch (attributes[i].attribute) {
 			case B_GS_GAIN:
@@ -248,9 +256,10 @@ GameSoundBuffer::SetAttributes(gs_attribute * attributes,
 void
 GameSoundBuffer::Play(void * data, int64 frames)
 {
-	// Mh... should we add some locking?
 	if (!fIsPlaying)
 		return;
+
+	BAutolock _(fLock);
 
 	if (fFormat.channel_count == 2) {
 		float pan[2];
@@ -346,6 +355,8 @@ GameSoundBuffer::UpdateMods()
 void
 GameSoundBuffer::Reset()
 {
+	BAutolock _(fLock);
+
 	fGain = 1.0;
 	delete fGainRamp;
 	fGainRamp = NULL;

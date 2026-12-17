@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests kits game game_sound_destroy_test ;
+
+SimpleTest game_sound_destroy_test
+	: game_sound_destroy_test.cpp
+	: game media be [ TargetLibsupc++ ]
+;
