@@ -4606,10 +4606,10 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 	// page daemon/thief can do their job without problems.
 	size_t reservePages = 2 + context.map->MaxPagesNeededToMap(originalAddress,
 		originalAddress);
+	const int reservePriority = addressSpace == VMAddressSpace::Kernel()
+		? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
 	context.addressSpaceLocker.Unlock();
-	vm_page_reserve_pages(&context.reservation, reservePages,
-		addressSpace == VMAddressSpace::Kernel()
-			? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+	vm_page_reserve_pages(&context.reservation, reservePages, reservePriority);
 
 #ifdef TRACE_FAULTS
 	const bool logFaults = true;
@@ -4617,6 +4617,18 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 	const bool logFaults = !isUser;
 #endif
 	while (true) {
+		// A pass that restarted may have used pages of the reservation: one
+		// it read a page from the store into, which can be evicted again
+		// before the next pass finds it. Top the reservation up, while
+		// nothing is locked, so that every pass has the pages it may need.
+		if (context.reservation.count < reservePages) {
+			vm_page_reservation additional;
+			vm_page_reserve_pages(&additional,
+				reservePages - context.reservation.count, reservePriority);
+			context.reservation.count += additional.count;
+			additional.count = 0;
+		}
+
 		context.addressSpaceLocker.Lock();
 
 		// get the area the fault was in
