@@ -23,6 +23,8 @@
 
 #include <net/if_dl.h>
 #include <net/route.h>
+#include <netinet/in.h>
+#include <netinet6/in6.h>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -663,6 +665,24 @@ get_device_route(struct net_domain* domain, uint32 index, net_route** _route)
 }
 
 
+/*!	Returns whether \a address is an IPv4 or IPv6 multicast address. */
+static bool
+is_multicast_address(const sockaddr* address)
+{
+	if (address == NULL)
+		return false;
+	if (address->sa_family == AF_INET) {
+		return IN_MULTICAST(ntohl(
+			((const sockaddr_in*)address)->sin_addr.s_addr));
+	}
+	if (address->sa_family == AF_INET6) {
+		return IN6_IS_ADDR_MULTICAST(
+			&((const sockaddr_in6*)address)->sin6_addr);
+	}
+	return false;
+}
+
+
 status_t
 get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 {
@@ -682,8 +702,22 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 
 	if (route->interface_address != NULL
 		&& route->interface_address->local != NULL) {
-		status = domain->address_module->update_to(source,
-			route->interface_address->local);
+		if (is_multicast_address(source)) {
+			// A socket bound to a multicast group (mDNS responders bind to
+			// 224.0.0.251:5353) sends from the outgoing interface's address,
+			// as on BSD and Linux: a multicast source address is invalid,
+			// and every receiver, this host included, drops the datagram.
+			// This must happen before the transport protocol computes its
+			// checksum over the pseudo header.
+			uint16 port = domain->address_module->get_port(source);
+			status = domain->address_module->set_to(source,
+				route->interface_address->local);
+			if (status == B_OK)
+				status = domain->address_module->set_port(source, port);
+		} else {
+			status = domain->address_module->update_to(source,
+				route->interface_address->local);
+		}
 	}
 
 	if (status != B_OK)

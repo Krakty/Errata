@@ -23,6 +23,20 @@
 
 #define BFS_IOCTL_UPDATE_BOOT_BLOCK	14204
 
+/* Freezing a volume, for a consistent snapshot of its device: no writes
+ * start, the volume is written back and its log emptied, until the thaw or
+ * the timeout. BFS_IOCTL_FREEZE takes a struct bfs_freeze, the other two no
+ * parameter; BFS_IOCTL_FREEZE_STATUS returns 1 while frozen, otherwise 0.
+ * All three are for root only, on any file or directory of the volume.
+ */
+#define BFS_IOCTL_FREEZE			14210
+#define BFS_IOCTL_THAW				14211
+#define BFS_IOCTL_FREEZE_STATUS		14212
+
+struct bfs_freeze {
+	uint32			timeout;	/* in seconds, 1 - 3600 */
+};
+
 struct update_boot_block {
 	uint32			offset;
 	const uint8*	data;

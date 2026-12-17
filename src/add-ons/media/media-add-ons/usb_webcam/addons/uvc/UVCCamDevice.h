@@ -29,6 +29,7 @@ public:
 									uint32 &height);
 	virtual status_t			AcceptVideoFrame(uint32 &width,
 									uint32 &height);
+	virtual float				FrameRate() const;
 	virtual status_t			PreferredVideoFrame(uint32 &width,
 									uint32 &height);
 	virtual void				AddParameters(BParameterGroup *group,
@@ -51,6 +52,7 @@ private:
 			status_t			_ProbeCommitFormat();
 			status_t			_SelectBestAlternate();
 			status_t			_SelectIdleAlternate();
+			void				_KeepFrameRate();
 			bool				_CanDecodeMJPEG();
 			void				_AddResolutionParameter(
 									BParameterGroup* group);
@@ -118,6 +120,8 @@ private:
 			float				fGain;
 
 			bool				fBinaryBacklightCompensation;
+			uint8				fCameraTerminalID;
+			bool				fHasAutoExposurePriority;
 
 			int					fWBTempAuto;
 			int					fWBCompAuto;
