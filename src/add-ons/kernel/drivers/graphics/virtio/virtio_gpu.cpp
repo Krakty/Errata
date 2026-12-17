@@ -700,9 +700,10 @@ static void
 virtio_gpu_pages_read(virtio_gpu_driver_info* info)
 {
 	InterruptsSpinLocker locker(info->updateLock);
-	if (info->readPage < 0)
+	if (info->readPage < 0 && !info->copyExclusive)
 		return;
 	info->readPage = -1;
+	info->copyExclusive = false;
 	locker.Unlock();
 	info->readCondition.NotifyAll();
 }
@@ -847,6 +848,65 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 }
 
 
+/*!	Adds rectangles of the page shown now to the queue. A rectangle that
+	one already queued covers is left out, and those it covers go: a client
+	that draws the same area again and again has it copied once. Too many
+	are merged into what they cover together. Called with the update lock
+	held.
+*/
+static void
+virtio_gpu_add_pending_locked(virtio_gpu_driver_info* info,
+	const display_update_rect* rects, uint32 count, size_t rectStride)
+{
+	for (uint32 i = 0; i < count; i++) {
+		const display_update_rect& rect = *(const display_update_rect*)
+			((const uint8*)rects + i * rectStride);
+		if (rect.left > rect.right || rect.top > rect.bottom)
+			continue;
+
+		bool covered = false;
+		uint32 kept = 0;
+		for (uint32 j = 0; j < info->pendingCount; j++) {
+			const display_update_rect& queued = info->pendingUpdates[j].rect;
+			if (queued.left <= rect.left && queued.top <= rect.top
+				&& queued.right >= rect.right && queued.bottom >= rect.bottom) {
+				covered = true;
+				break;
+			}
+		}
+		if (covered)
+			continue;
+		for (uint32 j = 0; j < info->pendingCount; j++) {
+			const display_update_rect& queued = info->pendingUpdates[j].rect;
+			if (rect.left <= queued.left && rect.top <= queued.top
+				&& rect.right >= queued.right && rect.bottom >= queued.bottom) {
+				continue;
+			}
+			info->pendingUpdates[kept++] = info->pendingUpdates[j];
+		}
+		info->pendingCount = kept;
+
+		if (info->pendingCount == VIRTIO_GPU_MAX_PENDING_UPDATES) {
+			// Too many: what they cover together goes as one.
+			display_update_rect bounds = rect;
+			for (uint32 j = 0; j < info->pendingCount; j++) {
+				const display_update_rect& queued
+					= info->pendingUpdates[j].rect;
+				bounds.left = min_c(bounds.left, queued.left);
+				bounds.top = min_c(bounds.top, queued.top);
+				bounds.right = max_c(bounds.right, queued.right);
+				bounds.bottom = max_c(bounds.bottom, queued.bottom);
+			}
+			info->pendingUpdates[0].rect = bounds;
+			info->pendingCount = 1;
+		} else
+			info->pendingUpdates[info->pendingCount++].rect = rect;
+	}
+	for (uint32 i = 0; i < info->pendingCount; i++)
+		info->pendingUpdates[i].page = info->shownPage;
+}
+
+
 /*!	Puts updates the update thread took back in the queue, for the page
 	shown now. Called with the update lock held.
 */
@@ -860,26 +920,8 @@ virtio_gpu_requeue_updates_locked(virtio_gpu_driver_info* info,
 	} else if (flip)
 		info->pendingFlip = true;
 
-	if (info->pendingCount + count > VIRTIO_GPU_MAX_PENDING_UPDATES) {
-		display_update_rect bounds = { INT32_MAX, INT32_MAX, INT32_MIN,
-			INT32_MIN };
-		for (uint32 i = 0; i < info->pendingCount + count; i++) {
-			const display_update_rect& rect = i < info->pendingCount
-				? info->pendingUpdates[i].rect
-				: updates[i - info->pendingCount].rect;
-			bounds.left = min_c(bounds.left, rect.left);
-			bounds.top = min_c(bounds.top, rect.top);
-			bounds.right = max_c(bounds.right, rect.right);
-			bounds.bottom = max_c(bounds.bottom, rect.bottom);
-		}
-		info->pendingUpdates[0].rect = bounds;
-		info->pendingCount = 1;
-	} else {
-		for (uint32 i = 0; i < count; i++)
-			info->pendingUpdates[info->pendingCount++].rect = updates[i].rect;
-	}
-	for (uint32 i = 0; i < info->pendingCount; i++)
-		info->pendingUpdates[i].page = info->shownPage;
+	virtio_gpu_add_pending_locked(info, &updates[0].rect, count,
+		sizeof(virtio_gpu_pending_update));
 }
 
 
@@ -990,15 +1032,18 @@ virtio_update_thread(void *arg)
 		info->readPage = page;
 		const uint32 drawStarts = info->drawStarts;
 		const bool drawnOn = info->pageDrawers > 0;
+		// A copy is first made while drawing goes on. If it was drawn on
+		// meanwhile, as when a client draws all the time, the next one
+		// keeps drawing from starting until it is made: once a refresh at
+		// most, and only for as long as the copy takes. Nobody draws as it
+		// starts, so nobody waits for a drawer that waits for it.
+		const bool exclusive = redone > 0 && !drawnOn;
+		info->copyExclusive = exclusive;
 		locker.Unlock();
 
-		// Drawing isn't held up while the page is copied. If it was drawn
-		// on meanwhile, the copy is made again once it isn't, a few times
-		// at most: then it goes as it is, and what was drawn follows with
-		// the next update.
 		const bigtime_t start = system_time();
 		if (!virtio_gpu_show_updates(info, updates, count, true,
-				drawnOn || redone >= 3 ? NULL : &drawStarts)) {
+				drawnOn || exclusive ? NULL : &drawStarts)) {
 			locker.Lock();
 			virtio_gpu_requeue_updates_locked(info, updates, count, flip);
 			locker.Unlock();
@@ -1061,30 +1106,8 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 		info->pendingFlip = true;
 	info->shownPage = page;
 	info->lastPending = system_time();
-	if (info->pendingCount + count > VIRTIO_GPU_MAX_PENDING_UPDATES) {
-		// Too many: what they cover together goes as one.
-		display_update_rect bounds = { INT32_MAX, INT32_MAX, INT32_MIN,
-			INT32_MIN };
-		for (uint32 i = 0; i < info->pendingCount + count; i++) {
-			const display_update_rect& rect = i < info->pendingCount
-				? info->pendingUpdates[i].rect
-				: rects[i - info->pendingCount];
-			bounds.left = min_c(bounds.left, rect.left);
-			bounds.top = min_c(bounds.top, rect.top);
-			bounds.right = max_c(bounds.right, rect.right);
-			bounds.bottom = max_c(bounds.bottom, rect.bottom);
-		}
-		info->pendingUpdates[0].page = page;
-		info->pendingUpdates[0].rect = bounds;
-		info->pendingCount = 1;
-	} else {
-		for (uint32 i = 0; i < count; i++) {
-			virtio_gpu_pending_update& update
-				= info->pendingUpdates[info->pendingCount++];
-			update.page = page;
-			update.rect = rects[i];
-		}
-	}
+	virtio_gpu_add_pending_locked(info, rects, count,
+		sizeof(display_update_rect));
 	locker.Unlock();
 
 	if (first)
@@ -1095,7 +1118,8 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 
 /*!	The client starts or stops drawing on the page that is shown. The
 	update thread doesn't copy from the framebuffer while it does. The client
-	never waits: a copy it drew on meanwhile is made again.
+	only waits for a copy that it drew on before: that one is made again,
+	and drawing waits for it.
 */
 static status_t
 virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
@@ -1113,6 +1137,17 @@ virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
 		return B_OK;
 	}
 
+	bigtime_t timeout = system_time() + 100000;
+	while (info->copyExclusive && info->explicitOwner == handle) {
+		ConditionVariableEntry entry;
+		info->readCondition.Add(&entry);
+		locker.Unlock();
+		status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT,
+			timeout);
+		locker.Lock();
+		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
+			break;
+	}
 	info->pageDrawers++;
 	info->drawStarts++;
 	return B_OK;
@@ -1136,12 +1171,14 @@ virtio_gpu_set_display_updates(virtio_gpu_driver_info* info,
 			return B_NOT_ALLOWED;
 		info->explicitOwner = NULL;
 		info->pageDrawers = 0;
+		info->copyExclusive = false;
 	} else
 		return B_BAD_VALUE;
 	locker.Unlock();
 
 	info->updateCondition.NotifyAll();
 	info->drawersCondition.NotifyAll();
+	info->readCondition.NotifyAll();
 	return B_OK;
 }
 
@@ -1521,6 +1558,7 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 	}
 	info->explicitOwner = NULL;
 	info->pageDrawers = 0;
+	info->copyExclusive = false;
 	info->drawersCondition.NotifyAll();
 	if (info->retraceSem >= 0) {
 		delete_sem(info->retraceSem);
@@ -1666,6 +1704,7 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	info->readCondition.Init(info, "virtio_gpu page read");
 	info->drawersCondition.Init(info, "virtio_gpu page drawn");
 	info->pageDrawers = 0;
+	info->copyExclusive = false;
 	info->firstPending = 0;
 	info->lastPending = 0;
 	info->pendingFlip = false;
