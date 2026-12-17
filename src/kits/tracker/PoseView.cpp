@@ -7769,8 +7769,17 @@ AddPoseRefToMessage(Model* model, BMessage* message)
 		type[0] = '\0';
 		if (info.GetType(type) != B_OK) {
 			BPath path(model->EntryRef());
-			if (path.InitCheck() == B_OK)
-				update_mime_info(path.Path(), false, false, false);
+			if (path.InitCheck() == B_OK
+				&& update_mime_info(path.Path(), false, true, false) == B_OK) {
+				// Identified now, so that the drag bitmap made next shows
+				// the file's icon, not the generic one: the node monitor
+				// would tell the model only once the drag has started.
+				ModelNodeLazyOpener opener(model);
+				if (opener.OpenNode() == B_OK
+					&& model->AttrChanged(kAttrMIMEType)) {
+					IconCache::sIconCache->IconChanged(model);
+				}
+			}
 		}
 	}
 	message->AddRef("refs", model->EntryRef());
