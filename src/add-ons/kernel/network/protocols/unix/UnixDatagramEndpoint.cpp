@@ -281,9 +281,10 @@ UnixDatagramEndpoint::Send(const iovec* vecs, size_t vecCount,
 	ssize_t result = targetFifo->Write(vecs, vecCount, ancillaryData, &sourceAddress,
 		timeout);
 
-	// Notify select()ing readers, if we successfully wrote anything.
+	// Notify select()ing readers, if we queued a datagram (an empty one
+	// included).
 	size_t readable = targetFifo->Readable();
-	bool notifyRead = (readable > 0 && result >= 0);
+	bool notifyRead = (result >= 0 && targetFifo->HasMessage());
 
 	// Notify select()ing writers, if we failed to write anything and there's
 	// still room to write.
@@ -380,7 +381,7 @@ UnixDatagramEndpoint::Receive(const iovec* vecs, size_t vecCount,
 	// Notify select()ing readers, if we failed to read anything and there's
 	// still something left to read.
 	size_t readable = fifo->Readable();
-	bool notifyRead = (result < 0 && readable > 0
+	bool notifyRead = (result < 0 && fifo->HasMessage()
 		&& !fifo->IsReadShutdown());
 
 	// re-lock our endpoint (unlock FIFO to respect locking order)
@@ -452,6 +453,19 @@ UnixDatagramEndpoint::Receivable()
 	ssize_t readable = fReceiveFifo->Readable();
 
 	RETURN_ERROR(readable);
+}
+
+
+bool
+UnixDatagramEndpoint::HasMessage()
+{
+	UnixDatagramEndpointLocker locker(this);
+
+	if (fReceiveFifo == NULL || fShutdownRead)
+		return false;
+
+	UnixFifoLocker fifoLocker(fReceiveFifo);
+	return fReceiveFifo->HasMessage();
 }
 
 

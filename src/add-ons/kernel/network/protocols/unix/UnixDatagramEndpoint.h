@@ -43,6 +43,7 @@ public:
 
 			ssize_t				Sendable() override;
 			ssize_t				Receivable() override;
+			bool				HasMessage() override;
 
 			status_t			SetReceiveBufferSize(size_t size) override;
 			status_t			GetPeerCredentials(ucred* credentials) override;
