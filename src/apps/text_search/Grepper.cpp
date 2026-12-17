@@ -247,6 +247,9 @@ Grepper::_RunnerThread()
 	argv[argc++] = "grep";
 	argv[argc++] = "-n"; // need matching line(s) number(s)
 	argv[argc++] = "-H"; // need filename prefix
+	// Several grep processes write to the same pipe: have each write whole
+	// lines, or their output gets cut and mixed at their buffer boundaries.
+	argv[argc++] = "--line-buffered";
 	if (fTextOnly) {
 		// assume all files are already checked as text files by Files Iterator
 		// so don't let grep consider any of them as binary file

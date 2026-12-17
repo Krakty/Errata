@@ -14,3 +14,12 @@ SimpleTest TextSearchUpdateUnmatchedTest :
 	Model.cpp
 	: be localestub textencoding shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest TextSearchParallelOutputTest :
+	ParallelOutputTest.cpp
+	ChangesIterator.cpp
+	FileIterator.cpp
+	Grepper.cpp
+	Model.cpp
+	: be localestub textencoding shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
