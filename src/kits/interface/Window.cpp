@@ -1670,8 +1670,12 @@ BWindow::Zoom()
 
 	// inset towards center vertically first to see if there will be room
 	// above or below Deskbar
-	if (zoomArea.Height() > maxZoomHeight)
-		zoomArea.InsetBy(0, roundf((zoomArea.Height() - maxZoomHeight) / 2));
+	// (Move one edge and place the other: insetting both sides by the
+	// rounded half of an odd difference would end a pixel short.)
+	if (zoomArea.Height() > maxZoomHeight) {
+		zoomArea.top += floorf((zoomArea.Height() - maxZoomHeight) / 2);
+		zoomArea.bottom = zoomArea.top + maxZoomHeight;
+	}
 
 	if (zoomArea.top > deskbarFrame.bottom
 		|| zoomArea.bottom < deskbarFrame.top) {
@@ -1682,8 +1686,10 @@ BWindow::Zoom()
 	}
 
 	// inset towards center
-	if (zoomArea.Width() > maxZoomWidth)
-		zoomArea.InsetBy(roundf((zoomArea.Width() - maxZoomWidth) / 2), 0);
+	if (zoomArea.Width() > maxZoomWidth) {
+		zoomArea.left += floorf((zoomArea.Width() - maxZoomWidth) / 2);
+		zoomArea.right = zoomArea.left + maxZoomWidth;
+	}
 
 	// Un-Zoom
 
