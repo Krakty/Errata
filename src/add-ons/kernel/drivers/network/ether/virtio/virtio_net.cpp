@@ -155,6 +155,10 @@ struct virtio_net_driver_info {
 	int32					splitRx;
 	bool					rxPosted;
 	int32					closed;
+	int32					removed;
+		// the device is being unplugged
+	int32					deviceID;
+		// of net/virtio/<deviceID>
 
 	::virtio_queue			ctrlQueue;
 	mutex					ctrlLock;
@@ -597,6 +601,10 @@ virtio_net_receive(virtio_net_driver_info* info, net_buffer** _buffer,
 	MutexLocker locker(selected != NULL ? selected->lock : info->rxLock);
 
 	while (true) {
+		// The stack takes the interface down when its reader gets
+		// B_DEVICE_NOT_FOUND, and closes the device.
+		if (atomic_get(&info->removed) != 0)
+			return B_DEVICE_NOT_FOUND;
 		if (atomic_get(&info->closed) != 0)
 			return B_FILE_ERROR;
 		if (selected == NULL && atomic_get(&info->splitRx) != 0)
@@ -729,6 +737,8 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 
 	if (buffer->size < ETHER_HEADER_LENGTH)
 		return B_BAD_VALUE;
+	if (atomic_get(&info->removed) != 0)
+		return B_DEVICE_NOT_FOUND;
 
 	const uint32 offloadFlags = buffer->buffer_flags
 		& (NET_BUFFER_L4_CHECKSUM_PARTIAL | NET_BUFFER_TCP_SEGMENTATION
@@ -824,6 +834,11 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 	tx_queue_reclaim(queue);
 	while (queue->freeCount == 0
 		|| info->virtio->queue_free_count(queue->queue) < descriptorsNeeded) {
+		if (atomic_get(&info->removed) != 0) {
+			if (compacted != NULL)
+				sBufferModule->free(compacted);
+			return B_DEVICE_NOT_FOUND;
+		}
 		if (info->nonblocking || atomic_get(&info->closed) != 0) {
 			if (compacted != NULL)
 				sBufferModule->free(compacted);
@@ -1307,6 +1322,20 @@ virtio_net_open(void* _info, const char* path, int openMode, void** _cookie)
 }
 
 
+/*!	Wakes up the readers and the senders waiting for room, so that they
+	see that the device was closed or removed.
+*/
+static void
+wake_waiters(virtio_net_driver_info* info)
+{
+	release_sem_etc(info->rxDone, 1, B_DO_NOT_RESCHEDULE);
+	for (uint32 i = 0; i < info->pairsCount; i++) {
+		release_sem_etc(info->rxQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
+		release_sem_etc(info->txQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
+	}
+}
+
+
 static status_t
 virtio_net_close(void* cookie)
 {
@@ -1315,13 +1344,8 @@ virtio_net_close(void* cookie)
 
 	virtio_net_driver_info* info = handle->info;
 
-	// wake up the reader and waiting senders
 	atomic_set(&info->closed, 1);
-	release_sem_etc(info->rxDone, 1, B_DO_NOT_RESCHEDULE);
-	for (uint32 i = 0; i < info->pairsCount; i++) {
-		release_sem_etc(info->rxQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
-		release_sem_etc(info->txQueues[i].done, 1, B_DO_NOT_RESCHEDULE);
-	}
+	wake_waiters(info);
 
 	return B_OK;
 }
@@ -1619,6 +1643,7 @@ virtio_net_init_driver(device_node* node, void** cookie)
 	info->linkStateSem = -1;
 	info->rxDone = -1;
 	info->ctrlArea = -1;
+	info->deviceID = -1;
 
 	*cookie = info;
 	return B_OK;
@@ -1630,7 +1655,27 @@ virtio_net_uninit_driver(void* _cookie)
 {
 	CALLED();
 	virtio_net_driver_info* info = (virtio_net_driver_info*)_cookie;
+
+	// A device plugged in again gets the same number.
+	if (info->deviceID >= 0)
+		sDeviceManager->free_id(VIRTIO_NET_DEVICE_ID_GENERATOR, info->deviceID);
 	free(info);
+}
+
+
+/*!	The device is about to be unplugged (its PCI slot is to be ejected). The
+	readers of the stack get B_DEVICE_NOT_FOUND, the stack then takes the
+	interface down and closes the device, and only then can the device
+	manager uninitialize the driver and let the device leave its slot.
+*/
+static void
+virtio_net_removed(void* _cookie)
+{
+	CALLED();
+	virtio_net_driver_info* info = (virtio_net_driver_info*)_cookie;
+
+	atomic_set(&info->removed, 1);
+	wake_waiters(info);
 }
 
 
@@ -1651,8 +1696,13 @@ virtio_net_register_child_devices(void* _cookie)
 
 	status = sDeviceManager->publish_device(info->node, name,
 		VIRTIO_NET_DEVICE_MODULE_NAME);
+	if (status != B_OK) {
+		sDeviceManager->free_id(VIRTIO_NET_DEVICE_ID_GENERATOR, id);
+		return status;
+	}
 
-	return status;
+	info->deviceID = id;
+	return B_OK;
 }
 
 
@@ -1701,7 +1751,7 @@ struct driver_module_info sVirtioNetDriver = {
 	virtio_net_uninit_driver,
 	virtio_net_register_child_devices,
 	NULL,	// rescan
-	NULL,	// removed
+	virtio_net_removed,
 };
 
 module_info* modules[] = {
