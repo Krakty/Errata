@@ -830,6 +830,8 @@ device_control_from_user(interface_protocol* protocol, int32 option,
 		case ETHER_SET_LINK_STATE_SEM:
 		case ETHER_SEND_NET_BUFFER:
 		case ETHER_RECEIVE_NET_BUFFER:
+		case ETHER_GET_RX_QUEUES:
+		case ETHER_RECEIVE_QUEUE:
 			// only for the stack itself
 			return B_NOT_ALLOWED;
 

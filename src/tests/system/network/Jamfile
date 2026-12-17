@@ -10,6 +10,7 @@ SimpleTest udp_disconnect_test : udp_disconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_segment_test : udp_segment_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -55,6 +56,7 @@ SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_iovec_test : empty_iovec_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_datagram_poll_test : empty_datagram_poll_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -92,6 +94,9 @@ SimpleTest unix_stream_rights_test : unix_stream_rights_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_connection_test : tcp_connection_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_inherit_buffers_test : tcp_inherit_buffers_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_reset_send_test : tcp_reset_send_test.cpp

@@ -29,6 +29,8 @@ enum net_buffer_flags {
 	// the headers. Implies NET_BUFFER_L4_CHECKSUM_PARTIAL. Only used if the
 	// device has NET_DEVICE_OFFLOAD_TSO_*.
 	NET_BUFFER_TCP_SEGMENTATION = (1 << 3),
+	// Separate UDP datagrams with segment_size payload bytes (last may be short).
+	NET_BUFFER_UDP_SEGMENTATION = (1 << 4),
 };
 
 
@@ -53,7 +55,7 @@ typedef struct net_buffer {
 	uint8					protocol;
 	uint16					buffer_flags;
 	uint16					segment_size;
-		// with NET_BUFFER_TCP_SEGMENTATION
+		// with NET_BUFFER_TCP_SEGMENTATION or NET_BUFFER_UDP_SEGMENTATION
 } net_buffer;
 
 struct ancillary_data_container;

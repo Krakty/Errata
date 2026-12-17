@@ -36,6 +36,7 @@
 #include <team.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
+#include <util/atomic.h>
 #include <util/list.h>
 
 #include "EndpointManager.h"
@@ -439,6 +440,7 @@ state_needs_finish(int32 state)
 TCPEndpoint::TCPEndpoint(net_socket* socket)
 	:
 	ProtocolSocket(socket),
+	fPendingAck(NULL),
 	fManager(NULL),
 	fOptions(0),
 	fSendWindowShift(0),
@@ -463,6 +465,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fReceiveWindow(socket->receive.buffer_size),
 	fReceiveMaxSegmentSize(TCP_DEFAULT_MAX_SEGMENT_SIZE),
 	fReceiveQueue(socket->receive.buffer_size),
+	fFinishReceived(false),
 	fSmoothedRoundTripTime(-1),
 	fRoundTripVariation(0),
 	fSendTime(0),
@@ -471,6 +474,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fRetransmitInitialCount(0),
 	fPolicyTeam(-1),
 	fPolicyRecheck(0),
+	fLastTimestampTime(0),
 	fReceivedTimestamp(0),
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
@@ -883,6 +887,21 @@ TCPEndpoint::Shutdown(int direction)
 
 
 /*!	Puts data contained in \a buffer into send buffer */
+// Only the owner of fLock can open and close the slot. A receiver may
+// replace the marker with one checked, header-only ACK. The buffer itself
+// carries the options, so neither side needs to allocate or wait for a copy.
+static net_buffer sAcceptAck;
+
+
+bool
+TCPEndpoint::DeferAcknowledge(net_buffer* buffer)
+{
+	return atomic_pointer_get(&fPendingAck) == &sAcceptAck
+		&& atomic_pointer_test_and_set(&fPendingAck, buffer, &sAcceptAck)
+			== &sAcceptAck;
+}
+
+
 status_t
 TCPEndpoint::SendData(net_buffer *buffer)
 {
@@ -970,7 +989,25 @@ TCPEndpoint::SendData(net_buffer *buffer)
 	if ((flags & MSG_EOF) != 0)
 		_Disconnect(false);
 
-	_SendQueued(force);
+	if (fState != ESTABLISHED || force) {
+		_SendQueued(force);
+		return B_OK;
+	}
+
+	// Only publish for the final send, never across a condition wait.
+	// Process the ACK with the normal TCP state machine before dropping
+	// fLock. A second ACK takes the lock and therefore follows this one.
+	atomic_pointer_set(&fPendingAck, &sAcceptAck);
+	_SendQueued();
+	net_buffer* ack = atomic_pointer_get_and_set<net_buffer>(&fPendingAck, NULL);
+	if (ack != &sAcceptAck) {
+		NetBufferHeaderReader<tcp_header> header(ack);
+		tcp_segment_header segment(TCP_FLAG_ACKNOWLEDGE);
+		tcp_read_segment(segment, header.Data(), ack);
+		int32 action = _SegmentReceived(segment, ack);
+		ASSERT((action & (DROP | REDISPATCH | RESET)) == DROP);
+		gBufferModule->free(ack);
+	}
 
 	return B_OK;
 }
@@ -1775,9 +1812,16 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	fOptions = parent->fOptions;
 	fAcceptSemaphore = parent->fAcceptSemaphore;
-	// an SO_SNDBUF set on the listening socket applies to its connections
-	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
-		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
+
+	// socket_spawn_pending() copies the listener's limits after the
+	// endpoint constructor has initialized its queues.
+	fSendQueue.SetMaxBytes(socket->send.buffer_size);
+	fReceiveQueue.SetMaxBytes(socket->receive.buffer_size);
+	fReceiveWindow = socket->receive.buffer_size;
+	const uint32 autoFlags = FLAG_AUTO_SEND_BUFFER_SIZE
+		| FLAG_AUTO_RECEIVE_BUFFER_SIZE;
+	fFlags = (fFlags & ~autoFlags) | (parent->fFlags & autoFlags);
+
 	// A connection accepted is a connection like one connected: once it has
 	// ended, reading and writing fail at once, and select()/poll() have to
 	// report that, or they wait forever.
@@ -2319,6 +2363,22 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 {
 	MutexLocker locker(fLock);
 
+	int32 segmentAction = _SegmentReceived(segment, buffer);
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+
+		locker.Unlock();
+		if (gSocketModule->release_socket(socket))
+			segmentAction |= DELETED_ENDPOINT;
+	}
+
+	return segmentAction;
+}
+
+
+int32
+TCPEndpoint::_SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
+{
 	TRACE("SegmentReceived(): buffer %p (%" B_PRIu32 " bytes) address %s "
 		"to %s flags %#" B_PRIx8 ", seq %" B_PRIu32 ", ack %" B_PRIu32
 		", wnd %" B_PRIu32, buffer, buffer->size, PrintAddress(buffer->source),
@@ -2373,14 +2433,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
-	}
-
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-
-		locker.Unlock();
-		if (gSocketModule->release_socket(socket))
-			segmentAction |= DELETED_ENDPOINT;
 	}
 
 	return segmentAction;
@@ -2449,7 +2501,12 @@ TCPEndpoint::_PrepareSendSegment()
 		if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0) {
 			segment.options |= TCP_HAS_TIMESTAMPS;
 			segment.timestamp_reply = fReceivedTimestamp;
-			segment.timestamp_value = tcp_now();
+
+			// The SYN and its final ACK may run on different CPUs. A clock
+			// that steps back even one tick makes PAWS reject the ACK. Clamp
+			// before narrowing so the wire timestamp can still wrap normally.
+			fLastTimestampTime = max_c(fLastTimestampTime, system_time());
+			segment.timestamp_value = fLastTimestampTime / kTimestampFactor;
 		}
 
 		if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0

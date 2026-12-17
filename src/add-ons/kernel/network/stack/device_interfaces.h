@@ -20,7 +20,8 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	int32				type;
 	void*				cookie;
 	int32				calls;
-		// calls in progress; the consumer makes them without receive_lock
+		// calls in progress; the receive threads make them without
+		// handler_lock
 	bool				removed;
 		// unregistered during a call: no longer in the list
 	bool				awaited;
@@ -32,9 +33,17 @@ typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;
 typedef DoublyLinkedList<net_device_monitor,
 	DoublyLinkedListCLink<net_device_monitor> > DeviceMonitorList;
 
+struct device_reader {
+	struct net_device_interface* interface;
+	thread_id			thread;
+	uint32				index;
+};
+
+
 struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	struct net_device*	device;
-	thread_id			reader_thread;
+	device_reader*		readers;
+	uint32				reader_count;
 	uint32				up_count;
 		// a device can be brought up by more than one interface
 	int32				ref_count;
@@ -48,6 +57,7 @@ struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	DeviceMonitorList	monitor_funcs;
 
 	DeviceHandlerList	receive_funcs;
+	rw_lock				handler_lock;
 	recursive_lock		receive_lock;
 
 	thread_id			consumer_thread;

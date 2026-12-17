@@ -13,15 +13,19 @@
 #include "stack_private.h"
 #include "utility.h"
 
+#include <ether_driver.h>
 #include <net_device.h>
+#include <smp.h>
 
 #include <condition_variable.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 
+#include <AutoDeleter.h>
 #include <KernelExport.h>
 
 #include <net/if_dl.h>
+#include <net/if_types.h>
 #include <netinet/in.h>
 #include <new>
 #include <stdio.h>
@@ -43,20 +47,96 @@ static DeviceInterfaceList sInterfaces;
 static uint32 sDeviceIndex;
 
 
-/*!	A service thread for each device interface. It just reads as many packets
-	as available, deframes them, and puts them into the receive queue of the
-	device interface.
+/*!	Whether the current thread is one that calls the device handlers of
+	\a interface: its consumer thread or one of its reader threads.
+	The caller holds the interface's handler_lock.
 */
-static status_t
-device_reader_thread(void* _interface)
+static bool
+is_receive_thread(net_device_interface* interface)
 {
-	net_device_interface* interface = (net_device_interface*)_interface;
+	thread_id thread = find_thread(NULL);
+	if (thread == interface->consumer_thread)
+		return true;
+	for (uint32 i = 0; i < interface->reader_count; i++) {
+		if (interface->readers[i].thread == thread)
+			return true;
+	}
+	return false;
+}
+
+
+static void
+deliver_frame(net_device_interface* interface, net_buffer* buffer)
+{
+	sockaddr_dl& linkAddress = *(sockaddr_dl*)buffer->source;
+	int32 genericType = buffer->type;
+	int32 specificType = B_NET_FRAME_TYPE(linkAddress.sdl_type,
+		ntohs(linkAddress.sdl_e_type));
+	buffer->index = interface->device->index;
+
+	// The handlers are called without handler_lock: they lock the interface,
+	// and the interface's lock is held while a handler is registered (when a
+	// domain's datalink protocols are set up, as for IPv6 once SLAAC asks for
+	// the link-local address), so holding it here would invert the lock
+	// order. A handler in a call is counted; it is not deleted, and its
+	// cookie stays valid, until all calls are over. Unrelated IP flows still
+	// run concurrently, the reader threads only share the read lock.
+	ReadLocker locker(interface->handler_lock);
+	net_device_handler* handler = interface->receive_funcs.First();
+	while (handler != NULL) {
+		if (handler->type != genericType && handler->type != specificType) {
+			handler = interface->receive_funcs.GetNext(handler);
+			continue;
+		}
+
+		atomic_add(&handler->calls, 1);
+		locker.Unlock();
+
+		// If the handler returns B_OK, it consumed the buffer - first
+		// handler wins.
+		bool consumed = handler->func(handler->cookie, interface->device,
+			buffer) == B_OK;
+
+		locker.Lock();
+		bool last = atomic_add(&handler->calls, -1) == 1;
+		if (handler->removed) {
+			// Unregistered meanwhile, so no longer in the list. It is
+			// deleted by whoever is waiting for the calls to end, or by the
+			// last call, if a receive thread unregistered it from within one.
+			if (handler->awaited)
+				sHandlerCallsCondition.NotifyAll();
+			else if (last)
+				delete handler;
+			handler = NULL;
+		} else
+			handler = interface->receive_funcs.GetNext(handler);
+
+		if (consumed)
+			return;
+	}
+	locker.Unlock();
+	gNetBufferModule.free(buffer);
+}
+
+
+static status_t
+device_reader_thread(void* cookie)
+{
+	device_reader* reader = (device_reader*)cookie;
+	net_device_interface* interface = reader->interface;
 	net_device* device = interface->device;
+	const bool queued = reader->index != UINT32_MAX;
 	status_t status = B_OK;
 
 	while ((device->flags & IFF_UP) != 0) {
 		net_buffer* buffer;
-		status = device->module->receive_data(device, &buffer);
+		if (queued) {
+			ether_receive_queue request = { reader->index, NULL };
+			status = device->module->control(device, ETHER_RECEIVE_QUEUE,
+				&request, sizeof(request));
+			buffer = request.buffer;
+		} else
+			status = device->module->receive_data(device, &buffer);
 		if (status == B_OK) {
 			// feed device monitors
 			if (atomic_get(&interface->monitor_count) > 0)
@@ -71,7 +151,13 @@ device_reader_thread(void* _interface)
 			}
 
 			const size_t packetSize = buffer->size;
-			status = fifo_enqueue_buffer(&interface->receive_queue, buffer);
+			// Keep a flow on the device queue that received it. Other
+			// frame protocols retain their single consumer.
+			if (queued && (buffer->type == B_NET_FRAME_TYPE_IPV4
+					|| buffer->type == B_NET_FRAME_TYPE_IPV6)) {
+				deliver_frame(interface, buffer);
+			} else
+				status = fifo_enqueue_buffer(&interface->receive_queue, buffer);
 			if (status == B_OK) {
 				atomic_add((int32*)&device->stats.receive.packets, 1);
 				atomic_add64((int64*)&device->stats.receive.bytes, packetSize);
@@ -99,7 +185,6 @@ static status_t
 device_consumer_thread(void* _interface)
 {
 	net_device_interface* interface = (net_device_interface*)_interface;
-	net_device* device = interface->device;
 	net_buffer* buffer;
 
 	while (atomic_get(&interface->ref_count) > 0) {
@@ -116,60 +201,10 @@ device_consumer_thread(void* _interface)
 			// delivered locally.
 			buffer->index = interface->device->index;
 			if (buffer->interface_address->domain->module->receive_data(buffer)
-					== B_OK)
-				buffer = NULL;
-		} else {
-			sockaddr_dl& linkAddress = *(sockaddr_dl*)buffer->source;
-			int32 genericType = buffer->type;
-			int32 specificType = B_NET_FRAME_TYPE(linkAddress.sdl_type,
-				ntohs(linkAddress.sdl_e_type));
-
-			buffer->index = interface->device->index;
-
-			// Find handler for this packet. The handlers are called without
-			// receive_lock: they lock the interface, and the interface's
-			// lock is held while a handler is registered (when a domain's
-			// datalink protocols are set up, as for IPv6 once SLAAC asks
-			// for the link-local address), so holding it here inverted the
-			// lock order. A handler in a call stays in the list, and is
-			// not deleted, until the call is over.
-
-			RecursiveLocker locker(interface->receive_lock);
-
-			net_device_handler* handler = interface->receive_funcs.First();
-			while (buffer != NULL && handler != NULL) {
-				if (handler->type != genericType
-					&& handler->type != specificType) {
-					handler = interface->receive_funcs.GetNext(handler);
-					continue;
-				}
-
-				handler->calls++;
-				locker.Unlock();
-
-				// If the handler returns B_OK, it consumed the buffer - first
-				// handler wins.
-				if (handler->func(handler->cookie, device, buffer) == B_OK)
-					buffer = NULL;
-
-				locker.Lock();
-				handler->calls--;
-				if (handler->removed) {
-					// Unregistered meanwhile, so no longer in the list. It is
-					// deleted by whoever is waiting for the call to end, or
-					// here, if it unregistered itself.
-					if (handler->awaited)
-						sHandlerCallsCondition.NotifyAll();
-					else if (handler->calls == 0)
-						delete handler;
-					break;
-				}
-				handler = interface->receive_funcs.GetNext(handler);
-			}
-		}
-
-		if (buffer != NULL)
-			gNetBufferModule.free(buffer);
+					!= B_OK)
+				gNetBufferModule.free(buffer);
+		} else
+			deliver_frame(interface, buffer);
 	}
 
 	return B_OK;
@@ -210,6 +245,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 	if (interface == NULL)
 		return NULL;
 
+	rw_lock_init(&interface->handler_lock, "device handlers");
 	recursive_lock_init(&interface->receive_lock, "device interface receive");
 	recursive_lock_init(&interface->monitor_lock, "device interface monitors");
 
@@ -229,7 +265,8 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 
 	snprintf(name, sizeof(name), "%s consumer", device->name);
 
-	interface->reader_thread   = -1;
+	interface->readers = NULL;
+	interface->reader_count = 0;
 	interface->consumer_thread = spawn_kernel_thread(device_consumer_thread,
 		name, B_DISPLAY_PRIORITY, interface);
 	if (interface->consumer_thread < B_OK)
@@ -246,6 +283,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 error2:
 	uninit_fifo(&interface->receive_queue);
 error1:
+	rw_lock_destroy(&interface->handler_lock);
 	recursive_lock_destroy(&interface->receive_lock);
 	recursive_lock_destroy(&interface->monitor_lock);
 	delete interface;
@@ -283,7 +321,9 @@ dump_device_interface(int argc, char** argv)
 		= (net_device_interface*)parse_expression(argv[1]);
 
 	kprintf("device:            %p\n", interface->device);
-	kprintf("reader_thread:     %" B_PRId32 "\n", interface->reader_thread);
+	for (uint32 i = 0; i < interface->reader_count; i++)
+		kprintf("reader_thread:     %" B_PRId32 "\n",
+			interface->readers[i].thread);
 	kprintf("up_count:          %" B_PRIu32 "\n", interface->up_count);
 	kprintf("ref_count:         %" B_PRId32 "\n", interface->ref_count);
 	kprintf("deframe_func:      %p\n", interface->deframe_func);
@@ -437,6 +477,7 @@ put_device_interface(struct net_device_interface* interface)
 	put_module(moduleName);
 
 	recursive_lock_destroy(&interface->monitor_lock);
+	rw_lock_destroy(&interface->handler_lock);
 	recursive_lock_destroy(&interface->receive_lock);
 	delete interface;
 }
@@ -558,20 +599,54 @@ up_device_interface(net_device_interface* interface)
 		return status;
 
 	if (device->module->receive_data != NULL) {
-		// give the thread a nice name
-		char name[B_OS_NAME_LENGTH];
-		snprintf(name, sizeof(name), "%s reader", device->name);
+		uint32 count = 0;
+		bool queued = device->type == IFT_ETHER && device->module->control != NULL
+			&& device->module->control(device, ETHER_GET_RX_QUEUES, &count,
+				sizeof(count)) == B_OK && count > 0;
+		if (!queued)
+			count = 1;
+		if (count > (uint32)smp_get_num_cpus()) {
+			device->module->down(device);
+			return B_BAD_VALUE;
+		}
 
-		interface->reader_thread = spawn_kernel_thread(device_reader_thread,
-			name, B_REAL_TIME_DISPLAY_PRIORITY - 10, interface);
-		if (interface->reader_thread < B_OK)
-			return interface->reader_thread;
+		interface->readers = new(std::nothrow) device_reader[count];
+		if (interface->readers == NULL) {
+			device->module->down(device);
+			return B_NO_MEMORY;
+		}
+
+		for (uint32 i = 0; i < count; i++) {
+			device_reader& reader = interface->readers[i];
+			reader.interface = interface;
+			reader.index = queued ? i : UINT32_MAX;
+			char name[B_OS_NAME_LENGTH];
+			snprintf(name, sizeof(name), "%s reader %" B_PRIu32,
+				device->name, i);
+			reader.thread = spawn_kernel_thread(device_reader_thread, name,
+				queued ? B_DISPLAY_PRIORITY : B_REAL_TIME_DISPLAY_PRIORITY - 10,
+				&reader);
+			if (reader.thread < B_OK) {
+				// The suspended readers exit immediately with IFF_UP clear.
+				status = reader.thread;
+				for (uint32 j = 0; j < i; j++) {
+					resume_thread(interface->readers[j].thread);
+					wait_for_thread(interface->readers[j].thread, NULL);
+				}
+				delete[] interface->readers;
+				interface->readers = NULL;
+				device->module->down(device);
+				return status;
+			}
+		}
+		// is_receive_thread() reads the readers under handler_lock
+		WriteLocker handlerLocker(interface->handler_lock);
+		interface->reader_count = count;
 	}
 
 	device->flags |= IFF_UP;
-
-	if (device->module->receive_data != NULL)
-		resume_thread(interface->reader_thread);
+	for (uint32 i = 0; i < interface->reader_count; i++)
+		resume_thread(interface->readers[i].thread);
 
 	interface->up_count = 1;
 	return B_OK;
@@ -604,14 +679,20 @@ down_device_interface(net_device_interface* interface)
 
 	notify_device_monitors(interface, B_DEVICE_GOING_DOWN);
 
-	if (device->module->receive_data != NULL) {
-		thread_id readerThread = interface->reader_thread;
-
-		// make sure the reader thread is gone before shutting down the interface
-		// (note that we may be the reader thread)
-		status_t status;
-		wait_for_thread(readerThread, &status);
+	// A reader can itself initiate removal. The device is closed, which
+	// wakes all the other readers before we join them.
+	thread_id self = find_thread(NULL);
+	for (uint32 i = 0; i < interface->reader_count; i++) {
+		if (interface->readers[i].thread != self)
+			wait_for_thread(interface->readers[i].thread, NULL);
 	}
+	// is_receive_thread() reads the readers under handler_lock
+	WriteLocker handlerLocker(interface->handler_lock);
+	device_reader* readers = interface->readers;
+	interface->readers = NULL;
+	interface->reader_count = 0;
+	handlerLocker.Unlock();
+	delete[] readers;
 }
 
 
@@ -690,10 +771,13 @@ register_device_handler(struct net_device* device, int32 type,
 
 	// find device interface for this device
 	net_device_interface* interface = find_device_interface(device->name);
-	if (interface == NULL)
+	if (acquire_device_interface(interface) == NULL)
 		return B_DEVICE_NOT_FOUND;
+	CObjectDeleter<net_device_interface, void, put_device_interface>
+		put(interface);
+	locker.Unlock();
 
-	RecursiveLocker _(interface->receive_lock);
+	WriteLocker handlerLocker(interface->handler_lock);
 
 	// see if such a handler already for this device
 
@@ -729,10 +813,13 @@ unregister_device_handler(struct net_device* device, int32 type)
 
 	// find device interface for this device
 	net_device_interface* interface = find_device_interface(device->name);
-	if (interface == NULL)
+	if (acquire_device_interface(interface) == NULL)
 		return B_DEVICE_NOT_FOUND;
+	CObjectDeleter<net_device_interface, void, put_device_interface>
+		put(interface);
+	locker.Unlock();
 
-	RecursiveLocker receiveLocker(interface->receive_lock);
+	WriteLocker handlerLocker(interface->handler_lock);
 
 	// search for the handler
 
@@ -742,25 +829,26 @@ unregister_device_handler(struct net_device* device, int32 type)
 		if (handler->type == type) {
 			// found it
 			iterator.Remove();
-			if (handler->calls == 0) {
+			if (atomic_get(&handler->calls) == 0) {
 				delete handler;
 				return B_OK;
 			}
 
-			// The consumer is calling it. Its cookie has to stay valid until
-			// the call is over, so wait for that -- unless this is the
-			// consumer itself, unregistering from within the call.
+			// A receive thread is calling it. Its cookie has to stay valid
+			// until the calls are over, so wait for that -- unless this is a
+			// receive thread, which may be unregistering it from within a
+			// call: then the last call deletes it.
 			handler->removed = true;
-			if (find_thread(NULL) == interface->consumer_thread)
+			if (is_receive_thread(interface))
 				return B_OK;
 
 			handler->awaited = true;
-			while (handler->calls > 0) {
+			while (atomic_get(&handler->calls) > 0) {
 				ConditionVariableEntry entry;
 				sHandlerCallsCondition.Add(&entry);
-				receiveLocker.Unlock();
+				handlerLocker.Unlock();
 				entry.Wait();
-				receiveLocker.Lock();
+				handlerLocker.Lock();
 			}
 			delete handler;
 			return B_OK;

@@ -44,6 +44,7 @@
 #define VIRTIO_NET_F_GUEST_UFO		 0x000400 /* Guest can handle UFO in. */
 #define VIRTIO_NET_F_HOST_TSO4		 0x000800 /* Host can handle TSOv4 in. */
 #define VIRTIO_NET_F_HOST_TSO6		 0x001000 /* Host can handle TSOv6 in. */
+#define VIRTIO_NET_F_HOST_USO		 (1ULL << 56)
 #define VIRTIO_NET_F_HOST_ECN		 0x002000 /* Host can handle TSO[6] w/ ECN in. */
 #define VIRTIO_NET_F_HOST_UFO		 0x004000 /* Host can handle UFO in. */
 #define VIRTIO_NET_F_MRG_RXBUF		 0x008000 /* Host can merge receive buffers. */
@@ -100,6 +101,7 @@ struct virtio_net_hdr_v1 {
 #define VIRTIO_NET_HDR_GSO_TCPV4	1	/* GSO frame, IPv4 TCP (TSO) */
 #define VIRTIO_NET_HDR_GSO_UDP		3	/* GSO frame, IPv4 UDP (UFO) */
 #define VIRTIO_NET_HDR_GSO_TCPV6	4	/* GSO frame, IPv6 TCP */
+#define VIRTIO_NET_HDR_GSO_UDP_L4	5	/* UDP segmentation, IPv4 or IPv6 */
 #define VIRTIO_NET_HDR_GSO_ECN		0x80	/* TCP has ECN set */
 	uint8_t gso_type;
 	uint16_t hdr_len;	/* Ethernet + IP + tcp/udp hdrs */

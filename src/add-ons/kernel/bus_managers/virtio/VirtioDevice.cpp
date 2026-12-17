@@ -136,8 +136,10 @@ VirtioDevice::NegotiateFeatures(uint64 supported, uint64* negotiated,
 
 	fFeatures &= supported;
 
-	// filter our own features
-	fFeatures &= (VIRTIO_FEATURE_TRANSPORT_MASK
+	// In addition to the low device bits, 41, 42 and 50 upward are
+	// device-specific. Only pass bits the driver requested above.
+	const uint64 highDeviceFeatures = (3ULL << 41) | (~0ULL << 50);
+	fFeatures &= (VIRTIO_FEATURE_TRANSPORT_MASK | highDeviceFeatures
 		| VIRTIO_FEATURE_RING_INDIRECT_DESC | VIRTIO_FEATURE_RING_EVENT_IDX
 		| VIRTIO_FEATURE_VERSION_1);
 

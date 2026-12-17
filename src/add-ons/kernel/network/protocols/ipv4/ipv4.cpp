@@ -1856,7 +1856,8 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 
 	uint32 mtu = route->mtu ? route->mtu : interface->device->mtu;
 	if (buffer->size > mtu
-		&& (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0) {
+		&& (buffer->buffer_flags & (NET_BUFFER_TCP_SEGMENTATION
+			| NET_BUFFER_UDP_SEGMENTATION)) == 0) {
 		// (the device splits segmentation buffers to the MTU)
 		if (protocol != NULL && (protocol->flags & IP_FLAG_DONT_FRAGMENT) != 0)
 			return EMSGSIZE;
