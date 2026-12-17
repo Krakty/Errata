@@ -140,6 +140,10 @@ typedef struct {
 	thread_id				updateThread;
 	bool					updateThreadRunning;
 
+	// display change events of the host, counted by the config interrupt
+	int32					displayEvents;
+	ConditionVariable		displayCondition;
+
 	area_id					sharedArea;
 	virtio_gpu_shared_info* sharedInfo;
 
