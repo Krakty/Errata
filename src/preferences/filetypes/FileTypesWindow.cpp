@@ -773,6 +773,14 @@ FileTypesWindow::MessageReceived(BMessage* message)
 
 		case kMsgRuleEntered:
 		{
+			BString rule(fRuleControl->Text());
+			rule.Trim();
+			if (rule.IsEmpty()) {
+				// an empty field removes the rule
+				fCurrentType.SetSnifferRule(NULL);
+				break;
+			}
+
 			// check rule
 			BString parseError;
 			if (BMimeType::CheckSnifferRule(fRuleControl->Text(),
