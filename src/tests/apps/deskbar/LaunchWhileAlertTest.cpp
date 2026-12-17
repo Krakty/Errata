@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #17183: when an application launched from the Deskbar failed to
  * start, the Deskbar showed the error alert synchronously on its application
