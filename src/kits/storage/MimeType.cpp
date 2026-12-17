@@ -108,14 +108,13 @@ BMimeType::SetTo(const char* mimeType)
 	} else if (!BMimeType::IsValid(mimeType)) {
 		fCStatus = B_BAD_VALUE;
 	} else {
+		// copy before Unset(): mimeType may be our own Type()
+		char* type = new(std::nothrow) char[strlen(mimeType) + 1];
+		if (type != NULL)
+			strlcpy(type, mimeType, B_MIME_TYPE_LENGTH);
 		Unset();
-		fType = new(std::nothrow) char[strlen(mimeType) + 1];
-		if (fType) {
-			strlcpy(fType, mimeType, B_MIME_TYPE_LENGTH);
-			fCStatus = B_OK;
-		} else {
-			fCStatus = B_NO_MEMORY;
-		}
+		fType = type;
+		fCStatus = type != NULL ? B_OK : B_NO_MEMORY;
 	}
 	return fCStatus;
 }
