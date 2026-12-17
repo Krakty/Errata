@@ -19,6 +19,14 @@
 class BSocket;
 
 
+// The "flavor" setting
+enum {
+	kFlavorUnencrypted = 0,
+	kFlavorSSL = 1,
+	kFlavorSTARTTLS = 2
+};
+
+
 class SMTPProtocol : public BOutboundMailProtocol {
 public:
 								SMTPProtocol(
