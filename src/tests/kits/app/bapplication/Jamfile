@@ -9,3 +9,8 @@ SimpleTest NoAppServerExitTest
 	: NoAppServerExitTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest AppServerRestartClientTest
+	: AppServerRestartClientTest.cpp
+	: be [ TargetLibsupc++ ]
+;
