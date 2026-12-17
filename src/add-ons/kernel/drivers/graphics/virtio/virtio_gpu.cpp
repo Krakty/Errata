@@ -693,6 +693,21 @@ virtio_gpu_release_retrace(virtio_gpu_driver_info* info)
 }
 
 
+/*!	Tells whoever waits to queue an update for another page that the
+	framebuffer isn't read anymore.
+*/
+static void
+virtio_gpu_pages_read(virtio_gpu_driver_info* info)
+{
+	InterruptsSpinLocker locker(info->updateLock);
+	if (info->readPage < 0)
+		return;
+	info->readPage = -1;
+	locker.Unlock();
+	info->readCondition.NotifyAll();
+}
+
+
 /*!	Copies \a count rectangles of the framebuffer, each from its page, to the
 	display resource and flushes them to the screen, in one go: the display
 	shows all of them, or none yet. Returns once the device has done so, which
@@ -767,6 +782,10 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 		bounds.right = max_c(bounds.right, rect.right);
 		bounds.bottom = max_c(bounds.bottom, rect.bottom);
 	}
+	// The device reads the copy from here on: the client may draw on any
+	// page again while the display is busy with this update.
+	if (mirror)
+		virtio_gpu_pages_read(info);
 	if (mirror && bounds.left <= bounds.right
 		&& virtio_gpu_queue_transfer(info, info->displayResourceId, bounds,
 			info->framebufferSize + bounds.top * stride + bounds.left * 4)
@@ -905,10 +924,7 @@ virtio_update_thread(void *arg)
 		virtio_gpu_show_updates(info, updates, count, true);
 		lastShown = system_time();
 
-		locker.Lock();
-		info->readPage = -1;
-		locker.Unlock();
-		info->readCondition.NotifyAll();
+		virtio_gpu_pages_read(info);
 		virtio_gpu_release_retrace(info);
 	}
 
