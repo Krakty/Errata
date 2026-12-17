@@ -635,6 +635,25 @@ if [ IsPackageAvailable expat_devel ] {
 }
 
 
+# nghttp2 (MIT): HTTP/2 framing, HPACK and flow control for libnetservices2.
+# Only the library is used, not the nghttp2 tools. Without it, BHttpSession
+# speaks HTTP/1.1 only.
+if [ IsPackageAvailable nghttp2_devel ] {
+	ExtractBuildFeatureArchives nghttp2 :
+		file: base nghttp2
+			runtime: lib
+		file: devel nghttp2_devel
+			depends: base
+			library: $(developLibDir)/libnghttp2.so
+			headers: $(developHeadersDir)
+		;
+
+	EnableBuildFeatures nghttp2 ;
+} else {
+	unavailableBuildFeatures += nghttp2 ;
+}
+
+
 # zstd
 if [ IsPackageAvailable zstd_devel ] {
 	ExtractBuildFeatureArchives zstd :

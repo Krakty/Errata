@@ -114,6 +114,9 @@ requires {
 	lib:libssl
 	lib:libcrypto
 #endif
+#ifdef HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_nghttp2_ENABLED
+	lib:libnghttp2 >= 14
+#endif
 #ifdef HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_zlib_ENABLED
 	lib:libz
 #endif
