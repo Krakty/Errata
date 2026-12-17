@@ -35,6 +35,9 @@ private:
 			BinarySemaphore		fPageWriterCondition;
 
 			bigtime_t			fLastAveragePageWriteDuration;
+			volatile bool		fWriterStalled = false;
+									// all the writer could write last
+									// belonged to stores going away
 
 private:
 	static	ConditionVariable	sUnderQuotaCondition;

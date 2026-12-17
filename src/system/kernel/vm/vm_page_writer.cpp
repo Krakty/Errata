@@ -737,6 +737,19 @@ ModifiedPageQueue::_PageWriter()
 		pageCollectionTime += system_time();
 #endif
 		if (numPages == 0) {
+			// If all we could have written belongs to files being deleted,
+			// writers must not wait for us: their pages count against the
+			// quota until the file system has deleted the files, and it may
+			// need a lock that one of the writers holds while it waits (BFS's
+			// journal lock, which a write that grows a file holds). Else,
+			// pages may have left the queue without being written (a
+			// deleted file's, for one): let the writers know, if the quota
+			// is met now.
+			const bool stalled = busyStorePages > 0;
+			fWriterStalled = stalled;
+			if (stalled || !IsOverQuota())
+				sUnderQuotaCondition.NotifyAll();
+
 			// Nothing we saw could be written: the pages are busy, or their
 			// stores are going away. Looking again right away only burns the
 			// CPU (and the cache locks the others need to make progress).
@@ -749,6 +762,7 @@ ModifiedPageQueue::_PageWriter()
 			continue;
 		}
 		idleBackoff = 0;
+		fWriterStalled = false;
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
@@ -1083,11 +1097,13 @@ ModifiedPageQueue::WaitIfOverQuota(page_num_t additionalPages,
 		flags = (flags & ~B_RELATIVE_TIMEOUT) | B_ABSOLUTE_TIMEOUT;
 	}
 
-	while (IsOverQuota(additionalPages)) {
+	// Don't wait while the page writer can't write anything (see
+	// _PageWriter()).
+	while (!fWriterStalled && IsOverQuota(additionalPages)) {
 		ConditionVariableEntry waitEntry;
 		sUnderQuotaCondition.Add(&waitEntry);
 
-		if (!IsOverQuota(additionalPages))
+		if (fWriterStalled || !IsOverQuota(additionalPages))
 			return B_OK;
 
 		fPageWriterCondition.WakeUp();

@@ -9,13 +9,27 @@
 
 #include <vm/VMCache.h>
 #include <Referenceable.h>
+#include <util/DoublyLinkedList.h>
 
 
 struct file_cache_ref;
 struct generic_io_vec;
 
-void file_cache_zero_unwritten(file_cache_ref* ref, off_t offset,
-	const generic_io_vec* vecs, size_t count, bool physical);
+/*!	A read of a file that doesn't go through a busy page of its file cache,
+	in flight. See file_cache_begin_uncached_read().
+*/
+struct file_cache_uncached_read
+	: DoublyLinkedListLinkImpl<file_cache_uncached_read> {
+	int32	generation;
+	off_t	unwritten_start;
+	off_t	unwritten_end;
+};
+
+void file_cache_begin_uncached_read(file_cache_ref* ref,
+	file_cache_uncached_read* read);
+void file_cache_end_uncached_read(file_cache_ref* ref,
+	file_cache_uncached_read* read, off_t offset, const generic_io_vec* vecs,
+	size_t count, bool physical);
 
 
 class VMVnodeCache final : public VMCache {

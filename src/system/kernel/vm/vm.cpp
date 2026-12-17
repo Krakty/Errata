@@ -4463,6 +4463,14 @@ fault_get_page(PageFaultContext& context)
 			page = vm_page_allocate_page(&context.reservation,
 				PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_BUSY);
 			cache->InsertPage(page, context.cacheOffset);
+			if (cache->type == CACHE_TYPE_VNODE) {
+				// A truncation of the file must not wait for the read: the
+				// file system holds its node locked while it truncates the
+				// file, and reading the page may need that lock (BFS's
+				// bfs_io() does). Let the truncation remove the page from
+				// the cache instead; we free it and retry below.
+				page->busy_io = true;
+			}
 			DEBUG_PAGE_ACCESS_END(page);
 
 			// We need to unlock all caches and the address space while reading
@@ -4483,10 +4491,10 @@ fault_get_page(PageFaultContext& context)
 
 			if (page->CacheRef() == NULL) {
 				// The area was cut meanwhile and VMCache::Adopt() removed the
-				// page from the cache instead of moving it with the others.
-				// Free it and retry: the data is in another cache now. The
-				// page goes back to our reservation, as we might need to
-				// allocate it again.
+				// page from the cache instead of moving it with the others,
+				// or the file was truncated. Free it and retry: the data is
+				// in another cache now, or gone. The page goes back to our
+				// reservation, as we might need to allocate it again.
 				page->busy = false;
 				cache->FreeRemovedPage(page, &context.reservation);
 				cache->ReleaseRefAndUnlock();
@@ -4499,6 +4507,7 @@ fault_get_page(PageFaultContext& context)
 				dprintf("reading page from cache %p returned: %s!\n",
 					cache, strerror(status));
 
+				page->busy_io = false;
 				cache->NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
 				cache->RemovePage(page);
 				vm_page_free_etc(cache, page, &context.reservation);
@@ -4508,6 +4517,7 @@ fault_get_page(PageFaultContext& context)
 			}
 
 			// mark the page unbusy again
+			page->busy_io = false;
 			cache->MarkPageUnbusy(page);
 
 			DEBUG_PAGE_ACCESS_END(page);

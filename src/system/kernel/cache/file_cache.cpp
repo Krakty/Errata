@@ -63,6 +63,16 @@ struct file_cache_ref {
 	off_t			unwritten_start;
 	off_t			unwritten_end;
 
+	// Reads that don't go through a busy page of the cache (they bypass it,
+	// or they read for a private mapping) can't stop the file system from
+	// filling the unwritten range and clearing it while they read: they
+	// register here, and clearing the range waits for those that started
+	// before it was marked (whose generation is older), so that what they
+	// read there is zeroed as well. Protected by the cache lock.
+	int32			unwritten_generation;
+	DoublyLinkedList<file_cache_uncached_read> uncached_reads;
+	ConditionVariable uncached_reads_done;
+
 	inline bool HasUnwritten() const
 	{
 		return unwritten_start < unwritten_end;
@@ -306,23 +316,8 @@ zero_range(off_t start, off_t end, off_t offset, const generic_io_vec* vecs,
 }
 
 
-/*!	Replaces with zeros what \a vecs, which hold the file's data from
-	\a offset on, read from the file's unwritten range.
-	The cache must be locked.
-*/
-static void
-zero_unwritten(file_cache_ref* ref, off_t offset, const generic_io_vec* vecs,
-	size_t count, bool physical)
-{
-	if (ref->HasUnwritten()) {
-		zero_range(ref->unwritten_start, ref->unwritten_end, offset, vecs,
-			count, physical);
-	}
-}
-
-
-/*!	Like zero_unwritten() for a single page of the file at \a offset.
-	The cache must be locked.
+/*!	Replaces with zeros what \a page, which holds the file's data at
+	\a offset, read from the file's unwritten range. The cache must be locked.
 */
 static void
 zero_unwritten_page(file_cache_ref* ref, vm_page* page, off_t offset)
@@ -599,20 +594,70 @@ read_into_cache(file_cache_ref* ref, void* cookie, off_t offset,
 }
 
 
+/*!	Registers a read of the file that doesn't go through a busy page of the
+	cache, before it reads anything. It remembers the unwritten range as it
+	is now; a range that is marked later can't be cleared before
+	file_cache_end_uncached_read(). So, between the two, every range the
+	read may have read unfilled blocks of is known. The cache must be locked.
+*/
+static void
+begin_uncached_read(file_cache_ref* ref, file_cache_uncached_read* read)
+{
+	read->generation = ref->unwritten_generation;
+	read->unwritten_start = ref->unwritten_start;
+	read->unwritten_end = ref->unwritten_end;
+	ref->uncached_reads.Add(read);
+}
+
+
+/*!	Ends a read registered with begin_uncached_read(). Afterwards, \a read
+	holds the unwritten range as it is now: what the read got from that
+	range, and from the range it held before, has to be zeroed.
+	The cache must be locked.
+*/
+static void
+end_uncached_read(file_cache_ref* ref, file_cache_uncached_read* read,
+	off_t& _startBefore, off_t& _endBefore)
+{
+	ref->uncached_reads.Remove(read);
+
+	_startBefore = read->unwritten_start;
+	_endBefore = read->unwritten_end;
+	read->unwritten_start = ref->unwritten_start;
+	read->unwritten_end = ref->unwritten_end;
+
+	if (read->generation != ref->unwritten_generation)
+		ref->uncached_reads_done.NotifyAll();
+}
+
+
+/*!	Returns whether a read registered before the current unwritten range was
+	marked is still in flight. The cache must be locked.
+*/
+static bool
+has_older_uncached_reads(file_cache_ref* ref)
+{
+	for (DoublyLinkedList<file_cache_uncached_read>::Iterator it
+			= ref->uncached_reads.GetIterator();
+			file_cache_uncached_read* read = it.Next();) {
+		if (read->generation != ref->unwritten_generation)
+			return true;
+	}
+	return false;
+}
+
+
 /*!	Reads the file into \a buffer directly, bypassing the cache, and zeros
 	what it read from the file's unwritten range, as it was before and after
-	the read. That does not cover a range that came and went entirely during
-	the read: a truncation below the range read, a regrowth, and the file
-	system filling the new range, all before the read finished. The cache
-	must not be locked.
+	the read (see begin_uncached_read()). The cache must not be locked.
 */
 static status_t
 read_uncached(file_cache_ref* ref, void* cookie, off_t offset, addr_t buffer,
 	generic_size_t* _size)
 {
+	file_cache_uncached_read read;
 	ref->cache->Lock();
-	const off_t startBefore = ref->unwritten_start;
-	const off_t endBefore = ref->unwritten_end;
+	begin_uncached_read(ref, &read);
 	ref->cache->Unlock();
 
 	generic_io_vec vec;
@@ -620,19 +665,20 @@ read_uncached(file_cache_ref* ref, void* cookie, off_t offset, addr_t buffer,
 	vec.length = *_size;
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset, &vec, 1, 0,
 		_size);
+
+	off_t startBefore, endBefore;
+	ref->cache->Lock();
+	end_uncached_read(ref, &read, startBefore, endBefore);
+	ref->cache->Unlock();
+
 	if (status != B_OK)
 		return status;
-
-	ref->cache->Lock();
-	const off_t startAfter = ref->unwritten_start;
-	const off_t endAfter = ref->unwritten_end;
-	ref->cache->Unlock();
 
 	status = zero_range_in_buffer(startBefore, endBefore, offset, buffer,
 		*_size);
 	if (status == B_OK) {
-		status = zero_range_in_buffer(startAfter, endAfter, offset, buffer,
-			*_size);
+		status = zero_range_in_buffer(read.unwritten_start,
+			read.unwritten_end, offset, buffer, *_size);
 	}
 	return status;
 }
@@ -1029,8 +1075,16 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 				if (status != B_OK)
 					return partial(status);
 
+				// Only a kill ends the wait early. Any other signal would
+				// make the write fail with EINTR, or come back short, even
+				// with SA_RESTART, or if the signal is ignored, and a signal
+				// to the team interrupts all of its threads: but no one
+				// expects that of a regular file (GNU ld takes a short write
+				// for a full disk). The wait is a matter of the page writer
+				// catching up, not of something that might never happen.
 				locker.Unlock();
-				status = modifiedQueue->WaitIfOverQuota(toModified, 0, B_CAN_INTERRUPT);
+				status = modifiedQueue->WaitIfOverQuota(toModified, 0,
+					B_KILL_CAN_INTERRUPT);
 				locker.Lock();
 				if (status != B_OK)
 					return partial(status);
@@ -1623,6 +1677,8 @@ file_cache_create(dev_t mountID, ino_t vnodeID, off_t size)
 	ref->disabled_count = 0;
 	ref->unwritten_start = 0;
 	ref->unwritten_end = 0;
+	ref->unwritten_generation = 0;
+	ref->uncached_reads_done.Init(ref, "file cache uncached reads");
 
 	// TODO: delay VMCache creation until data is
 	//	requested/written for the first time? Listing lots of
@@ -1778,6 +1834,7 @@ file_cache_set_size_unwritten(void* _cacheRef, off_t newSize)
 		if (!ref->HasUnwritten() || ref->unwritten_end != oldSize)
 			ref->unwritten_start = oldSize;
 		ref->unwritten_end = newSize;
+		ref->unwritten_generation++;
 	}
 
 	status_t status = cache->Resize(newSize, VM_PRIORITY_USER);
@@ -1803,20 +1860,52 @@ file_cache_clear_unwritten(void* _cacheRef)
 	if (ref == NULL)
 		return;
 
-	AutoLocker<VMCache> _(ref->cache);
+	AutoLocker<VMCache> locker(ref->cache);
+
+	// Reads that started before the range was marked may have read its
+	// blocks unfilled, without knowing of the range yet: let them finish,
+	// and see it.
+	while (has_older_uncached_reads(ref)) {
+		ConditionVariableEntry entry;
+		ref->uncached_reads_done.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+
 	ref->unwritten_start = ref->unwritten_end = 0;
 }
 
 
-/*!	Replaces with zeros what \a vecs, which hold the file's data from
-	\a offset on, read from the file's unwritten range. For page faults,
-	which read the file without the file cache. The cache must be locked.
+/*!	Registers a read of the file that doesn't go through the file cache, like
+	a page fault's (see begin_uncached_read()). The cache must be locked.
 */
 void
-file_cache_zero_unwritten(file_cache_ref* ref, off_t offset,
-	const generic_io_vec* vecs, size_t count, bool physical)
+file_cache_begin_uncached_read(file_cache_ref* ref,
+	file_cache_uncached_read* read)
 {
-	zero_unwritten(ref, offset, vecs, count, physical);
+	begin_uncached_read(ref, read);
+}
+
+
+/*!	Ends a read registered with file_cache_begin_uncached_read(), and
+	replaces with zeros what \a vecs, which hold the file's data from
+	\a offset on, read from the file's unwritten range. \a vecs may be
+	\c NULL, if the read failed. The cache must be locked.
+*/
+void
+file_cache_end_uncached_read(file_cache_ref* ref,
+	file_cache_uncached_read* read, off_t offset, const generic_io_vec* vecs,
+	size_t count, bool physical)
+{
+	off_t startBefore, endBefore;
+	end_uncached_read(ref, read, startBefore, endBefore);
+	if (vecs == NULL)
+		return;
+
+	zero_range(startBefore, endBefore, offset, vecs, count, physical);
+	zero_range(read->unwritten_start, read->unwritten_end, offset, vecs,
+		count, physical);
 }
 
 
