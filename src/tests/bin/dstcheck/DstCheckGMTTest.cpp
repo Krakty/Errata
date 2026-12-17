@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #5572: dstcheck asked whether the clock was an hour off after a
  * daylight saving time switch even when the hardware clock keeps GMT, where

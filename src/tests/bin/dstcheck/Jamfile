@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 SubDir HAIKU_TOP src tests bin dstcheck ;
 
 UsePrivateSystemHeaders ;
