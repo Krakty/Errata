@@ -45,7 +45,7 @@ Note : this source file requires "hammer2_lz4_encoder.h"
 // Increasing memory usage improves compression ratio
 // Reduced memory usage can improve speed, due to cache effect
 // Default value is 14, for 16KB, which nicely fits into Intel x86 L1 cache
-#define MEMORY_USAGE 14
+#define MEMORY_USAGE HAMMER2_LZ4_MEMORY_USAGE
 
 // HEAPMODE :
 // Select how default compression function will allocate memory for its

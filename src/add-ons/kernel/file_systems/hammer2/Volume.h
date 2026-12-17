@@ -111,11 +111,10 @@ struct Node {
 
 struct SealedWrite {
 	SealedWrite() : data(NULL), length(0), offset(0), writeTime(0), barrierTime(0) {}
-	~SealedWrite() { free(data); }
 
 	status_t Submit(int fd);
 
-	uint8_t* data;
+	uint8_t* data; // Belongs to the volume until CompleteWrite().
 	size_t length;
 	Key offset;
 	Key writeTime;
@@ -188,6 +187,7 @@ private:
 	uint8_t fMark;
 	uint8_t* fUsed;
 	uint8_t* fBatch;
+	char* fScratch;
 	uint8_t* fRecent;
 	Ref fRecentRefs[16];
 	unsigned fReplace;
