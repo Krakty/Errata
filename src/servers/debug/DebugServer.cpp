@@ -44,6 +44,8 @@ static const int32 MSG_DEBUG_THIS_TEAM = 'dbtt';
 
 // how long the Debugger may take to take over a team
 static const bigtime_t kHandoverTimeout = 30000000;
+// how long a killed team may take to go away
+static const bigtime_t kTeamDeletionTimeout = 5000000;
 
 
 //#define TRACE_DEBUG_SERVER
@@ -235,6 +237,8 @@ private:
 	bool _IsDebuggerAvailable() const;
 	status_t _SaveReport();
 	void _KillTeam();
+	bool _TeamDeletedMessageQueued();
+	void _WaitForTeamDeleted();
 
 	int32 _HandleMessage(DebugMessage *message);
 
@@ -351,6 +355,12 @@ public:
 		BAutolock _(this);
 
 		TeamDebugHandler *handler = HandlerFor(team);
+		if (!handler && message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED) {
+			// The team is gone, and so is its handler, which gave up waiting
+			// for this message. There is nothing to handle: a new handler
+			// would only query and kill a team that doesn't exist anymore.
+			return B_OK;
+		}
 		if (!handler) {
 			// no handler yet, we need to create one
 			handler = new(nothrow) TeamDebugHandler(team);
@@ -768,6 +778,48 @@ void
 TeamDebugHandler::_KillTeam()
 {
 	KillTeam(fTeam, fTeamInfo.args);
+}
+
+
+/*!	Returns whether the kernel has already told that the team is gone. */
+bool
+TeamDebugHandler::_TeamDeletedMessageQueued()
+{
+	BAutolock _(this);
+
+	for (DebugMessageList::Iterator it = fMessages.GetIterator();
+			DebugMessage *message = it.Next();) {
+		if (message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Waits until the kernel tells that the team is gone, the last message it
+	sends for it. Until this handler is removed from the roster, the message
+	comes here; arriving later, it would look like the first message of a
+	new team.
+*/
+void
+TeamDebugHandler::_WaitForTeamDeleted()
+{
+	bigtime_t deadline = system_time() + kTeamDeletionTimeout;
+	while (true) {
+		DebugMessage *message;
+		status_t error = _PopMessage(message, deadline);
+		if (error != B_OK) {
+			debug_printf("debug_server: Team %" B_PRId32 " did not go away: "
+				"%s\n", fTeam, strerror(error));
+			return;
+		}
+
+		bool deleted = message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED;
+		delete message;
+		if (deleted)
+			return;
+	}
 }
 
 
@@ -1339,8 +1391,11 @@ TeamDebugHandler::_HandlerThread()
 	}
 
 	if (debugAction == kActionKillTeam) {
-		// kill the team
-		_KillTeam();
+		// kill the team, unless it is gone already, and stay in the roster
+		// until it is
+		if (!_TeamDeletedMessageQueued())
+			_KillTeam();
+		_WaitForTeamDeleted();
 	}
 
 	// remove this handler from the roster and delete it
