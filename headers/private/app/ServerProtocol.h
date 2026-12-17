@@ -421,6 +421,13 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
+// RenkuOS: a direct window has drawn a whole frame. app_server shows it, if
+// it shows direct windows itself, before it replies; the window doesn't draw
+// meanwhile. Replies B_OK, also when the window draws to the screen itself.
+enum {
+	AS_DIRECT_WINDOW_FRAME_COMPLETE	= 'RSdf',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

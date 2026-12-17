@@ -438,6 +438,27 @@ BDirectWindow::IsFullScreen() const
 }
 
 
+/*!	Tells app_server that the window holds a whole new frame. Where
+	app_server shows what a direct window draws, rather than the window
+	drawing to the screen, it shows this frame before it returns: until a
+	window calls this the first time, app_server shows it once a refresh,
+	whatever it holds. Don't call it while holding what DirectConnected()
+	waits for: app_server may have to wait for that while showing it.
+*/
+status_t
+BDirectWindow::FrameComplete()
+{
+	status_t status = B_ERROR;
+	if (Lock()) {
+		fLink->StartMessage(AS_DIRECT_WINDOW_FRAME_COMPLETE);
+		if (fLink->FlushWithReply(status) != B_OK)
+			status = B_ERROR;
+		Unlock();
+	}
+	return status;
+}
+
+
 /*static*/ bool
 BDirectWindow::SupportsWindowMode(screen_id id)
 {

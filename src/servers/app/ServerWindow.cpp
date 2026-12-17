@@ -192,7 +192,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 
 	fIsDirectlyAccessing(false),
 	fDirectlyAccessesScreen(false),
-	fDirectPresented(false)
+	fDirectPresented(false),
+	fDirectFramesComplete(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -1126,6 +1127,16 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				fLink.Attach(&syncData, sizeof(syncData));
 			}
 
+			fLink.Flush();
+			break;
+		}
+		case AS_DIRECT_WINDOW_FRAME_COMPLETE:
+		{
+			// The window waits for the reply, and doesn't draw meanwhile:
+			// what it drew is shown whole, and from now on only then.
+			fDirectFramesComplete = true;
+			_PresentDirectFrame(false);
+			fLink.StartMessage(B_OK);
 			fLink.Flush();
 			break;
 		}
@@ -4622,6 +4633,19 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 void
 ServerWindow::PresentDirectFrame()
 {
+	// A window that says when it has drawn a frame is shown then.
+	if (!fDirectFramesComplete)
+		_PresentDirectFrame(true);
+}
+
+
+/*!	Shows what the direct window drew to the back buffer. With \a stop, the
+	window is stopped meanwhile, as when it moves; otherwise it is known not
+	to draw.
+*/
+void
+ServerWindow::_PresentDirectFrame(bool stop)
+{
 	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
 
 	if (!fDirectWindowInfo.IsSet() || !fIsDirectlyAccessing
@@ -4639,7 +4663,7 @@ ServerWindow::PresentDirectFrame()
 	if (region.CountRects() == 0)
 		return;
 
-	if (fDirectWindowInfo->SetState(B_DIRECT_STOP,
+	if (stop && fDirectWindowInfo->SetState(B_DIRECT_STOP,
 			(direct_driver_state)-1, hwInterface->DrawingBuffer(),
 			fWindow->Frame(), region, hwInterface->DrawingBufferArea())
 				!= B_OK) {
@@ -4652,9 +4676,11 @@ ServerWindow::PresentDirectFrame()
 		engine->UnlockParallelAccess();
 	}
 
-	fDirectWindowInfo->SetState(B_DIRECT_START, (direct_driver_state)-1,
-		hwInterface->DrawingBuffer(), fWindow->Frame(), region,
-		hwInterface->DrawingBufferArea());
+	if (stop) {
+		fDirectWindowInfo->SetState(B_DIRECT_START, (direct_driver_state)-1,
+			hwInterface->DrawingBuffer(), fWindow->Frame(), region,
+			hwInterface->DrawingBufferArea());
+	}
 }
 
 
