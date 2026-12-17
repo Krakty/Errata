@@ -43,6 +43,7 @@ enum {
 	VIRTIO_GPU_GET_PRIVATE_DATA = B_DEVICE_OP_CODES_END + 1,
 	VIRTIO_GPU_GET_DEVICE_NAME,
 	VIRTIO_GPU_SET_DISPLAY_MODE,
+	VIRTIO_GPU_WAIT_FOR_HOST_DISPLAY,
 	VIRTIO_GPU_UPDATE_DISPLAY,			// virtio_gpu_update_display
 	VIRTIO_GPU_SET_DISPLAY_UPDATES,		// uint32, B_DISPLAY_UPDATES_*
 	VIRTIO_GPU_DRAW_ON_PAGE,			// virtio_gpu_draw_on_page
@@ -63,6 +64,18 @@ struct virtio_gpu_update_display {
 struct virtio_gpu_draw_on_page {
 	uint32				page;
 	uint32				drawing;
+};
+
+// VIRTIO_GPU_WAIT_FOR_HOST_DISPLAY: waits until the host changed the size it
+// wants for scanout 0 (a viewer window was resized, for example) after the
+// change \c count names, or until \c timeout passed, and returns that size.
+// Count 0 returns at once.
+struct virtio_gpu_host_display {
+	uint32			count;		// in: last change seen, out: current change
+	uint32			width;		// out
+	uint32			height;		// out
+	uint32			enabled;	// out
+	bigtime_t		timeout;	// in, relative
 };
 
 

@@ -160,6 +160,9 @@ AddNewDriversToPackage graphics :
 	hyperv_video@x86,x86_64,arm64
 	virtio_gpu
 	;
+AddNewDriversToPackage ports :
+	virtio_console
+	;
 AddNewDriversToPackage power
 	: $(SYSTEM_ADD_ONS_DRIVERS_POWER) ;
 AddNewDriversToPackage sensor
@@ -485,6 +488,7 @@ AddFilesToPackage add-ons input_server devices :
 	<input>keyboard
 	<input>mouse
 	<input>tablet
+	<input>vdagent
 	<input>virtio
 	<input>wacom
 	;

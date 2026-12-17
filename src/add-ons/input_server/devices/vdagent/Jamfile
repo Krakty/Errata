@@ -1,0 +1,7 @@
+SubDir HAIKU_TOP src add-ons input_server devices vdagent ;
+
+UsePrivateHeaders input ;
+
+Addon <input>vdagent :
+	VDAgentPointer.cpp
+	: be input_server [ TargetLibsupc++ ] ;
