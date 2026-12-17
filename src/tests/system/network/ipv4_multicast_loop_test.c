@@ -11,11 +11,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include "multicast_probe.h"
 
 
 static const char* kGroup = "239.255.0.42";
@@ -24,16 +25,8 @@ static const char* kGroup = "239.255.0.42";
 static int
 receives(int receiver, int sender, const struct sockaddr_in* group)
 {
-	if (sendto(sender, "PING", 4, 0, (const struct sockaddr*)group,
-			sizeof(*group)) != 4) {
-		printf("note: sendto(): %s\n", strerror(errno));
-		return -1;
-	}
-	struct pollfd pollFD = { receiver, POLLIN, 0 };
-	if (poll(&pollFD, 1, 1000) != 1)
-		return 0;
-	char buffer[16];
-	return recv(receiver, buffer, sizeof(buffer), 0) == 4;
+	return multicast_probe(receiver, sender, (const struct sockaddr*)group,
+		sizeof(*group), 1000, NULL);
 }
 
 
