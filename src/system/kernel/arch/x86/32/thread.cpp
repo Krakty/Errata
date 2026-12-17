@@ -222,7 +222,7 @@ status_t
 arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	void* args2)
 {
-	addr_t stackTop = thread->user_stack_base + thread->user_stack_size;
+	addr_t stackTop = thread_user_stack_top(thread);
 	uint32 args[3];
 
 	TRACE(("arch_thread_enter_userspace: entry 0x%lx, args %p %p, "

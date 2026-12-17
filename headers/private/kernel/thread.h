@@ -121,6 +121,8 @@ status_t thread_enter_userspace_new_team(Thread* thread, addr_t entryFunction,
 	void* argument1, void* argument2);
 status_t thread_create_user_stack(Team* team, Thread* thread, void* stackBase,
 	size_t stackSize, size_t additionalSize);
+addr_t thread_user_local_storage(Thread* thread);
+addr_t thread_user_stack_top(Thread* thread);
 thread_id thread_create_thread(const ThreadCreationAttributes& attributes,
 	bool kernel);
 
