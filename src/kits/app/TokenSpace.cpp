@@ -24,8 +24,14 @@ namespace BPrivate {
 // loopers in other threads and fini functions still look up their handlers
 // after exit() ran the static destructors. So it lives in static storage and
 // is never destroyed.
-alignas(BTokenSpace) static char sDefaultTokensStorage[sizeof(BTokenSpace)];
-BTokenSpace& gDefaultTokens = *new(sDefaultTokensStorage) BTokenSpace;
+// A union instead of alignas(), which gcc2 (x86_gcc2) does not know.
+static union {
+	char		data[sizeof(BTokenSpace)];
+	double		alignDouble;
+	int64		alignInt64;
+	void*		alignPointer;
+} sDefaultTokensStorage;
+BTokenSpace& gDefaultTokens = *new(sDefaultTokensStorage.data) BTokenSpace;
 
 
 static int32
