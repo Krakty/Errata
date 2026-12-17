@@ -16,6 +16,7 @@ local sources =
 	FFmpegPlugin.cpp
 	MuxerTable.cpp
 	CpuCapabilities.cpp
+	VulkanVideo.cpp
 
 	gfx_conv_c.cpp
 	gfx_conv_c_lookup.cpp
