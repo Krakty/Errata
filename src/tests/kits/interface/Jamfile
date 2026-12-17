@@ -108,6 +108,11 @@ SimpleTest ListViewTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest MenuItemReplacedWhileTrackingTest :
+	MenuItemReplacedWhileTrackingTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ScreenTest :
 	ScreenTest.cpp
 	: be
