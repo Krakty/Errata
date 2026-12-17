@@ -18,8 +18,6 @@
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "ProcessCoordinator"
 
-#define LOCK_TIMEOUT_MICROS (1000 * 1000)
-
 // These are keys that are used to store the ProcessCoordinatorState data into
 // a BMessage instance.
 
@@ -337,39 +335,47 @@ ProcessCoordinator::_CreateStatus()
 }
 
 
-/*! This will try to obtain the lock and if it cannot obtain the lock then
-    it will flag that when the coordinator has finished its current
-    coordination, it should initiate another coordination.
+/*! Coordinates the nodes and tells the listener, unless another thread is
+    doing that right now: then it leaves a flag for that thread to coordinate
+    once more when it is done, and returns at once. It used to wait up to a
+    second for the lock first, which held up every process thread (and the
+    download threads through their progress reports) that reported a change
+    while the coordinator was busy.
+
+    The flag is set before trying the lock, and the holder looks at it after
+    unlocking, so a change is never left uncoordinated.
  */
 void
 ProcessCoordinator::_CoordinateAndCallListener()
 {
-	if (fLock.LockWithTimeout(LOCK_TIMEOUT_MICROS) != B_OK) {
-		HDDEBUG("[Coordinator] would coordinate nodes, but coordination is "
-			"in progress - will defer");
-		AutoLocker<BLocker> locker(&fCoordinateAndCallListenerRerunLock);
-		fCoordinateAndCallListenerRerun = true;
-		return;
-	}
-
-	ProcessCoordinatorState state = _Coordinate();
-
-	if (fListener != NULL)
-		fListener->CoordinatorChanged(state);
-
-	fLock.Unlock();
-
-	bool coordinateAndCallListenerRerun = false;
-
 	{
 		AutoLocker<BLocker> locker(&fCoordinateAndCallListenerRerunLock);
-		coordinateAndCallListenerRerun = fCoordinateAndCallListenerRerun;
-		fCoordinateAndCallListenerRerun = false;
+		fCoordinateAndCallListenerRerun = true;
 	}
 
-	if (coordinateAndCallListenerRerun) {
+	while (true) {
+		if (fLock.LockWithTimeout(0) != B_OK) {
+			HDDEBUG("[Coordinator] would coordinate nodes, but coordination is "
+				"in progress - will defer");
+			return;
+		}
+
+		{
+			AutoLocker<BLocker> locker(&fCoordinateAndCallListenerRerunLock);
+			fCoordinateAndCallListenerRerun = false;
+		}
+
+		ProcessCoordinatorState state = _Coordinate();
+
+		if (fListener != NULL)
+			fListener->CoordinatorChanged(state);
+
+		fLock.Unlock();
+
+		AutoLocker<BLocker> locker(&fCoordinateAndCallListenerRerunLock);
+		if (!fCoordinateAndCallListenerRerun)
+			return;
 		HDDEBUG("[Coordinator] will run deferred coordination");
-		_CoordinateAndCallListener();
 	}
 }
 
