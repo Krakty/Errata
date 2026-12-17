@@ -36,7 +36,14 @@
 #define VIRTIO_FEATURE_BAD_FEATURE			(1 << 30)
 #define VIRTIO_FEATURE_VERSION_1			(1ULL << 32)
 
-#define VIRTIO_VIRTQUEUES_MAX_COUNT	8
+// Most virtqueues a device may use. A virtio-net device with N queue pairs
+// uses 2N + 1 queues.
+#define VIRTIO_VIRTQUEUES_MAX_COUNT	257
+
+// Flags for queue_request_etc()
+#define VIRTIO_QUEUE_REQUEST_NO_NOTIFY	0x01
+	// Do not notify the device; queue_notify() does that later, for all
+	// requests queued since the last notification.
 
 #define VIRTIO_CONFIG_STATUS_RESET	0x00
 #define VIRTIO_CONFIG_STATUS_ACK	0x01
@@ -158,6 +165,36 @@ typedef struct {
 	// the given ID. The driver maps it itself; see virtio_sim_interface.
 	status_t (*get_shared_memory_region)(virtio_device cookie, uint8 id,
 		phys_addr_t* _address, uint64* _size);
+
+	// Sets how many descriptors one indirect request may use on queues
+	// allocated afterwards (only with VIRTIO_FEATURE_RING_INDIRECT_DESC).
+	// The default is the ring size, at most 256.
+	status_t (*set_indirect_size)(virtio_device cookie, uint16 maxEntries);
+
+	// Like queue_request_v(), with VIRTIO_QUEUE_REQUEST_* flags.
+	status_t (*queue_request_etc)(virtio_queue queue,
+		const physical_entry* vector,
+		size_t readVectorCount, size_t writtenVectorCount,
+		void* cookie, uint32 flags);
+
+	// Notifies the device of the requests queued with
+	// VIRTIO_QUEUE_REQUEST_NO_NOTIFY, unless the device asked not to be
+	// notified (VIRTIO_FEATURE_RING_EVENT_IDX or VRING_USED_F_NO_NOTIFY).
+	void (*queue_notify)(virtio_queue queue);
+
+	// Used buffer notification (interrupt) control. While a driver has
+	// disabled them, the queue's interrupt handler is not called for new
+	// completions (a spurious call is still possible). Enabling returns true
+	// if completions are already pending: the driver must then process them
+	// itself, as no interrupt may come for them.
+	void (*queue_disable_interrupt)(virtio_queue queue);
+	bool (*queue_enable_interrupt)(virtio_queue queue);
+
+	// Number of free ring descriptors.
+	uint16 (*queue_free_count)(virtio_queue queue);
+
+	// The feature bits the device offers, to decide what to negotiate.
+	status_t (*read_device_features)(virtio_device cookie, uint64* features);
 
 } virtio_device_interface;
 

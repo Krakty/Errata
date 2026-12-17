@@ -72,6 +72,7 @@ VirtioDevice::VirtioDevice(device_node *node)
 	fQueues(NULL),
 	fFeatures(0),
 	fAlignment(0),
+	fIndirectSize(0),
 	fVirtio1(false),
 	fConfigHandler(NULL),
 	fDriverCookie(NULL)
@@ -164,6 +165,13 @@ VirtioDevice::NegotiateFeatures(uint64 supported, uint64* negotiated,
 
 
 status_t
+VirtioDevice::ReadDeviceFeatures(uint64* features)
+{
+	return fController->read_host_features(fCookie, features);
+}
+
+
+status_t
 VirtioDevice::ClearFeature(uint64 feature)
 {
 	fFeatures &= ~feature;
@@ -231,7 +239,11 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 		}
 
 		if (status == B_OK) {
-			fQueues[index] = new(std::nothrow) VirtioQueue(this, index, size);
+			// By default, an indirect table holds as many descriptors as
+			// the ring (VirtioQueue caps it at a page).
+			uint16 indirectSize = fIndirectSize != 0 ? fIndirectSize : size;
+			fQueues[index] = new(std::nothrow) VirtioQueue(this, index, size,
+				indirectSize);
 			queues[index] = fQueues[index];
 			status = B_NO_MEMORY;
 			if (fQueues[index] != NULL)
@@ -239,11 +251,21 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 		}
 
 		if (status != B_OK) {
+			ERROR("queue %" B_PRIuSIZE " of %" B_PRIuSIZE " (ring size %u) failed:"
+				" %s\n", index, count, size, strerror(status));
 			_DestroyQueues(index + 1);
 			return status;
 		}
 	}
 
+	return B_OK;
+}
+
+
+status_t
+VirtioDevice::SetIndirectSize(uint16 maxEntries)
+{
+	fIndirectSize = maxEntries;
 	return B_OK;
 }
 

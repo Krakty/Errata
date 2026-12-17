@@ -28,6 +28,10 @@ enum {
 
 	ETHER_SEND_NET_BUFFER,					/* send a net_buffer */
 	ETHER_RECEIVE_NET_BUFFER,				/* receive a net_buffer */
+
+	ETHER_GET_OFFLOAD,
+		/* offloads for outgoing net_buffers: NET_DEVICE_OFFLOAD_* from
+		   net_device.h (uint32 *); optional, needs ETHER_SEND_NET_BUFFER */
 };
 
 

@@ -1848,8 +1848,10 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	}
 
 	uint32 mtu = route->mtu ? route->mtu : interface->device->mtu;
-	if (buffer->size > mtu) {
+	if (buffer->size > mtu
+		&& (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0) {
 		// we need to fragment the packet
+		// (the device splits segmentation buffers to the MTU)
 		return send_fragments(protocol, route, buffer, mtu);
 	}
 

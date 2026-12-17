@@ -401,7 +401,7 @@ name_for_state(tcp_state state)
 */
 status_t
 add_tcp_header(net_address_module_info* addressModule,
-	tcp_segment_header& segment, net_buffer* buffer)
+	tcp_segment_header& segment, net_buffer* buffer, bool partialChecksum)
 {
 	buffer->protocol = IPPROTO_TCP;
 
@@ -441,8 +441,15 @@ add_tcp_header(net_address_module_info* addressModule,
 		"win %u\n", buffer, segment.flags, segment.sequence,
 		segment.acknowledge, segment.urgent_offset, segment.advertised_window));
 
-	*TCPChecksumField(buffer) = Checksum::PseudoHeader(addressModule,
-		gBufferModule, buffer, IPPROTO_TCP);
+	if (partialChecksum) {
+		// the device computes the checksum
+		*TCPChecksumField(buffer) = Checksum::PartialPseudoHeader(
+			addressModule, buffer, IPPROTO_TCP);
+		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_PARTIAL;
+	} else {
+		*TCPChecksumField(buffer) = Checksum::PseudoHeader(addressModule,
+			gBufferModule, buffer, IPPROTO_TCP);
+	}
 	buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_VALID;
 
 	return B_OK;

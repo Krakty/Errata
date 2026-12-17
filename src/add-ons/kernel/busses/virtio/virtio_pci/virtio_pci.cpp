@@ -317,10 +317,12 @@ write_guest_features(void* cookie, uint64 features)
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
+		// The driver's features: device_feature is read-only, writing it
+		// would leave the device without any negotiated feature.
 		volatile uint32 *select = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature_select));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature_select));
 		volatile uint32 *feature = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature));
 		*select = 0;
 		*feature = features & 0xffffffff;
 		*select = 1;
@@ -471,6 +473,26 @@ get_queue_ring_size(void* cookie, uint16 queue)
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
+		if (queue >= bus->queue_count) {
+			// A device may add queues for the negotiated features (like
+			// the queue pairs of virtio-net with VIRTIO_NET_F_MQ).
+			volatile uint16* queueCount = (uint16*)(bus->commonCfgAddr
+				+ offsetof(struct virtio_pci_common_cfg, num_queues));
+			uint16 count = *queueCount;
+			if (count > bus->queue_count) {
+				addr_t* offsets = new(std::nothrow) addr_t[count];
+				if (offsets == NULL)
+					return 0;
+				memcpy(offsets, bus->notifyOffsets,
+					sizeof(addr_t) * bus->queue_count);
+				delete[] bus->notifyOffsets;
+				bus->notifyOffsets = offsets;
+				bus->queue_count = count;
+			}
+			if (queue >= bus->queue_count)
+				return 0;
+		}
+
 		volatile uint16* queueSelect = (uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
