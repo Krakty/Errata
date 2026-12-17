@@ -48,6 +48,7 @@ enum {
 	NET_DEVICE_OFFLOAD_TSO_IPV4			= (1 << 2),
 		// TCP segmentation over IPv4 (NET_BUFFER_TCP_SEGMENTATION)
 	NET_DEVICE_OFFLOAD_TSO_IPV6			= (1 << 3),
+	NET_DEVICE_OFFLOAD_USO				= (1 << 4),
 };
 
 // largest TCP segment (headers included) a device must segment

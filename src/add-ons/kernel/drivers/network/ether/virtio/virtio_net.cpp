@@ -216,6 +216,8 @@ get_feature_name(uint64 feature)
 			return "host tso4";
 		case VIRTIO_NET_F_HOST_TSO6:
 			return "host tso6";
+		case VIRTIO_NET_F_HOST_USO:
+			return "host USO";
 		case VIRTIO_NET_F_HOST_ECN:
 			return "host tso6+ecn";
 		case VIRTIO_NET_F_HOST_UFO:
@@ -699,7 +701,7 @@ tx_set_offload_header(virtio_net_driver_info* info, net_buffer* buffer,
 	const packet_headers& headers, virtio_net_hdr_v1& header)
 {
 	if ((buffer->buffer_flags & (NET_BUFFER_L4_CHECKSUM_PARTIAL
-			| NET_BUFFER_TCP_SEGMENTATION)) == 0)
+			| NET_BUFFER_TCP_SEGMENTATION | NET_BUFFER_UDP_SEGMENTATION)) == 0)
 		return;
 
 	header.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
@@ -712,6 +714,10 @@ tx_set_offload_header(virtio_net_driver_info* info, net_buffer* buffer,
 			? VIRTIO_NET_HDR_GSO_TCPV4 : VIRTIO_NET_HDR_GSO_TCPV6;
 		header.gso_size = buffer->segment_size;
 		header.hdr_len = headers.l4Offset + headers.l4Length;
+	} else if ((buffer->buffer_flags & NET_BUFFER_UDP_SEGMENTATION) != 0) {
+		header.gso_type = VIRTIO_NET_HDR_GSO_UDP_L4;
+		header.gso_size = buffer->segment_size;
+		header.hdr_len = headers.l4Offset + 8;
 	}
 }
 
@@ -725,7 +731,8 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 		return B_BAD_VALUE;
 
 	const uint32 offloadFlags = buffer->buffer_flags
-		& (NET_BUFFER_L4_CHECKSUM_PARTIAL | NET_BUFFER_TCP_SEGMENTATION);
+		& (NET_BUFFER_L4_CHECKSUM_PARTIAL | NET_BUFFER_TCP_SEGMENTATION
+			| NET_BUFFER_UDP_SEGMENTATION);
 	if (offloadFlags == 0 && buffer->size > info->maxframesize)
 		return B_BAD_VALUE;
 
@@ -738,6 +745,10 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 		// the stack only asks for what the device can do
 		if (!parsed || (headers.protocol != IPPROTO_TCP
 				&& headers.protocol != IPPROTO_UDP)
+			|| ((offloadFlags & NET_BUFFER_UDP_SEGMENTATION) != 0
+				&& (headers.protocol != IPPROTO_UDP || buffer->segment_size == 0
+					|| (info->offload & NET_DEVICE_OFFLOAD_USO) == 0
+					|| buffer->size > 65535u + headers.l3Offset))
 			|| ((offloadFlags & NET_BUFFER_TCP_SEGMENTATION) != 0
 				&& (headers.protocol != IPPROTO_TCP
 					|| headers.l4Length < 20 || buffer->segment_size == 0
@@ -1032,7 +1043,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		| VIRTIO_NET_F_MTU | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_CTRL_RX
 		| VIRTIO_NET_F_MQ | VIRTIO_NET_F_MRG_RXBUF
 		| VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
-		| VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6
+		| VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6 | VIRTIO_NET_F_HOST_USO
 		| VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_GUEST_TSO6
 		| VIRTIO_FEATURE_RING_INDIRECT_DESC | VIRTIO_FEATURE_RING_EVENT_IDX;
 
@@ -1042,7 +1053,8 @@ virtio_net_init_device(void* _info, void** _cookie)
 		|| (deviceFeatures & VIRTIO_NET_F_GUEST_CSUM) == 0)
 		supported &= ~(VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_GUEST_TSO6);
 	if ((deviceFeatures & VIRTIO_NET_F_CSUM) == 0)
-		supported &= ~(VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6);
+		supported &= ~(VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6
+			| VIRTIO_NET_F_HOST_USO);
 	if ((deviceFeatures & VIRTIO_NET_F_CTRL_VQ) == 0)
 		supported &= ~(VIRTIO_NET_F_CTRL_RX | VIRTIO_NET_F_MQ);
 
@@ -1084,6 +1096,8 @@ virtio_net_init_device(void* _info, void** _cookie)
 		info->offload |= NET_DEVICE_OFFLOAD_TSO_IPV4;
 	if ((info->features & VIRTIO_NET_F_HOST_TSO6) != 0)
 		info->offload |= NET_DEVICE_OFFLOAD_TSO_IPV6;
+	if ((info->features & VIRTIO_NET_F_HOST_USO) != 0)
+		info->offload |= NET_DEVICE_OFFLOAD_USO;
 
 	info->maxframesize = MAX_FRAME_SIZE;
 	if ((info->features & VIRTIO_NET_F_MTU) != 0) {
