@@ -8,6 +8,7 @@
 
 #include <map>
 #include <set>
+#include <strings.h>
 
 #include <errno.h>
 #include <grp.h>
@@ -161,6 +162,12 @@ public:
 
 	// TeamListener
 	virtual	void				TeamLaunched(Job* job, status_t status);
+
+			struct _RegistrarWatch {
+				LaunchDaemon*	daemon;
+				team_id			team;
+			};
+	static	status_t			_WatchRegistrar(void* data);
 
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
@@ -490,6 +497,47 @@ LaunchDaemon::TeamLaunched(Job* job, status_t status)
 
 	MutexLocker locker(fTeamsLock);
 	fTeams.insert(std::make_pair(job->Team(), job));
+	locker.Unlock();
+
+	if (status == B_OK && job->Team() >= 0
+		&& strcasecmp(job->Name(), "x-vnd.haiku-registrar") == 0) {
+		// The kernel delivers its notifications through the registrar,
+		// including the one that a team has been deleted. When the
+		// registrar itself ends, that notification is never delivered:
+		// wait for it here instead, so that it gets restarted.
+		_RegistrarWatch* watch = new(std::nothrow) _RegistrarWatch;
+		if (watch != NULL) {
+			watch->daemon = this;
+			watch->team = job->Team();
+			thread_id thread = spawn_thread(&_WatchRegistrar,
+				"registrar watch", B_LOW_PRIORITY, watch);
+			if (thread < 0 || resume_thread(thread) != B_OK)
+				delete watch;
+		}
+	}
+}
+
+
+/*static*/ status_t
+LaunchDaemon::_WatchRegistrar(void* data)
+{
+	_RegistrarWatch* watch = (_RegistrarWatch*)data;
+
+	status_t exitStatus = B_OK;
+	status_t status;
+	do {
+		status = wait_for_thread(watch->team, &exitStatus);
+	} while (status == B_INTERRUPTED);
+
+	BMessage message(B_SYSTEM_OBJECT_UPDATE);
+	message.AddInt32("opcode", B_TEAM_DELETED);
+	message.AddInt32("team", watch->team);
+	if (status == B_OK)
+		message.AddInt32("exit status", exitStatus);
+	BMessenger(watch->daemon).SendMessage(&message);
+
+	delete watch;
+	return B_OK;
 }
 
 
@@ -624,9 +672,11 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				Job* job = found->second;
 				TRACE("Job %s ended!\n", job->Name());
 
-				// Get the exit status, and pass it on to the log
+				// Get the exit status, and pass it on to the log (the
+				// registrar watch has waited for it already)
 				status_t exitStatus = B_OK;
-				wait_for_thread(team, &exitStatus);
+				if (message->FindInt32("exit status", &exitStatus) != B_OK)
+					wait_for_thread(team, &exitStatus);
 				fLog.JobTerminated(job, exitStatus);
 				job->TeamDeleted();
 

@@ -14,13 +14,22 @@
 	debug_thread(), as a crash does, and checks that the server is gone
 	and running again (as a new team) within 60 seconds.
 
-	Usage: gui_server_crash_restart_test [app_server|input_server]
+	The registrar has to be restarted as well. The kernel delivers its
+	notifications, team deletions included, through the registrar, so the
+	launch_daemon was never told that the registrar had ended, and never
+	restarted it. The restarted registrar must also take over delivering
+	the kernel's notifications (node monitoring and system watching): the
+	test checks that a team creation notification arrives.
+
+	Usage: gui_server_crash_restart_test [app_server|input_server|registrar]
 		(default: app_server)
 */
 
 
+#include <Message.h>
 #include <OS.h>
 #include <debugger.h>
+#include <system_info.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -93,7 +102,35 @@ main(int argc, char** argv)
 		return 1;
 	}
 
-	printf("PASS: %s was restarted as team %d after %.1f s\n", name,
+	printf("ok: %s was restarted as team %d after %.1f s\n", name,
 		(int)restarted, (system_time() - start) / 1000000.0);
+
+	if (strcmp(name, "registrar") == 0) {
+		// the kernel's notifications have to arrive again
+		snooze(2000000);
+		port_id port = create_port(10, "notifications");
+		__start_watching_system(-1, B_WATCH_SYSTEM_TEAM_CREATION, port, -1);
+		const char* args[] = { "/bin/true", NULL };
+		thread_id thread = load_image(1, args, (const char**)environ);
+		if (thread >= 0) {
+			resume_thread(thread);
+			status_t exitStatus;
+			wait_for_thread(thread, &exitStatus);
+		}
+		char buffer[1024];
+		int32 code;
+		ssize_t size = read_port_etc(port, &code, buffer, sizeof(buffer),
+			B_RELATIVE_TIMEOUT, 5000000);
+		__stop_watching_system(-1, B_WATCH_SYSTEM_TEAM_CREATION, port, -1);
+		BMessage message;
+		if (size < 0 || message.Unflatten(buffer) != B_OK) {
+			printf("FAIL: no kernel notification arrives after the "
+				"registrar restart\n");
+			return 1;
+		}
+		printf("ok: kernel notifications arrive again\n");
+	}
+
+	printf("PASS\n");
 	return 0;
 }
