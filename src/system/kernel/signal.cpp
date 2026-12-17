@@ -1976,9 +1976,13 @@ send_signal_internal(pid_t id, uint signalNumber, union sigval userValue,
 
 	Thread* thread = thread_get_current_thread();
 
-	Signal signal(signalNumber,
-		(flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0 ? SI_QUEUE : SI_USER,
-		B_OK, thread->team->id);
+	int32 signalCode = SI_USER;
+	if ((flags & SIGNAL_FLAG_ASYNC_IO) != 0)
+		signalCode = SI_ASYNCIO;
+	else if ((flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0)
+		signalCode = SI_QUEUE;
+
+	Signal signal(signalNumber, signalCode, B_OK, thread->team->id);
 		// Note: SI_USER/SI_QUEUE is not correct, if called from within the
 		// kernel (or a driver), but we don't have any info here.
 	signal.SetUserValue(userValue);
@@ -2320,7 +2324,8 @@ _user_send_signal(int32 id, uint32 signalNumber,
 	const union sigval* userUserValue, uint32 flags)
 {
 	// restrict flags to the allowed ones and add B_CHECK_PERMISSION
-	flags &= SIGNAL_FLAG_QUEUING_REQUIRED | SIGNAL_FLAG_SEND_TO_THREAD;
+	flags &= SIGNAL_FLAG_QUEUING_REQUIRED | SIGNAL_FLAG_SEND_TO_THREAD
+		| SIGNAL_FLAG_ASYNC_IO;
 	flags |= B_CHECK_PERMISSION;
 
 	// Copy the user value from userland. If not given, use a dummy value.
@@ -2345,9 +2350,13 @@ _user_send_signal(int32 id, uint32 signalNumber,
 
 	Thread* thread = thread_get_current_thread();
 
-	Signal signal(signalNumber,
-		(flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0 ? SI_QUEUE : SI_USER,
-		B_OK, thread->team->id);
+	int32 signalCode = SI_USER;
+	if ((flags & SIGNAL_FLAG_ASYNC_IO) != 0)
+		signalCode = SI_ASYNCIO;
+	else if ((flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0)
+		signalCode = SI_QUEUE;
+
+	Signal signal(signalNumber, signalCode, B_OK, thread->team->id);
 	signal.SetUserValue(userValue);
 
 	// send to current team for id == 0, otherwise to the respective team

@@ -43,7 +43,7 @@
  * https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap02.html#tag_02_01_06
  */
 #define _POSIX_ADVISORY_INFO				(200809L)
-#define _POSIX_ASYNCHRONOUS_IO				(-1)
+#define _POSIX_ASYNCHRONOUS_IO				(200809L)
 #define _POSIX_BARRIERS						(200809L)
 #define _POSIX_CHOWN_RESTRICTED				(1)
 #define _POSIX_CLOCK_SELECTION				(200809L)
@@ -57,7 +57,7 @@
 #define _POSIX_MEMLOCK_RANGE				(200809L)
 #define _POSIX_MEMORY_PROTECTION			(200809L)
 #define _POSIX_MESSAGE_PASSING				(-1)
-#define _POSIX_MONOTONIC_CLOCK				(200809L) /* aio_suspend() is missing in Haiku1 */
+#define _POSIX_MONOTONIC_CLOCK				(200809L)
 #define _POSIX_NO_TRUNC						(0)
 #define _POSIX_PRIORITIZED_IO				(-1)
 #define _POSIX_PRIORITY_SCHEDULING			(-1)
@@ -307,6 +307,7 @@
 #define _SC_RE_DUP_MAX					142
 
 #define _SC_DEVICE_CONTROL				143
+#define _SC_ASYNCHRONOUS_IO				144
 
 
 /* confstr() constants */
