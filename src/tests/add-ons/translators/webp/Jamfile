@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 SubDir HAIKU_TOP src tests add-ons translators webp ;
 
 SimpleTest webp_small_image_test :
