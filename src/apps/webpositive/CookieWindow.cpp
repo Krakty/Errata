@@ -157,6 +157,11 @@ CookieWindow::CookieWindow(BRect frame,
 				new BMessage(COOKIE_DELETE))), 3);
 
 	fDomains->SetSelectionMessage(new BMessage(DOMAIN_SELECTED));
+
+	// Run the window hidden, so that it answers messages (scripting, for
+	// one) before it is first shown.
+	Hide();
+	Show();
 }
 
 

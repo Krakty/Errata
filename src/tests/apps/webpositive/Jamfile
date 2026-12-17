@@ -88,3 +88,6 @@ SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
 SimpleTest RestartDownloadTest : RestartDownloadTest.cpp
 	: be network [ TargetLibstdc++ ] ;
 
+SimpleTest WindowsAnswerScriptingTest : WindowsAnswerScriptingTest.cpp
+	: be [ TargetLibsupc++ ] ;
+
