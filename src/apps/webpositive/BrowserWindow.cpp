@@ -688,6 +688,13 @@ BrowserWindow::BrowserWindow(BRect frame, SettingsMessage* appSettings, const BS
 				AddShortcut(key, B_COMMAND_KEY,
 					new BMessage(ZOOM_FACTOR_INCREASE));
 			}
+			// What the user types as Command-'+' is Command-Shift with this
+			// key, and with Command down the keymap gives the unshifted
+			// character: the event is Command-Shift-<key>.
+			if (!HasShortcut(key, B_COMMAND_KEY | B_SHIFT_KEY)) {
+				AddShortcut(key, B_COMMAND_KEY | B_SHIFT_KEY,
+					new BMessage(ZOOM_FACTOR_INCREASE));
+			}
 		}
 	}
 	unmodified.MakeEmpty();
