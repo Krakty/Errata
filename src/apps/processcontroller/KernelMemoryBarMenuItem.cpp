@@ -22,9 +22,8 @@
 KernelMemoryBarMenuItem::KernelMemoryBarMenuItem(system_info& systemInfo)
 	: BMenuItem(B_TRANSLATE("System resources & caches" B_UTF8_ELLIPSIS), NULL)
 {
-	fLastSum = -1;
-	fGrenze1 = -1;
-	fGrenze2 = -1;
+	fLastCommitted = -1;
+	fLastCached = -1;
 	fPhysicalMemory = (int64)systemInfo.max_pages * B_PAGE_SIZE / 1024LL;
 	fCommittedMemory = (int64)systemInfo.used_pages * B_PAGE_SIZE / 1024LL;
 	fCachedMemory = (int64)systemInfo.cached_pages * B_PAGE_SIZE / 1024LL;
@@ -64,7 +63,7 @@ KernelMemoryBarMenuItem::DrawBar(bool force)
 	BRect cadre = bar_rect(frame, &font);
 
 	// draw the bar itself
-	if (fLastSum < 0)
+	if (fLastCommitted < 0)
 		force = true;
 	if (force) {
 		if (selected)
@@ -76,43 +75,42 @@ KernelMemoryBarMenuItem::DrawBar(bool force)
 	cadre.InsetBy(1, 1);
 	BRect r = cadre;
 
-	double grenze1 = cadre.left + (cadre.right - cadre.left)
-						* fCachedMemory / fPhysicalMemory;
-	double grenze2 = cadre.left + (cadre.right - cadre.left)
-						* fCommittedMemory / fPhysicalMemory;
+	// The kernel counts cached pages apart from used pages, so the cache
+	// often is bigger than the committed memory: stack the two instead of
+	// nesting the cache inside the committed memory. The cache comes first
+	// (kernel colour), then the rest of the used memory (lavender), then
+	// the free memory (white).
+	double width = cadre.right - cadre.left;
+	double grenze1 = cadre.left + width * fCachedMemory / fPhysicalMemory;
+	double grenze2 = cadre.left + width
+		* (fCachedMemory + fCommittedMemory) / fPhysicalMemory;
 	if (grenze1 > cadre.right)
 		grenze1 = cadre.right;
 	if (grenze2 > cadre.right)
 		grenze2 = cadre.right;
+
+	// Always paint all three parts: each pixel gets its final colour once,
+	// so this does not flicker, and nothing of an earlier, differently
+	// ordered bar can be left behind.
 	r.right = grenze1;
-	if (!force)
-		r.left = fGrenze1;
 	if (r.left < r.right) {
 		if (selected)
 			menu->SetHighColor(gKernelColorSelected);
 		else
 			menu->SetHighColor(gKernelColor);
-		menu->FillRect (r);
+		menu->FillRect(r);
 	}
 	r.left = grenze1;
 	r.right = grenze2;
-	if (!force) {
-		if (fGrenze2 > r.left && r.left >= fGrenze1)
-			r.left = fGrenze2;
-		if (fGrenze1 < r.right && r.right <= fGrenze2)
-			r.right = fGrenze1;
-	}
 	if (r.left < r.right) {
 		if (selected)
 			menu->SetHighColor(tint_color (kLavender, B_HIGHLIGHT_BACKGROUND_TINT));
 		else
 			menu->SetHighColor(kLavender);
-		menu->FillRect (r);
+		menu->FillRect(r);
 	}
 	r.left = grenze2;
 	r.right = cadre.right;
-	if (!force)
-		r.right = fGrenze2;
 	if (r.left < r.right) {
 		if (selected)
 			menu->SetHighColor(gWhiteSelected);
@@ -121,12 +119,10 @@ KernelMemoryBarMenuItem::DrawBar(bool force)
 		menu->FillRect(r);
 	}
 	menu->SetHighColor(highColor);
-	fGrenze1 = grenze1;
-	fGrenze2 = grenze2;
 
 	// draw the value
-	double sum = fCachedMemory * FLT_MAX + fCommittedMemory;
-	if (force || sum != fLastSum) {
+	if (force || fCommittedMemory != fLastCommitted
+		|| fCachedMemory != fLastCached) {
 		if (selected) {
 			menu->SetLowColor(gMenuBackColorSelected);
 			menu->SetHighColor(gMenuBackColorSelected);
@@ -150,7 +146,8 @@ KernelMemoryBarMenuItem::DrawBar(bool force)
 		loc.x = cadre.left - margin - menu->StringWidth(infos);
 		menu->DrawString(infos, loc);
 
-		fLastSum = sum;
+		fLastCommitted = fCommittedMemory;
+		fLastCached = fCachedMemory;
 	}
 }
 
