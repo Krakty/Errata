@@ -18,6 +18,7 @@
 #include <lock.h>
 #include <util/AutoLock.h>
 
+#include <AutoDeleter.h>
 #include <KernelExport.h>
 
 #include <net/if_dl.h>
@@ -124,21 +125,23 @@ device_consumer_thread(void* _interface)
 
 			buffer->index = interface->device->index;
 
-			// Find handler for this packet
-
+			// Registration may hold the interface lock that a packet
+			// callback needs. Protect callback lifetimes separately from
+			// the receive list, so registration never waits for delivery.
+			RecursiveLocker dispatch(interface->dispatch_lock);
 			RecursiveLocker locker(interface->receive_lock);
-
 			DeviceHandlerList::Iterator iterator
 				= interface->receive_funcs.GetIterator();
-			while (buffer != NULL && iterator.HasNext()) {
-				net_device_handler* handler = iterator.Next();
+			while (net_device_handler* handler = iterator.Next()) {
+				if (handler->type != genericType && handler->type != specificType)
+					continue;
 
-				// If the handler returns B_OK, it consumed the buffer - first
-				// handler wins.
-				if ((handler->type == genericType
-						|| handler->type == specificType)
-					&& handler->func(handler->cookie, device, buffer) == B_OK)
+				locker.Unlock();
+				if (handler->func(handler->cookie, device, buffer) == B_OK) {
 					buffer = NULL;
+					break;
+				}
+				locker.Lock();
 			}
 		}
 
@@ -185,6 +188,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 		return NULL;
 
 	recursive_lock_init(&interface->receive_lock, "device interface receive");
+	recursive_lock_init(&interface->dispatch_lock, "device handler dispatch");
 	recursive_lock_init(&interface->monitor_lock, "device interface monitors");
 
 	char name[128];
@@ -220,6 +224,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 error2:
 	uninit_fifo(&interface->receive_queue);
 error1:
+	recursive_lock_destroy(&interface->dispatch_lock);
 	recursive_lock_destroy(&interface->receive_lock);
 	recursive_lock_destroy(&interface->monitor_lock);
 	delete interface;
@@ -411,6 +416,7 @@ put_device_interface(struct net_device_interface* interface)
 	put_module(moduleName);
 
 	recursive_lock_destroy(&interface->monitor_lock);
+	recursive_lock_destroy(&interface->dispatch_lock);
 	recursive_lock_destroy(&interface->receive_lock);
 	delete interface;
 }
@@ -700,9 +706,13 @@ unregister_device_handler(struct net_device* device, int32 type)
 
 	// find device interface for this device
 	net_device_interface* interface = find_device_interface(device->name);
-	if (interface == NULL)
+	if (acquire_device_interface(interface) == NULL)
 		return B_DEVICE_NOT_FOUND;
+	CObjectDeleter<net_device_interface, void, put_device_interface> put(interface);
+	locker.Unlock();
 
+	// Wait for users of the cookie without holding the device registry.
+	RecursiveLocker dispatch(interface->dispatch_lock);
 	RecursiveLocker _(interface->receive_lock);
 
 	// search for the handler
