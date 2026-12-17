@@ -816,6 +816,8 @@ KDiskDeviceManager::DeleteFileDevice(const char* filePath)
 	if (KFileDiskDevice* device = RegisterFileDevice(filePath)) {
 		PartitionRegistrar _(device, true);
 		if (DeviceWriteLocker locker = device) {
+			if (_IsFileDeviceInUse(device))
+				return B_BUSY;
 			if (_RemoveDevice(device))
 				return B_OK;
 		}
@@ -832,11 +834,27 @@ KDiskDeviceManager::DeleteFileDevice(partition_id id)
 		if (!dynamic_cast<KFileDiskDevice*>(device) || id != device->ID())
 			return B_ENTRY_NOT_FOUND;
 		if (DeviceWriteLocker locker = device) {
+			if (_IsFileDeviceInUse(device))
+				return B_BUSY;
 			if (_RemoveDevice(device))
 				return B_OK;
 		}
 	}
 	return B_ERROR;
+}
+
+
+/*!	Returns whether a file disk device must not be removed: a volume on it
+	is mounted, or a job or another operation has it busy. Removing it
+	anyway took the device away from under the mounted file system, which
+	lost its data and could not even be unmounted afterwards.
+	The device must be locked.
+*/
+bool
+KDiskDeviceManager::_IsFileDeviceInUse(KDiskDevice* device)
+{
+	return device->IsMounted() || device->IsChildMounted()
+		|| device->IsBusy(true);
 }
 
 
