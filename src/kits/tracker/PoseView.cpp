@@ -5765,7 +5765,12 @@ BPoseView::CreateSymlinkPoseTarget(Model* symlink)
 					| B_WATCH_INTERIM_STAT, this);
 			newResolvedModel = new Model(&entry, true);
 		} else {
-			fBrokenLinks->AddItem(symlink);
+			// This is called again for a link that is still broken (see
+			// TryUpdatingBrokenLinks()): list it once only. DeletePose()
+			// removes one entry, and another one would be left pointing to
+			// the deleted model.
+			if (!fBrokenLinks->HasItem(symlink))
+				fBrokenLinks->AddItem(symlink);
 			WatchParentOf(symlink->EntryRef());
 			return true;
 		}
