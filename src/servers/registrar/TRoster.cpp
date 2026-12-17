@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include <Application.h>
 #include <AutoDeleter.h>
@@ -25,6 +26,7 @@
 #include <File.h>
 #include <FindDirectory.h>
 #include <Path.h>
+#include <String.h>
 
 #include <AppMisc.h>
 #include <MessagePrivate.h>
@@ -276,11 +278,16 @@ TRoster::HandleAddApplication(BMessage* request)
 
 	// reply to the request
 	if (error == B_OK) {
-		// add to recent apps if successful
-		if (signature && signature[0] != '\0')
-			fRecentApps.Add(signature, flags);
-		else
-			fRecentApps.Add(&ref, flags);
+		// add to recent apps if successful (unless the application was
+		// running already, and only registers again with a restarted
+		// registrar)
+		if (!request->GetBool("registrar restarted", false)) {
+			if (signature && signature[0] != '\0')
+				fRecentApps.Add(signature, flags);
+			else
+				fRecentApps.Add(&ref, flags);
+			_RecentListsChanged();
+		}
 
 		BMessage reply(B_REG_SUCCESS);
 		// The token is valid only when no team ID has been supplied.
@@ -1025,6 +1032,8 @@ TRoster::HandleAddToRecentDocuments(BMessage* request)
 		error = request->FindString("app sig", &appSig);
 	if (!error)
 		error = fRecentDocuments.Add(&ref, appSig);
+	if (error == B_OK)
+		_RecentListsChanged();
 	reply.AddInt32("result", error);
 	request->SendReply(&reply);
 
@@ -1056,6 +1065,8 @@ TRoster::HandleAddToRecentFolders(BMessage* request)
 		error = request->FindString("app sig", &appSig);
 	if (!error)
 		error = fRecentFolders.Add(&ref, appSig);
+	if (error == B_OK)
+		_RecentListsChanged();
 	reply.AddInt32("result", error);
 	request->SendReply(&reply);
 
@@ -1084,6 +1095,8 @@ TRoster::HandleAddToRecentApps(BMessage* request)
 	status_t error = request->FindString("app sig", &appSig);
 	if (!error)
 		error = fRecentApps.Add(appSig);
+	if (error == B_OK)
+		_RecentListsChanged();
 	reply.AddInt32("result", error);
 	request->SendReply(&reply);
 
@@ -1163,6 +1176,7 @@ TRoster::ClearRecentDocuments()
 	BAutolock _(fLock);
 
 	fRecentDocuments.Clear();
+	_RecentListsChanged();
 }
 
 
@@ -1174,6 +1188,7 @@ TRoster::ClearRecentFolders()
 	BAutolock _(fLock);
 
 	fRecentFolders.Clear();
+	_RecentListsChanged();
 }
 
 
@@ -1185,6 +1200,7 @@ TRoster::ClearRecentApps()
 	BAutolock _(fLock);
 
 	fRecentApps.Clear();
+	_RecentListsChanged();
 }
 
 
@@ -2052,10 +2068,15 @@ TRoster::_SaveRosterSettings(const char* path)
 	const char* settingsPath
 		= path != NULL ? path : get_default_roster_settings_path(_path, true);
 
+	// write a new file and replace the old one with it, so that a crash
+	// can't leave a truncated file behind
+	BString tempPath(settingsPath);
+	tempPath << ".new";
+
 	status_t error;
 	FILE* file;
 
-	file = fopen(settingsPath, "w+");
+	file = fopen(tempPath.String(), "w+");
 	error = file ? B_OK : errno;
 	if (!error) {
 		status_t saveError;
@@ -2074,8 +2095,21 @@ TRoster::_SaveRosterSettings(const char* path)
 			D(PRINT("TRoster::_SaveRosterSettings(): recent folders save "
 				"failed with error 0x%" B_PRIx32 "\n", saveError));
 		}
-		fclose(file);
+		if (fclose(file) != 0 || rename(tempPath.String(), settingsPath) != 0) {
+			error = errno;
+			unlink(tempPath.String());
+		}
 	}
 
 	return error;
+}
+
+
+/*!	Saves the recent lists right away, so that a registrar restarted
+	after a crash still has them.
+*/
+void
+TRoster::_RecentListsChanged()
+{
+	_SaveRosterSettings();
 }

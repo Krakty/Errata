@@ -1156,6 +1156,11 @@ BMimeType::StartWatching(BMessenger target)
 	if (err == B_OK)
 		err = result;
 
+	if (err == B_OK) {
+		BRoster::Private::RememberSubscription(BRoster::Private::kMimeManager,
+			message);
+	}
+
 	return err;
 }
 
@@ -1168,6 +1173,8 @@ BMimeType::StopWatching(BMessenger target)
 	BMessage reply;
 	status_t result;
 	status_t err;
+
+	BRoster::Private::ForgetSubscription(B_REG_MIME_START_WATCHING, target);
 
 	// Build and send the message, read the reply
 	err = message.AddMessenger("target", target);

@@ -836,33 +836,67 @@ BRoster::Broadcast(BMessage* message, BMessenger replyTo) const
 }
 
 
-// The roster watchers of this team, to register them again with a
-// restarted registrar.
-struct RosterWatcher {
-	BMessenger	target;
-	uint32		events;
+// The subscriptions of this team (watchers of the roster, the MIME
+// database, clipboards and packages), to send them again to a restarted
+// registrar.
+struct RegistrarSubscription {
+	uint32		destination;
+	BMessage	request;
 };
-static BObjectList<RosterWatcher, true> sRosterWatchers(4);
-static BLocker sRosterWatchersLock("roster watchers");
+static BObjectList<RegistrarSubscription, true> sSubscriptions(4);
+static BLocker sSubscriptionsLock("registrar subscriptions");
 
 
-static void
-remember_roster_watcher(const BMessenger& target, uint32 events, bool add)
+static bool
+is_same_subscription(const BMessage& request, uint32 startWhat,
+	const BMessenger& target, const char* name)
 {
-	BAutolock locker(sRosterWatchersLock);
-	for (int32 i = sRosterWatchers.CountItems() - 1; i >= 0; i--) {
-		if (sRosterWatchers.ItemAt(i)->target == target)
-			delete sRosterWatchers.RemoveItemAt(i);
+	BMessenger requestTarget;
+	if (request.what != startWhat
+		|| request.FindMessenger("target", &requestTarget) != B_OK
+		|| requestTarget != target) {
+		return false;
 	}
-	if (!add)
+	const char* requestName = request.GetString("name", NULL);
+	if (name == NULL || requestName == NULL)
+		return name == requestName;
+	return strcmp(name, requestName) == 0;
+}
+
+
+/*static*/ void
+BRoster::Private::ForgetSubscription(uint32 startWhat,
+	const BMessenger& target, const char* name)
+{
+	BAutolock locker(sSubscriptionsLock);
+	for (int32 i = sSubscriptions.CountItems() - 1; i >= 0; i--) {
+		if (is_same_subscription(sSubscriptions.ItemAt(i)->request, startWhat,
+				target, name)) {
+			delete sSubscriptions.RemoveItemAt(i);
+		}
+	}
+}
+
+
+/*static*/ void
+BRoster::Private::RememberSubscription(uint32 destination,
+	const BMessage& request)
+{
+	BMessenger target;
+	request.FindMessenger("target", &target);
+	ForgetSubscription(request.what, target,
+		request.GetString("name", NULL));
+
+	RegistrarSubscription* subscription
+		= new(std::nothrow) RegistrarSubscription;
+	if (subscription == NULL)
 		return;
-	RosterWatcher* watcher = new(std::nothrow) RosterWatcher;
-	if (watcher == NULL)
-		return;
-	watcher->target = target;
-	watcher->events = events;
-	if (!sRosterWatchers.AddItem(watcher))
-		delete watcher;
+	subscription->destination = destination;
+	subscription->request = request;
+
+	BAutolock locker(sSubscriptionsLock);
+	if (!sSubscriptions.AddItem(subscription))
+		delete subscription;
 }
 
 
@@ -888,7 +922,7 @@ BRoster::StartWatching(BMessenger target, uint32 eventMask) const
 		error = B_ERROR;
 
 	if (error == B_OK)
-		remember_roster_watcher(target, eventMask, true);
+		Private::RememberSubscription(Private::kRegistrar, request);
 
 	return error;
 }
@@ -913,7 +947,7 @@ BRoster::StopWatching(BMessenger target) const
 		&& reply.FindInt32("error", &error) != B_OK)
 		error = B_ERROR;
 
-	remember_roster_watcher(target, 0, false);
+	Private::ForgetSubscription(B_REG_START_WATCHING, target);
 
 	return error;
 }
@@ -2940,13 +2974,60 @@ BRoster::Private::Reconnect()
 	fRoster->fMimeMessenger = BMessenger();
 	atomic_set(&fRoster->fMimeMessengerInitOnce, INIT_ONCE_UNINITIALIZED);
 
-	BAutolock locker(sRosterWatchersLock);
-	for (int32 i = 0; i < sRosterWatchers.CountItems(); i++) {
-		RosterWatcher* watcher = sRosterWatchers.ItemAt(i);
-		BMessage request(B_REG_START_WATCHING);
-		request.AddMessenger("target", watcher->target);
-		request.AddInt32("events", (int32)watcher->events);
-		BMessage reply;
-		fRoster->fMessenger.SendMessage(&request, &reply);
+	BMessenger clipboardHandler;
+	BMessage request(B_REG_GET_CLIPBOARD_MESSENGER);
+	BMessage reply;
+	if (fRoster->fMessenger.SendMessage(&request, &reply) == B_OK)
+		reply.FindMessenger("messenger", &clipboardHandler);
+
+	BAutolock locker(sSubscriptionsLock);
+	for (int32 i = 0; i < sSubscriptions.CountItems(); i++) {
+		RegistrarSubscription* subscription = sSubscriptions.ItemAt(i);
+		switch (subscription->destination) {
+			case kRegistrar:
+				fRoster->fMessenger.SendMessage(&subscription->request,
+					&reply);
+				break;
+			case kMimeManager:
+				SendTo(&subscription->request, &reply, true);
+				break;
+			case kClipboardHandler:
+			{
+				// the clipboard has to exist before it can be watched
+				BMessage addClipboard(B_REG_ADD_CLIPBOARD);
+				addClipboard.AddString("name",
+					subscription->request.GetString("name", "system"));
+				clipboardHandler.SendMessage(&addClipboard, &reply);
+				clipboardHandler.SendMessage(&subscription->request, &reply);
+				break;
+			}
+		}
 	}
+}
+
+
+status_t
+BRoster::Private::ReAddApplication(const char* signature,
+	const entry_ref* ref, uint32 flags, team_id team, thread_id thread,
+	port_id port) const
+{
+	BMessage request(B_REG_ADD_APP);
+	request.AddString("signature", signature);
+	if (ref != NULL)
+		request.AddRef("ref", ref);
+	request.AddInt32("flags", (int32)flags);
+	request.AddInt32("team", team);
+	request.AddInt32("thread", thread);
+	request.AddInt32("port", port);
+	request.AddBool("full_registration", true);
+	request.AddBool("registrar restarted", true);
+		// the application didn't just start: no recent apps entry
+
+	BMessage reply;
+	status_t error = fRoster->fMessenger.SendMessage(&request, &reply);
+	if (error == B_OK && reply.what != B_REG_SUCCESS
+		&& reply.FindInt32("error", &error) != B_OK) {
+		error = B_ERROR;
+	}
+	return error;
 }
