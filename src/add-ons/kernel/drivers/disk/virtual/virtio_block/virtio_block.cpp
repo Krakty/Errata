@@ -216,6 +216,12 @@ struct virtio_block_driver_info {
 	area_id					trim_area;
 	virtio_blk_discard_write_zeroes* trim_segments;
 	phys_addr_t				trim_segments_physical;
+
+	int32					id;
+	char					name[64];
+		// published device path
+	int32					removed;
+		// the device was unplugged: it takes no new requests
 };
 
 
@@ -1160,6 +1166,10 @@ virtio_block_uninit_device(void* _cookie)
 	info->virtio->free_queues(info->virtio_device);
 	free_queues(info);
 
+	// The next open sets it up again, for the block size it finds then.
+	delete info->dma_resource;
+	info->dma_resource = NULL;
+
 	info->capacity = 0;
 	info->block_size = 0;
 	info->physical_block_size = 0;
@@ -1171,6 +1181,9 @@ virtio_block_open(void* _info, const char* path, int openMode, void** _cookie)
 {
 	CALLED();
 	virtio_block_driver_info* info = (virtio_block_driver_info*)_info;
+
+	if (atomic_get(&info->removed) != 0)
+		return ENODEV;
 
 	virtio_block_handle* handle = (virtio_block_handle*)malloc(
 		sizeof(virtio_block_handle));
@@ -1236,7 +1249,10 @@ virtio_block_io(void *cookie, io_request *request)
 
 	while (!owner.requests_queue.IsEmpty()) {
 		request = owner.requests_queue.RemoveHead();
-		status_t status = do_io(info, request);
+		// Requests already submitted still complete: the device stays in
+		// its slot until the driver is uninitialized.
+		status_t status = atomic_get(&info->removed) != 0
+			? ENODEV : do_io(info, request);
 		if (status != B_OK && !request->IsFinished())
 			request->SetStatusAndNotify(status);
 	}
@@ -1259,6 +1275,10 @@ virtio_block_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	switch (op) {
 		case B_GET_MEDIA_STATUS:
 		{
+			if (atomic_get(&info->removed) != 0) {
+				status_t status = B_DEV_NO_MEDIA;
+				return user_memcpy(buffer, &status, sizeof(status));
+			}
 			user_memcpy(buffer, &info->media_status, sizeof(info->media_status));
 			TRACE("B_GET_MEDIA_STATUS: 0x%08" B_PRIx32 "\n", info->media_status);
 			info->media_status = B_OK;
@@ -1308,9 +1328,13 @@ virtio_block_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 
 		case B_FLUSH_DRIVE_CACHE:
+			if (atomic_get(&info->removed) != 0)
+				return ENODEV;
 			return virtio_block_flush(info);
 
 		case B_TRIM_DEVICE:
+			if (atomic_get(&info->removed) != 0)
+				return ENODEV;
 			// devfs has copied the data into the kernel
 			ASSERT(IS_KERNEL_ADDRESS(buffer));
 			return virtio_block_trim(info, (fs_trim_data*)buffer);
@@ -1453,6 +1477,7 @@ virtio_block_init_driver(device_node *node, void **cookie)
 	memset((void*)info, 0, sizeof(*info));
 
 	info->media_status = B_OK;
+	info->id = -1;
 	info->trim_area = -1;
 	info->dma_buffers_sem = -1;
 	info->dma_resource = new(std::nothrow) DMAResource;
@@ -1514,6 +1539,8 @@ virtio_block_uninit_driver(void *_cookie)
 {
 	CALLED();
 	virtio_block_driver_info* info = (virtio_block_driver_info*)_cookie;
+	if (info->id >= 0)
+		sDeviceManager->free_id(VIRTIO_BLOCK_DEVICE_ID_GENERATOR, info->id);
 	rw_lock_destroy(&info->rounded_write_lock);
 	mutex_destroy(&info->trim_lock);
 	delete_area(info->trim_area);
@@ -1534,15 +1561,40 @@ virtio_block_register_child_devices(void* _cookie)
 	int32 id = sDeviceManager->create_id(VIRTIO_BLOCK_DEVICE_ID_GENERATOR);
 	if (id < 0)
 		return id;
+	info->id = id;
 
-	char name[64];
-	snprintf(name, sizeof(name), "disk/virtual/virtio_block/%" B_PRId32 "/raw",
-		id);
+	snprintf(info->name, sizeof(info->name),
+		"disk/virtual/virtio_block/%" B_PRId32 "/raw", id);
 
-	status = sDeviceManager->publish_device(info->node, name,
+	status = sDeviceManager->publish_device(info->node, info->name,
 		VIRTIO_BLOCK_DEVICE_MODULE_NAME);
 
 	return status;
+}
+
+
+/*!	The device was unplugged (its PCI slot is to be ejected). It is taken out
+	of devfs, so it cannot be opened again; who has it open gets ENODEV for
+	new requests. The driver is uninitialized, and the device leaves its slot,
+	once the last of them has closed it.
+*/
+static void
+virtio_block_removed(void* _cookie)
+{
+	CALLED();
+	virtio_block_driver_info* info = (virtio_block_driver_info*)_cookie;
+
+	atomic_set(&info->removed, 1);
+
+	if (info->name[0] != '\0') {
+		// unpublishing can close the device
+		status_t status = sDeviceManager->unpublish_device(info->node,
+			info->name);
+		if (status != B_OK) {
+			ERROR("unpublishing %s failed: %s\n", info->name,
+				strerror(status));
+		}
+	}
 }
 
 
@@ -1590,7 +1642,7 @@ struct driver_module_info sVirtioBlockDriver = {
 	virtio_block_uninit_driver,
 	virtio_block_register_child_devices,
 	NULL,	// rescan
-	NULL,	// removed
+	virtio_block_removed,
 };
 
 module_info* modules[] = {
