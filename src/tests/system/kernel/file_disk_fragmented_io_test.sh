@@ -17,11 +17,22 @@ volume=$work/mount
 mkdir "$volume"
 truncate -s 64M "$image"
 device=$(diskimage register "$image" | cut -d '"' -f 2)
+# The desktop may still be looking at a volume that was just mounted, which
+# makes an unmount fail with "busy" for a moment.
+unmount_volume()
+{
+	local try
+	for ((try = 0; try < 20; try++)); do
+		unmount "$volume" 2> /dev/null && return
+		sleep 0.5
+	done
+	unmount "$volume"
+}
 [[ $device == /dev/disk/virtual/files/*/raw ]] || exit 1
 trap 'diskimage unregister "$image"' EXIT
 mkfs -q -t bfs -o 'block_size 2048' "$device" FragmentTest
 mount -t bfs "$device" "$volume"
-trap 'unmount "$volume"; diskimage unregister "$image"' EXIT
+trap 'unmount_volume; diskimage unregister "$image"' EXIT
 
 # Leave 6 KiB holes between 2 KiB files, so a large file gets thousands of
 # separate runs.
@@ -38,7 +49,7 @@ dd if=/dev/urandom of="$work/reference" bs=1M count=24 2>/dev/null
 for round in 1 2 3; do
 	# One dirty range that covers the whole file, written back at unmount.
 	cp "$work/reference" "$volume/large"
-	unmount "$volume"
+	unmount_volume
 	mount -t bfs "$device" "$volume"
 	cmp "$work/reference" "$volume/large"
 	echo "round $round: 24 MiB fragmented file written back and read again"
@@ -49,7 +60,7 @@ checkfs -c "$volume" > "$work/check"
 for result in "not allocated" "already set" "could be freed"; do
 	grep -q "^[[:space:]]*0 blocks $result" "$work/check"
 done
-unmount "$volume"
+unmount_volume
 trap - EXIT
 diskimage unregister "$image"
 rm "$image" "$work/reference" "$work/check"
