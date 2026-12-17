@@ -24,6 +24,9 @@ Fault injection:
 	--drop-on WORD[:N]   close the connection without an answer the first N
 	                     times (default 1) a command contains WORD
 	--refuse N           close the first N connections right after accepting
+	--dovecot            answer like Dovecot (mailbox.org): capabilities in
+	                     the greeting and a long list in the LOGIN reply,
+	                     an untagged ID reply
 
 Control port (--control PORT, same bind address), one command per line,
 answered with "ok" or "error ...":
@@ -48,6 +51,16 @@ FOLDERS = {}		# name -> {"uidvalidity": int, "messages": [dict]}
 FLAGS = {}			# (folder, uid) -> set, survives rescans
 DROPS = {}			# word -> remaining count
 REFUSE = [0]
+DOVECOT_GREETING = ("IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE UIDPLUS "
+	"LITERAL+ AUTH=PLAIN AUTH=LOGIN")
+DOVECOT_LOGIN = ("IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT "
+	"SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT "
+	"MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS "
+	"LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES "
+	"WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE SNIPPET=FUZZY "
+	"PREVIEW=FUZZY PREVIEW STATUS=SIZE SAVEDATE SEARCH=X-MIMEPART XDOVECOT "
+	"ACL UIDPLUS LITERAL+ NOTIFY SPECIAL-USE FILTER=SIEVE COMPRESS=DEFLATE "
+	"XAPPLEPUSHSERVICE QUOTA ACL RIGHTS=texk")
 OFFLINE = [False]
 
 
@@ -204,7 +217,12 @@ class Handler(socketserver.StreamRequestHandler):
 			return
 		log("CONNECT", peer)
 		self.selected = None
-		self.send("* OK [CAPABILITY IMAP4rev1] RenkuOS IMAP spool test server\r\n")
+		if OPTIONS.dovecot:
+			self.send("* OK [CAPABILITY %s] Dovecot ready.\r\n"
+				% DOVECOT_GREETING)
+		else:
+			self.send("* OK [CAPABILITY IMAP4rev1] RenkuOS IMAP spool test "
+				"server\r\n")
 		while True:
 			raw = self.rfile.readline()
 			if not raw:
@@ -252,10 +270,16 @@ class Handler(socketserver.StreamRequestHandler):
 			name = args[0].upper()
 			args = args[1:]
 
+		capabilities = DOVECOT_LOGIN if OPTIONS.dovecot else "IMAP4rev1"
 		if name == "CAPABILITY":
-			self.send("* CAPABILITY IMAP4rev1\r\n%s OK done\r\n" % tag)
+			self.send("* CAPABILITY %s\r\n%s OK done\r\n"
+				% (capabilities, tag))
 		elif name == "LOGIN":
-			self.send("%s OK [CAPABILITY IMAP4rev1] logged in\r\n" % tag)
+			self.send("%s OK [CAPABILITY %s] Logged in\r\n"
+				% (tag, capabilities))
+		elif name == "ID" and OPTIONS.dovecot:
+			self.send('* ID ("name" "Dovecot")\r\n%s OK ID completed.\r\n'
+				% tag)
 		elif name in ("LIST", "LSUB"):
 			with LOCK:
 				scan()
@@ -441,6 +465,7 @@ def main():
 	parser.add_argument("--drop-on", action="append", default=[])
 	parser.add_argument("--refuse", type=int, default=0)
 	parser.add_argument("--control", type=int)
+	parser.add_argument("--dovecot", action="store_true")
 	OPTIONS = parser.parse_args()
 
 	for spec in OPTIONS.drop_on:
