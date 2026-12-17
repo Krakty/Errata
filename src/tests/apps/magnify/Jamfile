@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests apps magnify ;
+
+SimpleTest MagnifyCrossHairTest :
+	MagnifyCrossHairTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
