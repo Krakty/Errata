@@ -6,13 +6,17 @@
 
 #include "EULAWindow.h"
 
+#include <algorithm>
+
 #include <Application.h>
 #include <Box.h>
 #include <Button.h>
 #include <Catalog.h>
+#include <ControlLook.h>
 #include <LayoutBuilder.h>
 #include <LayoutUtils.h>
 #include <Roster.h>
+#include <Screen.h>
 #include <ScrollView.h>
 #include <SpaceLayoutItem.h>
 
@@ -98,7 +102,17 @@ EULAWindow::EULAWindow()
 	font_height fontHeight;
 	be_plain_font->GetHeight(&fontHeight);
 	const float lineHeight = fontHeight.ascent + fontHeight.descent;
-	GetLayout()->SetExplicitSize(BSize(be_plain_font->StringWidth("M") * 60, lineHeight * 30));
+	BSize size(be_plain_font->StringWidth("M") * 60, lineHeight * 30);
+
+	// With large fonts, that size can be larger than the screen, and then
+	// the buttons are off-screen. The text scrolls, so make the window fit
+	// on the screen and let the text view take what is left.
+	BRect screenFrame = BScreen(this).Frame();
+	float decoratorWidth = be_control_look->DefaultItemSpacing() * 2;
+	float decoratorHeight = lineHeight * 2 + decoratorWidth;
+	size.width = std::min(size.width, screenFrame.Width() - decoratorWidth);
+	size.height = std::min(size.height, screenFrame.Height() - decoratorHeight);
+	GetLayout()->SetExplicitSize(size);
 	CenterOnScreen();
 	Show();
 }
