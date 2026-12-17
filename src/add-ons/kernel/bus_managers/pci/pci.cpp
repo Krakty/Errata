@@ -2439,12 +2439,9 @@ PCI::ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector)
 	// map the table bar
 	size_t tableSize = info->message_count * 16;
 	addr_t address;
-	phys_addr_t barAddr = device->info.u.h0.base_registers[info->table_bar];
-	uchar flags = device->info.u.h0.base_register_flags[info->table_bar];
-	if ((flags & PCI_address_type) == PCI_address_type_64) {
-		barAddr |= (uint64)device->info.u.h0.base_registers[
-			info->table_bar + 1] << 32;
-	}
+	phys_addr_t barAddr = _BarAddress(device, info->table_bar);
+	if (barAddr == 0)
+		return B_BAD_ADDRESS;
 	area_id area = map_physical_memory("msi table map",
 		barAddr, tableSize + info->table_offset,
 		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
@@ -2456,11 +2453,11 @@ PCI::ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector)
 
 	// and the pba bar if necessary
 	if (info->table_bar != info->pba_bar) {
-		barAddr = device->info.u.h0.base_registers[info->pba_bar];
-		flags = device->info.u.h0.base_register_flags[info->pba_bar];
-		if ((flags & PCI_address_type) == PCI_address_type_64) {
-			barAddr |= (uint64)device->info.u.h0.base_registers[
-				info->pba_bar + 1] << 32;
+		barAddr = _BarAddress(device, info->pba_bar);
+		if (barAddr == 0) {
+			delete_area(info->table_area_id);
+			info->table_area_id = -1;
+			return B_BAD_ADDRESS;
 		}
 		area = map_physical_memory("msi pba map",
 			barAddr, tableSize + info->pba_offset,
@@ -2504,6 +2501,31 @@ PCI::ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector)
 	*startVector = info->start_vector;
 	dprintf("msix configured for %" B_PRIu32 " vectors\n", count);
 	return B_OK;
+}
+
+
+/*!	Returns the host address of BAR \a bar of \a device, of either header
+	type: PCI-to-PCI bridges, like PCIe ports, have two BARs and can have
+	MSI-X.
+*/
+phys_addr_t
+PCI::_BarAddress(PCIDev *device, uint8 bar)
+{
+	bool isBridge = (device->info.header_type & PCI_header_type_mask)
+		== PCI_header_type_PCI_to_PCI_bridge;
+	uint8 count = isBridge ? 2 : 6;
+	if (bar >= count)
+		return 0;
+
+	uint32 *addresses = isBridge
+		? device->info.u.h1.base_registers : device->info.u.h0.base_registers;
+	uchar flags = isBridge ? device->info.u.h1.base_register_flags[bar]
+		: device->info.u.h0.base_register_flags[bar];
+
+	phys_addr_t address = addresses[bar];
+	if ((flags & PCI_address_type) == PCI_address_type_64 && bar + 1 < count)
+		address |= (uint64)addresses[bar + 1] << 32;
+	return address;
 }
 
 

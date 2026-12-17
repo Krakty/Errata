@@ -243,6 +243,7 @@ private:
 			void			_ReadMSIXInfo(PCIDev *device);
 			void			_ReadHtMappingInfo(PCIDev *device);
 			status_t		_UnconfigureMSIX(PCIDev *device);
+			phys_addr_t		_BarAddress(PCIDev *device, uint8 bar);
 			status_t		_DisableMSIX(PCIDev *device);
 
 			void			_EnableBusMasterOnBridges(PCIDev *device);
