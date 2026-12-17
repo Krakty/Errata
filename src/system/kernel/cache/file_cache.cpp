@@ -54,6 +54,20 @@ struct file_cache_ref {
 	int32			last_access_index;
 	uint16			disabled_count;
 
+	// The file's blocks in [unwritten_start, unwritten_end) may still hold
+	// whatever they held before the file system allocated them: the file
+	// grew there, but the file system has not filled the range yet (see
+	// file_cache_set_size_unwritten()). Data read from the file in that
+	// range is replaced by zeros before anyone gets to see it. Protected by
+	// the cache lock; the range is empty if unwritten_start >= unwritten_end.
+	off_t			unwritten_start;
+	off_t			unwritten_end;
+
+	inline bool HasUnwritten() const
+	{
+		return unwritten_start < unwritten_end;
+	}
+
 	inline void SetLastAccess(int32 index, off_t access, bool isWrite)
 	{
 		// we remember writes as negative offsets
@@ -102,6 +116,8 @@ typedef status_t (*cache_func)(file_cache_ref* ref, void* cookie, off_t offset,
 
 static void add_to_iovec(generic_io_vec* vecs, uint32 &index, uint32 max,
 	generic_addr_t address, generic_size_t size);
+static void zero_unwritten_page(file_cache_ref* ref, vm_page* page,
+	off_t offset);
 
 
 static struct cache_module_info* sCacheModule;
@@ -217,6 +233,9 @@ PrecacheIO::IOFinished(status_t status, bool partialTransfer,
 			continue;
 		}
 
+		// the file system may not have filled this part of the file yet
+		zero_unwritten_page(fRef, fPages[i], fOffset + i * B_PAGE_SIZE);
+
 		fPages[i]->busy_io = false;
 		fCache->MarkPageUnbusy(fPages[i]);
 		DEBUG_PAGE_ACCESS_END(fPages[i]);
@@ -261,6 +280,85 @@ add_to_iovec(generic_io_vec* vecs, uint32 &index, uint32 max,
 	vecs[index].length = size;
 	index++;
 }
+
+
+/*!	Replaces with zeros what \a vecs, which hold the file's data from
+	\a offset on, contain of the range [start, end). With \a physical, the
+	vecs' bases are physical addresses, else kernel addresses.
+*/
+static void
+zero_range(off_t start, off_t end, off_t offset, const generic_io_vec* vecs,
+	size_t count, bool physical)
+{
+	for (size_t i = 0; i < count && offset < end; i++) {
+		const off_t vecEnd = offset + (off_t)vecs[i].length;
+		const off_t from = max_c(offset, start);
+		const off_t to = min_c(vecEnd, end);
+		if (from < to) {
+			const generic_addr_t address = vecs[i].base + (from - offset);
+			if (physical)
+				vm_memset_physical(address, 0, to - from);
+			else
+				memset((void*)(addr_t)address, 0, to - from);
+		}
+		offset = vecEnd;
+	}
+}
+
+
+/*!	Replaces with zeros what \a vecs, which hold the file's data from
+	\a offset on, read from the file's unwritten range.
+	The cache must be locked.
+*/
+static void
+zero_unwritten(file_cache_ref* ref, off_t offset, const generic_io_vec* vecs,
+	size_t count, bool physical)
+{
+	if (ref->HasUnwritten()) {
+		zero_range(ref->unwritten_start, ref->unwritten_end, offset, vecs,
+			count, physical);
+	}
+}
+
+
+/*!	Like zero_unwritten() for a single page of the file at \a offset.
+	The cache must be locked.
+*/
+static void
+zero_unwritten_page(file_cache_ref* ref, vm_page* page, off_t offset)
+{
+	if (!ref->HasUnwritten())
+		return;
+
+	generic_io_vec vec;
+	vec.base = (phys_addr_t)page->physical_page_number * B_PAGE_SIZE;
+	vec.length = B_PAGE_SIZE;
+	zero_range(ref->unwritten_start, ref->unwritten_end, offset, &vec, 1,
+		true);
+}
+
+
+/*!	Replaces with zeros what \a buffer, which holds \a size bytes of the
+	file's data from \a offset on, contains of the range [start, end).
+	\a buffer may be a user address; the cache must not be locked.
+*/
+static status_t
+zero_range_in_buffer(off_t start, off_t end, off_t offset, addr_t buffer,
+	size_t size)
+{
+	const off_t from = max_c(offset, start);
+	const off_t to = min_c(offset + (off_t)size, end);
+	if (from >= to)
+		return B_OK;
+
+	void* address = (void*)(buffer + (from - offset));
+	if (IS_USER_ADDRESS(buffer))
+		return user_memset(address, 0, to - from);
+
+	memset(address, 0, to - from);
+	return B_OK;
+}
+
 
 
 static inline bool
@@ -445,6 +543,25 @@ read_into_cache(file_cache_ref* ref, void* cookie, off_t offset,
 		return status;
 	}
 
+	// Check what we read before anyone gets to see it. A truncation may have
+	// removed pages from the cache meanwhile (it clears their busy_io flag),
+	// and their blocks may have been freed before we read them, and even
+	// given to the file again when it grew, or to another file. After a
+	// truncation and a regrowth, the file holds zeros there. And the file
+	// system may not have filled the blocks of a range the file just grew
+	// by. That range cannot be filled, and its unwritten state cleared,
+	// while our pages in it are busy, so checking it now is enough.
+	cache->Lock();
+	for (int32 i = 0; i < pageIndex; i++) {
+		if (!pages[i]->busy_io) {
+			vm_memset_physical(
+				(phys_addr_t)pages[i]->physical_page_number * B_PAGE_SIZE, 0,
+				B_PAGE_SIZE);
+		} else
+			zero_unwritten_page(ref, pages[i], offset + i * B_PAGE_SIZE);
+	}
+	cache->Unlock();
+
 	// copy the pages if needed
 	for (int32 i = 0; i < pageIndex; i++) {
 		if (useBuffer && bufferSize != 0) {
@@ -482,6 +599,45 @@ read_into_cache(file_cache_ref* ref, void* cookie, off_t offset,
 }
 
 
+/*!	Reads the file into \a buffer directly, bypassing the cache, and zeros
+	what it read from the file's unwritten range, as it was before and after
+	the read. That does not cover a range that came and went entirely during
+	the read: a truncation below the range read, a regrowth, and the file
+	system filling the new range, all before the read finished. The cache
+	must not be locked.
+*/
+static status_t
+read_uncached(file_cache_ref* ref, void* cookie, off_t offset, addr_t buffer,
+	generic_size_t* _size)
+{
+	ref->cache->Lock();
+	const off_t startBefore = ref->unwritten_start;
+	const off_t endBefore = ref->unwritten_end;
+	ref->cache->Unlock();
+
+	generic_io_vec vec;
+	vec.base = buffer;
+	vec.length = *_size;
+	status_t status = vfs_read_pages(ref->vnode, cookie, offset, &vec, 1, 0,
+		_size);
+	if (status != B_OK)
+		return status;
+
+	ref->cache->Lock();
+	const off_t startAfter = ref->unwritten_start;
+	const off_t endAfter = ref->unwritten_end;
+	ref->cache->Unlock();
+
+	status = zero_range_in_buffer(startBefore, endBefore, offset, buffer,
+		*_size);
+	if (status == B_OK) {
+		status = zero_range_in_buffer(startAfter, endAfter, offset, buffer,
+			*_size);
+	}
+	return status;
+}
+
+
 static status_t
 read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	int32 pageOffset, addr_t buffer, size_t bufferSize, bool useBuffer,
@@ -493,17 +649,13 @@ read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	if (!useBuffer)
 		return B_OK;
 
-	generic_io_vec vec;
-	vec.base = buffer;
-	vec.length = bufferSize;
-
 	push_access(ref, offset, bufferSize, false);
 	ref->cache->Unlock();
 	vm_page_unreserve_pages(reservation);
 
 	generic_size_t toRead = bufferSize;
-	status_t status = vfs_read_pages(ref->vnode, cookie, offset + pageOffset,
-		&vec, 1, 0, &toRead);
+	status_t status = read_uncached(ref, cookie, offset + pageOffset, buffer,
+		&toRead);
 
 	if (status == B_OK)
 		reserve_pages(ref, reservation, reservePages, false);
@@ -557,6 +709,12 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 			page->physical_page_number * B_PAGE_SIZE, B_PAGE_SIZE);
 	}
 
+	// Partially written pages are read from the file first; what they read
+	// from its unwritten range has to be cleared. Writers serialize with the
+	// file system filling that range, so it cannot change meanwhile.
+	const off_t unwrittenStart = ref->unwritten_start;
+	const off_t unwrittenEnd = ref->unwritten_end;
+
 	push_access(ref, offset, bufferSize, true);
 	ref->cache->Unlock();
 	vm_page_unreserve_pages(reservation);
@@ -571,6 +729,10 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 
 		status = vfs_read_pages(ref->vnode, cookie, offset, &readVec, 1,
 			B_PHYSICAL_IO_REQUEST, &bytesRead);
+		if (status == B_OK) {
+			zero_range(unwrittenStart, unwrittenEnd, offset, &readVec, 1,
+				true);
+		}
 	}
 
 	size_t lastPageOffset = (pageOffset + bufferSize) % B_PAGE_SIZE;
@@ -589,14 +751,21 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 			generic_io_vec readVec = { last, B_PAGE_SIZE };
 			generic_size_t bytesRead = B_PAGE_SIZE;
 
-			status = vfs_read_pages(ref->vnode, cookie,
-				PAGE_ALIGN(offset + pageOffset + bufferSize) - B_PAGE_SIZE,
+			const off_t lastOffset
+				= PAGE_ALIGN(offset + pageOffset + bufferSize) - B_PAGE_SIZE;
+			status = vfs_read_pages(ref->vnode, cookie, lastOffset,
 				&readVec, 1, B_PHYSICAL_IO_REQUEST, &bytesRead);
 
 			if (status == B_OK && bytesRead < B_PAGE_SIZE) {
 				// the space beyond the file size needs to be cleaned
 				vm_memset_physical(last + bytesRead, 0,
 					B_PAGE_SIZE - bytesRead);
+			}
+			if (status == B_OK) {
+				readVec.base = last;
+				readVec.length = B_PAGE_SIZE;
+				zero_range(unwrittenStart, unwrittenEnd, lastOffset, &readVec,
+					1, true);
 			}
 		}
 	}
@@ -1452,6 +1621,8 @@ file_cache_create(dev_t mountID, ino_t vnodeID, off_t size)
 	memset(ref->last_access, 0, sizeof(ref->last_access));
 	ref->last_access_index = 0;
 	ref->disabled_count = 0;
+	ref->unwritten_start = 0;
+	ref->unwritten_end = 0;
 
 	// TODO: delay VMCache creation until data is
 	//	requested/written for the first time? Listing lots of
@@ -1569,7 +1740,83 @@ file_cache_set_size(void* _cacheRef, off_t newSize)
 	status_t status = cache->Resize(newSize, VM_PRIORITY_USER);
 		// Note, the priority doesn't really matter, since this cache doesn't
 		// reserve any memory.
+	if (status == B_OK && ref->unwritten_end > newSize)
+		ref->unwritten_end = newSize;
 	return status;
+}
+
+
+/*!	Like file_cache_set_size(), but if the file grows, the file's new part
+	is not filled yet: its blocks may still hold anything. Until the file
+	system calls file_cache_clear_unwritten(), whatever the cache reads from
+	that range is replaced by zeros before anyone can see it.
+
+	The range is marked before the new size becomes visible, so no reader can
+	slip in. The file system has to fill the range (through the file cache,
+	for example with file_cache_write() and a NULL buffer), and it has to
+	keep other writers out of the range until it is filled and cleared:
+	pages the cache read there would hold zeros, and the cache could evict
+	clean ones. Only one range is tracked: a second growth before the first
+	range is cleared extends it if it starts where the first one ends, and
+	replaces it otherwise.
+*/
+extern "C" status_t
+file_cache_set_size_unwritten(void* _cacheRef, off_t newSize)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	if (ref == NULL)
+		return B_OK;
+
+	VMCache* cache = ref->cache;
+	AutoLocker<VMCache> _(cache);
+
+	const off_t oldSize = cache->virtual_end;
+	if (newSize > oldSize) {
+		// The range ends at the old size, if there is one: a truncation
+		// clips it. Extend it only if this growth continues it; else the
+		// file's data between the two would read as zeros.
+		if (!ref->HasUnwritten() || ref->unwritten_end != oldSize)
+			ref->unwritten_start = oldSize;
+		ref->unwritten_end = newSize;
+	}
+
+	status_t status = cache->Resize(newSize, VM_PRIORITY_USER);
+	if (status != B_OK) {
+		if (newSize > oldSize)
+			ref->unwritten_end = oldSize;
+		return status;
+	}
+
+	if (ref->unwritten_end > newSize)
+		ref->unwritten_end = newSize;
+	return B_OK;
+}
+
+
+/*!	Ends what file_cache_set_size_unwritten() started: the file system has
+	filled the file's new part, or, if that failed, gives up on it.
+*/
+extern "C" void
+file_cache_clear_unwritten(void* _cacheRef)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	if (ref == NULL)
+		return;
+
+	AutoLocker<VMCache> _(ref->cache);
+	ref->unwritten_start = ref->unwritten_end = 0;
+}
+
+
+/*!	Replaces with zeros what \a vecs, which hold the file's data from
+	\a offset on, read from the file's unwritten range. For page faults,
+	which read the file without the file cache. The cache must be locked.
+*/
+void
+file_cache_zero_unwritten(file_cache_ref* ref, off_t offset,
+	const generic_io_vec* vecs, size_t count, bool physical)
+{
+	zero_unwritten(ref, offset, vecs, count, physical);
 }
 
 
@@ -1606,10 +1853,8 @@ file_cache_read(void* _cacheRef, void* cookie, off_t offset, void* buffer,
 
 	if (ref->disabled_count > 0) {
 		// Caching is disabled -- read directly from the file.
-		generic_io_vec vec;
-		vec.base = (addr_t)buffer;
-		generic_size_t size = vec.length = *_size;
-		status_t error = vfs_read_pages(ref->vnode, cookie, offset, &vec, 1, 0,
+		generic_size_t size = *_size;
+		status_t error = read_uncached(ref, cookie, offset, (addr_t)buffer,
 			&size);
 		*_size = size;
 		return error;
