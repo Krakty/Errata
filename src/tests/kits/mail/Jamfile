@@ -13,3 +13,9 @@ SimpleTest account_without_addon_test :
 
 	: be [ TargetLibstdc++ ] mail
 ;
+
+SimpleTest date_parse_test :
+	date_parse_test.cpp
+
+	: be mail
+;
