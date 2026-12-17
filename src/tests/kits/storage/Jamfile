@@ -38,6 +38,8 @@ UnitTestLib libstoragetest.so
 
 SimpleTest mimetype_setto_self_test : mimetype_setto_self_test.cpp : be ;
 
+SimpleTest path_flatten_test : path_flatten_test.cpp : be ;
+
 SubInclude HAIKU_TOP src tests kits storage disk_device ;
 SubInclude HAIKU_TOP src tests kits storage testapps ;
 SubInclude HAIKU_TOP src tests kits storage virtualdrive ;
