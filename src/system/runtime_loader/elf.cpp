@@ -52,6 +52,14 @@ image_t* gProgramImage;
 static image_t** sPreloadedAddons = NULL;
 static uint32 sPreloadedAddonCount = 0;
 
+// Whether PLT entries are bound on their first call instead of at load time.
+#ifdef __x86_64__
+#	define ARCH_SUPPORTS_LAZY_BINDING	1
+#else
+#	define ARCH_SUPPORTS_LAZY_BINDING	0
+#endif
+static bool sBindNow = !ARCH_SUPPORTS_LAZY_BINDING;
+
 static recursive_lock sLock = RECURSIVE_LOCK_INITIALIZER(kLockName);
 
 
@@ -281,11 +289,19 @@ load_dependencies(image_t* image, bool preload = false)
 
 
 static status_t
-relocate_image(image_t *rootImage, image_t *image)
+relocate_image(image_t *rootImage, image_t *image, bool lazy)
 {
 	SymbolLookupCache cache(image);
 
+	if (lazy && (image->flags & RFLAG_BIND_NOW) == 0) {
+		// The architecture code sets image->lazy_root, if it leaves PLT
+		// entries to be bound on their first call.
+		image->flags |= RFLAG_BIND_LAZILY;
+		image->lazy_epoch = current_load_sequence();
+	}
+
 	status_t status = arch_relocate_image(rootImage, image, &cache);
+	image->flags &= ~RFLAG_BIND_LAZILY;
 	if (status < B_OK) {
 		FATAL("%s: Troubles relocating: %s\n", image->path, strerror(status));
 		return status;
@@ -297,8 +313,11 @@ relocate_image(image_t *rootImage, image_t *image)
 }
 
 
+/*!	Relocates \a image and the dependencies that are not relocated yet.
+	If \a lazy, their PLT entries may be left to be bound on the first call.
+*/
 static status_t
-relocate_dependencies(image_t *image)
+relocate_dependencies(image_t *image, bool lazy)
 {
 	// get the images that still have to be relocated
 	image_t **list;
@@ -308,7 +327,7 @@ relocate_dependencies(image_t *image)
 
 	// relocate
 	for (ssize_t i = 0; i < count; i++) {
-		status_t status = relocate_image(image, list[i]);
+		status_t status = relocate_image(image, list[i], lazy);
 		if (status < B_OK) {
 			free(list);
 			return status;
@@ -464,9 +483,11 @@ preload_addon(char const* path)
 	if (status < B_OK)
 		goto err;
 
+	bind_lock_write_lock();
 	set_image_flags_recursively(image, RTLD_GLOBAL);
+	bind_lock_write_unlock();
 
-	status = relocate_dependencies(image);
+	status = relocate_dependencies(image, false);
 	if (status < B_OK)
 		goto err;
 
@@ -594,7 +615,7 @@ assign_static_tls_of_references(image_t* rootImage, image_t* image)
 	only use what is left of the reserve.
 */
 static status_t
-assign_static_tls(image_t* programImage)
+assign_static_tls(image_t* programImage, bool startup)
 {
 	TLSBlockTemplates& templates = TLSBlockTemplates::Get();
 
@@ -621,6 +642,26 @@ assign_static_tls(image_t* programImage)
 	}
 #endif
 
+#ifdef __x86_64__
+	// Where possible, put the TLS of all other images loaded with the
+	// program into the static TLS, too: __tls_get_addr() then just adds an
+	// offset to the thread pointer (see the R_X86_64_DTPMOD64 relocation;
+	// other architectures don't have that yet).
+	// Leave half the room to the images that need it, and the reserve for
+	// libraries loaded later to those that need it.
+	for (image_t* image = get_loaded_images().head; startup && image != NULL;
+			image = image->next) {
+		if ((image->flags & RFLAG_RELOCATED) != 0
+			|| image->dso_tls_id == unsigned(-1)
+			|| templates.StaticOffset(image->dso_tls_id) != 0) {
+			continue;
+		}
+
+		templates.AssignStaticBlock(image->dso_tls_id,
+			USER_STATIC_TLS_MAX_SIZE / 2);
+	}
+#endif
+
 	return B_OK;
 }
 
@@ -641,6 +682,14 @@ load_program(char const *path, void **_entry)
 
 	preload_addons();
 
+	// LD_BIND_NOW (any non-empty value) binds everything at load time, as
+	// do runtime loader add-ons, which may patch the symbols.
+	{
+		const char* bindNow = getenv("LD_BIND_NOW");
+		if ((bindNow != NULL && bindNow[0] != '\0') || have_add_ons())
+			sBindNow = true;
+	}
+
 	TRACE(("rld: load %s\n", path));
 
 	status = load_image(path, B_APP_IMAGE, NULL, NULL, NULL, &gProgramImage);
@@ -658,11 +707,11 @@ load_program(char const *path, void **_entry)
 	// This results in the desired symbol resolution for dlopen()ed libraries.
 	set_image_flags_recursively(gProgramImage, RTLD_GLOBAL);
 
-	status = assign_static_tls(gProgramImage);
+	status = assign_static_tls(gProgramImage, true);
 	if (status < B_OK)
 		goto err;
 
-	status = relocate_dependencies(gProgramImage);
+	status = relocate_dependencies(gProgramImage, !sBindNow);
 	if (status < B_OK)
 		goto err;
 
@@ -746,8 +795,11 @@ load_library(char const *path, uint32 flags, bool addOn, void* caller,
 		}
 
 		image = find_loaded_image_by_name(path, APP_OR_LIBRARY_TYPE);
-		if (image != NULL && (flags & RTLD_GLOBAL) != 0)
+		if (image != NULL && (flags & RTLD_GLOBAL) != 0) {
+			bind_lock_write_lock();
 			set_image_flags_recursively(image, RTLD_GLOBAL);
+			bind_lock_write_unlock();
+		}
 
 		if (image) {
 			atomic_add(&image->ref_count, 1);
@@ -789,22 +841,21 @@ load_library(char const *path, uint32 flags, bool addOn, void* caller,
 	if (status < B_OK)
 		goto err;
 
-	// If specified, set the RTLD_GLOBAL flag recursively on this image and all
-	// dependencies. If not specified, we temporarily set
-	// RFLAG_USE_FOR_RESOLVING so that the dependencies will correctly be used
-	// for undefined symbol resolution.
-	if ((flags & RTLD_GLOBAL) != 0)
-		set_image_flags_recursively(image, RTLD_GLOBAL);
-	else
-		set_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
+	// Temporarily set RFLAG_USE_FOR_RESOLVING on this image and all its
+	// dependencies, so that they are used for undefined symbol resolution
+	// while they are relocated. If specified, they get the RTLD_GLOBAL flag
+	// only afterwards: PLT entries bound lazily by other threads in the
+	// meantime must not find symbols in images that are not relocated yet.
+	set_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
 
 	// The new images that need static TLS get it from the reserve every
 	// thread has.
-	status = assign_static_tls(image);
+	status = assign_static_tls(image, false);
 	if (status < B_OK)
 		goto err;
 
-	status = relocate_dependencies(image);
+	status = relocate_dependencies(image, !sBindNow && !addOn
+		&& (flags & RTLD_NOW) == 0);
 	if (status < B_OK)
 		goto err;
 
@@ -815,8 +866,12 @@ load_library(char const *path, uint32 flags, bool addOn, void* caller,
 		goto err;
 	}
 
-	if ((flags & RTLD_GLOBAL) == 0)
-		clear_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
+	if ((flags & RTLD_GLOBAL) != 0) {
+		bind_lock_write_lock();
+		set_image_flags_recursively(image, RTLD_GLOBAL);
+		bind_lock_write_unlock();
+	}
+	clear_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
 
 	remap_images();
 	init_dependencies(image, true);
@@ -858,7 +913,6 @@ unload_library(void* handle, image_id imageID, bool addOn)
 
 	if (handle != NULL) {
 		image = (image_t*)handle;
-		put_image(image);
 	} else {
 		image = find_loaded_image_by_id(imageID, true);
 		if (image == NULL)
@@ -867,8 +921,21 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		// unload image
 		if (type != image->type)
 			return B_BAD_VALUE;
-		put_image(image);
 	}
+
+	bind_lock_write_lock();
+	put_image(image);
+
+	// Images that stay loaded, but were loaded together with an image that
+	// goes away, from now on bind lazily in their own scope.
+	for (image_t* otherImage = get_loaded_images().head; otherImage != NULL;
+			otherImage = otherImage->next) {
+		if (otherImage->lazy_root != NULL
+			&& otherImage->lazy_root->ref_count <= 0) {
+			otherImage->lazy_root = otherImage;
+		}
+	}
+	bind_lock_write_unlock();
 
 	while ((image = get_disposable_images().head) != NULL) {
 		dequeue_disposable_image(image);
@@ -1395,6 +1462,7 @@ status_t
 elf_reinit_after_fork(void)
 {
 	recursive_lock_init(&sLock, kLockName);
+	bind_lock_reinit();
 
 	// We also need to update the IDs of our images. We are the child and
 	// and have cloned images with different IDs. Since in most cases (fork()

@@ -39,6 +39,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@ static atomic_int sLoaded;
 static atomic_int sStop;
 static atomic_int sFailures;
 static atomic_ulong sNextToken = 1;
+static atomic_ulong sPasses[kHammerCount];
 static const char* sRoundName;
 static int sRound;
 
@@ -162,11 +164,13 @@ touch_loaded(unsigned long token)
 static void*
 hammer(void* cookie)
 {
-	(void)cookie;
+	atomic_ulong* passes = &sPasses[(intptr_t)cookie];
 	unsigned long token = atomic_fetch_add(&sNextToken, 1) << 8 | 0x5a;
 	int failures = 0;
-	while (!atomic_load_explicit(&sStop, memory_order_relaxed))
+	while (!atomic_load_explicit(&sStop, memory_order_relaxed)) {
 		failures += touch_loaded(token);
+		atomic_fetch_add_explicit(passes, 1, memory_order_release);
+	}
 	atomic_fetch_add(&sFailures, failures);
 	return NULL;
 }
@@ -198,6 +202,26 @@ spawner(void* cookie)
 }
 
 
+/*!	Waits until every hammer has gone over all loaded libraries, the newest
+	one included. A fixed number of sched_yield() calls was not enough
+	with more hammers than CPUs: each yield could wait a full quantum, and
+	the round ran into the alarm.
+*/
+static void
+wait_for_hammers(void)
+{
+	unsigned long start[kHammerCount];
+	for (int i = 0; i < kHammerCount; i++)
+		start[i] = atomic_load_explicit(&sPasses[i], memory_order_acquire);
+	for (int i = 0; i < kHammerCount; i++) {
+		// the pass running at the store may have read the old count
+		while (atomic_load_explicit(&sPasses[i], memory_order_acquire)
+				< start[i] + 2)
+			sched_yield();
+	}
+}
+
+
 /*!	Loads the copies one by one while other threads use the TLS of those
 	already loaded. Returns the number of failed checks.
 */
@@ -210,7 +234,8 @@ race_round(void)
 	pthread_t hammers[kHammerCount];
 	pthread_t spawners[kSpawnerCount];
 	for (int i = 0; i < kHammerCount; i++) {
-		if (pthread_create(&hammers[i], NULL, hammer, NULL) != 0)
+		if (pthread_create(&hammers[i], NULL, hammer, (void*)(intptr_t)i)
+				!= 0)
 			return 1;
 	}
 	for (int i = 0; i < kSpawnerCount; i++) {
@@ -221,9 +246,7 @@ race_round(void)
 	for (int i = 1; i < kCopyCount; i++) {
 		sChecks[i] = check_of(open_copy(i));
 		atomic_store_explicit(&sLoaded, i + 1, memory_order_release);
-		// let the other threads reach the new block
-		for (int spin = 0; spin < 2000; spin++)
-			sched_yield();
+		wait_for_hammers();
 	}
 
 	atomic_store(&sStop, 1);

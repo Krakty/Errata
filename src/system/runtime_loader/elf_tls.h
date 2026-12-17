@@ -9,6 +9,8 @@
 #include "runtime_loader_private.h"
 #include "utility.h"
 
+#include <thread_defs.h>
+
 
 /*!	Loads with acquire and stores with release semantics, for what
 	get_tls_address() reads without the loader lock. gcc 2, which builds the
@@ -107,7 +109,8 @@ public:
 
 			TLSBlock	CreateBlock(unsigned dso);
 
-			bool		AssignStaticBlock(unsigned dso);
+			bool		AssignStaticBlock(unsigned dso,
+							size_t maxStaticSize = USER_STATIC_TLS_MAX_SIZE);
 			size_t		StaticOffset(unsigned dso) const;
 			status_t	InstallStaticBlocks();
 			status_t	UpdateStaticBlocks();

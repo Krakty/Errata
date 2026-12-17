@@ -212,6 +212,7 @@ CFLAGS="$ccFlags" CXXFLAGS="$cxxFlags" "$binutilsSourceDir/configure" \
 	--disable-nls --disable-shared --disable-werror \
 	--with-sysroot="$sysrootDir" \
 	--disable-maintainer-mode \
+	--enable-default-hash-style=both \
 	$binutilsConfigureArgs \
 	|| exit 1
 $MAKE $additionalMakeArgs || exit 1
