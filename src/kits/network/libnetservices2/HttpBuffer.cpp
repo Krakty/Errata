@@ -141,6 +141,26 @@ HttpBuffer::RemainingBytes() const noexcept
 
 
 /*!
+	\brief Append up to \a size bytes of \a data, as many as fit into the spare capacity.
+
+	Used for data that does not come from a BDataIO, such as the frames of an HTTP/2 stream.
+
+	\returns The number of bytes appended.
+*/
+size_t
+HttpBuffer::Append(const void* data, size_t size)
+{
+	Flush();
+	size_t spare = fBuffer.capacity() - fBuffer.size();
+	if (size > spare)
+		size = spare;
+	auto bytes = static_cast<const std::byte*>(data);
+	fBuffer.insert(fBuffer.end(), bytes, bytes + size);
+	return size;
+}
+
+
+/*!
 	\brief Move data to the beginning of the buffer to clear at the back.
 
 	The GetNextLine() increases the offset of the internal buffer. This call moves remaining data

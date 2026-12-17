@@ -41,6 +41,12 @@ public:
 			off_t				BodyBytesTransferred() const noexcept;
 			bool				Complete() const noexcept;
 
+	// Body accounting when the body is sent another way (as HTTP/2 DATA frames)
+			void				SetBodySize(std::optional<off_t> size) noexcept
+									{ fBodySize = size; }
+			void				AddBodyBytesTransferred(off_t bytes) noexcept
+									{ fTransferredBodySize += bytes; }
+
 private:
 			bool				_IsChunked() const noexcept;
 			size_t				_WriteToTarget(HttpBuffer& buffer, BDataIO* target) const;
