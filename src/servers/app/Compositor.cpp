@@ -250,6 +250,9 @@ Compositor::RequestFrame(port_id port, uint32 serial, const BRegion& damage)
 void
 Compositor::_FinishFrame()
 {
+#ifdef HAVE_GPU_COMPOSITOR
+	_RetireGPU();
+#endif
 	bigtime_t time = system_time();
 	for (size_t i = 0; i < fInFrame.size(); i++)
 		fInFrame[i].Notify(B_OK, time);
@@ -268,11 +271,26 @@ Compositor::NextFrame()
 void
 Compositor::Flush()
 {
+#ifdef HAVE_GPU_COMPOSITOR
+	{
+		BAutolock locker(fLock);
+		if (fGPU != NULL) {
+			sem_id ready = create_sem(0, "compositor screenshot");
+			if (ready < 0)
+				return;
+			fSnapshots.push_back(ready);
+			_ScheduleFrame();
+			locker.Unlock();
+			while (acquire_sem_etc(ready, 1, B_RELATIVE_TIMEOUT, 1000000)
+					== B_INTERRUPTED) {
+			}
+			delete_sem(ready);
+			return;
+		}
+	}
+#endif
 	if (fDesktop->LockSingleWindow()) {
 		_CompositeDamage();
-#ifdef HAVE_GPU_COMPOSITOR
-		_ReadGPU();
-#endif
 		fDesktop->UnlockSingleWindow();
 	}
 }
@@ -338,18 +356,35 @@ Compositor::_Run()
 			if (!_CompleteGPU())
 				continue;
 			_FinishFrame();
-			BAutolock locker(fDamageLock);
-			if (!fWakePending)
+			BAutolock locker(fLock);
+			BAutolock damage(fDamageLock);
+			if (!fWakePending && !_HasPendingGPU())
 				continue;
 		}
 		if (fGPU != NULL) {
-			if (system_time() < fNextFrame)
+			// Gather the input handler's cursor and window invalidations
+			// before starting an otherwise idle frame.
+			bigtime_t now = system_time();
+			if (now < fNextFrame)
 				snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
-			fNextFrame = system_time() + kFrameInterval;
+			else
+				snooze(900);
+			bigtime_t started = system_time();
 			if (fDesktop->LockSingleWindow()) {
+				BAutolock locker(fLock);
+				_CollectGPU();
 				bool wobbling = _StepWobbles();
 				_CompositeDamage();
+				if (!fSnapshots.empty()) {
+					_ReadGPU();
+					for (size_t i = 0; i < fSnapshots.size(); i++)
+						release_sem(fSnapshots[i]);
+					fSnapshots.clear();
+				}
+				locker.Unlock();
 				fDesktop->UnlockSingleWindow();
+				if (fSubmitted)
+					fNextFrame = started + kFrameInterval;
 				if (!fSubmitted || _CompleteGPU())
 					_FinishFrame();
 				if (wobbling)

@@ -116,6 +116,10 @@ private:
 			bool				_DrawGPU(const BRegion& damage);
 			bool				_CompleteGPU();
 			void				_ReadGPU();
+			void				_CollectGPU();
+			bool				_HasPendingGPU() const;
+			void				_RetireGPU();
+			std::vector<sem_id>	fSnapshots;
 			void				_StopScanout();
 			bool				fScanning;
 			bool				fSubmitted;

@@ -2124,14 +2124,17 @@ fDesktop->LockSingleWindow();
 		{
 			status_t status = B_NOT_SUPPORTED;
 #ifdef HAVE_GPU_COMPOSITOR
-			GPUSurface surface;
+			GPUSurface surface = {};
 			port_info info;
 			Compositor* compositor = fDesktop->GetCompositor();
-			if (link.Read<GPUSurface>(&surface) == B_OK && compositor != NULL
-				&& get_port_info(surface.port, &info) == B_OK
-				&& info.team == fServerApp->ClientTeam()
-				&& fWindow->IsVisible() && fCurrentView->IsVisible()
-				&& fWindow->BufferInterface() != NULL) {
+			if (link.Read<GPUSurface>(&surface) != B_OK) {
+				status = B_BAD_DATA;
+			} else if (get_port_info(surface.port, &info) != B_OK
+				|| info.team != fServerApp->ClientTeam()) {
+				status = B_BAD_PORT_ID;
+			} else if (!fWindow->IsVisible() || !fCurrentView->IsVisible()) {
+				status = B_CANCELED;
+			} else if (compositor != NULL && fWindow->BufferInterface() != NULL) {
 				BRect rect = fCurrentView->Bounds();
 				fCurrentView->PenToScreenTransform().Apply(&rect);
 				_UpdateCurrentDrawingRegion();

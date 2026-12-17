@@ -7357,13 +7357,16 @@ BView::_PrintTree()
 
 
 // Optional entry point for the Mesa EGL and Vulkan window-system drivers.
-// Completion of the synchronous GPU copy releases the producer's buffer.
+// The frame callback releases the producer buffer after the consumer fence.
 extern "C" status_t
 renku_commit_gpu_view(BView* view, int fd, uint32 handle, uint32 stride,
 	uint32 width, uint32 height)
 {
-	if (view == NULL || view->LockLooperWithTimeout(20000) != B_OK)
-		return B_WOULD_BLOCK;
+	if (view == NULL)
+		return B_BAD_VALUE;
+	status_t locked = view->LockLooperWithTimeout(50000);
+	if (locked != B_OK)
+		return locked == B_BAD_VALUE ? B_CANCELED : locked;
 	port_id port = create_port(1, "GPU frame callback");
 	if (port < 0) {
 		view->UnlockLooper();
@@ -7377,13 +7380,20 @@ renku_commit_gpu_view(BView* view, int fd, uint32 handle, uint32 stride,
 	if (result == B_OK) {
 		SurfaceEvent event;
 		int32 code;
-		ssize_t bytes = read_port_etc(port, &code, &event, sizeof(event),
-			B_RELATIVE_TIMEOUT, 100000);
+		ssize_t bytes;
+		do {
+			bytes = read_port_etc(port, &code, &event, sizeof(event),
+				B_RELATIVE_TIMEOUT, 1000000);
+		} while (bytes == B_INTERRUPTED);
 		if (bytes == sizeof(event) && code == AS_SURFACE_FRAME
 			&& event.serial == handle) {
 			result = event.status;
 		} else
 			result = bytes < 0 ? bytes : B_BAD_DATA;
+	}
+	if (result != B_OK) {
+		virtgpu_render_share revoke = { handle, -1, 0, 0 };
+		ioctl(fd, VIRTGPU_RENDER_SHARE_ASYNC, &revoke, sizeof(revoke));
 	}
 	delete_port(port);
 	return result;
@@ -7402,7 +7412,7 @@ BView::Private::CommitGPU(port_id port, int fd, uint32 handle, uint32 stride,
 		return B_BAD_PORT_ID;
 
 	virtgpu_render_share grant = { handle, info.team, 0, 0 };
-	if (ioctl(fd, VIRTGPU_RENDER_SHARE, &grant, sizeof(grant)) != 0)
+	if (ioctl(fd, VIRTGPU_RENDER_SHARE_ASYNC, &grant, sizeof(grant)) != 0)
 		return errno;
 
 	GPUSurface surface = { port, handle, stride, width, height };
@@ -7410,10 +7420,6 @@ BView::Private::CommitGPU(port_id port, int fd, uint32 handle, uint32 stride,
 	link->Attach<GPUSurface>(surface);
 	status_t reply;
 	status_t status = link->FlushWithReply(reply);
-	if (status != B_OK || reply != B_OK) {
-		grant.team = -1;
-		ioctl(fd, VIRTGPU_RENDER_SHARE, &grant, sizeof(grant));
-	}
 	return status == B_OK ? reply : status;
 }
 

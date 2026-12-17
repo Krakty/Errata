@@ -69,13 +69,27 @@ struct Compositor::GPU {
 		WindowBufferHWInterface* source = NULL, BPoint* maskOrigin = NULL);
 
 
-	typedef bool (*Import)(unsigned, int, unsigned, unsigned, unsigned,
-		unsigned, unsigned, unsigned);
+	struct Pending {
+		GPUSurface surface;
+		BRect local;
+		team_id team;
+		area_id area;
+	};
+	std::vector<Pending> pending;
+	std::vector<void*> reading;
+	typedef status_t (*Import)(unsigned, int, unsigned, unsigned, unsigned,
+		unsigned, unsigned, unsigned, sem_id, void**);
+	typedef void (*Release)(void*);
+	Release release;
 	typedef int (*Scanout)(virtgpu_render_present*);
 	Scanout scanout;
 	virtgpu_render_present page;
 	int fd;
 	GLuint savedCursor;
+	GLuint pointer;
+	int32 cursorGeneration;
+	BRect cursorArea;
+	void RestoreCursor();
 	void Cursor(HWInterface* interface);
 	void* vendor;
 	Import import;
@@ -106,6 +120,7 @@ Compositor::GPU::GPU()
 	:
 	scanout(NULL),
 	fd(-1),
+	cursorGeneration(-1),
 	vendor(NULL),
 	import(NULL),
 	library(NULL),
@@ -240,7 +255,9 @@ Compositor::GPU::Init()
 		import = (Import)dlsym(vendor, "renkuImportSurface");
 	if (vendor != NULL)
 		scanout = (Scanout)dlsym(vendor, "renkuScanout");
-	if (scanout == NULL)
+	if (vendor != NULL)
+		release = (Release)dlsym(vendor, "renkuReleaseSurface");
+	if (scanout == NULL || release == NULL || import == NULL)
 		return false;
 	debug_printf("app_server: GLES compositor renderer %s%s\n", renderer,
 		import != NULL ? " with GPU import" : "");
@@ -273,6 +290,10 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 		return false;
 	}
 	if (surface == EGL_NO_SURFACE) {
+		glGenTextures(1, &pointer);
+		glBindTexture(GL_TEXTURE_2D, pointer);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		glGenTextures(1, &savedCursor);
 		glBindTexture(GL_TEXTURE_2D, savedCursor);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -288,6 +309,7 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 	surface = next;
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
 		GL_UNSIGNED_BYTE, NULL);
+	cursorArea = BRect();
 	glBindTexture(GL_TEXTURE_2D, savedCursor);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
 		GL_UNSIGNED_BYTE, NULL);
@@ -408,6 +430,11 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 	if (cached != NULL) {
 		upload.OffsetBy(-origin.x, -origin.y);
 		upload.Exclude(&cached->valid);
+		if (upload.CountRects() > 1 && cached->imported.CountRects() == 0) {
+			BRect bounds = upload.Frame();
+			if (bounds.Width() * bounds.Height() < 8192)
+				upload.Set(bounds);
+		}
 		if (!source->Buffer().HasScreenLayout())
 			cached->valid.Include(&upload);
 	}
@@ -458,50 +485,60 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 }
 
 
-// Save just the cursor footprint on the GPU. The pbuffer stays cursor-free
-// between frames, including when a screenshot is requested.
+// Leave the pointer in the retained image until a change actually touches
+// it. Its backing never leaves the GPU, even for a moving pointer.
+void
+Compositor::GPU::RestoreCursor()
+{
+	if (!cursorArea.IsValid())
+		return;
+
+	float sx = 2.0f / mask->Width(), sy = 2.0f / mask->Height();
+	glUniform4f(rectLocation, sx * cursorArea.left - 1, sy * cursorArea.top - 1,
+		sx * (cursorArea.IntegerWidth() + 1), sy * (cursorArea.IntegerHeight() + 1));
+	glUniform2f(originLocation, cursorArea.left, cursorArea.top);
+	glUniform2f(alphaLocation, 0, 1);
+	glBindTexture(GL_TEXTURE_2D, savedCursor);
+	glUniform1i(nativeLocation, true);
+	glDisable(GL_BLEND);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	cursorArea = BRect();
+}
+
+
 void
 Compositor::GPU::Cursor(HWInterface* interface)
 {
+	if (cursorArea.IsValid())
+		return;
 	ServerCursorReference cursor = interface->CursorAndDragBitmap();
-	BRect area;
-	if (cursor && interface->IsCursorVisible()) {
-		BPoint origin = interface->CursorPosition() - cursor->GetHotSpot();
-		area = cursor->Bounds().OffsetToCopy(origin) & (BRect)mask->Bounds();
-		if (area.IsValid()) {
-			int32 w = area.IntegerWidth() + 1;
-			int32 h = area.IntegerHeight() + 1;
-			glBindTexture(GL_TEXTURE_2D, savedCursor);
-			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, area.left, area.top, w, h);
-			glBindTexture(GL_TEXTURE_2D, texture);
-			glPixelStorei(GL_UNPACK_ROW_LENGTH, cursor->BytesPerRow() / 4);
-			const uint8* bits = (const uint8*)cursor->Bits()
-				+ (int32)(area.top - origin.y) * cursor->BytesPerRow()
-				+ (int32)(area.left - origin.x) * 4;
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA,
-				GL_UNSIGNED_BYTE, bits);
-			float sx = 2.0f / mask->Width(), sy = 2.0f / mask->Height();
-			glUniform4f(rectLocation, sx * area.left - 1, sy * area.top - 1,
-				sx * w, sy * h);
-			glUniform2f(originLocation, area.left, area.top);
-			glUniform2f(alphaLocation, 0, 1);
-			glUniform1i(nativeLocation, false);
-			glEnable(GL_BLEND);
-			glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
-				GL_ONE_MINUS_SRC_ALPHA);
-			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-		}
+	if (!cursor || !interface->IsCursorVisible())
+		return;
+	BPoint origin = interface->CursorPosition() - cursor->GetHotSpot();
+	cursorArea = cursor->Bounds().OffsetToCopy(origin) & (BRect)mask->Bounds();
+	if (!cursorArea.IsValid())
+		return;
+	int32 w = cursorArea.IntegerWidth() + 1;
+	int32 h = cursorArea.IntegerHeight() + 1;
+	glBindTexture(GL_TEXTURE_2D, savedCursor);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cursorArea.left, cursorArea.top, w, h);
+	glBindTexture(GL_TEXTURE_2D, pointer);
+	if (cursorGeneration != interface->CursorGeneration()) {
+		cursorGeneration = interface->CursorGeneration();
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, cursor->BytesPerRow() / 4);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cursor->Width(), cursor->Height(),
+			0, GL_RGBA, GL_UNSIGNED_BYTE, cursor->Bits());
 	}
-
-	fd = scanout(&page);
-	if (area.IsValid()) {
-		glBindTexture(GL_TEXTURE_2D, savedCursor);
-		glUniform1i(nativeLocation, true);
-		glDisable(GL_BLEND);
-		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
-			GL_ONE_MINUS_SRC_ALPHA);
-		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-	}
+	float sx = 2.0f / mask->Width(), sy = 2.0f / mask->Height();
+	glUniform4f(rectLocation, sx * cursorArea.left - 1, sy * cursorArea.top - 1,
+		sx * w, sy * h);
+	glUniform2f(originLocation, origin.x, origin.y);
+	glUniform2f(alphaLocation, 0, 1);
+	glUniform1i(nativeLocation, false);
+	glEnable(GL_BLEND);
+	glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
 
 
@@ -517,8 +554,8 @@ Compositor::_ReadGPU()
 		return;
 	RenderingBuffer* target = hw->FrontBuffer();
 	if (target != NULL && target->Width() == gpu.mask->Width()
-		&& target->Height() == gpu.mask->Height()
-		&& gpu.eglMakeCurrent(gpu.display, gpu.surface, gpu.surface, gpu.context)) {
+		&& target->Height() == gpu.mask->Height()) {
+		gpu.RestoreCursor();
 		gpu.glPixelStorei(GL_PACK_ROW_LENGTH, target->BytesPerRow() / 4);
 		gpu.glReadPixels(0, 0, target->Width(), target->Height(), GL_RGBA,
 			GL_UNSIGNED_BYTE, target->Bits());
@@ -527,7 +564,6 @@ Compositor::_ReadGPU()
 			for (uint32 x = 0; x < target->Width(); x++, p += 4)
 				std::swap(p[0], p[2]);
 		}
-		gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	}
 	hw->UnlockExclusiveAccess();
 }
@@ -584,10 +620,7 @@ Compositor::_InitGPU()
 	}
 	if (fGPU == NULL)
 		debug_printf("app_server: using CPU compositor\n");
-	else if (fGPU->import != NULL) {
-		fGPU->eglMakeCurrent(fGPU->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
-			EGL_NO_CONTEXT);
-	}
+
 }
 
 
@@ -595,50 +628,109 @@ void
 Compositor::_ShutdownGPU()
 {
 	_StopScanout();
+	_RetireGPU();
+	if (fGPU != NULL) {
+		for (size_t i = 0; i < fGPU->pending.size(); i++) {
+			const GPUSurface& surface = fGPU->pending[i].surface;
+			FrameRequest request = { surface.port, surface.handle };
+			request.Notify(B_CANCELED, system_time());
+		}
+	}
 	delete fGPU;
 	fGPU = NULL;
 }
 
 
-// The compositor lock serializes access to the shared EGL context. A
-// successful import has fenced the GPU copy before returning to the client.
+// An attachment is identified by its backing area, never a borrowed Window
+// pointer. It can be withdrawn or resized before its acquire fence signals.
 status_t
 Compositor::CommitGPU(Window* window, BRect rect, team_id team,
 	const GPUSurface& surface)
 {
 	BAutolock locker(fLock);
 	WindowBufferHWInterface* source = window->BufferInterface();
-	if (fGPU == NULL || fGPU->import == NULL || fGlass != 0
-		|| !source->Buffer().Frame().Contains(rect)) {
+	if (fGPU == NULL || fGlass != 0 || !source->Buffer().Frame().Contains(rect))
 		return B_NOT_SUPPORTED;
-	}
 
-	GPU& gpu = *fGPU;
-	if (!gpu.eglMakeCurrent(gpu.display, gpu.surface, gpu.surface, gpu.context))
-		return B_NO_INIT;
-	GPU::Texture* texture = gpu.Bind(source, true);
 	BRect local = rect.OffsetByCopy(-source->Buffer().Frame().LeftTop());
-	bool copied = texture != NULL && gpu.import(texture->name, team,
-		surface.handle, surface.stride, surface.width, surface.height,
-		(uint32)local.left, (uint32)local.top);
-	gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-	if (texture == NULL)
-		return B_NO_MEMORY;
-	if (!copied)
-		return B_ERROR;
-	source->Import(local);
-	texture->imported.Include(local);
-	texture->valid.Include(local);
-	RequestFrame(surface.port, surface.handle, BRegion(rect));
+	GPU::Pending pending = { surface, local, team, source->Buffer().Area() };
+	fGPU->pending.push_back(pending);
+	_ScheduleFrame();
 	return B_OK;
+}
+
+
+bool
+Compositor::_HasPendingGPU() const
+{
+	return fGPU != NULL && !fGPU->pending.empty();
+}
+
+
+void
+Compositor::_CollectGPU()
+{
+	GPU& gpu = *fGPU;
+	for (size_t i = 0; i < gpu.pending.size();) {
+		const GPU::Pending& pending = gpu.pending[i];
+		const GPUSurface& surface = pending.surface;
+		WindowBufferHWInterface* source = NULL;
+		for (Window* window = fDesktop->CurrentWindows().FirstWindow();
+				window != NULL; window = window->NextWindow(fDesktop->CurrentWorkspace())) {
+			if (!window->IsHidden() && window->BufferInterface() != NULL
+				&& window->BufferInterface()->Buffer().Area() == pending.area) {
+				source = window->BufferInterface();
+				break;
+			}
+		}
+
+		status_t status = B_CANCELED;
+		BRect local = pending.local;
+		GPU::Texture* texture = gpu.Bind(source, true);
+		void* resource = NULL;
+		if (texture != NULL && local.right < texture->width && local.bottom < texture->height) {
+			status = gpu.import(texture->name, pending.team, surface.handle, surface.stride,
+				surface.width, surface.height, (uint32)local.left, (uint32)local.top,
+				fWakeSem, &resource);
+		}
+		if (status == B_WOULD_BLOCK) {
+			i++;
+			continue;
+		}
+		if (status == B_OK) {
+			gpu.reading.push_back(resource);
+			source->Import(local);
+			texture->imported.Include(local);
+			texture->valid.Include(local);
+			RequestFrame(surface.port, surface.handle,
+				BRegion(local.OffsetByCopy(source->Buffer().Frame().LeftTop())));
+		} else {
+			FrameRequest request = { surface.port, surface.handle };
+			request.Notify(status, system_time());
+		}
+		gpu.pending.erase(gpu.pending.begin() + i);
+	}
+}
+
+
+void
+Compositor::_RetireGPU()
+{
+	if (fGPU == NULL)
+		return;
+	for (size_t i = 0; i < fGPU->reading.size(); i++)
+		fGPU->release(fGPU->reading[i]);
+	fGPU->reading.clear();
 }
 
 
 bool
 Compositor::_DrawGPU(const BRegion& damage)
 {
-	if (fGPU == NULL || fBandHasGlass || damage.CountRects() == 0)
+	if (fGPU == NULL || fBandHasGlass)
 		return false;
+	if (damage.CountRects() == 0)
+		return fScanning;
 	for (size_t i = 0; i < fBandLayerCount; i++) {
 		const Layer* layer = fLayers[i];
 		if (layer->wobble != NULL || layer->tinted.CountRects() > 0)
@@ -651,17 +743,14 @@ Compositor::_DrawGPU(const BRegion& damage)
 	}
 
 	GPU& gpu = *fGPU;
-	if (gpu.import == NULL && find_thread(NULL) != fThread)
-		return false;
-	if (gpu.import != NULL
-		&& !gpu.eglMakeCurrent(gpu.display, gpu.surface, gpu.surface, gpu.context))
-		return false;
 	if (!gpu.Resize(fBandTarget->Width(), fBandTarget->Height())) {
 		debug_printf("app_server: GLES surface failed, using CPU compositor\n");
 		_ShutdownGPU();
 		return false;
 	}
 
+	if (gpu.cursorArea.IsValid() && damage.Intersects(gpu.cursorArea))
+		gpu.RestoreCursor();
 	gpu.Prune(fDesktop);
 	gpu.glEnable(GL_SCISSOR_TEST);
 	gpu.glClearColor(fBandColor.red / 255.0f, fBandColor.green / 255.0f,
@@ -733,9 +822,6 @@ Compositor::_DrawGPU(const BRegion& damage)
 				= window->Shape().Corners();
 			for (size_t c = 0; c < corners.size(); c++) {
 				if (WindowShape::CoverageFor(corners[c].radius) == NULL) {
-					if (gpu.import != NULL)
-						gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE,
-							EGL_NO_SURFACE, EGL_NO_CONTEXT);
 					return false;
 				}
 			}
@@ -744,25 +830,21 @@ Compositor::_DrawGPU(const BRegion& damage)
 		}
 		gpu.Draw(layer->opaque, layer->alpha, false, source);
 	}
-	if (find_thread(NULL) == fThread) {
-		gpu.page.ready = fWakeSem;
-		gpu.Cursor(fDesktop->HWInterface());
-		if (gpu.fd < 0) {
-			debug_printf("app_server: could not export GPU page\n");
-			_ShutdownGPU();
-			return false;
-		}
-		fScanning = true;
-		fSubmitted = true;
-		fDesktop->HWInterface()->SetCursorCompositor(this);
-	} else
-		Composite(damage);
+	gpu.page.ready = fWakeSem;
+	gpu.Cursor(fDesktop->HWInterface());
+	gpu.fd = gpu.scanout(&gpu.page);
+	if (gpu.fd < 0) {
+		debug_printf("app_server: could not export GPU page\n");
+		_ShutdownGPU();
+		return false;
+	}
+	fScanning = true;
+	fSubmitted = true;
+	fDesktop->HWInterface()->SetCursorCompositor(this);
 	if (gpu.glGetError() != GL_NO_ERROR) {
 		debug_printf("app_server: GLES frame failed, using CPU compositor\n");
 		_ShutdownGPU();
 		return false;
 	}
-	if (gpu.import != NULL)
-		gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	return true;
 }
