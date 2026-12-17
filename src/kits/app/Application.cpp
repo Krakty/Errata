@@ -730,6 +730,23 @@ BApplication::AboutRequested()
 }
 
 
+/*!	Forwards a scripting message to \a looper. A looper whose message loop
+	never started (a window that was never shown, for example) would never
+	answer it, and the sender would wait forever, so such a looper is
+	refused instead.
+*/
+static status_t
+forward_scripting_message(BLooper* looper, BMessage* message)
+{
+	if (looper->Thread() < 0)
+		return B_NOT_ALLOWED;
+
+	message->PopSpecifier();
+	BMessenger(looper).SendMessage(message);
+	return B_OK;
+}
+
+
 BHandler*
 BApplication::ResolveSpecifier(BMessage* message, int32 index,
 	BMessage* specifier, int32 what, const char* property)
@@ -751,10 +768,9 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					index = CountWindows() - index;
 
 				BWindow* window = WindowAt(index);
-				if (window != NULL) {
-					message->PopSpecifier();
-					BMessenger(window).SendMessage(message);
-				} else
+				if (window != NULL)
+					err = forward_scripting_message(window, message);
+				else
 					err = B_BAD_INDEX;
 				break;
 			}
@@ -774,8 +790,7 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					}
 					if (window->Title() != NULL && !strcmp(window->Title(),
 							name)) {
-						message->PopSpecifier();
-						BMessenger(window).SendMessage(message);
+						err = forward_scripting_message(window, message);
 						break;
 					}
 				}
@@ -793,10 +808,9 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					index = CountLoopers() - index;
 
 				BLooper* looper = LooperAt(index);
-				if (looper != NULL) {
-					message->PopSpecifier();
-					BMessenger(looper).SendMessage(message);
-				} else
+				if (looper != NULL)
+					err = forward_scripting_message(looper, message);
+				else
 					err = B_BAD_INDEX;
 
 				break;
@@ -821,8 +835,7 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					}
 					if (looper->Name() != NULL
 						&& strcmp(looper->Name(), name) == 0) {
-						message->PopSpecifier();
-						BMessenger(looper).SendMessage(message);
+						err = forward_scripting_message(looper, message);
 						break;
 					}
 				}
