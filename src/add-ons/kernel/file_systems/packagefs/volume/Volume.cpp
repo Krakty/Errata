@@ -1171,7 +1171,23 @@ Volume::_RemovePackageContentRootNode(Package* package,
 
 	do {
 		if (packageNode == endPackageNode) {
-			// unlock all directories
+			// Adding stopped at endPackageNode: neither it nor anything
+			// after it (in pre-order) was added, but its ancestors were,
+			// since adding is pre-order. Remove those while going back up
+			// the tree, or the directories keep package nodes of a package
+			// that is about to be deleted.
+			PackageNode* ancestor = packageNode->Parent();
+			directory->WriteUnlock();
+			directory = directory->GetParentUnchecked();
+			while (ancestor != NULL) {
+				_RemovePackageNode(directory, ancestor,
+					directory->FindChild(ancestor->Name()), notify);
+				ancestor = ancestor->Parent();
+				directory->WriteUnlock();
+				directory = directory->GetParentUnchecked();
+			}
+
+			// unlock the remaining directories (none, normally)
 			while (directory != NULL) {
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
