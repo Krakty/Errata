@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #20471 (and #18579): every failure to set up the connection
 # to the SMTP server was reported as "General system error", whatever the
