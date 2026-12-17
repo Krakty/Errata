@@ -84,6 +84,32 @@ struct PCIDev {
 };
 
 
+/*!	What a hot added bridge gets beyond what is behind it when it is added,
+	if devices can be hot plugged behind it; the firmware can say more
+	through the resource reserve capability of the bridge.
+	Set from the driver settings (pci_hotplug.cpp).
+*/
+struct hotplug_reserve {
+	uint32	busses;			// spare bus numbers behind it
+	uint32	busses_max;		// at most, also when the bridge asks for more
+	uint64	memory;
+	uint64	io;
+};
+
+
+/*!	QEMU's resource reserve capability (a vendor specific capability of
+	Red Hat bridges); fields that are not set are 0.
+*/
+struct bridge_resource_reserve {
+	uint32	busses;
+	uint64	io;
+	uint64	memory;
+	uint64	prefetchable;
+	bool	prefetchable_32bit;
+		// the prefetchable memory must be below 4 GB
+};
+
+
 struct domain_data {
 	~domain_data()
 	{
@@ -188,11 +214,17 @@ public:
 			status_t		EnableMSIX(PCIDev *device);
 
 			// hot plug (pci_hotplug.cpp)
+			const hotplug_reserve &	HotplugReserve() const
+								{ return fHotplugReserve; }
+			void			SetHotplugReserve(const hotplug_reserve &reserve)
+								{ fHotplugReserve = reserve; }
 			PCIDev *		HotplugCreateDevice(PCIBus *bus, uint8 device,
 								uint8 function);
 			status_t		HotplugConfigureBridge(PCIDev *bridge,
 								uint8 secondaryBus, uint8 lastBus,
 								uint8 *_subordinateBus);
+			status_t		HotplugRenumberBus(PCIBus *bus, uint8 *_first,
+								uint8 *_last);
 			void			HotplugDeleteDevice(PCIDev *device);
 			void			HotplugLinkDevice(PCIDev *device);
 			void			HotplugUnlinkDevice(PCIDev *device);
@@ -229,9 +261,13 @@ private:
 			void			_FreeBridgeWindows(PCIDev *bridge);
 			void			_DisableBridgeWindows(PCIDev *bridge);
 			bool			_IsHotplugBridge(PCIDev *bridge);
+			bool			_ReadResourceReserve(PCIDev *bridge,
+								bridge_resource_reserve &reserve);
+			uint8			_BusReserve(PCIDev *bridge);
 			void			_BridgeWindowsNeeded(PCIDev *bridge,
 								uint64 &memory, uint64 &prefetchable,
-								uint64 &io);
+								uint64 &io, uint64 *_minimumMemory = NULL,
+								uint64 *_minimumIO = NULL);
 
 			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
 								uint8 function);
@@ -265,6 +301,7 @@ private:
 			PCIDev *		_FindDevice(PCIBus *current, uint8 domain,
 								uint8 bus, uint8 device, uint8 function);
 			PCIBus *		_FindBus(PCIBus *current, uint8 bus);
+			uint8			_HighestBusNumber(PCIBus *current);
 
 			void			_HtMSIMap(PCIDev *device, uint64 address);
 			void			_ReadMSIInfo(PCIDev *device);
@@ -289,6 +326,7 @@ private:
 	int						fNextVirtualBus;
 
 	rw_lock					fTreeLock;
+	hotplug_reserve			fHotplugReserve;
 		// protects the bus and device lists against hot plug; they do not
 		// change otherwise once a domain has been added. Only the hot plug
 		// thread changes them, so it can walk them without the lock.

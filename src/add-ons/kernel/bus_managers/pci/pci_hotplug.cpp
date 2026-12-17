@@ -50,6 +50,7 @@
 
 #include <ACPI.h>
 #include <KernelExport.h>
+#include <driver_settings.h>
 #include <condition_variable.h>
 #include <lock.h>
 #include <util/AutoLock.h>
@@ -406,8 +407,32 @@ register_device_nodes(PCIDev* device)
 //	#pragma mark - adding and removing devices
 
 
+/*!	Returns whether bus number \a number is used behind \a bus: by one of
+	the bridges on it, from its secondary up to its subordinate bus, which
+	includes the spare numbers it was given.
+*/
+static bool
+bus_number_used(PCIBus* bus, uint32 number)
+{
+	if (gPCI->FindBus(bus->domain, number) != NULL)
+		return true;
+
+	for (PCIDev* device = bus->child; device != NULL; device = device->next) {
+		if (device->child == NULL)
+			continue;
+
+		uint32 secondary = device->child->bus;
+		uint32 subordinate = gPCI->ReadConfig(device, PCI_subordinate_bus, 1);
+		if (number >= secondary && number <= subordinate)
+			return true;
+	}
+	return false;
+}
+
+
 /*!	Finds bus numbers for a bridge that appeared on \a bus: the first range
-	of numbers that the bridge of \a bus reserved and that no bus uses.
+	of numbers within those of the bridge of \a bus that no bridge on \a bus
+	uses. The numbers of a bridge are free again once it is deleted.
 */
 static status_t
 find_bus_numbers(PCIBus* bus, uint8* _first, uint8* _last)
@@ -418,14 +443,12 @@ find_bus_numbers(PCIBus* bus, uint8* _first, uint8* _last)
 
 	uint8 subordinate = gPCI->ReadConfig(bridge, PCI_subordinate_bus, 1);
 	for (uint32 first = bus->bus + 1; first <= subordinate; first++) {
-		if (gPCI->FindBus(bus->domain, first) != NULL)
+		if (bus_number_used(bus, first))
 			continue;
 
 		uint32 last = first;
-		while (last < subordinate
-			&& gPCI->FindBus(bus->domain, last + 1) == NULL) {
+		while (last < subordinate && !bus_number_used(bus, last + 1))
 			last++;
-		}
 		*_first = first;
 		*_last = last;
 		return B_OK;
@@ -507,9 +530,22 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 	uint8 firstBus = 0, lastBus = 0;
 	if (headerType == PCI_header_type_PCI_to_PCI_bridge) {
 		status_t status = find_bus_numbers(bus, &firstBus, &lastBus);
+		if (status == B_BUSY && bus->child == NULL) {
+			// The firmware left the port the bridge was plugged into no
+			// spare bus numbers; as nothing else is behind it, it can be
+			// given new ones.
+			status = gPCI->HotplugRenumberBus(bus, &firstBus, &lastBus);
+		}
 		if (status != B_OK) {
-			HP_INFO("%02x:%02x.%u: no bus numbers for a bridge: %s\n",
-				bus->bus, deviceNumber, function, strerror(status));
+			PCIDev* above = bus->parent;
+			HP_INFO("%02x:%02x.%u: no bus numbers for a bridge: %s. The "
+				"bridge above it, %02x:%02x.%u, needs spare bus numbers from "
+				"the firmware, or from the bridge above it; on QEMU, set its "
+				"bus-reserve property (for example -device "
+				"pcie-root-port,bus-reserve=3)\n", bus->bus, deviceNumber,
+				function, strerror(status), above != NULL ? above->bus : 0,
+				above != NULL ? above->device : 0,
+				above != NULL ? above->function : 0);
 			return;
 		}
 	}
@@ -933,6 +969,51 @@ pci_hotplug_shpc_control(uint8 domain)
 //	#pragma mark - API
 
 
+static uint64
+settings_number(void* handle, const char* name, uint64 defaultValue)
+{
+	const char* value = get_driver_parameter(handle, name, NULL, NULL);
+	if (value == NULL)
+		return defaultValue;
+	return strtoull(value, NULL, 0);
+}
+
+
+/*!	Reads what hot added bridges get beyond what is behind them from the
+	"pci" driver settings (~/config/settings/kernel/drivers/pci):
+		hotplug_bus_reserve			spare bus numbers (2)
+		hotplug_bus_reserve_max		at most, also when the bridge asks (16)
+		hotplug_memory_reserve		memory window, bytes (1 MB)
+		hotplug_io_reserve			I/O window, bytes (4 KB)
+	These apply to bridges that devices can be hot plugged behind, unless
+	their resource reserve capability says otherwise.
+*/
+static void
+read_settings()
+{
+	hotplug_reserve reserve = gPCI->HotplugReserve();
+
+	void* handle = load_driver_settings("pci");
+	if (handle != NULL) {
+		reserve.busses = min_c(settings_number(handle, "hotplug_bus_reserve",
+			reserve.busses), 255);
+		reserve.busses_max = min_c(settings_number(handle,
+			"hotplug_bus_reserve_max", reserve.busses_max), 255);
+		reserve.memory = settings_number(handle, "hotplug_memory_reserve",
+			reserve.memory);
+		reserve.io = settings_number(handle, "hotplug_io_reserve",
+			reserve.io);
+		unload_driver_settings(handle);
+	}
+
+	gPCI->SetHotplugReserve(reserve);
+	HP_INFO("hot added bridges get %" B_PRIu32 " spare busses (at most %"
+		B_PRIu32 "), 0x%" B_PRIx64 " bytes of memory and 0x%" B_PRIx64
+		" of I/O\n", reserve.busses, reserve.busses_max, reserve.memory,
+		reserve.io);
+}
+
+
 /*!	Starts handling hot plug notifications; called once the devices that are
 	present have been registered. Without ACPI, only native PCIe hot plug
 	ports are used.
@@ -947,6 +1028,8 @@ pci_hotplug_init()
 		sInitialized = true;
 		sCondition.Init(&sCondition, "pci hotplug");
 	}
+
+	read_settings();
 
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sACPI) != B_OK)
 		sACPI = NULL;

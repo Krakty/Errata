@@ -587,6 +587,14 @@ pci_uninit(void)
 // #pragma mark PCI class
 
 
+#define HOTPLUG_BUS_RESERVE			2
+#define HOTPLUG_BUS_RESERVE_MAX		16
+#define HOTPLUG_MEMORY_RESERVE		0x100000
+#define HOTPLUG_IO_RESERVE			0x1000
+	// what a hot added bridge with hot plug slots gets beyond what is behind
+	// it, for what is plugged in later; see hotplug_reserve
+
+
 PCI::PCI()
 	:
 	fDomainCount(0),
@@ -599,6 +607,11 @@ PCI::PCI()
 	#endif
 
 	rw_lock_init(&fTreeLock, "pci tree");
+
+	fHotplugReserve.busses = HOTPLUG_BUS_RESERVE;
+	fHotplugReserve.busses_max = HOTPLUG_BUS_RESERVE_MAX;
+	fHotplugReserve.memory = HOTPLUG_MEMORY_RESERVE;
+	fHotplugReserve.io = HOTPLUG_IO_RESERVE;
 }
 
 
@@ -1284,6 +1297,14 @@ PCI::_ReserveBridgeWindows(PCIDev *dev)
 		pci_resource_range range = {};
 		if (dev->parent->memory_window.ReserveResource(
 				prefetchBase, prefetchSize, range) == B_OK) {
+			// The host bridge ranges from ACPI are usually not marked
+			// prefetchable (QEMU's are not), but this window is: devices
+			// behind the bridge, hot plugged ones among them, can have their
+			// prefetchable BARs, and bridges their prefetchable windows,
+			// allocated from it.
+			range.address_type |= PCI_address_prefetchable;
+			if ((dev->info.u.h1.prefetchable_memory_base & 0xf) == 1)
+				range.address_type |= PCI_address_type_64;
 			dev->child->memory_window.FreeResource(range);
 			dev->bridge_window[2] = range;
 		}
@@ -2819,9 +2840,6 @@ PCI::_DisableMSIX(PCIDev *device)
 	// memory windows of PCI-to-PCI bridges have a granularity of 1 MB
 #define BRIDGE_IO_WINDOW_ALIGNMENT	0x1000
 	// and I/O windows one of 4 KB
-#define HOTPLUG_MEMORY_RESERVE		0x100000
-#define HOTPLUG_IO_RESERVE			0x1000
-	// the least a bridge with hot plug slots gets, for what is plugged in
 
 
 /*!	Creates the device for a function that appeared in \a bus, and reads its
@@ -2920,7 +2938,9 @@ PCI::_DisableBridgeWindows(PCIDev *bridge)
 
 /*!	Gives \a bridge the bus numbers \a secondaryBus up to at most \a lastBus,
 	and looks for the devices behind it, and behind the bridges among them.
-	\a _subordinateBus is set to the highest bus number used.
+	Each bridge also gets the spare bus numbers _BusReserve() asks for, as
+	far as there are any. \a _subordinateBus is set to the highest bus
+	number used.
 */
 status_t
 PCI::_HotplugScanBridge(PCIDev *bridge, uint8 secondaryBus, uint8 lastBus,
@@ -2978,6 +2998,11 @@ PCI::_HotplugScanBridge(PCIDev *bridge, uint8 secondaryBus, uint8 lastBus,
 		}
 	}
 
+	// spare bus numbers, for bridges hot plugged behind it later
+	uint32 wanted = (uint32)secondaryBus + _BusReserve(bridge);
+	if (wanted > subordinateBus)
+		subordinateBus = min_c(wanted, lastBus);
+
 	WriteConfig(bridge, PCI_subordinate_bus, 1, subordinateBus);
 	*_subordinateBus = subordinateBus;
 	return B_OK;
@@ -3025,12 +3050,21 @@ PCI::_IsHotplugBridge(PCIDev *bridge)
 	allocated before the BARs, so they pack without holes.
 
 	A bridge that devices can be hot plugged behind gets windows of at
-	least HOTPLUG_MEMORY_RESERVE and HOTPLUG_IO_RESERVE, so that there is
-	address space for them.
+	least fHotplugReserve.memory and .io, so that there is address space for
+	them. Its spare bus numbers are for bridges hot plugged behind it later,
+	and each of those needs a memory window of its own, and room for its
+	own BARs: such a bridge gets fHotplugReserve.memory once more for each
+	spare bus number, and the same goes for I/O space.
+	A bridge with a resource reserve capability gets at least what it asks
+	for there.
+
+	\a _minimumMemory and \a _minimumIO, if given, are set to what the
+	devices behind the bridge need without those reserves; windows can be
+	made smaller, down to that, if there is not enough space for them.
 */
 void
 PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
-	uint64 &io)
+	uint64 &io, uint64 *_minimumMemory, uint64 *_minimumIO)
 {
 	uint64 barMemory = 0, barPrefetchable = 0, barIO = 0;
 	memory = prefetchable = io = 0;
@@ -3079,29 +3113,168 @@ PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
 	prefetchable += round_up(barPrefetchable * 2, BRIDGE_WINDOW_ALIGNMENT);
 	io += round_up(barIO * 2, BRIDGE_IO_WINDOW_ALIGNMENT);
 
+	if (_minimumMemory != NULL)
+		*_minimumMemory = max_c(memory, BRIDGE_WINDOW_ALIGNMENT);
+	if (_minimumIO != NULL)
+		*_minimumIO = io;
+
 	if (_IsHotplugBridge(bridge)) {
-		memory = max_c(memory, HOTPLUG_MEMORY_RESERVE);
-		io = max_c(io, HOTPLUG_IO_RESERVE);
+		uint8 secondaryBus = ReadConfig(bridge, PCI_secondary_bus, 1);
+		uint8 subordinateBus = ReadConfig(bridge, PCI_subordinate_bus, 1);
+		uint64 spareBusses = subordinateBus > secondaryBus
+			? subordinateBus - secondaryBus : 0;
+		memory = max_c(memory, round_up(fHotplugReserve.memory,
+			BRIDGE_WINDOW_ALIGNMENT) * (1 + spareBusses));
+		io = max_c(io, round_up(fHotplugReserve.io, BRIDGE_IO_WINDOW_ALIGNMENT)
+			* (1 + spareBusses));
+	}
+
+	bridge_resource_reserve reserve;
+	if (_ReadResourceReserve(bridge, reserve)) {
+		memory = max_c(memory,
+			round_up(reserve.memory, BRIDGE_WINDOW_ALIGNMENT));
+		prefetchable = max_c(prefetchable,
+			round_up(reserve.prefetchable, BRIDGE_WINDOW_ALIGNMENT));
+		io = max_c(io, round_up(reserve.io, BRIDGE_IO_WINDOW_ALIGNMENT));
+	}
+}
+
+
+#define PCI_VENDOR_RED_HAT					0x1b36
+#define RESOURCE_RESERVE_TYPE				1
+#define RESOURCE_RESERVE_LENGTH				32
+#define RESOURCE_RESERVE_BUSSES				4
+#define RESOURCE_RESERVE_IO					8
+#define RESOURCE_RESERVE_MEMORY				16
+#define RESOURCE_RESERVE_PREFETCHABLE_32	20
+#define RESOURCE_RESERVE_PREFETCHABLE_64	24
+
+
+/*!	Reads the resource reserve capability of \a bridge, if it has one: a
+	vendor specific capability of type 1 on Red Hat (QEMU) bridges, through
+	which the firmware configuration asks for bus numbers, I/O, memory and
+	prefetchable memory to be set aside behind the bridge (QEMU's
+	pcie-root-port and pci-bridge, properties bus-reserve, io-reserve,
+	mem-reserve, pref32-reserve and pref64-reserve). Its fields are, after
+	the capability ID, next pointer, length and type bytes: busses (32
+	bits), I/O (64), memory (32), 32-bit prefetchable memory (32) and 64-bit
+	prefetchable memory (64); all ones means "not set".
+*/
+bool
+PCI::_ReadResourceReserve(PCIDev *bridge, bridge_resource_reserve &reserve)
+{
+	memset(&reserve, 0, sizeof(reserve));
+	if (bridge->info.vendor_id != PCI_VENDOR_RED_HAT
+		|| (ReadConfig(bridge, PCI_status, 2) & PCI_status_capabilities) == 0) {
+		return false;
+	}
+
+	uint8 offset = ReadConfig(bridge, PCI_capabilities_ptr, 1) & ~3;
+	for (int count = 0; offset != 0 && count < 48; count++) {
+		uint8 id = ReadConfig(bridge, offset, 1);
+		if (id == 0xff)
+			break;
+
+		if (id == PCI_cap_id_vendspec
+			&& ReadConfig(bridge, offset + 2, 1) >= RESOURCE_RESERVE_LENGTH
+			&& ReadConfig(bridge, offset + 3, 1) == RESOURCE_RESERVE_TYPE) {
+			uint32 busses = ReadConfig(bridge,
+				offset + RESOURCE_RESERVE_BUSSES, 4);
+			uint64 io = ReadConfig(bridge, offset + RESOURCE_RESERVE_IO, 4)
+				| (uint64)ReadConfig(bridge,
+					offset + RESOURCE_RESERVE_IO + 4, 4) << 32;
+			uint32 memory = ReadConfig(bridge,
+				offset + RESOURCE_RESERVE_MEMORY, 4);
+			uint32 prefetchable32 = ReadConfig(bridge,
+				offset + RESOURCE_RESERVE_PREFETCHABLE_32, 4);
+			uint64 prefetchable64 = ReadConfig(bridge,
+					offset + RESOURCE_RESERVE_PREFETCHABLE_64, 4)
+				| (uint64)ReadConfig(bridge,
+					offset + RESOURCE_RESERVE_PREFETCHABLE_64 + 4, 4) << 32;
+
+			if (busses != 0xffffffff)
+				reserve.busses = busses;
+			if (io != ~(uint64)0)
+				reserve.io = io;
+			if (memory != 0xffffffff)
+				reserve.memory = memory;
+			// only one of the two is set
+			if (prefetchable64 != ~(uint64)0)
+				reserve.prefetchable = prefetchable64;
+			else if (prefetchable32 != 0xffffffff) {
+				reserve.prefetchable = prefetchable32;
+				reserve.prefetchable_32bit = true;
+			}
+			return true;
+		}
+
+		offset = ReadConfig(bridge, offset + 1, 1) & ~3;
+	}
+	return false;
+}
+
+
+/*!	Returns how many bus numbers beyond its secondary bus the hot added
+	\a bridge should get: what its resource reserve capability asks for,
+	or fHotplugReserve.busses if devices can be hot plugged behind it, at
+	most fHotplugReserve.busses_max.
+*/
+uint8
+PCI::_BusReserve(PCIDev *bridge)
+{
+	uint32 busses = 0;
+	bridge_resource_reserve reserve;
+	if (_ReadResourceReserve(bridge, reserve) && reserve.busses != 0)
+		busses = reserve.busses;
+	else if (_IsHotplugBridge(bridge))
+		busses = fHotplugReserve.busses;
+
+	return min_c(min_c(busses, fHotplugReserve.busses_max), 255);
+}
+
+
+/*!	Allocates a window of \a size bytes from \a window, or, if there is no
+	room for that, the largest multiple of \a alignment down to \a minimum
+	for which there is.
+*/
+static status_t
+allocate_window(PCIResourceWindow &window, uint64 size, uint64 minimum,
+	uint64 alignment, pci_resource_range &range, uint8 flags)
+{
+	minimum = max_c(minimum, alignment);
+	while (true) {
+		if (window.AllocateResource(size, alignment, range, flags) == B_OK)
+			return B_OK;
+		if (size <= minimum)
+			return B_NO_MEMORY;
+		size = max_c(size - alignment, minimum);
 	}
 }
 
 
 /*!	Gives \a bridge memory, prefetchable memory, and I/O windows, from the
 	windows of its own bus, that are large enough for the devices behind it.
-	Memory is required; without I/O space, devices behind the bridge get no
-	I/O BARs.
+	If there is not enough space for the reserves of a bridge with hot plug
+	slots, its windows are made smaller, down to what the devices behind it
+	need. Memory is required; without I/O space, devices behind the bridge
+	get no I/O BARs.
 */
 status_t
 PCI::_AllocateBridgeWindows(PCIDev *bridge)
 {
-	uint64 memory, prefetchable, io;
-	_BridgeWindowsNeeded(bridge, memory, prefetchable, io);
+	uint64 memory, prefetchable, io, minimumMemory, minimumIO;
+	_BridgeWindowsNeeded(bridge, memory, prefetchable, io, &minimumMemory,
+		&minimumIO);
+
+	bridge_resource_reserve reserve;
+	bool prefetchable32 = _ReadResourceReserve(bridge, reserve)
+		&& reserve.prefetchable_32bit;
 
 	PCIResourceWindow &parentWindow = bridge->parent->memory_window;
 
 	if (prefetchable != 0) {
 		bool is64 = (ReadConfig(bridge, PCI_prefetchable_memory_base, 2) & 0xf)
-			== 1;
+			== 1 && !prefetchable32;
 		pci_resource_range range = {};
 		uint8 flags = PCI_address_prefetchable
 			| (is64 ? PCI_address_type_64 : 0);
@@ -3116,32 +3289,51 @@ PCI::_AllocateBridgeWindows(PCIDev *bridge)
 				parentWindow.FreeResource(range);
 			}
 		}
-		memory += prefetchable;
+		if (prefetchable != 0) {
+			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of %sprefetchable "
+				"memory for the bridge %02x:%02x.%u, it is put in its memory "
+				"window\n", prefetchable, prefetchable32 ? "32-bit " : "",
+				bridge->bus, bridge->device, bridge->function);
+			memory += prefetchable;
+			minimumMemory += prefetchable;
+		}
 	}
 
 	if (memory != 0) {
 		pci_resource_range range = {};
-		status_t status = parentWindow.AllocateResource(memory,
+		status_t status = allocate_window(parentWindow, memory, minimumMemory,
 			BRIDGE_WINDOW_ALIGNMENT, range, 0);
 		if (status != B_OK) {
 			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of memory for "
-				"the bridge %02x:%02x.%u\n", memory, bridge->bus,
+				"the bridge %02x:%02x.%u\n", minimumMemory, bridge->bus,
 				bridge->device, bridge->function);
 			_FreeBridgeWindows(bridge);
 			return status;
+		}
+		if (range.size < memory) {
+			dprintf("PCI: hotplug: the bridge %02x:%02x.%u gets 0x%" B_PRIx64
+				" bytes of memory instead of 0x%" B_PRIx64 "\n", bridge->bus,
+				bridge->device, bridge->function, range.size, memory);
 		}
 		bridge->bridge_window[1] = range;
 	}
 
 	if (io != 0) {
 		pci_resource_range range = {};
-		if (bridge->parent->io_window.AllocateResource(io,
+		if (allocate_window(bridge->parent->io_window, io, minimumIO,
 				BRIDGE_IO_WINDOW_ALIGNMENT, range, 0) == B_OK) {
+			if (range.size < io) {
+				dprintf("PCI: hotplug: the bridge %02x:%02x.%u gets 0x%"
+					B_PRIx64 " bytes of I/O space instead of 0x%" B_PRIx64
+					"\n", bridge->bus, bridge->device, bridge->function,
+					range.size, io);
+			}
 			bridge->bridge_window[0] = range;
 		} else {
 			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of I/O space for "
-				"the bridge %02x:%02x.%u, its devices get no I/O BARs\n", io,
-				bridge->bus, bridge->device, bridge->function);
+				"the bridge %02x:%02x.%u, its devices get no I/O BARs\n",
+				max_c(minimumIO, BRIDGE_IO_WINDOW_ALIGNMENT), bridge->bus,
+				bridge->device, bridge->function);
 		}
 	}
 
@@ -3260,6 +3452,94 @@ PCI::HotplugConfigureBridge(PCIDev *bridge, uint8 secondaryBus,
 		return status;
 
 	return _HotplugSetUpBridge(bridge);
+}
+
+
+/*!	Returns the highest bus number used at or behind \a current: by a bus,
+	or within the range of a bridge.
+*/
+uint8
+PCI::_HighestBusNumber(PCIBus *current)
+{
+	uint8 highest = current->bus;
+	for (PCIDev *child = current->child; child != NULL; child = child->next) {
+		if (child->child == NULL)
+			continue;
+
+		// a bridge that is gone reads as all ones
+		if (ReadConfig(child, PCI_vendor_id, 2) != 0xffff) {
+			highest = max_c(highest,
+				(uint8)ReadConfig(child, PCI_subordinate_bus, 1));
+		}
+		highest = max_c(highest, _HighestBusNumber(child->child));
+	}
+	return highest;
+}
+
+
+/*!	Gives the empty secondary bus \a bus of a bridge with a hot plug slot on
+	a root bus (a PCIe Root Port) new bus numbers, when the firmware left it none spare for a bridge plugged
+	into the slot. The firmware numbers the busses one after the other, so
+	the numbers right after it belong to the next port; the new ones are
+	above all that are in use in the domain, as many as a hot added bridge
+	can be given (fHotplugReserve.busses_max, and one for itself).
+
+	This is refused, and B_NOT_ALLOWED returned, if there are devices on the
+	bus or the bridge is not on a root bus, and B_BUSY if there are no numbers left, or a device answers on
+	one of the new busses (a root bus the PCI tree does not know about, say).
+	Busses beyond those the MCFG table covers have no extended configuration
+	space; on QEMU q35 it covers all 256.
+
+	\a _first and \a _last are set to the numbers a bridge on \a bus can use.
+*/
+status_t
+PCI::HotplugRenumberBus(PCIBus *bus, uint8 *_first, uint8 *_last)
+{
+	PCIDev *port = bus->parent;
+	if (port == NULL || bus->child != NULL || !_IsHotplugBridge(port))
+		return B_NOT_ALLOWED;
+	if (port->parent->parent != NULL) {
+		// the new numbers would be outside the range of the bridge above
+		return B_NOT_ALLOWED;
+	}
+
+	WriteLocker locker(fTreeLock);
+
+	uint32 secondary = (uint32)_HighestBusNumber(fDomainData[bus->domain].bus)
+		+ 1;
+	uint32 subordinate = min_c(secondary + 1 + fHotplugReserve.busses_max,
+		255);
+	if (secondary + 1 > subordinate)
+		return B_BUSY;
+
+	int maxBusDevices = fDomainData[bus->domain].max_bus_devices;
+	for (uint32 number = secondary; number <= subordinate; number++) {
+		for (int device = 0; device < maxBusDevices; device++) {
+			if (ReadConfig(bus->domain, number, device, 0, PCI_vendor_id, 2)
+					!= 0xffff) {
+				dprintf("PCI: hotplug: %02x:%02x.%u: bus %u, which is not in "
+					"the PCI tree, has devices; not renumbering\n", port->bus,
+					port->device, port->function, number);
+				return B_BUSY;
+			}
+		}
+	}
+
+	uint8 oldBus = bus->bus;
+	WriteConfig(port, PCI_subordinate_bus, 1, subordinate);
+	WriteConfig(port, PCI_secondary_bus, 1, secondary);
+	port->info.u.h1.secondary_bus = secondary;
+	port->info.u.h1.subordinate_bus = subordinate;
+	bus->bus = secondary;
+
+	dprintf("PCI: hotplug: %02x:%02x.%u: no spare bus numbers for a bridge; "
+		"renumbered its bus from %u to %" B_PRIu32 "-%" B_PRIu32 "\n",
+		port->bus, port->device, port->function, oldBus, secondary,
+		subordinate);
+
+	*_first = secondary + 1;
+	*_last = subordinate;
+	return B_OK;
 }
 
 
