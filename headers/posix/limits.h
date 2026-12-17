@@ -27,6 +27,10 @@
 #define OFF_MAX			LLONG_MAX
 #define OFF_MIN			LLONG_MIN
 
+#define AIO_LISTIO_MAX			(1024)
+#define AIO_MAX					(4096)
+#define AIO_PRIO_DELTA_MAX		(20)
+
 #define ARG_MAX			 		(128 * 1024)
 #define ATEXIT_MAX			 	(32)
 #define CHILD_MAX				(1024)
@@ -79,6 +83,8 @@
 #endif
 
 
+#define _POSIX_AIO_LISTIO_MAX	(2)
+#define _POSIX_AIO_MAX			(1)
 #define _POSIX_ARG_MAX	  		(4096)
 #define _POSIX_CHILD_MAX		(25)
 #define _POSIX_DELAYTIMER_MAX	(32)

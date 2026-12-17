@@ -10,6 +10,7 @@
 #include <bus/PCI.h>
 
 #include <VectorMap.h>
+#include <lock.h>
 
 #include "pci_msi.h"
 
@@ -63,6 +64,14 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+
+	// hot plug state, protected by the hot plug lock (pci_hotplug.cpp)
+	bool				driver_initialized;
+		// the device node of this function has its driver initialized
+	bool				removing;
+		// its device node was unregistered; waiting for the driver to go
+	void*				eject_handle;
+		// ACPI slot object to eject once all functions of the slot are gone
 };
 
 
@@ -169,6 +178,15 @@ public:
 			status_t		ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector);
 			status_t		EnableMSIX(PCIDev *device);
 
+			// hot plug (pci_hotplug.cpp)
+			PCIDev *		HotplugCreateDevice(PCIBus *bus, uint8 device,
+								uint8 function);
+			void			HotplugDeleteDevice(PCIDev *device);
+			void			HotplugLinkDevice(PCIDev *device);
+			void			HotplugUnlinkDevice(PCIDev *device);
+			PCIBus *		FindBus(uint8 domain, uint8 bus);
+			uint8			DomainCount() const { return fDomainCount; }
+
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL);
@@ -191,7 +209,9 @@ private:
 
 			void			_ConfigureBridges(PCIBus *bus);
 			void			_ReserveBARs(PCIBus *bus);
+			void			_ReserveDeviceBARs(PCIBus *bus, PCIDev *dev);
 			void			_AssignBARs(PCIBus *bus);
+			void			_AssignDeviceBARs(PCIBus *bus, PCIDev *dev);
 			void			_RefreshDeviceInfo(PCIBus *bus);
 
 			uint64			_BarSize(uint64 bits);
@@ -216,6 +236,7 @@ private:
 								uint8 device);
 			PCIDev *		_FindDevice(PCIBus *current, uint8 domain,
 								uint8 bus, uint8 device, uint8 function);
+			PCIBus *		_FindBus(PCIBus *current, uint8 bus);
 
 			void			_HtMSIMap(PCIDev *device, uint64 address);
 			void			_ReadMSIInfo(PCIDev *device);
@@ -237,6 +258,10 @@ private:
 
 	VirtualBusMap			fVirtualBusMap;
 	int						fNextVirtualBus;
+
+	rw_lock					fTreeLock;
+		// protects the bus and device lists against hot plug; they do not
+		// change otherwise once a domain has been added
 };
 
 extern PCI *gPCI;

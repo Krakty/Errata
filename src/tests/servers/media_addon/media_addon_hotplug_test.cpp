@@ -146,10 +146,7 @@ main(int argc, char** argv)
 		failures++;
 
 	// A device that appears later is listed, and withdrawn when it goes.
-	// Its node keeps the add-on loaded for good afterwards: the reference
-	// a dormant node holds is never returned, as
-	// DormantNodeManager::PutAddOnDelayed() is not implemented. Flavors are
-	// therefore told apart by the id of this installation of the add-on.
+	// Flavors are told apart by the id of this installation of the add-on.
 	media_addon_id before = listed_add_on();
 	unlink(kLoadedFile);
 	if (copy_file(source.Path(), target.Path()) != B_OK
@@ -189,7 +186,20 @@ main(int argc, char** argv)
 			failures++;
 	}
 
+	// The node of the device holds a reference to the add-on, which it
+	// returns through DormantNodeManager::PutAddOnDelayed() when it is
+	// deleted: once the file is removed, the add-on is unloaded after that
+	// delay. It used to stay loaded for good, its watcher thread still
+	// asking for rescans of an add-on the server had forgotten.
 	unlink(target.Path());
+	bigtime_t removed = system_time();
+	unloaded = wait_for_file(kLoadedFile, false, 10000000);
+	printf("%s: the add-on whose node was instantiated is unloaded once its "
+		"file is removed (after %" B_PRIdBIGTIME " ms)\n",
+		unloaded ? "PASS" : "FAIL", (system_time() - removed) / 1000);
+	if (!unloaded)
+		failures++;
+
 	printf("%s\n", failures == 0 ? "all checks passed" : "checks FAILED");
 	return failures == 0 ? 0 : 1;
 }

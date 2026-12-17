@@ -17,6 +17,7 @@
 
 #include "pci_private.h"
 #include "pci.h"
+#include "pci_hotplug.h"
 
 #define CHECK_RET(err) {status_t _err = (err); if (_err < B_OK) return _err;}
 
@@ -38,35 +39,47 @@ pci_root_register_device(device_node* parent)
 }
 
 
+/*!	Registers the device node of \a dev below \a rootNode. The devices found
+	at boot get B_FIND_CHILD_ON_DEMAND, so that their drivers are looked for
+	when needed; hot plugged devices get their driver right away.
+*/
+status_t
+pci_register_device_node(device_node* rootNode, PCIDev* dev, uint32 flags)
+{
+	const pci_info& info = dev->info;
+
+	device_attr attrs[] = {
+		// info about device
+		{B_DEVICE_BUS, B_STRING_TYPE, {.string = "pci"}},
+
+		// location on PCI bus
+		{B_PCI_DEVICE_DOMAIN, B_UINT8_TYPE, {.ui8 = dev->domain}},
+		{B_PCI_DEVICE_BUS, B_UINT8_TYPE, {.ui8 = dev->bus}},
+		{B_PCI_DEVICE_DEVICE, B_UINT8_TYPE, {.ui8 = info.device}},
+		{B_PCI_DEVICE_FUNCTION, B_UINT8_TYPE, {.ui8 = info.function}},
+
+		// info about the device
+		{B_DEVICE_VENDOR_ID, B_UINT16_TYPE, {.ui16 = info.vendor_id}},
+		{B_DEVICE_ID, B_UINT16_TYPE, {.ui16 = info.device_id}},
+
+		{B_DEVICE_TYPE, B_UINT16_TYPE, {.ui16 = info.class_base}},
+		{B_DEVICE_SUB_TYPE, B_UINT16_TYPE, {.ui16 = info.class_sub}},
+		{B_DEVICE_INTERFACE, B_UINT16_TYPE, {.ui16 = info.class_api}},
+
+		{B_DEVICE_FLAGS, B_UINT32_TYPE, {.ui32 = flags}},
+		{}
+	};
+
+	return gDeviceManager->register_node(rootNode, PCI_DEVICE_MODULE_NAME,
+		attrs, NULL, NULL);
+}
+
+
 static void
 pci_root_traverse(device_node* node, PCIBus* bus)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
-		const pci_info& info = dev->info;
-
-		device_attr attrs[] = {
-			// info about device
-			{B_DEVICE_BUS, B_STRING_TYPE, {.string = "pci"}},
-
-			// location on PCI bus
-			{B_PCI_DEVICE_DOMAIN, B_UINT8_TYPE, {.ui8 = dev->domain}},
-			{B_PCI_DEVICE_BUS, B_UINT8_TYPE, {.ui8 = dev->bus}},
-			{B_PCI_DEVICE_DEVICE, B_UINT8_TYPE, {.ui8 = info.device}},
-			{B_PCI_DEVICE_FUNCTION, B_UINT8_TYPE, {.ui8 = info.function}},
-
-			// info about the device
-			{B_DEVICE_VENDOR_ID, B_UINT16_TYPE, {.ui16 = info.vendor_id}},
-			{B_DEVICE_ID, B_UINT16_TYPE, {.ui16 = info.device_id}},
-
-			{B_DEVICE_TYPE, B_UINT16_TYPE, {.ui16 = info.class_base}},
-			{B_DEVICE_SUB_TYPE, B_UINT16_TYPE, {.ui16 = info.class_sub}},
-			{B_DEVICE_INTERFACE, B_UINT16_TYPE, {.ui16 = info.class_api}},
-
-			{B_DEVICE_FLAGS, B_UINT32_TYPE, {.ui32 = B_FIND_CHILD_ON_DEMAND}},
-			{}
-		};
-
-		gDeviceManager->register_node(node, PCI_DEVICE_MODULE_NAME, attrs, NULL, NULL);
+		pci_register_device_node(node, dev, B_FIND_CHILD_ON_DEMAND);
 
 		if (dev->child != NULL)
 			pci_root_traverse(node, dev->child);
@@ -80,6 +93,9 @@ pci_root_register_child_devices(void* cookie)
 	domain_data* domainData = (domain_data*)cookie;
 
 	pci_root_traverse(domainData->root_node, domainData->bus);
+
+	// devices that come and go from now on are hot plugged
+	pci_hotplug_init();
 
 	return B_OK;
 }

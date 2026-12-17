@@ -107,6 +107,7 @@ status_t	vfs_read_pages(struct vnode *vnode, void *cookie, off_t pos,
 status_t	vfs_write_pages(struct vnode *vnode, void *cookie, off_t pos,
 				const struct generic_io_vec *vecs, size_t count, uint32 flags,
 				generic_size_t *_numBytes);
+status_t	vfs_freeze_mapped_files(dev_t device, bool freeze);
 status_t	vfs_vnode_io(struct vnode* vnode, void* cookie,
 				io_request* request);
 status_t	vfs_synchronous_io(io_request* request,

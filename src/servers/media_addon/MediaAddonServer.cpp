@@ -546,8 +546,17 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 
 	// update the cached flavor count, get oldflavorcount and newflavorcount
 
+	// An add-on whose file was removed is no longer in the map, but may still
+	// be loaded -- its nodes put it back with a delay -- and ask for a rescan.
+	// With the ASSERT compiled out, found->second of end() wrote the flavor
+	// count into the map's header, inside this object: the low half of
+	// fMonitorHandler, and the server crashed deleting it as it quit.
 	InfoMap::iterator found = fInfoMap.find(addonID);
-	ASSERT(found != fInfoMap.end());
+	if (found == fInfoMap.end()) {
+		ERROR("MediaAddonServer::_ScanAddOnFlavors: add-on %" B_PRId32
+			" is not known (removed?)\n", addonID);
+		return;
+	}
 
 	AddOnInfo& info = found->second;
 	int32 oldFlavorCount = info.flavor_count;

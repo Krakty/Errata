@@ -61,6 +61,8 @@ SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
 SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
+SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.c ;
+SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.c ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
@@ -73,6 +75,7 @@ SimpleTest pthread_attr_stack_test : pthread_attr_stack_test.cpp ;
 SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
 SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
 SimpleTest sem_post_wake_test : sem_post_wake_test.c ;
+SimpleTest aio_test : aio_test.c ;
 
 # XSI tests
 SimpleTest xsi_msg_queue_test1 : xsi_msg_queue_test1.cpp ;

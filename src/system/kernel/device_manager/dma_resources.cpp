@@ -39,6 +39,7 @@ DMABuffer::Create(size_t count)
 	if (buffer == NULL)
 		return NULL;
 
+	buffer->fBounceBuffer = NULL;
 	buffer->fCapacity = count;
 	buffer->fVecCount = count;
 	return buffer;
@@ -108,10 +109,19 @@ DMAResource::DMAResource()
 DMAResource::~DMAResource()
 {
 	mutex_lock(&fLock);
+
+	// All buffers have been recycled by now: a driver deletes its resource
+	// only once it has no I/O left. Bounce buffers are owned by their list,
+	// not by the DMA buffer that last used one.
+	while (DMABuffer* buffer = fDMABuffers.RemoveHead())
+		free(buffer);
+	while (DMABounceBuffer* buffer = fBounceBuffers.RemoveHead()) {
+		delete_area(area_for(buffer->address));
+		delete buffer;
+	}
+
 	mutex_destroy(&fLock);
 	free(fScratchVecs);
-
-// TODO: Delete DMABuffers and BounceBuffers!
 }
 
 

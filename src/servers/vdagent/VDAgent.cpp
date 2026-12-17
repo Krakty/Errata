@@ -708,6 +708,7 @@ VDAgent::_SetScreenSize(uint32 width, uint32 height)
 	display_mode current;
 	if (screen.GetMode(&current) == B_OK && current.virtual_width == width
 		&& current.virtual_height == height) {
+		_SetOtherWorkspaces(screen, current);
 		return B_OK;
 	}
 
@@ -717,6 +718,7 @@ VDAgent::_SetScreenSize(uint32 width, uint32 height)
 	if (status == B_OK) {
 		syslog(LOG_INFO, "vdagent: screen set to %" B_PRIu32 " x %" B_PRIu32,
 			width, height);
+		_SetOtherWorkspaces(screen, mode);
 		return B_OK;
 	}
 
@@ -744,7 +746,34 @@ VDAgent::_SetScreenSize(uint32 width, uint32 height)
 	syslog(LOG_INFO, "vdagent: screen set to %u x %u, the largest mode in "
 		"%" B_PRIu32 " x %" B_PRIu32, mode.virtual_width, mode.virtual_height,
 		width, height);
+	_SetOtherWorkspaces(screen, mode);
 	return B_OK;
+}
+
+
+/*!	The viewer window is the same on every workspace: they all get the mode
+	set for the current one, as Screen preferences set "All workspaces".
+*/
+void
+VDAgent::_SetOtherWorkspaces(BScreen& screen, const display_mode& mode)
+{
+	int32 current = current_workspace();
+	int32 count = count_workspaces();
+	for (int32 workspace = 0; workspace < count; workspace++) {
+		if (workspace == current)
+			continue;
+		display_mode other;
+		if (screen.GetMode(workspace, &other) == B_OK
+			&& memcmp(&other, &mode, sizeof(mode)) == 0) {
+			continue;
+		}
+		display_mode copy = mode;
+		status_t status = screen.SetMode(workspace, &copy, false);
+		if (status != B_OK) {
+			syslog(LOG_ERR, "vdagent: setting the mode of workspace %" B_PRId32
+				" failed: %s", workspace, strerror(status));
+		}
+	}
 }
 
 

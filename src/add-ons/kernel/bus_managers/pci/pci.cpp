@@ -597,6 +597,8 @@ PCI::PCI()
 	#if defined(__POWERPC__) || defined(__M68K__)
 		fBusEnumeration = true;
 	#endif
+
+	rw_lock_init(&fTreeLock, "pci tree");
 }
 
 
@@ -623,6 +625,7 @@ PCI::InitBus(PCIBus *bus)
 
 PCI::~PCI()
 {
+	rw_lock_destroy(&fTreeLock);
 }
 
 
@@ -836,6 +839,7 @@ PCI::GetNthInfo(long index, pci_info *outInfo)
 {
 	long currentIndex = 0;
 
+	ReadLocker locker(fTreeLock);
 	for (uint32 domain = 0; domain < fDomainCount; domain++) {
 		if (_GetNthInfo(fDomainData[domain].bus, &currentIndex, index, outInfo) >= B_OK)
 			return B_OK;
@@ -1178,50 +1182,58 @@ PCI::ClearDeviceStatus(PCIBus *bus, bool dumpStatus)
 }
 
 
+/*!	Finds the ranges of \a dev pre-allocated by system firmware and
+	reserves them so that _AssignDeviceBARs() does not assign them again.
+*/
+void
+PCI::_ReserveDeviceBARs(PCIBus *bus, PCIDev *dev)
+{
+	int nbars = (dev->child != NULL) ? 2 : 6;
+
+	for (int i = 0, next = 1; i < nbars; i = next, next++) {
+		uint32 flags;
+		uint64 addr, size;
+		if (dev->child == NULL) {
+			flags = dev->info.u.h0.base_register_flags[i];
+			addr = dev->info.u.h0.base_registers_pci[i];
+			size = dev->info.u.h0.base_register_sizes[i];
+
+			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				addr |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
+				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
+				next++;
+			}
+		} else {
+			flags = dev->info.u.h1.base_register_flags[i];
+			addr = dev->info.u.h1.base_registers_pci[i];
+			size = dev->info.u.h1.base_register_sizes[i];
+
+			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				addr |= (uint64)dev->info.u.h1.base_registers_pci[i + 1] << 32;
+				size |= (uint64)dev->info.u.h1.base_register_sizes[i + 1] << 32;
+				next++;
+			}
+		}
+
+		if (size == 0)
+			continue;
+
+		PCIResourceWindow* window;
+		if ((flags & PCI_address_space) == 1)
+			window = &bus->io_window;
+		else
+			window = &bus->memory_window;
+
+		window->ReserveResource(addr, size, dev->bar[i]);
+	}
+}
+
+
 void
 PCI::_ReserveBARs(PCIBus *bus)
 {
 	for (PCIDev* dev = bus->child; dev; dev = dev->next) {
-		// Find ranges pre-allocated by system firmware and
-		// reserve them so we won't try to assign them
-		// again later in _AssignBARs.
-		int nbars = (dev->child != NULL) ? 2 : 6;
-		for (int i = 0, next = 1; i < nbars; i = next, next++) {
-			uint32 flags;
-			uint64 addr, size;
-			if (dev->child == NULL) {
-				flags = dev->info.u.h0.base_register_flags[i];
-				addr = dev->info.u.h0.base_registers_pci[i];
-				size = dev->info.u.h0.base_register_sizes[i];
-
-				if ((flags & PCI_address_type) == PCI_address_type_64) {
-					addr |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
-					size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
-					next++;
-				}
-			} else {
-				flags = dev->info.u.h1.base_register_flags[i];
-				addr = dev->info.u.h1.base_registers_pci[i];
-				size = dev->info.u.h1.base_register_sizes[i];
-
-				if ((flags & PCI_address_type) == PCI_address_type_64) {
-					addr |= (uint64)dev->info.u.h1.base_registers_pci[i + 1] << 32;
-					size |= (uint64)dev->info.u.h1.base_register_sizes[i + 1] << 32;
-					next++;
-				}
-			}
-
-			if (size == 0)
-				continue;
-
-			PCIResourceWindow* window;
-			if ((flags & PCI_address_space) == 1)
-				window = &bus->io_window;
-			else
-				window = &bus->memory_window;
-
-			window->ReserveResource(addr, size, dev->bar[i]);
-		}
+		_ReserveDeviceBARs(bus, dev);
 
 		if (dev->child != NULL) {
 			// PCI-to-PCI bridges each have three ranges of address space
@@ -1290,53 +1302,63 @@ PCI::_AssignBARs(PCIBus *bus)
 			continue;
 		}
 
-		for (int i = 0, next = 1; i < 6; i = next, next++) {
-			uint32 flags = dev->info.u.h0.base_register_flags[i];
-			uint64 address = dev->info.u.h0.base_registers_pci[i];
-			uint64 size = dev->info.u.h0.base_register_sizes[i];
-			pci_resource_range& resource = dev->bar[i];
+		_AssignDeviceBARs(bus, dev);
+	}
+}
 
+
+/*!	Assigns address space from the windows of \a bus to the BARs of \a dev
+	that are not assigned yet.
+*/
+void
+PCI::_AssignDeviceBARs(PCIBus *bus, PCIDev *dev)
+{
+	for (int i = 0, next = 1; i < 6; i = next, next++) {
+		uint32 flags = dev->info.u.h0.base_register_flags[i];
+		uint64 address = dev->info.u.h0.base_registers_pci[i];
+		uint64 size = dev->info.u.h0.base_register_sizes[i];
+		pci_resource_range& resource = dev->bar[i];
+
+		if ((flags & PCI_address_type) == PCI_address_type_64) {
+			address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
+			size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
+			next++;
+		}
+
+		// BAR was already assigned or does not need any space allocated
+		if (resource.type != 0 || size == 0)
+			continue;
+
+		// The firmware programmed this BAR outside the windows of the
+		// host bridge, so _ReserveBARs could not reserve it. Leave it
+		// where it is: it can be a fixed platform resource that the
+		// firmware itself keeps using, like the SPI flash controller of
+		// Intel PCHs.
+		if (address != 0) {
+			dprintf("PCI: BAR %d of %02x:%02x.%u at 0x%" B_PRIx64
+				" is outside the host bridge windows, keeping it\n",
+				i, dev->bus, dev->device, dev->function, address);
+			continue;
+		}
+
+		PCIResourceWindow* window;
+		if ((flags & PCI_address_space) == 1)
+			window = &bus->io_window;
+		else
+			window = &bus->memory_window;
+
+		// Size (which is a power of two) is also used for alignment
+		// per PCI Local Bus Specification Revision 3.0, p. 226:
+		// "all address spaces used are a power of
+		// two in size and are naturally aligned"
+		if (window->AllocateResource(size, size, resource, flags) == B_OK) {
+			dprintf("PCI: Assigned BAR %d of %02x:%02x.%u address 0x%" B_PRIxPHYSADDR"\n",
+				i, dev->bus, dev->device, dev->function, resource.pci_address);
+			WriteConfig(dev->domain, dev->bus, dev->device, dev->function,
+				i * 4 + PCI_base_registers, 4, resource.pci_address);
 			if ((flags & PCI_address_type) == PCI_address_type_64) {
-				address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
-				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
-				next++;
-			}
-
-			// BAR was already assigned or does not need any space allocated
-			if (resource.type != 0 || size == 0)
-				continue;
-
-			// The firmware programmed this BAR outside the windows of the
-			// host bridge, so _ReserveBARs could not reserve it. Leave it
-			// where it is: it can be a fixed platform resource that the
-			// firmware itself keeps using, like the SPI flash controller of
-			// Intel PCHs.
-			if (address != 0) {
-				dprintf("PCI: BAR %d of %02x:%02x.%u at 0x%" B_PRIx64
-					" is outside the host bridge windows, keeping it\n",
-					i, dev->bus, dev->device, dev->function, address);
-				continue;
-			}
-
-			PCIResourceWindow* window;
-			if ((flags & PCI_address_space) == 1)
-				window = &bus->io_window;
-			else
-				window = &bus->memory_window;
-
-			// Size (which is a power of two) is also used for alignment
-			// per PCI Local Bus Specification Revision 3.0, p. 226:
-			// "all address spaces used are a power of 
-			// two in size and are naturally aligned"
-			if (window->AllocateResource(size, size, resource, flags) == B_OK) {
-				dprintf("PCI: Assigned BAR %d of %02x:%02x.%u address 0x%" B_PRIxPHYSADDR"\n",
-					i, dev->bus, dev->device, dev->function, resource.pci_address);
 				WriteConfig(dev->domain, dev->bus, dev->device, dev->function,
-					i * 4 + PCI_base_registers, 4, resource.pci_address);
-				if ((flags & PCI_address_type) == PCI_address_type_64) {
-					WriteConfig(dev->domain, dev->bus, dev->device, dev->function,
-						(i + 1) * 4 + PCI_base_registers, 4, resource.pci_address >> 32);
-				}
+					(i + 1) * 4 + PCI_base_registers, 4, resource.pci_address >> 32);
 			}
 		}
 	}
@@ -2074,7 +2096,41 @@ PCI::FindDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 	if (domain >= fDomainCount)
 		return NULL;
 
+	ReadLocker locker(fTreeLock);
 	return _FindDevice(fDomainData[domain].bus, domain, bus, device, function);
+}
+
+
+/*!	Returns the bus \a bus of \a domain. Busses are never removed, so the
+	result stays valid.
+*/
+PCIBus *
+PCI::FindBus(uint8 domain, uint8 bus)
+{
+	if (domain >= fDomainCount)
+		return NULL;
+
+	ReadLocker locker(fTreeLock);
+	return _FindBus(fDomainData[domain].bus, bus);
+}
+
+
+PCIBus *
+PCI::_FindBus(PCIBus *current, uint8 bus)
+{
+	if (current->bus == bus)
+		return current;
+
+	for (PCIDev *child = current->child; child != NULL; child = child->next) {
+		if (child->child == NULL)
+			continue;
+
+		PCIBus *found = _FindBus(child->child, bus);
+		if (found != NULL)
+			return found;
+	}
+
+	return NULL;
 }
 
 
@@ -2704,6 +2760,107 @@ PCI::_DisableMSIX(PCIDev *device)
 		info->control_value);
 
 	return B_OK;
+}
+
+
+//	#pragma mark - hot plug
+
+
+/*!	Creates the device for a function that appeared in \a bus, and gives it
+	address space from the windows of the bus. It is not in the tree yet.
+*/
+PCIDev *
+PCI::HotplugCreateDevice(PCIBus *bus, uint8 device, uint8 function)
+{
+	PCIDev *dev = new(std::nothrow) PCIDev();
+	if (dev == NULL)
+		return NULL;
+
+	dev->parent = bus;
+	dev->domain = bus->domain;
+	dev->bus = bus->bus;
+	dev->device = device;
+	dev->function = function;
+
+	_ReadBasicInfo(dev);
+	_ReadHeaderInfo(dev);
+	_ReserveDeviceBARs(bus, dev);
+	_AssignDeviceBARs(bus, dev);
+
+	// read back what was assigned
+	_ReadHeaderInfo(dev);
+	_ReadMSIInfo(dev);
+	_ReadMSIXInfo(dev);
+	_ReadHtMappingInfo(dev);
+
+	// The firmware enables decoding for the devices present at boot;
+	// drivers rely on that.
+	uint16 command = ReadConfig(dev, PCI_command, 2);
+	for (int i = 0; i < 6; i++) {
+		if (dev->bar[i].type == B_IO_PORT)
+			command |= PCI_command_io;
+		else if (dev->bar[i].type != 0)
+			command |= PCI_command_memory;
+	}
+	WriteConfig(dev, PCI_command, 2, command);
+
+	return dev;
+}
+
+
+/*!	Deletes a device that is no longer in the tree, after turning it off,
+	and returns its address space to the bus.
+*/
+void
+PCI::HotplugDeleteDevice(PCIDev *dev)
+{
+	uint16 command = ReadConfig(dev, PCI_command, 2);
+	if (command != 0xffff) {
+		WriteConfig(dev, PCI_command, 2, command & ~(PCI_command_io
+			| PCI_command_memory | PCI_command_master));
+	}
+
+	for (int i = 0; i < 6; i++) {
+		pci_resource_range& resource = dev->bar[i];
+		if (resource.type == 0)
+			continue;
+
+		PCIResourceWindow* window = resource.type == B_IO_PORT
+			? &dev->parent->io_window : &dev->parent->memory_window;
+		window->FreeResource(resource);
+		resource.type = 0;
+	}
+
+	delete dev;
+}
+
+
+void
+PCI::HotplugLinkDevice(PCIDev *dev)
+{
+	WriteLocker locker(fTreeLock);
+
+	dev->next = NULL;
+	PCIDev **link = &dev->parent->child;
+	while (*link != NULL)
+		link = &(*link)->next;
+	*link = dev;
+}
+
+
+void
+PCI::HotplugUnlinkDevice(PCIDev *dev)
+{
+	WriteLocker locker(fTreeLock);
+
+	for (PCIDev **link = &dev->parent->child; *link != NULL;
+			link = &(*link)->next) {
+		if (*link == dev) {
+			*link = dev->next;
+			break;
+		}
+	}
+	dev->next = NULL;
 }
 
 

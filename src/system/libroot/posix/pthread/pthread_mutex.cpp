@@ -170,8 +170,8 @@ pthread_mutex_unlock(pthread_mutex_t* mutex)
 	int32 oldValue = atomic_and((int32*)&mutex->lock,
 		~(int32)B_USER_MUTEX_LOCKED);
 	if ((oldValue & B_USER_MUTEX_WAITING) != 0) {
-		_kern_mutex_unblock((int32*)&mutex->lock,
-			(mutex->flags & MUTEX_FLAG_SHARED) ? B_USER_MUTEX_SHARED : 0);
+		_kern_mutex_unblock((int32*)&mutex->lock, B_USER_MUTEX_UNBLOCK_RELEASE
+			| ((mutex->flags & MUTEX_FLAG_SHARED) ? B_USER_MUTEX_SHARED : 0));
 	}
 
 	if (MUTEX_TYPE(mutex) == PTHREAD_MUTEX_ERRORCHECK

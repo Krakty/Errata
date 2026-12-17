@@ -151,6 +151,7 @@ fork(void)
 	call_fork_hooks(sPrepareHooks);
 	// the child must not see environ halfway through a setenv()
 	__env_before_fork();
+	__aio_before_fork();
 	__heap_before_fork();
 
 	thread = _kern_fork();
@@ -162,6 +163,7 @@ fork(void)
 		mutex_init(&sForkLock, FORK_LOCK_NAME);
 		__gRuntimeLoader->reinit_after_fork();
 		__heap_after_fork_child();
+		__aio_after_fork_child();
 		__env_after_fork_child();
 		__reinit_pwd_backend_after_fork();
 
@@ -169,6 +171,7 @@ fork(void)
 	} else {
 		// we are the parent
 		__heap_after_fork_parent();
+		__aio_after_fork_parent();
 		__env_after_fork_parent();
 		call_fork_hooks(sParentHooks);
 		mutex_unlock(&sForkLock);
