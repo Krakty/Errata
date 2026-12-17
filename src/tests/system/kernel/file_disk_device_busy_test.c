@@ -7,6 +7,8 @@
 	"diskimage unregister" must fail, and the volume must stay usable and
 	unmount cleanly. Unregistering used to succeed and took the device away
 	from under the mounted volume, which could then not be unmounted.
+	Neither while someone has the device open: unregistering it took it
+	away from under the open descriptor too.
 
 	Usage: file_disk_device_busy_test
 	Needs diskimage and mkfs; works in the current directory.
@@ -66,6 +68,41 @@ main()
 	pclose(pipe);
 	device[strcspn(device, "\n")] = '\0';
 
+	int failures = 0;
+
+	// unregistering while the device is open must fail
+	{
+		int deviceFD = open(device, O_RDONLY);
+		if (deviceFD < 0) {
+			printf("FAIL: opening %s: %s\n", device, strerror(errno));
+			return 2;
+		}
+		snprintf(command, sizeof(command), "diskimage unregister %s/%s",
+			cwd, kImage);
+		int status = system(command);
+		printf("unregister while open: %s\n",
+			status != 0 ? "refused" : "succeeded");
+		char buffer[512];
+		if (status == 0) {
+			failures++;
+			close(deviceFD);
+			// register it again for the rest of the test
+			snprintf(command, sizeof(command), "diskimage register %s/%s"
+				" | grep -o '/dev/[^ \"]*raw'", cwd, kImage);
+			FILE* again = popen(command, "r");
+			if (again == NULL || fgets(device, sizeof(device), again) == NULL)
+				return 2;
+			pclose(again);
+			device[strcspn(device, "\n")] = '\0';
+		} else {
+			if (pread(deviceFD, buffer, sizeof(buffer), 0) != sizeof(buffer)) {
+				printf("the open device cannot be read\n");
+				failures++;
+			}
+			close(deviceFD);
+		}
+	}
+
 	snprintf(command, sizeof(command), "mkfs -q -t bfs %s busytest"
 		" > /dev/null 2>&1", device);
 	if (system(command) != 0) {
@@ -86,8 +123,6 @@ main()
 		return 2;
 	}
 	close(fd);
-
-	int failures = 0;
 
 	// unregistering while mounted must fail
 	snprintf(command, sizeof(command), "diskimage unregister %s/%s",
