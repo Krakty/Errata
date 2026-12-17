@@ -29,6 +29,7 @@ public:
 			status_t		Initialize(bool full = true);
 			status_t		InitializeAndClearBitmap(Transaction& transaction);
 			status_t		Reinitialize();
+			status_t		RescanGroups();
 
 			void			Uninitialize();
 

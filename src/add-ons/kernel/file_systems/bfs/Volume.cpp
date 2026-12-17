@@ -749,8 +749,17 @@ Volume::CreateCheckVisitor()
 void
 Volume::DeleteCheckVisitor()
 {
-	delete fCheckVisitor;
-	fCheckVisitor = NULL;
+	// The allocator tells the visitor about the blocks it changes, with its
+	// lock held (BlockAllocator::_BlocksChanged()): take the visitor away
+	// under that lock, or a thread that allocates or frees blocks while the
+	// check ends uses it after it was deleted.
+	::CheckVisitor* visitor;
+	{
+		RecursiveLocker locker(Allocator().Lock());
+		visitor = fCheckVisitor;
+		fCheckVisitor = NULL;
+	}
+	delete visitor;
 }
 
 

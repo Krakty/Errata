@@ -14,12 +14,15 @@
 #include "FileSystemVisitor.h"
 
 
+class CachedBlock;
+class Transaction;
 class Vnode;
 
 
 class BlockAllocator;
 class BPlusTree;
 struct check_index;
+struct stream_repair;
 
 typedef Stack<check_index*> IndexStack;
 
@@ -67,6 +70,20 @@ private:
 									const char* name);
 			status_t			_CheckAllocated(block_run run,
 									const char* type);
+			status_t			_CheckStreamRun(Inode* inode, block_run run,
+									const char* type, uint8 where,
+									int32 index, int32 subIndex,
+									off_t offset);
+			status_t			_AddRepair(const stream_repair& repair);
+			status_t			_StreamEntry(Transaction* transaction,
+									Inode* inode, const stream_repair& repair,
+									CachedBlock& cached, block_run** _entry);
+			status_t			_ClearEntries(Transaction& transaction,
+									block_run array, int32 first);
+			status_t			_RepairStreams();
+			status_t			_CutStream(const stream_repair& repair);
+			status_t			_CopyRun(const stream_repair& repair);
+			void				_FreeRepairs();
 
 			size_t				_BitmapSize() const;
 
@@ -94,6 +111,10 @@ private:
 			uint32*				fChangedBitmap;
 			ino_t				fSkipInode;
 			int32				fRecoveredOrphans;
+			stream_repair*		fRepairs;
+			int32				fRepairCount;
+			int32				fRepairCapacity;
+			bool				fStopStream;
 };
 
 
