@@ -2139,9 +2139,14 @@ fDesktop->LockSingleWindow();
 			} else if (compositor != NULL && fWindow->BufferInterface() != NULL) {
 				BRect rect = fCurrentView->Bounds();
 				fCurrentView->PenToScreenTransform().Apply(&rect);
-				_UpdateCurrentDrawingRegion();
+				// A swap replaces the whole surface. An outstanding Draw()
+				// restricts immediate drawing, not a complete GPU commit.
+				// Still enforce the window, child view and user clips.
+				BRegion content;
+				fWindow->GetContentRegion(&content);
 				BRegion clip(rect);
-				clip.IntersectWith(&fCurrentDrawingRegion);
+				clip.IntersectWith(
+					&fCurrentView->ScreenAndUserClipping(&content));
 				if (clip.CountRects() == 1 && clip.Frame() == rect
 					&& (uint32)rect.IntegerWidth() + 1 == surface.width
 					&& (uint32)rect.IntegerHeight() + 1 == surface.height) {
