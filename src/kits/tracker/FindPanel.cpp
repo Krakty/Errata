@@ -2884,6 +2884,42 @@ SelectItemWithLabel(BMenu* menu, const char* label)
 }
 
 
+//! Marks the item whose message has \a value in its \a field string.
+static int32
+SelectItemWithMessageString(BMenu* menu, const char* field, const char* value)
+{
+	for (int32 index = menu->CountItems(); index-- > 0;)  {
+		BMenuItem* item = menu->ItemAt(index);
+		const char* itemValue;
+		if (item->Message() != NULL
+			&& item->Message()->FindString(field, &itemValue) == B_OK
+			&& strcmp(value, itemValue) == 0) {
+			item->SetMarked(true);
+			return index;
+		}
+	}
+	return -1;
+}
+
+
+//! Marks the item whose message has \a value in its \a field int32.
+static int32
+SelectItemWithMessageInt32(BMenu* menu, const char* field, int32 value)
+{
+	for (int32 index = menu->CountItems(); index-- > 0;)  {
+		BMenuItem* item = menu->ItemAt(index);
+		int32 itemValue;
+		if (item->Message() != NULL
+			&& item->Message()->FindInt32(field, &itemValue) == B_OK
+			&& value == itemValue) {
+			item->SetMarked(true);
+			return index;
+		}
+	}
+	return -1;
+}
+
+
 void
 FindPanel::SaveWindowState(BNode* node, bool editTemplate)
 {
@@ -3319,15 +3355,34 @@ FindPanel::RestoreAttrState(const BMessage& message, int32 index)
 		ASSERT(menu != NULL);
 
 		AddMimeTypeAttrs(menu);
+
+		// The labels are translated: select the attribute by its name and
+		// the operator by its code where the state has them, so that the
+		// state can be read in another language, and by label otherwise.
+		int32 itemIndex = -1;
+		const char* attribute;
+		if (message.FindString("menuSelectionAttr", index, &attribute)
+				== B_OK) {
+			itemIndex = SelectItemWithMessageString(menu, "name", attribute);
+		}
 		const char* label;
-		if (message.FindString("menuSelection", index, &label) == B_OK) {
-			int32 itemIndex = SelectItemWithLabel(menu, label);
-			if (itemIndex >= 0) {
-				menu = menu->SubmenuAt(itemIndex);
-				if (menu != NULL && message.FindString("subMenuSelection",
-						index, &label) == B_OK) {
-					SelectItemWithLabel(menu, label);
-				}
+		if (itemIndex < 0
+			&& message.FindString("menuSelection", index, &label) == B_OK) {
+			itemIndex = SelectItemWithLabel(menu, label);
+		}
+		if (itemIndex >= 0) {
+			menu = menu->SubmenuAt(itemIndex);
+			int32 operatorCode;
+			bool selected = false;
+			if (menu != NULL && message.FindInt32("subMenuSelectionOperator",
+					index, &operatorCode) == B_OK) {
+				selected = SelectItemWithMessageInt32(menu, "operator",
+					operatorCode) >= 0;
+			}
+			if (menu != NULL && !selected
+				&& message.FindString("subMenuSelection", index, &label)
+					== B_OK) {
+				SelectItemWithLabel(menu, label);
 			}
 		}
 	}
@@ -3377,18 +3432,28 @@ FindPanel::SaveAttrState(BMessage* message, int32 index)
 	// encode main attribute menu selection
 	BMenuItem* item = menu->FindMarked();
 	message->AddString("menuSelection", item ? item->Label() : "");
+	// the labels are translated: also store what they stand for
+	const char* attribute = "";
+	if (item != NULL && item->Message() != NULL)
+		item->Message()->FindString("name", &attribute);
+	message->AddString("menuSelectionAttr", attribute);
 
 	// encode submenu selection
 	const char* label = "";
+	int32 operatorCode = -1;
 	if (item) {
 		BMenu* submenu = menu->SubmenuAt(menu->IndexOf(item));
 		if (submenu) {
 			item = submenu->FindMarked();
-			if (item)
+			if (item) {
 				label = item->Label();
+				if (item->Message() != NULL)
+					item->Message()->FindInt32("operator", &operatorCode);
+			}
 		}
 	}
 	message->AddString("subMenuSelection", label);
+	message->AddInt32("subMenuSelectionOperator", operatorCode);
 
 	// encode attribute text
 	BString textEntryString = "TextEntry";
