@@ -176,6 +176,11 @@ PairsWindow::_MakeGameView(uint8 rows, uint8 cols)
 void
 PairsWindow::NewGame()
 {
+	// forget a comparison of the previous game that is still pending
+	delete fPairComparing;
+	fPairComparing = NULL;
+	fIsPairsActive = true;
+
 	fButtonClicks = 0;
 	fFinishPairs = 0;
 	fIsFirstClick = true;
@@ -277,6 +282,11 @@ PairsWindow::MessageReceived(BMessage* message)
 
 		case kMsgPairComparing:
 		{
+			if (fPairComparing == NULL) {
+				// sent for a game that has been replaced by a new one
+				break;
+			}
+
 			BObjectList<PairsButton>* pairsButtonList
 				= fPairsView->PairsButtonList();
 			if (pairsButtonList == NULL)
