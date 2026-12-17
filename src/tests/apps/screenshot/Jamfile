@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests apps screenshot ;
+
+SimpleTest ScreenshotActiveWindowTest :
+	ActiveWindowTest.cpp
+	: be translation [ TargetLibsupc++ ]
+;
