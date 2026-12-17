@@ -105,6 +105,8 @@ struct bridge_resource_reserve {
 	uint64	io;
 	uint64	memory;
 	uint64	prefetchable;
+	bool	prefetchable_32bit;
+		// the prefetchable memory must be below 4 GB
 };
 
 
@@ -262,7 +264,8 @@ private:
 			uint8			_BusReserve(PCIDev *bridge);
 			void			_BridgeWindowsNeeded(PCIDev *bridge,
 								uint64 &memory, uint64 &prefetchable,
-								uint64 &io);
+								uint64 &io, uint64 *_minimumMemory = NULL,
+								uint64 *_minimumIO = NULL);
 
 			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
 								uint8 function);

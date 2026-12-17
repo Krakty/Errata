@@ -1297,6 +1297,14 @@ PCI::_ReserveBridgeWindows(PCIDev *dev)
 		pci_resource_range range = {};
 		if (dev->parent->memory_window.ReserveResource(
 				prefetchBase, prefetchSize, range) == B_OK) {
+			// The host bridge ranges from ACPI are usually not marked
+			// prefetchable (QEMU's are not), but this window is: devices
+			// behind the bridge, hot plugged ones among them, can have their
+			// prefetchable BARs, and bridges their prefetchable windows,
+			// allocated from it.
+			range.address_type |= PCI_address_prefetchable;
+			if ((dev->info.u.h1.prefetchable_memory_base & 0xf) == 1)
+				range.address_type |= PCI_address_type_64;
 			dev->child->memory_window.FreeResource(range);
 			dev->bridge_window[2] = range;
 		}
@@ -3046,13 +3054,17 @@ PCI::_IsHotplugBridge(PCIDev *bridge)
 	them. Its spare bus numbers are for bridges hot plugged behind it later,
 	and each of those needs a memory window of its own, and room for its
 	own BARs: such a bridge gets fHotplugReserve.memory once more for each
-	spare bus number. I/O space is scarce, and is not reserved for them.
+	spare bus number, and the same goes for I/O space.
 	A bridge with a resource reserve capability gets at least what it asks
 	for there.
+
+	\a _minimumMemory and \a _minimumIO, if given, are set to what the
+	devices behind the bridge need without those reserves; windows can be
+	made smaller, down to that, if there is not enough space for them.
 */
 void
 PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
-	uint64 &io)
+	uint64 &io, uint64 *_minimumMemory, uint64 *_minimumIO)
 {
 	uint64 barMemory = 0, barPrefetchable = 0, barIO = 0;
 	memory = prefetchable = io = 0;
@@ -3101,6 +3113,11 @@ PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
 	prefetchable += round_up(barPrefetchable * 2, BRIDGE_WINDOW_ALIGNMENT);
 	io += round_up(barIO * 2, BRIDGE_IO_WINDOW_ALIGNMENT);
 
+	if (_minimumMemory != NULL)
+		*_minimumMemory = max_c(memory, BRIDGE_WINDOW_ALIGNMENT);
+	if (_minimumIO != NULL)
+		*_minimumIO = io;
+
 	if (_IsHotplugBridge(bridge)) {
 		uint8 secondaryBus = ReadConfig(bridge, PCI_secondary_bus, 1);
 		uint8 subordinateBus = ReadConfig(bridge, PCI_subordinate_bus, 1);
@@ -3108,7 +3125,8 @@ PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
 			? subordinateBus - secondaryBus : 0;
 		memory = max_c(memory, round_up(fHotplugReserve.memory,
 			BRIDGE_WINDOW_ALIGNMENT) * (1 + spareBusses));
-		io = max_c(io, round_up(fHotplugReserve.io, BRIDGE_IO_WINDOW_ALIGNMENT));
+		io = max_c(io, round_up(fHotplugReserve.io, BRIDGE_IO_WINDOW_ALIGNMENT)
+			* (1 + spareBusses));
 	}
 
 	bridge_resource_reserve reserve;
@@ -3180,10 +3198,13 @@ PCI::_ReadResourceReserve(PCIDev *bridge, bridge_resource_reserve &reserve)
 				reserve.io = io;
 			if (memory != 0xffffffff)
 				reserve.memory = memory;
+			// only one of the two is set
 			if (prefetchable64 != ~(uint64)0)
 				reserve.prefetchable = prefetchable64;
-			else if (prefetchable32 != 0xffffffff)
+			else if (prefetchable32 != 0xffffffff) {
 				reserve.prefetchable = prefetchable32;
+				reserve.prefetchable_32bit = true;
+			}
 			return true;
 		}
 
@@ -3212,22 +3233,48 @@ PCI::_BusReserve(PCIDev *bridge)
 }
 
 
+/*!	Allocates a window of \a size bytes from \a window, or, if there is no
+	room for that, the largest multiple of \a alignment down to \a minimum
+	for which there is.
+*/
+static status_t
+allocate_window(PCIResourceWindow &window, uint64 size, uint64 minimum,
+	uint64 alignment, pci_resource_range &range, uint8 flags)
+{
+	minimum = max_c(minimum, alignment);
+	while (true) {
+		if (window.AllocateResource(size, alignment, range, flags) == B_OK)
+			return B_OK;
+		if (size <= minimum)
+			return B_NO_MEMORY;
+		size = max_c(size - alignment, minimum);
+	}
+}
+
+
 /*!	Gives \a bridge memory, prefetchable memory, and I/O windows, from the
 	windows of its own bus, that are large enough for the devices behind it.
-	Memory is required; without I/O space, devices behind the bridge get no
-	I/O BARs.
+	If there is not enough space for the reserves of a bridge with hot plug
+	slots, its windows are made smaller, down to what the devices behind it
+	need. Memory is required; without I/O space, devices behind the bridge
+	get no I/O BARs.
 */
 status_t
 PCI::_AllocateBridgeWindows(PCIDev *bridge)
 {
-	uint64 memory, prefetchable, io;
-	_BridgeWindowsNeeded(bridge, memory, prefetchable, io);
+	uint64 memory, prefetchable, io, minimumMemory, minimumIO;
+	_BridgeWindowsNeeded(bridge, memory, prefetchable, io, &minimumMemory,
+		&minimumIO);
+
+	bridge_resource_reserve reserve;
+	bool prefetchable32 = _ReadResourceReserve(bridge, reserve)
+		&& reserve.prefetchable_32bit;
 
 	PCIResourceWindow &parentWindow = bridge->parent->memory_window;
 
 	if (prefetchable != 0) {
 		bool is64 = (ReadConfig(bridge, PCI_prefetchable_memory_base, 2) & 0xf)
-			== 1;
+			== 1 && !prefetchable32;
 		pci_resource_range range = {};
 		uint8 flags = PCI_address_prefetchable
 			| (is64 ? PCI_address_type_64 : 0);
@@ -3242,32 +3289,51 @@ PCI::_AllocateBridgeWindows(PCIDev *bridge)
 				parentWindow.FreeResource(range);
 			}
 		}
-		memory += prefetchable;
+		if (prefetchable != 0) {
+			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of %sprefetchable "
+				"memory for the bridge %02x:%02x.%u, it is put in its memory "
+				"window\n", prefetchable, prefetchable32 ? "32-bit " : "",
+				bridge->bus, bridge->device, bridge->function);
+			memory += prefetchable;
+			minimumMemory += prefetchable;
+		}
 	}
 
 	if (memory != 0) {
 		pci_resource_range range = {};
-		status_t status = parentWindow.AllocateResource(memory,
+		status_t status = allocate_window(parentWindow, memory, minimumMemory,
 			BRIDGE_WINDOW_ALIGNMENT, range, 0);
 		if (status != B_OK) {
 			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of memory for "
-				"the bridge %02x:%02x.%u\n", memory, bridge->bus,
+				"the bridge %02x:%02x.%u\n", minimumMemory, bridge->bus,
 				bridge->device, bridge->function);
 			_FreeBridgeWindows(bridge);
 			return status;
+		}
+		if (range.size < memory) {
+			dprintf("PCI: hotplug: the bridge %02x:%02x.%u gets 0x%" B_PRIx64
+				" bytes of memory instead of 0x%" B_PRIx64 "\n", bridge->bus,
+				bridge->device, bridge->function, range.size, memory);
 		}
 		bridge->bridge_window[1] = range;
 	}
 
 	if (io != 0) {
 		pci_resource_range range = {};
-		if (bridge->parent->io_window.AllocateResource(io,
+		if (allocate_window(bridge->parent->io_window, io, minimumIO,
 				BRIDGE_IO_WINDOW_ALIGNMENT, range, 0) == B_OK) {
+			if (range.size < io) {
+				dprintf("PCI: hotplug: the bridge %02x:%02x.%u gets 0x%"
+					B_PRIx64 " bytes of I/O space instead of 0x%" B_PRIx64
+					"\n", bridge->bus, bridge->device, bridge->function,
+					range.size, io);
+			}
 			bridge->bridge_window[0] = range;
 		} else {
 			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of I/O space for "
-				"the bridge %02x:%02x.%u, its devices get no I/O BARs\n", io,
-				bridge->bus, bridge->device, bridge->function);
+				"the bridge %02x:%02x.%u, its devices get no I/O BARs\n",
+				max_c(minimumIO, BRIDGE_IO_WINDOW_ALIGNMENT), bridge->bus,
+				bridge->device, bridge->function);
 		}
 	}
 
