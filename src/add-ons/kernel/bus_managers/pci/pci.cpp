@@ -2817,6 +2817,11 @@ PCI::_DisableMSIX(PCIDev *device)
 
 #define BRIDGE_WINDOW_ALIGNMENT		0x100000
 	// memory windows of PCI-to-PCI bridges have a granularity of 1 MB
+#define BRIDGE_IO_WINDOW_ALIGNMENT	0x1000
+	// and I/O windows one of 4 KB
+#define HOTPLUG_MEMORY_RESERVE		0x100000
+#define HOTPLUG_IO_RESERVE			0x1000
+	// the least a bridge with hot plug slots gets, for what is plugged in
 
 
 /*!	Creates the device for a function that appeared in \a bus, and reads its
@@ -2986,72 +2991,122 @@ round_up(uint64 value, uint64 alignment)
 }
 
 
-/*!	Adds up the memory, and the prefetchable memory, that the devices on
-	\a bus need, including the windows of the bridges among them.
+/*!	Returns whether devices can be hot plugged behind \a bridge: whether it
+	is a PCIe Root Port or Switch Downstream Port with a hot plug capable
+	slot, or has a Standard Hot-Plug Controller.
+*/
+bool
+PCI::_IsHotplugBridge(PCIDev *bridge)
+{
+	uint8 capability;
+	if (FindCapability(bridge, PCI_cap_id_hotplug, &capability) == B_OK)
+		return true;
+
+	if (FindCapability(bridge, PCI_cap_id_pcie, &capability) != B_OK)
+		return false;
+
+	// PCI Express Capabilities: Slot Implemented; Slot Capabilities: Hot-Plug
+	// Capable (PCI Express Base Specification, 7.5.3.2 and 7.5.3.9)
+	uint16 flags = ReadConfig(bridge, capability + 0x02, 2);
+	uint16 type = flags & 0x00f0;
+	if ((type != 0x0040 && type != 0x0060) || (flags & 0x0100) == 0)
+		return false;
+	return (ReadConfig(bridge, capability + 0x14, 4) & (1 << 6)) != 0;
+}
+
+
+/*!	Computes how large the memory, prefetchable memory, and I/O windows of
+	\a bridge need to be for the devices behind it, and for the windows of
+	the bridges among them.
+
+	BARs are powers of two that are aligned to their size, so packing them
+	in order can leave holes; they get twice the space they add up to.
+	Windows of bridges are multiples of their granularity, and are
+	allocated before the BARs, so they pack without holes.
+
+	A bridge that devices can be hot plugged behind gets windows of at
+	least HOTPLUG_MEMORY_RESERVE and HOTPLUG_IO_RESERVE, so that there is
+	address space for them.
 */
 void
-PCI::_BusAddressSpaceNeeded(PCIBus *bus, uint64 &memory, uint64 &prefetchable)
+PCI::_BridgeWindowsNeeded(PCIDev *bridge, uint64 &memory, uint64 &prefetchable,
+	uint64 &io)
 {
-	for (PCIDev *dev = bus->child; dev != NULL; dev = dev->next) {
-		bool bridge = is_pci_bridge(dev);
-		int count = bridge ? 2 : 6;
-		uint32 *sizes = bridge ? dev->info.u.h1.base_register_sizes
-			: dev->info.u.h0.base_register_sizes;
-		uchar *flags = bridge ? dev->info.u.h1.base_register_flags
-			: dev->info.u.h0.base_register_flags;
+	uint64 barMemory = 0, barPrefetchable = 0, barIO = 0;
+	memory = prefetchable = io = 0;
 
-		for (int i = 0; i < count; i++) {
-			uchar barFlags = flags[i];
-			uint64 size = sizes[i];
-			if ((barFlags & PCI_address_type) == PCI_address_type_64
-				&& i + 1 < count) {
-				size |= (uint64)sizes[i + 1] << 32;
-				i++;
+	if (bridge->child != NULL) {
+		for (PCIDev *dev = bridge->child->child; dev != NULL; dev = dev->next) {
+			bool isBridge = is_pci_bridge(dev);
+			int count = isBridge ? 2 : 6;
+			uint32 *sizes = isBridge ? dev->info.u.h1.base_register_sizes
+				: dev->info.u.h0.base_register_sizes;
+			uchar *flags = isBridge ? dev->info.u.h1.base_register_flags
+				: dev->info.u.h0.base_register_flags;
+
+			for (int i = 0; i < count; i++) {
+				uchar barFlags = flags[i];
+				uint64 size = sizes[i];
+				if ((barFlags & PCI_address_space) == 0
+					&& (barFlags & PCI_address_type) == PCI_address_type_64
+					&& i + 1 < count) {
+					size |= (uint64)sizes[i + 1] << 32;
+					i++;
+				}
+				if (size == 0)
+					continue;
+
+				if ((barFlags & PCI_address_space) != 0)
+					barIO += size;
+				else if ((barFlags & PCI_address_prefetchable) != 0)
+					barPrefetchable += size;
+				else
+					barMemory += size;
 			}
-			if (size == 0 || (barFlags & PCI_address_space) != 0)
-				continue;
 
-			if ((barFlags & PCI_address_prefetchable) != 0)
-				prefetchable += size;
-			else
-				memory += size;
+			if (isBridge && dev->child != NULL) {
+				uint64 childMemory, childPrefetchable, childIO;
+				_BridgeWindowsNeeded(dev, childMemory, childPrefetchable,
+					childIO);
+				memory += childMemory;
+				prefetchable += childPrefetchable;
+				io += childIO;
+			}
 		}
+	}
 
-		if (bridge && dev->child != NULL) {
-			uint64 childMemory = 0, childPrefetchable = 0;
-			_BusAddressSpaceNeeded(dev->child, childMemory, childPrefetchable);
-			memory += round_up(childMemory, BRIDGE_WINDOW_ALIGNMENT);
-			prefetchable += round_up(childPrefetchable,
-				BRIDGE_WINDOW_ALIGNMENT);
-		}
+	memory += round_up(barMemory * 2, BRIDGE_WINDOW_ALIGNMENT);
+	prefetchable += round_up(barPrefetchable * 2, BRIDGE_WINDOW_ALIGNMENT);
+	io += round_up(barIO * 2, BRIDGE_IO_WINDOW_ALIGNMENT);
+
+	if (_IsHotplugBridge(bridge)) {
+		memory = max_c(memory, HOTPLUG_MEMORY_RESERVE);
+		io = max_c(io, HOTPLUG_IO_RESERVE);
 	}
 }
 
 
-/*!	Gives \a bridge memory and prefetchable memory windows, from the windows
-	of its own bus, that are large enough for the devices behind it.
-
-	BARs are powers of two that are aligned to their size, so packing them
-	in order can leave holes; the windows get twice the space the BARs add
-	up to. I/O windows are not supported: PCIe hot plug ports usually have
-	none to give.
+/*!	Gives \a bridge memory, prefetchable memory, and I/O windows, from the
+	windows of its own bus, that are large enough for the devices behind it.
+	Memory is required; without I/O space, devices behind the bridge get no
+	I/O BARs.
 */
 status_t
 PCI::_AllocateBridgeWindows(PCIDev *bridge)
 {
-	uint64 memory = 0, prefetchable = 0;
-	_BusAddressSpaceNeeded(bridge->child, memory, prefetchable);
+	uint64 memory, prefetchable, io;
+	_BridgeWindowsNeeded(bridge, memory, prefetchable, io);
 
 	PCIResourceWindow &parentWindow = bridge->parent->memory_window;
 
 	if (prefetchable != 0) {
-		uint64 size = round_up(prefetchable * 2, BRIDGE_WINDOW_ALIGNMENT);
 		bool is64 = (ReadConfig(bridge, PCI_prefetchable_memory_base, 2) & 0xf)
 			== 1;
 		pci_resource_range range = {};
 		uint8 flags = PCI_address_prefetchable
 			| (is64 ? PCI_address_type_64 : 0);
-		if (parentWindow.AllocateResource(size, size, range, flags) == B_OK) {
+		if (parentWindow.AllocateResource(prefetchable,
+				BRIDGE_WINDOW_ALIGNMENT, range, flags) == B_OK) {
 			if ((range.address_type & PCI_address_prefetchable) != 0) {
 				bridge->bridge_window[2] = range;
 				prefetchable = 0;
@@ -3065,17 +3120,41 @@ PCI::_AllocateBridgeWindows(PCIDev *bridge)
 	}
 
 	if (memory != 0) {
-		uint64 size = round_up(memory * 2, BRIDGE_WINDOW_ALIGNMENT);
 		pci_resource_range range = {};
-		status_t status = parentWindow.AllocateResource(size, size, range, 0);
+		status_t status = parentWindow.AllocateResource(memory,
+			BRIDGE_WINDOW_ALIGNMENT, range, 0);
 		if (status != B_OK) {
 			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of memory for "
-				"the bridge %02x:%02x.%u\n", size, bridge->bus, bridge->device,
-				bridge->function);
+				"the bridge %02x:%02x.%u\n", memory, bridge->bus,
+				bridge->device, bridge->function);
 			_FreeBridgeWindows(bridge);
 			return status;
 		}
 		bridge->bridge_window[1] = range;
+	}
+
+	if (io != 0) {
+		pci_resource_range range = {};
+		if (bridge->parent->io_window.AllocateResource(io,
+				BRIDGE_IO_WINDOW_ALIGNMENT, range, 0) == B_OK) {
+			bridge->bridge_window[0] = range;
+		} else {
+			dprintf("PCI: hotplug: no 0x%" B_PRIx64 " bytes of I/O space for "
+				"the bridge %02x:%02x.%u, its devices get no I/O BARs\n", io,
+				bridge->bus, bridge->device, bridge->function);
+		}
+	}
+
+	const pci_resource_range &ioWindow = bridge->bridge_window[0];
+	if (ioWindow.type != 0) {
+		uint64 limit = ioWindow.pci_address + ioWindow.size - 1;
+		// the upper 16 bits exist only with 32-bit I/O addressing, and are
+		// read-only zero otherwise
+		WriteConfig(bridge, PCI_io_base_upper16, 2, ioWindow.pci_address >> 16);
+		WriteConfig(bridge, PCI_io_limit_upper16, 2, limit >> 16);
+		WriteConfig(bridge, PCI_io_base, 1, (ioWindow.pci_address >> 8) & 0xf0);
+		WriteConfig(bridge, PCI_io_limit, 1, (limit >> 8) & 0xf0);
+		bridge->child->io_window.FreeResource(ioWindow);
 	}
 
 	const pci_resource_range &memoryWindow = bridge->bridge_window[1];
@@ -3103,11 +3182,12 @@ PCI::_AllocateBridgeWindows(PCIDev *bridge)
 
 	dprintf("PCI: hotplug: bridge %02x:%02x.%u, busses %u-%u, memory "
 		"0x%" B_PRIxPHYSADDR " (0x%" B_PRIx64 "), prefetchable 0x%"
-		B_PRIxPHYSADDR " (0x%" B_PRIx64 ")\n", bridge->bus, bridge->device,
-		bridge->function, bridge->child->bus,
-		(uint8)ReadConfig(bridge, PCI_subordinate_bus, 1),
+		B_PRIxPHYSADDR " (0x%" B_PRIx64 "), I/O 0x%" B_PRIxPHYSADDR " (0x%"
+		B_PRIx64 ")\n", bridge->bus, bridge->device, bridge->function,
+		bridge->child->bus, (uint8)ReadConfig(bridge, PCI_subordinate_bus, 1),
 		memoryWindow.pci_address, memoryWindow.size,
-		prefetchWindow.pci_address, prefetchWindow.size);
+		prefetchWindow.pci_address, prefetchWindow.size,
+		ioWindow.pci_address, ioWindow.size);
 	return B_OK;
 }
 
@@ -3132,9 +3212,9 @@ PCI::_FreeBridgeWindows(PCIDev *bridge)
 }
 
 
-/*!	Gives \a bridge, whose own BARs are assigned, its windows, and then the
-	devices behind it their address space; does the same for the bridges
-	among them.
+/*!	Gives \a bridge its windows, and then the devices behind it their
+	address space: the windows of the bridges among them first, which have
+	the largest alignment, then the BARs.
 */
 status_t
 PCI::_HotplugSetUpBridge(PCIDev *bridge)
@@ -3155,10 +3235,11 @@ PCI::_HotplugSetUpBridge(PCIDev *bridge)
 		return status;
 
 	for (PCIDev *dev = bridge->child->child; dev != NULL; dev = dev->next) {
-		_HotplugEnableDevice(dev);
 		if (is_pci_bridge(dev) && dev->child != NULL)
 			_HotplugSetUpBridge(dev);
 	}
+	for (PCIDev *dev = bridge->child->child; dev != NULL; dev = dev->next)
+		_HotplugEnableDevice(dev);
 	return B_OK;
 }
 

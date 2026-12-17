@@ -23,7 +23,7 @@
 #endif
 
 struct PCIDev;
-struct pcie_slot;
+struct hotplug_slot;
 
 
 class PCIResourceWindow {
@@ -73,8 +73,9 @@ struct PCIDev {
 		// its device node was unregistered; waiting for the driver to go
 	void*				eject_handle;
 		// ACPI slot object to eject once all functions of the slot are gone
-	pcie_slot*			native_slot;
-		// native PCIe hot plug slot to power off once it is empty
+	hotplug_slot*		native_slot;
+		// native hot plug slot (PCIe port or SHPC) to turn off once it is
+		// empty
 
 	// The address space a bridge forwards to its secondary bus (I/O,
 	// memory, prefetchable memory), taken from the windows of its own bus.
@@ -227,8 +228,10 @@ private:
 			status_t		_AllocateBridgeWindows(PCIDev *bridge);
 			void			_FreeBridgeWindows(PCIDev *bridge);
 			void			_DisableBridgeWindows(PCIDev *bridge);
-			void			_BusAddressSpaceNeeded(PCIBus *bus,
-								uint64 &memory, uint64 &prefetchable);
+			bool			_IsHotplugBridge(PCIDev *bridge);
+			void			_BridgeWindowsNeeded(PCIDev *bridge,
+								uint64 &memory, uint64 &prefetchable,
+								uint64 &io);
 
 			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
 								uint8 function);

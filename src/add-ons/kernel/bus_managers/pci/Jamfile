@@ -14,6 +14,7 @@ KernelAddon pci :
 	pci_device.cpp
 	pci_hotplug.cpp
 	pcie_hotplug.cpp
+	shpc_hotplug.cpp
 	:
 	;
 

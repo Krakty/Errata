@@ -35,8 +35,12 @@
 	stays in the slot until it is closed.
 
 	A hot added PCI-to-PCI bridge gets bus numbers and windows, and the
-	devices behind it are added with it. A bridge is removed depth first:
-	the devices behind it go before it does.
+	devices behind it are added with it. Its hot plug controller, a
+	Standard Hot-Plug Controller (shpc_hotplug.cpp) or the slots of the
+	Downstream Ports of a switch (pcie_hotplug.cpp), is set up then: devices
+	plugged in behind it later are added and removed through it. A bridge
+	is removed depth first: the devices behind it go before it does, and
+	its hot plug controller is let go of before it is deleted.
 */
 
 
@@ -103,6 +107,7 @@ static uint32 sRemovalCount;
 
 #define MAX_DOMAINS					8
 #define OSC_CONTROL_NATIVE_HOTPLUG	(1 << 0)
+#define OSC_CONTROL_SHPC_HOTPLUG	(1 << 1)
 #define OSC_CONTROL_PCIE_CAPABILITY	(1 << 4)
 #define OSC_SUPPORT_EXT_CONFIG		(1 << 0)
 #define OSC_SUPPORT_MSI				(1 << 4)
@@ -287,7 +292,8 @@ negotiate_hotplug_control()
 		uint32 capabilities[3] = {
 			0,
 			OSC_SUPPORT_EXT_CONFIG | OSC_SUPPORT_MSI,
-			OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_PCIE_CAPABILITY
+			OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_SHPC_HOTPLUG
+				| OSC_CONTROL_PCIE_CAPABILITY
 		};
 		acpi_object_type arguments[4];
 		arguments[0].object_type = ACPI_TYPE_BUFFER;
@@ -328,9 +334,10 @@ negotiate_hotplug_control()
 
 		sOSCControl[domain] = returned[2];
 		HP_INFO("%s: _OSC granted control 0x%" B_PRIx32 " (asked for 0x%"
-			B_PRIx32 "): %s PCIe hot plug\n", path, returned[2],
+			B_PRIx32 "): %s PCIe hot plug, %s\n", path, returned[2],
 			capabilities[2],
-			pci_hotplug_native_control(domain) ? "native" : "ACPI");
+			pci_hotplug_native_control(domain) ? "native" : "ACPI",
+			pci_hotplug_shpc_control(domain) ? "SHPC" : "no SHPC");
 	}
 }
 
@@ -445,6 +452,31 @@ log_added(PCIDev* device, int32 depth)
 }
 
 
+/*!	Sets up the hot plug controllers of the hot added bridge \a bridge, and
+	of the bridges behind it.
+*/
+static void
+set_up_shpc(PCIDev* bridge)
+{
+	shpc_hotplug_bridge_added(bridge);
+
+	for (PCIDev* child = bridge->child->child; child != NULL;
+			child = child->next) {
+		if (child->child != NULL)
+			set_up_shpc(child);
+	}
+}
+
+
+static void
+bridge_added(PCIDev* bridge)
+{
+	set_up_shpc(bridge);
+	pcie_hotplug_bridge_added(bridge);
+		// this also sets up the ports behind it, which may add devices
+}
+
+
 /*!	Deletes \a device, which is not in the tree, and everything behind it.
 */
 static void
@@ -508,7 +540,11 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 	if (register_device_nodes(device) != B_OK) {
 		gPCI->HotplugUnlinkDevice(device);
 		delete_unlinked_device(device);
+		return;
 	}
+
+	if (device->child != NULL)
+		bridge_added(device);
 }
 
 
@@ -517,7 +553,7 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 	slot to turn off, once all of its functions are gone, if any.
 */
 static void
-remove_device(PCIDev* device, acpi_handle ejectHandle, pcie_slot* slot)
+remove_device(PCIDev* device, acpi_handle ejectHandle, hotplug_slot* slot)
 {
 	{
 		MutexLocker locker(sLock);
@@ -600,17 +636,23 @@ finish_removals()
 		PCIBus* bus = device->parent;
 		uint8 deviceNumber = device->device;
 		acpi_handle ejectHandle = device->eject_handle;
-		pcie_slot* slot = device->native_slot;
+		hotplug_slot* slot = device->native_slot;
 
 		HP_INFO("removed %02x:%02x.%u\n", device->bus, device->device,
 			device->function);
 		gPCI->HotplugUnlinkDevice(device);
+		if (device->child != NULL) {
+			// its hot plug controller goes first
+			shpc_hotplug_bridge_removed(device);
+			pcie_hotplug_bridge_removed(device);
+		}
 		gPCI->HotplugDeleteDevice(device);
 
-		if (ejectHandle != NULL && slot_is_empty(bus, deviceNumber))
+		bool empty = slot_is_empty(bus, deviceNumber);
+		if (ejectHandle != NULL && empty)
 			eject_slot(ejectHandle);
-		if (slot != NULL && bus->child == NULL)
-			pcie_hotplug_slot_emptied(slot);
+		if (slot != NULL && empty)
+			slot->emptied(slot);
 	}
 }
 
@@ -734,6 +776,9 @@ hotplug_thread(void*)
 	// native PCIe hot plug, if the firmware lets us
 	pcie_hotplug_init();
 	bigtime_t timeout = pcie_hotplug_handle_events();
+	bigtime_t shpcTimeout = shpc_hotplug_handle_events();
+	if (shpcTimeout < timeout)
+		timeout = shpcTimeout;
 	finish_removals();
 
 	while (true) {
@@ -771,8 +816,11 @@ hotplug_thread(void*)
 			free(event);
 		}
 
-		// native hot plug ports: their interrupts, and timeouts
+		// native hot plug controllers: their interrupts, and timeouts
 		timeout = pcie_hotplug_handle_events();
+		bigtime_t shpcTimeout = shpc_hotplug_handle_events();
+		if (shpcTimeout < timeout)
+			timeout = shpcTimeout;
 
 		// also after an event: its devices may not have had a driver
 		finish_removals();
@@ -833,7 +881,7 @@ pci_hotplug_check_slot(PCIBus* bus, uint8 deviceNumber)
 	\a slot is turned off once they are gone.
 */
 void
-pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, pcie_slot* slot)
+pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, hotplug_slot* slot)
 {
 	bool found = false;
 	for (uint8 function = 0; function < FUNCTIONS_PER_DEVICE; function++) {
@@ -846,8 +894,8 @@ pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, pcie_slot* slot)
 		remove_device(device, NULL, slot);
 	}
 
-	if (!found && bus->child == NULL)
-		pcie_hotplug_slot_emptied(slot);
+	if (!found)
+		slot->emptied(slot);
 }
 
 
@@ -864,6 +912,21 @@ pci_hotplug_native_control(uint8 domain)
 
 	uint32 needed = OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_PCIE_CAPABILITY;
 	return (sOSCControl[domain] & needed) == needed;
+}
+
+
+/*!	Returns whether the OS controls the Standard Hot-Plug Controllers of
+	\a domain.
+*/
+bool
+pci_hotplug_shpc_control(uint8 domain)
+{
+	if (sACPI == NULL)
+		return true;
+	if (domain >= MAX_DOMAINS)
+		return false;
+
+	return (sOSCControl[domain] & OSC_CONTROL_SHPC_HOTPLUG) != 0;
 }
 
 
