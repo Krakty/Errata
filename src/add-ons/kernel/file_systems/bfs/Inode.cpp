@@ -1172,6 +1172,25 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		status = _AddSmallData(transaction, node, name, type, pos, buffer,
 			*_length);
 		if (status == B_DEVICE_FULL) {
+			// The attribute file (and the attribute directory) that we are
+			// about to create cannot be taken back: if writing its data
+			// failed afterwards, the transaction would be aborted with their
+			// inodes still published, which panics. Make sure there is room
+			// for all of it first. The transaction keeps everybody else from
+			// allocating in the meantime.
+			off_t dataSize = max_c(pos + (off_t)*_length,
+				(off_t)smallDataSize);
+			off_t blocksNeeded = ((dataSize + fVolume->BlockSize() - 1)
+					>> fVolume->BlockShift())
+				// the attribute inode, and the attribute directory's inode
+				// and B+tree node
+				+ 3
+				// arrays for indirect ranges of a fragmented stream, and a
+				// B+tree split
+				+ 3 * NUM_ARRAY_BLOCKS;
+			if (blocksNeeded > fVolume->FreeBlocks())
+				return B_DEVICE_FULL;
+
 			// A write behind the start keeps the current value, so it has to
 			// move into the attribute file as well.
 			uint8* keptData = NULL;
