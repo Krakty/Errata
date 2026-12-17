@@ -9,6 +9,7 @@
 
 #include "BlockAllocator.h"
 
+#include "CheckVisitor.h"
 #include "Debug.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -1031,6 +1032,7 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 	_GroupChanged(bestGroup);
 	if (fGroups[bestGroup].Allocate(transaction, bestStart, bestLength) != B_OK)
 		RETURN_ERROR(B_IO_ERROR);
+	_BlocksChanged(bestGroup, bestStart, bestLength);
 
 	CHECK_ALLOCATION_GROUP(bestGroup);
 
@@ -1170,6 +1172,7 @@ BlockAllocator::AllocateBlockRun(Transaction& transaction, block_run run)
 	status_t status = group.Allocate(transaction, run.Start(), run.Length());
 	if (status != B_OK)
 		return status;
+	_BlocksChanged(run.AllocationGroup(), run.Start(), run.Length());
 
 	fVolume->SuperBlock().used_blocks
 		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + run.Length());
@@ -1224,6 +1227,7 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 	_GroupChanged(group);
 	if (fGroups[group].Free(transaction, start, length) != B_OK)
 		RETURN_ERROR(B_IO_ERROR);
+	_BlocksChanged(group, start, length);
 
 	CHECK_ALLOCATION_GROUP(group);
 
@@ -1298,6 +1302,20 @@ BlockAllocator::_GroupChanged(int32 group)
 	from its block bitmap, as the block cache has it.
 	The allocator lock must be held.
 */
+/*!	Tells a running check that the blocks changed, so that it does not
+	write back what it found before the change.
+*/
+void
+BlockAllocator::_BlocksChanged(int32 group, uint16 start, uint16 length)
+{
+	if (fVolume->CheckVisitor() == NULL)
+		return;
+
+	fVolume->CheckVisitor()->BlocksChanged(
+		((off_t)group << fVolume->AllocationGroupShift()) + start, length);
+}
+
+
 status_t
 BlockAllocator::_RescanGroup(int32 index)
 {
