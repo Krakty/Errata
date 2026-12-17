@@ -9,6 +9,7 @@
 
 #include <Application.h>
 #include <Message.h>
+#include <OS.h>
 #include <Url.h>
 
 #include <AutoDeleter.h>
@@ -30,6 +31,8 @@
 #include "ServerHelper.h"
 #include "ServerSettings.h"
 
+#include <map>
+
 
 using namespace BPrivate::Network;
 
@@ -38,6 +41,35 @@ using namespace BPrivate::Network;
 #define USERAGENT_FALLBACK_VERSION "0.0.0"
 #define PROTOCOL_NAME "post-json"
 #define LOG_PAYLOAD_LIMIT 8192
+#define TIMEOUT_MICROSECONDS 3e+7
+
+
+// The request each thread is waiting for, so that StopRequest() can stop it
+// from another thread (#16314).
+static BLocker sActiveRequestsLock("web app requests");
+static std::map<thread_id, BHttpRequest*> sActiveRequests;
+
+
+/*!	Runs the request and waits for it, where StopRequest() can stop it.
+*/
+static void
+run_request(BHttpRequest* request)
+{
+	request->SetTimeout(TIMEOUT_MICROSECONDS);
+
+	const thread_id thisThread = find_thread(NULL);
+	thread_id thread;
+	{
+		AutoLocker<BLocker> locker(&sActiveRequestsLock);
+		sActiveRequests[thisThread] = request;
+		thread = request->Run();
+	}
+
+	wait_for_thread(thread, NULL);
+
+	AutoLocker<BLocker> locker(&sActiveRequestsLock);
+	sActiveRequests.erase(thisThread);
+}
 
 
 class ProtocolListener : public BUrlProtocolListener {
@@ -107,6 +139,20 @@ make_http_request(const BUrl& url, BDataIO* output, BUrlProtocolListener* listen
 enum {
 	NEEDS_AUTHORIZATION = 1 << 0,
 };
+
+
+/*!	Stops the request that the given thread is waiting for, if any. The
+	thread's request call then returns with an error.
+*/
+/*static*/ void
+WebAppInterface::StopRequest(thread_id thread)
+{
+	AutoLocker<BLocker> locker(&sActiveRequestsLock);
+	std::map<thread_id, BHttpRequest*>::iterator it
+		= sActiveRequests.find(thread);
+	if (it != sActiveRequests.end())
+		it->second->Stop();
+}
 
 
 WebAppInterface::WebAppInterface(const UserCredentials& value)
@@ -1028,8 +1074,7 @@ WebAppInterface::_SendJsonRequest(const char* urlPathComponents, const AccessTok
 	BMallocIO replyData;
 	request->SetOutput(&replyData);
 
-	thread_id thread = request->Run();
-	wait_for_thread(thread, NULL);
+	run_request(request);
 
 	const BHttpResult& result = dynamic_cast<const BHttpResult&>(request->Result());
 
@@ -1105,8 +1150,7 @@ WebAppInterface::_SendRawGetRequest(const BString urlPathComponents, BDataIO* st
 	request->SetMethod(B_HTTP_GET);
 	request->SetHeaders(headers);
 
-	thread_id thread = request->Run();
-	wait_for_thread(thread, NULL);
+	run_request(request);
 
 	const BHttpResult& result = dynamic_cast<const BHttpResult&>(request->Result());
 
