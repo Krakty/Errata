@@ -1136,8 +1136,14 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 
 	switch (option) {
 		case IP_ADD_MEMBERSHIP:
-		case IP_ADD_SOURCE_MEMBERSHIP:
 			status = filter.GetState(*groupAddr, interface, state, true);
+			break;
+
+		case IP_ADD_SOURCE_MEMBERSHIP:
+			// more sources can be added to a group joined before
+			filter.GetState(*groupAddr, interface, state, false);
+			if (state == NULL)
+				status = filter.GetState(*groupAddr, interface, state, true);
 			break;
 
 		case IP_DROP_MEMBERSHIP:

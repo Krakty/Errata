@@ -37,9 +37,13 @@ static int sFailures = 0;
 static void
 check(int condition, const char* what)
 {
+	int error = errno;
 	printf("%s: %s\n", condition ? "PASS" : "FAIL", what);
-	if (!condition)
+	if (!condition) {
+		printf("  (errno: %s)\n", strerror(error));
 		sFailures++;
+	}
+	errno = 0;
 }
 
 
@@ -170,8 +174,6 @@ main()
 	int status = source_request(receiver, MCAST_JOIN_SOURCE_GROUP, index,
 		kOtherSource, NULL);
 	check(status == 0, "MCAST_JOIN_SOURCE_GROUP with another source");
-	if (status != 0)
-		printf("  (%s)\n", strerror(errno));
 
 	int result = receives(receiver, sender, &group);
 	if (result < 0) {
