@@ -108,6 +108,11 @@ SimpleTest ListViewTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest WindowStackOwnerQuitTest :
+	WindowStackOwnerQuitTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ScreenTest :
 	ScreenTest.cpp
 	: be
