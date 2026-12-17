@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps text_search ;
+
+UsePrivateHeaders shared storage ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps text_search ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps text_search ] ;
+
+SimpleTest TextSearchUpdateUnmatchedTest :
+	UpdateUnmatchedTest.cpp
+	ChangesIterator.cpp
+	FileIterator.cpp
+	Grepper.cpp
+	Model.cpp
+	: be localestub textencoding shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
