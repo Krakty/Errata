@@ -2207,6 +2207,11 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 	// set the file offset to the current block run
 	offset += (off_t)index * indirectSize;
 
+	// At a run boundary there is no partially retained run below to
+	// update the range. The next write must allocate from this offset.
+	if (offset == size)
+		max = HOST_ENDIAN_TO_BFS_INT64(size);
+
 	for (int32 i = index / runsPerBlock; i < run.Length(); i++) {
 		status_t status = cached.SetToWritable(transaction, blockNumber + i);
 		if (status != B_OK)
@@ -2225,16 +2230,18 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 			if (level == 0) {
 				status = _FreeStaticStreamArray(transaction, 1, array[index],
 					size, offset, max);
-			} else if (offset >= size)
-				status = fVolume->Free(transaction, array[index]);
-			else
+				if (status != B_OK)
+					RETURN_ERROR(status);
+			} else if (offset < size)
 				max = HOST_ENDIAN_TO_BFS_INT64(offset + indirectSize);
 
-			if (status < B_OK)
-				RETURN_ERROR(status);
-
-			if (offset >= size)
+			if (offset >= size) {
+				// Free the array itself once all its runs have been freed.
+				status = fVolume->Free(transaction, array[index]);
+				if (status != B_OK)
+					RETURN_ERROR(status);
 				array[index].SetTo(0, 0, 0);
+			}
 
 			offset += indirectSize;
 		}
@@ -2322,7 +2329,9 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 		data->max_double_indirect_range = maxDoubleIndirect;
 
 		if (size <= data->MaxIndirectRange()) {
-			fVolume->Free(transaction, data->double_indirect);
+			status = fVolume->Free(transaction, data->double_indirect);
+			if (status != B_OK)
+				return status;
 			data->double_indirect.SetTo(0, 0, 0);
 			data->max_double_indirect_range = 0;
 		}
