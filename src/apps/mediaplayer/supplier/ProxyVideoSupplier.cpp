@@ -60,19 +60,29 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 		ret = fSupplier->SeekToFrame(&frame);
 		if (ret != B_OK)
 			return ret;
-		// Read frames until we reach the frame before the one we want to read.
-		// But don't do it for more than 5 frames, or we will take too much
-		// time. Doing it this way will still catch up to the next keyframe
-		// eventually (we may return the wrong frames until the next keyframe).
-		if (!forceGeneration && startFrame - frame > 5)
-			return B_TIMED_OUT;
+		// Read frames until we reach the frame before the one we want to
+		// read.  Frames cannot be skipped without decoding them (they are
+		// references of the next ones), so when further behind, decode for
+		// at most kMaxCatchUpTime and report a timeout: the next call goes
+		// on from there, and a decoder faster than real time catches up.
+		// (This used to return without decoding when more than five frames
+		// behind, which never got closer: the position stayed where it was
+		// until the wanted frame passed the next key frame, showing only
+		// key frames.)
+		const bigtime_t kMaxCatchUpTime = 200000;
 		while (frame < startFrame) {
+			if (!forceGeneration && startFrame - frame > 1
+				&& system_time() - now > kMaxCatchUpTime) {
+				break;
+			}
 			ret = fSupplier->ReadFrame(buffer, &performanceTime, format,
 				wasCached);
 			if (ret != B_OK)
 				return ret;
 			frame++;
 		}
+		if (frame < startFrame)
+			return B_TIMED_OUT;
 	}
 
 	ret = fSupplier->ReadFrame(buffer, &performanceTime, format, wasCached);
