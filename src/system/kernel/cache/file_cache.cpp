@@ -904,6 +904,11 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 				// deadlock. To make sure that our page doesn't go away, we mark
 				// it busy for the time.
 				page->busy = true;
+				if (doWrite) {
+					// Readers without the cache lock must not use the page
+					// while we change it.
+					cache->PageContentsChanging(page);
+				}
 				locker.Unlock();
 
 				// copy the contents of the page already in memory
@@ -1001,6 +1006,109 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 }
 
 
+/*!	Copies the file's pages from \a offset to \a buffer without locking the
+	cache, for as long as they are in the cache and not busy. Returns the
+	number of bytes copied; the caller has to read the rest the locked way.
+
+	Reading the same file from many threads would otherwise serialize on the
+	cache lock, which do_cache_io() takes at least twice per page.
+
+	The page is looked up without the lock (VMCache::LookupPageUnlocked()),
+	so it may be removed, reused, or changed while it is copied. The copy is
+	only valid if the cache's pages sequence count did not change meanwhile:
+	any such change bumps it. So that no stale data (possibly another file's
+	or process') reaches the buffer even for a moment, the page is copied in
+	chunks to the stack, each validated before it is copied to the buffer.
+	The copy is taken from a page that is not busy, and a writer marks the
+	page busy and bumps the sequence before it changes the page: a page is
+	never seen half written, as with the locked path.
+
+	The page is not requeued, which would need the cache lock. Instead, a
+	cached page gets a non-zero usage count, which earns it another round
+	in the cached queue before the page daemon frees it.
+*/
+static size_t
+read_cached_unlocked(file_cache_ref* ref, off_t offset, addr_t buffer,
+	size_t size)
+{
+	VMCache* cache = ref->cache;
+	const bool userBuffer = IS_USER_ADDRESS(buffer);
+
+	static const size_t kChunkSize = 512;
+	uint8 chunk[kChunkSize] __attribute__((aligned(16)));
+
+	size_t copied = 0;
+	uint32 lastSequence = 1;
+	vm_page* nextPage = NULL;
+	while (copied < size) {
+		const uint32 sequence = cache->PagesSequence();
+		if ((sequence & 1) != 0)
+			break;
+
+		const off_t end = *(volatile off_t*)&cache->virtual_end;
+		if (offset >= end)
+			break;
+
+		// The pages list links the pages in order: if nothing changed since
+		// the previous page, the next one in the list may be the one we need.
+		vm_page* page;
+		if (sequence == lastSequence && nextPage != NULL
+			&& nextPage->cache_offset == (page_num_t)(offset >> PAGE_SHIFT)) {
+			page = nextPage;
+		} else
+			page = cache->LookupPageUnlocked(offset);
+		if (page == NULL || page->busy)
+			break;
+		// see the contents of the page as of when it became unbusy
+		memory_read_barrier();
+
+		// validated with the copy below
+		nextPage = *(vm_page* volatile*)&page->cache_next;
+
+		const uint32 pageOffset = offset & (B_PAGE_SIZE - 1);
+		size_t bytes = min_c(B_PAGE_SIZE - pageOffset, size - copied);
+		if (offset + (off_t)bytes > end)
+			bytes = end - offset;
+
+		const phys_addr_t pageAddress
+			= (phys_addr_t)page->physical_page_number * B_PAGE_SIZE + pageOffset;
+
+		size_t done = 0;
+		while (done < bytes) {
+			const size_t chunkSize = min_c(kChunkSize, bytes - done);
+			if (vm_memcpy_from_physical(chunk, pageAddress + done, chunkSize,
+					false) != B_OK
+				|| cache->PagesChangedSince(sequence)) {
+				break;
+			}
+
+			void* target = (void*)(buffer + copied + done);
+			if (userBuffer) {
+				if (user_memcpy(target, chunk, chunkSize) != B_OK)
+					break;
+			} else
+				memcpy(target, chunk, chunkSize);
+
+			done += chunkSize;
+		}
+		if (done < bytes) {
+			// The partially copied page is copied again the locked way.
+			break;
+		}
+
+		if (page->usage_count == 0 && page->State() == PAGE_STATE_CACHED)
+			page->usage_count = 1;
+
+		lastSequence = sequence;
+
+		copied += bytes;
+		offset += bytes;
+	}
+
+	return copied;
+}
+
+
 /*!	Touches every page of \a buffer, so that its pages are mapped, waiting
 	for busy pages if needed. The contents of the buffer are preserved.
 */
@@ -1025,8 +1133,31 @@ static status_t
 cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 	size_t* _size, bool doWrite)
 {
+	// Try to read the pages without locking the cache first.
+	size_t copied = 0;
+	if (!doWrite && buffer != 0) {
+		copied = read_cached_unlocked((file_cache_ref*)ref, offset, buffer,
+			*_size);
+		if (copied == *_size)
+			return B_OK;
+
+		offset += copied;
+		buffer += copied;
+		*_size -= copied;
+	}
+
 	const size_t size = *_size;
 	const int32 kMaxRetries = 8;
+
+	// What was copied without the lock counts, even if the rest fails.
+	auto done = [&](status_t status) -> status_t {
+		if (copied == 0)
+			return status;
+		if (status != B_OK)
+			*_size = 0;
+		*_size += copied;
+		return B_OK;
+	};
 
 	for (int32 retries = 0;; retries++) {
 		thread_get_current_thread()->page_fault_waits_allowed--;
@@ -1042,13 +1173,13 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 		// do_cache_io() only returns an error if it made no progress.
 		if (status == B_OK || buffer == 0 || retries == kMaxRetries
 			|| (status != B_BAD_ADDRESS && status != B_BUSY)) {
-			return status;
+			return done(status);
 		}
 
 		// For a write, the buffer is the source: only read from it
 		status = fault_in_buffer(buffer, size, !doWrite);
 		if (status != B_OK)
-			return status;
+			return done(status);
 
 		*_size = size;
 	}
