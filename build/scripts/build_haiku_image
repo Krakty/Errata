@@ -164,10 +164,13 @@ is_in_list()
 
 extractFile()
 {
-	# extractFile <archive> <directory> <extractedSubDir>
+	# extractFile <archive> <directory> <extractedSubDir> [ <packageAttribute> ]
+	# If <packageAttribute> is given, the extracted files get a SYS:PACKAGE
+	# attribute with that value.
 	archiveFile=$1
 	targetExtractedDir=$2
 	extractedSubDir=$3
+	packageAttribute=$4
 
 	extractDir=$tmpDir/extract
 	$rmAttrs -rf "$extractDir"
@@ -202,6 +205,11 @@ extractFile()
 		cat $extractDir/.OptionalPackageDescription >> $copyrightsFile
 		echo >> $copyrightsFile
 		rm $extractDir/.OptionalPackageDescription
+	fi
+
+	if [ -n "$packageAttribute" ]; then
+		find "$extractDir/$extractedSubDir" -type f \
+			-exec $addattr SYS:PACKAGE "$packageAttribute" {} +
 	fi
 
 	$cp -r "${sPrefix}$extractDir/$extractedSubDir/." \
@@ -374,9 +382,18 @@ if [ -n "$resolvePackageDependencies" ]; then
 fi
 
 # install default settings for packages
+# The package daemon only updates a global writable file whose SYS:PACKAGE
+# attribute names the package (<name>-<version>) it came from, so tag the
+# files as it does when it installs them.
 for packageFile in $systemPackages; do
 	if $package list -p $packageFile | grep -E '^settings/' > /dev/null; then
-		extractFile $packageFile system/settings settings
+		packageInfo=`$package list -i $packageFile`
+		packageName=`echo "$packageInfo" \
+			| sed -n 's/^[[:space:]]*name: //p' | head -n 1`
+		packageVersion=`echo "$packageInfo" \
+			| sed -n 's/^[[:space:]]*version: //p' | head -n 1`
+		extractFile $packageFile system/settings settings \
+			"$packageName-$packageVersion"
 	fi
 done
 
