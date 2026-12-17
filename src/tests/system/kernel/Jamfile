@@ -4,6 +4,7 @@ UsePrivateKernelHeaders ;
 UsePrivateHeaders shared ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
+SimpleTest advisory_lock_replace_test : advisory_lock_replace_test.c ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest unreaped_children_test : unreaped_children_test.c ;
@@ -30,6 +31,8 @@ SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+
+SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.c ;
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;

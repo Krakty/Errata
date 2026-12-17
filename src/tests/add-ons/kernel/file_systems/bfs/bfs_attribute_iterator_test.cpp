@@ -5,6 +5,7 @@
 
 
 #include <dirent.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <Entry.h>
 #include <File.h>
 #include <fs_attr.h>
+#include <SupportDefs.h>
 #include <TypeConstants.h>
 
 
@@ -31,7 +33,7 @@ int32
 attribute_index(const char* name)
 {
 	int32 number;
-	if (sscanf(name, "test:%ld", &number) == 1)
+	if (sscanf(name, "test:%" B_SCNd32, &number) == 1)
 		return number;
 
 	return 0;
@@ -43,7 +45,7 @@ add_attributes(BFile& file, int32 start, int32 count)
 {
 	for (int32 index = start; index < start + count; index++) {
 		char name[B_ATTR_NAME_LENGTH];
-		snprintf(name, sizeof(name), "test:%ld", index);
+		snprintf(name, sizeof(name), "test:%" B_PRId32, index);
 		file.WriteAttr(name, B_INT32_TYPE, 0, &index, sizeof(int32));
 	}
 }
@@ -54,7 +56,7 @@ remove_attributes(BFile& file, int32 start, int32 count)
 {
 	for (int32 index = start; index < start + count; index++) {
 		char name[B_ATTR_NAME_LENGTH];
-		snprintf(name, sizeof(name), "test:%ld", index);
+		snprintf(name, sizeof(name), "test:%" B_PRId32, index);
 		file.RemoveAttr(name);
 	}
 }
@@ -64,7 +66,7 @@ void
 add_marker_attribute(BFile& file, int32 index)
 {
 	char name[B_ATTR_NAME_LENGTH];
-	snprintf(name, sizeof(name), "test:%ld:marker", index);
+	snprintf(name, sizeof(name), "test:%" B_PRId32 ":marker", index);
 	file.WriteAttr(name, B_INT32_TYPE, 0, &index, sizeof(int32));
 }
 
@@ -73,7 +75,7 @@ void
 remove_marker_attribute(BFile& file, int32 index)
 {
 	char name[B_ATTR_NAME_LENGTH];
-	snprintf(name, sizeof(name), "test:%ld:marker", index);
+	snprintf(name, sizeof(name), "test:%" B_PRId32 ":marker", index);
 	file.RemoveAttr(name);
 }
 
@@ -90,12 +92,12 @@ test_remove_attributes(BFile& file, int32 start, int32 count, int32 removeAt,
 	bool seen[4096] = {0};
 
 	if (gVerbose)
-		printf("test removeAt %ld\n", removeAt);
+		printf("test removeAt %" B_PRId32 "\n", removeAt);
 
 	DIR* dir = fs_fopen_attr_dir(fd);
 	while (struct dirent* entry = fs_read_attr_dir(dir)) {
 		if (gVerbose)
-			printf("  %ld. %s\n", index, entry->d_name);
+			printf("  %" B_PRId32 ". %s\n", index, entry->d_name);
 		if (index == removeAt) {
 			if (removeIndex1 > 0)
 				remove_marker_attribute(file, removeIndex1);
@@ -110,7 +112,8 @@ test_remove_attributes(BFile& file, int32 start, int32 count, int32 removeAt,
 		int32 attributeIndex = attribute_index(entry->d_name);
 		if (attributeIndex > 0) {
 			if (seen[attributeIndex]) {
-				printf("attribute index %ld already listed!\n", attributeIndex);
+				printf("attribute index %" B_PRId32 " already listed!\n",
+					attributeIndex);
 				exit(1);
 			} else
 				seen[attributeIndex] = true;
@@ -122,8 +125,8 @@ test_remove_attributes(BFile& file, int32 start, int32 count, int32 removeAt,
 
 	for (int32 i = start; i < start + count; i++) {
 		if (!seen[i]) {
-			printf("attribute index %ld not listed, saw only %ld/%ld!\n", i,
-				index, count);
+			printf("attribute index %" B_PRId32 " not listed, saw only %"
+				B_PRId32 "/%" B_PRId32 "!\n", i, index, count);
 			exit(1);
 		}
 	}
@@ -142,12 +145,12 @@ test_add_attributes(BFile& file, int32 start, int32 count, int32 addAt,
 	bool seen[4096] = {0};
 
 	if (gVerbose)
-		printf("test addAt %ld\n", addAt);
+		printf("test addAt %" B_PRId32 "\n", addAt);
 
 	DIR* dir = fs_fopen_attr_dir(fd);
 	while (struct dirent* entry = fs_read_attr_dir(dir)) {
 		if (gVerbose)
-			printf("  %ld. %s\n", index, entry->d_name);
+			printf("  %" B_PRId32 ". %s\n", index, entry->d_name);
 		if (index == addAt) {
 			if (addIndex1 > 0)
 				add_marker_attribute(file, addIndex1);
@@ -162,7 +165,8 @@ test_add_attributes(BFile& file, int32 start, int32 count, int32 addAt,
 		int32 attributeIndex = attribute_index(entry->d_name);
 		if (attributeIndex > 0) {
 			if (seen[attributeIndex]) {
-				printf("attribute index %ld already listed!\n", attributeIndex);
+				printf("attribute index %" B_PRId32 " already listed!\n",
+					attributeIndex);
 				exit(1);
 			} else
 				seen[attributeIndex] = true;
@@ -174,8 +178,8 @@ test_add_attributes(BFile& file, int32 start, int32 count, int32 addAt,
 
 	for (int32 i = start; i < start + count; i++) {
 		if (!seen[i]) {
-			printf("attribute index %ld not listed, saw only %ld/%ld!\n", i,
-				index, count);
+			printf("attribute index %" B_PRId32 " not listed, saw only %"
+				B_PRId32 "/%" B_PRId32 "!\n", i, index, count);
 			exit(1);
 		}
 	}

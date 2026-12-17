@@ -920,17 +920,26 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	// Room for static TLS between the stack and the TLS slots. A main thread
 	// exists before its runtime loader knows how much it needs.
 	size_t staticTLSSize;
+	size_t staticTLSInUse = 0;
 	if (thread->id == team->id)
 		staticTLSSize = USER_STATIC_TLS_MAX_SIZE;
 	else {
 		TeamLocker teamLocker(team);
-		staticTLSSize = team->static_tls_size;
+		staticTLSSize = team->static_tls_reserve;
+		staticTLSInUse = team->static_tls_size;
 	}
 
 	if (stackBase != NULL) {
 		// A stack has been specified. It must be large enough to hold the
 		// TLS space at least. Guard pages are ignored for existing stacks.
+		// A stack of PTHREAD_STACK_MIN must still work: if it has no room
+		// for the reserve, the thread only gets the static TLS in use now,
+		// and none of what libraries loaded later take from the reserve.
 		STATIC_ASSERT(TLS_SIZE < MIN_USER_STACK_SIZE);
+		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize
+			&& thread->id != team->id) {
+			staticTLSSize = staticTLSInUse;
+		}
 		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize)
 			return B_BAD_VALUE;
 
@@ -3777,19 +3786,23 @@ _user_resume_thread(thread_id thread)
 
 
 /*!	Sets the initial contents of the static TLS block, which every thread
-	created from now on gets copied right below its TLS slots. The runtime
-	loader calls this once, while the main thread is the team's only thread
-	and before any code of the program runs; it fills the main thread's block
-	itself.
+	created from now on gets copied right below its TLS slots, and the room
+	(\a reserve) every such thread gets for it.
+	The runtime loader calls this first while the main thread is the team's
+	only thread and before any code of the program runs; it fills the main
+	thread's block itself. It calls it again when a library loaded later
+	takes static TLS from the reserve: \a size grows, the bytes added at the
+	start of \a userImage are also copied into the blocks of the existing
+	threads, and the rest of each block is left alone.
 */
 status_t
-_user_set_static_tls(const void* userImage, size_t size)
+_user_set_static_tls(const void* userImage, size_t size, size_t reserve)
 {
-	if (size == 0 || size > USER_STATIC_TLS_MAX_SIZE)
+	if (reserve == 0 || reserve > USER_STATIC_TLS_MAX_SIZE || size > reserve)
 		return B_BAD_VALUE;
-	if (userImage == NULL || !IS_USER_ADDRESS(userImage)
-		|| !IS_USER_ADDRESS((addr_t)userImage + size - 1)
-		|| (addr_t)userImage + size < (addr_t)userImage) {
+	if (size != 0 && (userImage == NULL || !IS_USER_ADDRESS(userImage)
+			|| !IS_USER_ADDRESS((addr_t)userImage + size - 1)
+			|| (addr_t)userImage + size < (addr_t)userImage)) {
 		return B_BAD_ADDRESS;
 	}
 
@@ -3797,13 +3810,52 @@ _user_set_static_tls(const void* userImage, size_t size)
 	Team* team = thread->team;
 
 	TeamLocker teamLocker(team);
-	if (team->static_tls_size != 0 || team->num_threads != 1
-		|| thread->user_static_tls_size < size) {
-		return B_NOT_ALLOWED;
+	if (team->static_tls_reserve == 0) {
+		if (team->num_threads != 1 || thread->user_static_tls_size < reserve)
+			return B_NOT_ALLOWED;
+
+		team->static_tls_image = (addr_t)userImage;
+		team->static_tls_size = size;
+		team->static_tls_reserve = reserve;
+		return B_OK;
 	}
 
+	if (reserve != team->static_tls_reserve || size < team->static_tls_size)
+		return B_NOT_ALLOWED;
+
+	size_t oldSize = team->static_tls_size;
 	team->static_tls_image = (addr_t)userImage;
 	team->static_tls_size = size;
+	if (size == oldSize)
+		return B_OK;
+
+	// Threads created from now on copy the new contents. Give the existing
+	// ones the part that was added. They all share the caller's address
+	// space, so their blocks can be written directly, once the team is
+	// unlocked (writing may fault).
+	int32 count = team->num_threads;
+	addr_t* blocks = (addr_t*)malloc(count * sizeof(addr_t));
+	if (blocks == NULL)
+		return B_NO_MEMORY;
+
+	int32 index = 0;
+	for (Thread* teamThread = team->thread_list.First(); teamThread != NULL
+			&& index < count;
+			teamThread = team->thread_list.GetNext(teamThread)) {
+		ThreadLocker threadLocker(teamThread);
+		if (teamThread->user_local_storage != 0
+			&& teamThread->user_static_tls_size >= size) {
+			blocks[index++] = teamThread->user_local_storage - size;
+		}
+	}
+	teamLocker.Unlock();
+
+	for (int32 i = 0; i < index; i++) {
+		// A thread may have exited meanwhile, so ignore failures.
+		user_memcpy((void*)blocks[i], userImage, size - oldSize);
+	}
+
+	free(blocks);
 	return B_OK;
 }
 
