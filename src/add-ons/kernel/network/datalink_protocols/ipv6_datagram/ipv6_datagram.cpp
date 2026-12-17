@@ -408,6 +408,10 @@ ndp_init()
 		&value, sizeof(value));
 	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
 		&value, sizeof(value));
+	// our own solicitations need not come back to us
+	value = 0;
+	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_LOOP,
+		&value, sizeof(value));
 
 	mutex_init(&sCacheLock, "ndp cache");
 
@@ -831,6 +835,43 @@ ndp_receive_data(net_buffer* buffer)
 }
 
 
+/*!	Sends a neighbor solicitation out on the interface of \a protocol.
+	It goes to a solicited-node multicast address, which must not need a
+	route: there is none for multicast unless one was added by hand (and
+	which interface it would choose is arbitrary). Without that the
+	solicitation failed with ENETUNREACH, and no neighbor could be resolved,
+	no link-local address ever reached.
+*/
+static status_t
+ndp_send_solicitation(ipv6_datalink_protocol* protocol, net_buffer* buffer)
+{
+	if (sIPv6Protocol == NULL)
+		return B_NO_MEMORY;
+
+	sockaddr_in6 local;
+	ipv6_to_sockaddr(&local, protocol->local_address);
+	net_interface_address* address
+		= sDatalinkModule->get_interface_address((sockaddr*)&local);
+	if (address == NULL)
+		return ENETUNREACH;
+	if (address->interface != protocol->interface) {
+		sDatalinkModule->put_interface_address(address);
+		return ENETUNREACH;
+	}
+
+	// A route to the link: not a host route to our own address, that one
+	// is local and would loop the packet back.
+	net_route route;
+	memset(&route, 0, sizeof(route));
+	route.interface_address = address;
+
+	status_t status = sIPv6Module->send_routed_data(sIPv6Protocol, &route,
+		buffer);
+	sDatalinkModule->put_interface_address(address);
+	return status;
+}
+
+
 static void
 ndp_timer(struct net_timer* timer, void* data)
 {
@@ -899,7 +940,8 @@ ndp_timer(struct net_timer* timer, void* data)
 				break;
 
 			// we're trying to resolve the address, so keep sending requests
-			status_t status = sIPv6Module->send_data(sIPv6Protocol, request);
+			status_t status = ndp_send_solicitation(
+				(ipv6_datalink_protocol*)entry->protocol, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
 
@@ -968,13 +1010,6 @@ ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
 		return B_NO_MEMORY;
 	}
 
-	// this does not work, because multicast for now is only looped back!
-#if FIXME
-	// hack: set to use the correct interface by setting socket option
-	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_IF,
-		&source->sin6_addr, sizeof(in6_addr));
-#endif
-
 	net_buffer* clone = gBufferModule->clone(buffer, true);
 	if (clone == NULL) {
 		entry->ScheduleRemoval();
@@ -983,8 +1018,9 @@ ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
 
 	// send the ICMPv6 packet out
 	TRACE(("Sending Neighbor Solicitation\n"));
-	status = sIPv6Module->send_data(sIPv6Protocol, clone);
+	status = ndp_send_solicitation(protocol, clone);
 	if (status < B_OK) {
+		gBufferModule->free(clone);
 		entry->ScheduleRemoval();
 		return status;
 	}
