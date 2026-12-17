@@ -48,6 +48,9 @@
 struct ipv6_datalink_protocol : net_datalink_protocol {
 	sockaddr_dl	hardware_address;
 	in6_addr	local_address;
+	net_interface_address* multicast_route_address;
+		// the address the interface's ff00::/8 route was added with, or
+		// NULL if it has none
 };
 
 
@@ -1059,6 +1062,7 @@ ipv6_datalink_init(net_interface* interface, net_domain* domain,
 
 	memset(&protocol->hardware_address, 0, sizeof(sockaddr_dl));
 	memset(&protocol->local_address, 0, sizeof(in6_addr));
+	protocol->multicast_route_address = NULL;
 	*_protocol = protocol;
 	return B_OK;
 }
@@ -1121,6 +1125,102 @@ ipv6_datalink_send_data(net_datalink_protocol* _protocol, net_buffer* buffer)
 
 
 
+/*!	Fills in \a route as the multicast route (ff00::/8) through
+	\a address' interface.
+*/
+static void
+multicast_route_for(net_route& route, sockaddr_in6& destination,
+	sockaddr_in6& mask, net_interface_address* address)
+{
+	memset(&destination, 0, sizeof(sockaddr_in6));
+	destination.sin6_family = AF_INET6;
+	destination.sin6_len = sizeof(sockaddr_in6);
+	destination.sin6_addr.s6_addr[0] = 0xff;
+	mask = destination;
+
+	memset(&route, 0, sizeof(net_route));
+	route.destination = (sockaddr*)&destination;
+	route.mask = (sockaddr*)&mask;
+	route.flags = 0;
+	route.interface_address = address;
+}
+
+
+/*!	Gives the interface a multicast route (ff00::/8), as Linux and the BSDs
+	do for every interface that can do IPv6, so that multicast can be sent
+	and received on it (and neighbor discovery and joins on interface 0
+	find an interface) without a route set up by hand. The route belongs
+	to one of the interface's IPv6 addresses, not \a exclude, as a route
+	needs one; it goes away with it, see multicast_route_remove().
+	\a preferred is an IPv6 address being added to the interface, whose
+	local address may not be set yet.
+*/
+static bool
+multicast_route_add_with(ipv6_datalink_protocol* protocol,
+	net_interface_address* address)
+{
+	net_route route;
+	sockaddr_in6 destination;
+	sockaddr_in6 mask;
+	multicast_route_for(route, destination, mask, address);
+	status_t status = sDatalinkModule->add_route(address->domain, &route);
+	if (status != B_OK && status != B_FILE_EXISTS) {
+		dprintf("ipv6_datagram: could not add the multicast route to %s: "
+			"%s\n", protocol->interface->name, strerror(status));
+		return false;
+	}
+
+	// the route keeps its own reference to the address
+	protocol->multicast_route_address = address;
+	return true;
+}
+
+
+static void
+multicast_route_add(ipv6_datalink_protocol* protocol,
+	net_interface_address* exclude = NULL,
+	net_interface_address* preferred = NULL)
+{
+	if (protocol->multicast_route_address != NULL)
+		return;
+	if (preferred != NULL && multicast_route_add_with(protocol, preferred))
+		return;
+
+	net_interface_address* address = NULL;
+	while (sDatalinkModule->get_next_interface_address(protocol->interface,
+			&address)) {
+		if (address == exclude || address->local == NULL
+			|| address->local->sa_family != AF_INET6)
+			continue;
+
+		if (multicast_route_add_with(protocol, address)) {
+			sDatalinkModule->put_interface_address(address);
+			return;
+		}
+	}
+}
+
+
+/*!	Removes the interface's multicast route if it belongs to \a address,
+	or to any address if that is NULL.
+*/
+static void
+multicast_route_remove(ipv6_datalink_protocol* protocol,
+	net_interface_address* address = NULL)
+{
+	net_interface_address* routeAddress = protocol->multicast_route_address;
+	if (routeAddress == NULL || (address != NULL && address != routeAddress))
+		return;
+
+	net_route route;
+	sockaddr_in6 destination;
+	sockaddr_in6 mask;
+	multicast_route_for(route, destination, mask, routeAddress);
+	sDatalinkModule->remove_route(routeAddress->domain, &route);
+	protocol->multicast_route_address = NULL;
+}
+
+
 static status_t
 ipv6_datalink_up(net_datalink_protocol* _protocol)
 {
@@ -1137,15 +1237,21 @@ ipv6_datalink_up(net_datalink_protocol* _protocol)
 		return status;
 	}
 
+	multicast_route_add(protocol);
 	return B_OK;
 }
 
 
 static void
-ipv6_datalink_down(net_datalink_protocol *protocol)
+ipv6_datalink_down(net_datalink_protocol* _protocol)
 {
+	ipv6_datalink_protocol* protocol = (ipv6_datalink_protocol*)_protocol;
+
+	// the interface's routes go away when it goes down
+	multicast_route_remove(protocol);
+
 	// remove local NDP entries from the cache
-	ndp_remove_local((ipv6_datalink_protocol*)protocol);
+	ndp_remove_local(protocol);
 
 	protocol->next->module->interface_down(protocol->next);
 }
@@ -1170,37 +1276,18 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 					if (status != B_OK)
 						return status;
 
-					// add IPv6 multicast route (ff00::/8)
-					sockaddr_in6 socketAddress;
-					memset(&socketAddress, 0, sizeof(sockaddr_in6));
-					socketAddress.sin6_family = AF_INET6;
-					socketAddress.sin6_len = sizeof(sockaddr_in6);
-					socketAddress.sin6_addr.s6_addr[0] = 0xff;
-
-					net_route route;
-					memset(&route, 0, sizeof(net_route));
-					route.destination = (sockaddr*)&socketAddress;
-					route.mask = (sockaddr*)&socketAddress;
-					route.flags = 0;
-					sDatalinkModule->add_route(address->domain, &route);
+					multicast_route_add(protocol, NULL, address);
 				}
 
 				if (oldAddress != NULL && oldAddress->sa_family == AF_INET6) {
 					ndp_remove_local_entry(protocol, oldAddress, true);
 
-					// remove IPv6 multicast route (ff00::/8)
-					sockaddr_in6 socketAddress;
-					memset(&socketAddress, 0, sizeof(sockaddr_in6));
-					socketAddress.sin6_family = AF_INET6;
-					socketAddress.sin6_len = sizeof(sockaddr_in6);
-					socketAddress.sin6_addr.s6_addr[0] = 0xff;
-
-					net_route route;
-					memset(&route, 0, sizeof(net_route));
-					route.destination = (sockaddr*)&socketAddress;
-					route.mask = (sockaddr*)&socketAddress;
-					route.flags = 0;
-					sDatalinkModule->remove_route(address->domain, &route);
+					if (newAddress == NULL) {
+						// the address is removed, and with it the routes it
+						// has: move the multicast route to another one
+						multicast_route_remove(protocol, address);
+						multicast_route_add(protocol, address);
+					}
 				}
 			}
 			break;

@@ -10,9 +10,9 @@
  *
  * The datagrams are this host's own, looped back on the first non-loopback
  * interface (IPV6_MULTICAST_LOOP), sent from that interface's link-local
- * address. Needs a route for the group, for example
- *	route add /dev/net/<driver>/0 inet6 ff00:: prefixlen 8
- * Without one the test is skipped.
+ * address. The stack gives every interface that can do IPv6 a route for
+ * ff00::/8, so no route has to be added for the group; sendto() failing for
+ * the lack of one is a failure.
  */
 
 
@@ -177,8 +177,8 @@ main()
 
 	int result = receives(receiver, sender, &group);
 	if (result < 0) {
-		printf("SKIP: no route for %s\n", kGroup);
-		return 0;
+		printf("FAIL: no route for %s\n", kGroup);
+		return 1;
 	}
 	check(result == 0, "a datagram from a source not included is filtered");
 
