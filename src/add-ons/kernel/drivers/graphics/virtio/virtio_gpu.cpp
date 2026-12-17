@@ -30,6 +30,7 @@
 
 #include <fs/devfs.h>
 #include <kernel.h>
+#include <team.h>
 
 #define ROUND_TO_PAGE_SIZE(x) (((x) + (B_PAGE_SIZE) - 1) & ~((B_PAGE_SIZE) - 1))
 
@@ -215,6 +216,19 @@ virtio_gpu_vqwait(void* driverCookie, void* cookie)
 				if (previous == completed)
 					break;
 				completed = previous;
+			}
+			{
+				InterruptsSpinLocker locker(info->poolLock);
+				virtio_gpu_watch** link = &info->watches;
+				while (*link != NULL) {
+					virtio_gpu_watch* watch = *link;
+					if (watch->timeline == timeline && watch->seqno <= (uint64)seqno) {
+						*link = watch->next;
+						watch->timeline = NULL;
+						release_sem_etc(watch->ready, 1, B_DO_NOT_RESCHEDULE);
+					} else
+						link = &watch->next;
+				}
 			}
 			atomic_add(&timeline->pending, -1);
 			signalled = true;
@@ -677,6 +691,59 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 }
 
 
+// commandLock serializes scanout changes with mode changes and the
+// framebuffer update thread. Only completed render targets reach here.
+status_t
+virtio_gpu_present(virtio_gpu_driver_info* info, uint32 handle, uint32 stride,
+	bool blob)
+{
+	uint32 width = info->displayWidth;
+	uint32 height = info->displayHeight;
+	if (handle == 0 && info->scanout == 0)
+		return B_OK;
+
+	status_t status;
+	if (blob) {
+		struct virtio_gpu_set_scanout_blob cmd = {};
+		cmd.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
+		cmd.resource_id = handle;
+		cmd.r.width = cmd.width = width;
+		cmd.r.height = cmd.height = height;
+		cmd.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+		cmd.strides[0] = stride;
+		virtio_gpu_ctrl_hdr response = {};
+		status = virtio_gpu_submit(info, &cmd, sizeof(cmd), NULL, 0, false,
+			&response, sizeof(response));
+		if (status == B_OK)
+			status = virtio_gpu_response_status(response);
+	} else {
+		status = virtio_gpu_set_scanout(info, 0,
+			handle != 0 ? handle : info->displayResourceId, width, height);
+	}
+	if (status != B_OK)
+		return status;
+	info->scanout = handle;
+	if (handle == 0)
+		return B_OK;
+
+	struct virtio_gpu_resource_flush flush = {};
+	flush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+	flush.resource_id = handle;
+	flush.r.width = width;
+	flush.r.height = height;
+	return virtio_gpu_submit(info, &flush, sizeof(flush), NULL, 0, false, NULL, 0);
+}
+
+
+void
+virtio_gpu_drop_scanout(virtio_gpu_driver_info* info, uint32 handle)
+{
+	MutexLocker locker(&info->commandLock);
+	if (info->scanout == handle)
+		virtio_gpu_present(info, 0, 0, false);
+}
+
+
 /*!	Tells whoever waits for the retrace that the display shows the last
 	update, and that the next one may be drawn. Never more than one release
 	is pending, like a vertical blank that is either due or not.
@@ -708,7 +775,7 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	const virtio_gpu_pending_update* updates, uint32 count, bool mirror)
 {
 	MutexLocker commandLocker(&info->commandLock);
-	if (info->displayResourceId == 0)
+	if (info->displayResourceId == 0 || info->scanout != 0)
 		return;
 
 	const int32 width = info->displayWidth;
@@ -1078,6 +1145,7 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 		}
 
 		InterruptsSpinLocker locker(info->updateLock);
+		info->scanout = 0;
 		info->displayResourceId = newResourceId;
 		info->displayWidth = width;
 		info->displayHeight = height;
@@ -1408,6 +1476,7 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 		virtio_gpu_set_scanout(info, 0, 0, 0, 0);
 		virtio_gpu_detach_backing(info, info->displayResourceId);
 		virtio_gpu_unref(info, info->displayResourceId);
+		info->scanout = 0;
 		info->displayResourceId = 0;
 	}
 	virtio_gpu_drain_queues(info);
@@ -1601,6 +1670,8 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
 			return status;
 		}
 	}
+	if (info->openCount == 0)
+		info->displayTeam = team_get_current_team_id();
 	info->openCount++;
 
 	*_cookie = handle;

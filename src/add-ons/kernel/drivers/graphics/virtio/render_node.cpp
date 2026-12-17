@@ -75,6 +75,8 @@ struct render_client;
 
 
 struct render_bo {
+	virtio_gpu_watch watch;
+	bool			presented;
 	render_bo*		original;		// GPU-only import, no mappings
 	int32			references;
 	render_bo*		nextGrant;
@@ -596,6 +598,42 @@ revoke_grant(render_bo* bo)
 }
 
 
+static void
+cancel_watch(virtio_gpu_driver_info* info, virtio_gpu_watch* watch)
+{
+	InterruptsSpinLocker locker(info->poolLock);
+	if (watch->timeline == NULL)
+		return;
+	virtio_gpu_watch** link = &info->watches;
+	while (*link != watch)
+		link = &(*link)->next;
+	*link = watch->next;
+	watch->timeline = NULL;
+	release_sem_etc(watch->ready, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static status_t
+watch_fence(render_client* client, render_bo* bo, const render_fence& fence,
+	sem_id ready)
+{
+	virtio_gpu_driver_info* info = client->info;
+	InterruptsSpinLocker locker(info->poolLock);
+	if (fence_signalled(client, fence))
+		return B_OK;
+	virtio_gpu_watch& watch = bo->watch;
+	if (watch.timeline != NULL)
+		return watch.ready == ready ? B_WOULD_BLOCK : B_BUSY;
+
+	watch.timeline = &client->timelines[fence.timeline];
+	watch.seqno = fence.seqno;
+	watch.ready = ready;
+	watch.next = info->watches;
+	info->watches = &watch;
+	return B_WOULD_BLOCK;
+}
+
+
 /*!	Releases everything a buffer holds, on the host as well, once the host
 	is done with it. The buffer must not be in the client's list any more.
 	Called with the client's lock held.
@@ -609,6 +647,10 @@ destroy_bo(render_client* client, render_bo* bo)
 		MutexLocker locker(&sGrantLock);
 		revoke_grant(bo);
 	}
+
+	cancel_watch(info, &bo->watch);
+	if (bo->presented)
+		virtio_gpu_drop_scanout(info, bo->handle);
 
 	if (bo->teamArea >= 0)
 		vm_delete_area(client->team, bo->teamArea, true);
@@ -1374,6 +1416,39 @@ render_wait(render_client* client, void* buffer, size_t length)
 
 
 static status_t
+render_present(render_client* client, void* buffer, size_t length)
+{
+	virtgpu_render_present request;
+	status_t status = copy_request_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+
+	virtio_gpu_driver_info* info = client->info;
+	MutexLocker open(&info->openLock);
+	if (info->openCount == 0 || info->displayTeam != client->team)
+		return B_NOT_ALLOWED;
+	MutexLocker command(&info->commandLock);
+	if (request.handle == 0)
+		return virtio_gpu_present(info, 0, 0, false);
+
+	render_bo* bo = find_bo(client, request.handle);
+	sem_info sem;
+	if (bo == NULL || bo->original != NULL || request.width != info->displayWidth
+		|| request.height != info->displayHeight || request.stride < request.width * 4
+		|| (uint64)request.stride * request.height > bo->size
+		|| get_sem_info(request.ready, &sem) != B_OK || sem.team != client->team) {
+		return B_BAD_VALUE;
+	}
+
+	status = watch_fence(client, bo, bo->fence, request.ready);
+	if (status != B_OK)
+		return status;
+	bo->presented = true;
+	return virtio_gpu_present(info, bo->handle, request.stride, bo->blobMem != 0);
+}
+
+
+static status_t
 render_share(render_client* client, void* buffer, size_t length, bool import)
 {
 	virtgpu_render_share request;
@@ -1852,6 +1927,8 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, buffer, length);
 		case VIRTGPU_RENDER_WAIT:
 			return render_wait(client, buffer, length);
+		case VIRTGPU_RENDER_PRESENT:
+			return render_present(client, buffer, length);
 		case VIRTGPU_RENDER_SHARE:
 		case VIRTGPU_RENDER_IMPORT:
 			return render_share(client, buffer, length, op == VIRTGPU_RENDER_IMPORT);

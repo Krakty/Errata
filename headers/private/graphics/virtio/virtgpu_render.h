@@ -69,6 +69,7 @@ enum {
 	VIRTGPU_RENDER_SYNCOBJ_QUERY,
 	VIRTGPU_RENDER_SHARE,
 	VIRTGPU_RENDER_IMPORT,
+	VIRTGPU_RENDER_PRESENT,
 };
 
 
@@ -243,6 +244,16 @@ struct virtgpu_render_share {
 	uint32	pad;
 };
 
+
+// The display owner presents a completed GPU surface, or passes handle 0
+// to return to the framebuffer. B_WOULD_BLOCK arms a one-shot wakeup.
+struct virtgpu_render_present {
+	uint32	handle;
+	uint32	stride;
+	uint32	width;
+	uint32	height;
+	int32	ready;
+};
 
 // VIRTGPU_RENDER_CLOSE_HANDLE: drm_gem_close's layout.
 struct virtgpu_render_close_handle {

@@ -53,6 +53,14 @@ typedef struct virtio_gpu_timeline {
 } virtio_gpu_timeline;
 
 
+struct virtio_gpu_watch {
+	virtio_gpu_watch* next;
+	virtio_gpu_timeline* timeline;
+	uint64 seqno;
+	sem_id ready;
+};
+
+
 typedef struct virtio_gpu_request {
 	struct virtio_gpu_request*	next;		// in the free list
 	addr_t			slot;
@@ -121,6 +129,9 @@ typedef struct {
 	ConditionVariable		poolCondition;		// a request or pages freed
 	ConditionVariable		fenceCondition;		// a timeline advanced
 	int32					asyncErrors;
+	virtio_gpu_watch*		watches;	// protected by poolLock
+	team_id					displayTeam;
+	uint32					scanout;	// GPU resource, 0 for framebuffer
 
 	// the queues, interrupts and buffers above are set up while either the
 	// display or the render node is open
@@ -198,6 +209,9 @@ typedef struct virtio_gpu_handle {
 } virtio_gpu_handle;
 
 
+status_t virtio_gpu_present(virtio_gpu_driver_info* info, uint32 handle,
+	uint32 stride, bool blob);
+void virtio_gpu_drop_scanout(virtio_gpu_driver_info* info, uint32 handle);
 status_t virtio_gpu_acquire_hw(virtio_gpu_driver_info* info);
 void virtio_gpu_release_hw(virtio_gpu_driver_info* info);
 
