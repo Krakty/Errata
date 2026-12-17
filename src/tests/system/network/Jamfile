@@ -24,6 +24,8 @@ SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
 
 SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest ipv4_multicast_loop_test : ipv4_multicast_loop_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_server : ipv46_server.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 
