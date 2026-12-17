@@ -1035,8 +1035,18 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	status_t status = inode->WriteBack(transaction);
 	if (status == B_OK)
 		status = transaction.Done();
-	if (status == B_OK)
-		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(), mask);
+	if (status == B_OK) {
+		// Report the times this call changed as a side effect, too: a size
+		// change also sets the modification time, and the close of the file
+		// will not report it anymore, since the index is already up to date.
+		uint32 changed = mask;
+		if (updateModificationTime)
+			changed |= B_STAT_MODIFICATION_TIME;
+		if (updateChangeTime)
+			changed |= B_STAT_CHANGE_TIME;
+		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
+			changed);
+	}
 
 	return status;
 }
