@@ -37,6 +37,9 @@ SimpleTest http_request_stop_lookup_test : http_request_stop_lookup_test.cpp
 	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 	[ TargetLibstdc++ ] ;
 
+SimpleTest SecureSocketTest : SecureSocketTest.cpp
+	: $(TARGET_NETWORK_LIBS) bnetapi be [ TargetLibstdc++ ] ;
+
 SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
