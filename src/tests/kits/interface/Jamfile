@@ -103,6 +103,11 @@ SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
 
+SimpleTest EmptyLineArrayTest :
+	EmptyLineArrayTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ListViewTest :
 	ListViewTest.cpp
 	: be [ TargetLibsupc++ ]
