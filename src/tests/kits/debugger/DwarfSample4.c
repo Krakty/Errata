@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Sample program for DwarfVersionTest, built with DWARF 4 (see DwarfSample5.c).
  */

@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #18762: the Debugger ignored all debug information of programs
  * compiled with DWARF 5 (the default of newer compilers), so it showed no
