@@ -1188,8 +1188,13 @@ BPoseView::ScrollView(int32 type)
 			fVScrollBar->SetValue(0);
 			break;
 		case B_END:
-			fVScrollBar->SetValue(max);
+		{
+			// max is the page step: go to the end of the range
+			float minValue, maxValue;
+			fVScrollBar->GetRange(&minValue, &maxValue);
+			fVScrollBar->SetValue(maxValue);
 			break;
+		}
 		case B_PAGE_UP:
 			fVScrollBar->SetValue(fVScrollBar->Value() - max);
 			break;
