@@ -7,9 +7,80 @@ SubDir HAIKU_TOP src tests apps webpositive ;
 SimpleTest QuitWithQueuedEventsTest : QuitWithQueuedEventsTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
+# In-process tests: WebPositive's own sources are built into a static library,
+# with its main() renamed, so that a test can run BrowserApp and inspect its
+# windows, tabs and views directly (see InProcessBrowser.h). Add a test with
+#	WebPositiveInProcessTest <name> : <sources> ;
+local webPositiveSources =
+	AutoCompleter.cpp
+	AutoCompleterDefaultImpl.cpp
+	TextViewCompleter.cpp
+
+	BaseURL.cpp
+	BookmarkBar.cpp
+	FontSelectionView.cpp
+
+	TabContainerView.cpp
+	TabManager.cpp
+	TabView.cpp
+
+	AuthenticationPanel.cpp
+	BrowserApp.cpp
+	BrowserWindow.cpp
+	BrowsingHistory.cpp
+	ConsoleWindow.cpp
+	CookieWindow.cpp
+	CredentialsStorage.cpp
+	DownloadProgressView.cpp
+	DownloadWindow.cpp
+	SettingsKeys.cpp
+	SettingsWindow.cpp
+	URLInputGroup.cpp
+;
+
+local webPositiveDir = [ FDirName $(HAIKU_TOP) src apps webpositive ] ;
+local webPositiveTestLibraries ;
+
+if [ FIsBuildFeatureEnabled webkit ] {
+	UseBuildFeatureHeaders webkit ;
+	UseLibraryHeaders icon ;
+	UsePrivateHeaders interface netservices shared tracker ;
+	SubDirHdrs $(HAIKU_TOP) src kits tracker ;
+
+	local dir ;
+	for dir in "" autocompletion support tabview {
+		SubDirHdrs $(webPositiveDir) $(dir) ;
+		SEARCH_SOURCE += [ FDirName $(webPositiveDir) $(dir) ] ;
+	}
+
+	SubDirC++Flags -Wno-error=sequence-point -Wno-error=format-truncation ;
+
+	Includes [ FGristFiles $(webPositiveSources) ]
+		: [ BuildFeatureAttribute webkit : headers ] ;
+
+	StaticLibrary libwebpositive_in_process.a : $(webPositiveSources) ;
+	ObjectDefines BrowserApp.cpp : main=WebPositiveMain ;
+
+	webPositiveTestLibraries =
+		libwebpositive_in_process.a
+		bnetapi [ MultiArchDefaultGristFiles libnetservices.a
+			libcolumnlistview.a ]
+		[ BuildFeatureAttribute webkit : libraries ]
+		[ TargetLibstdc++ ] localestub shared
+		be network tracker translation
+		;
+}
+
+rule WebPositiveInProcessTest
+{
+	# WebPositiveInProcessTest <target> : <sources> ;
+	if $(webPositiveTestLibraries) {
+		SimpleTest $(1) : $(2) : $(webPositiveTestLibraries) ;
+	}
+}
+
 SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
 SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
 	: be [ TargetLibsupc++ ] ;
-
