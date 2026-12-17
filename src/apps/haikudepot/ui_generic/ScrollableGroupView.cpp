@@ -15,6 +15,13 @@ ScrollableGroupView::ScrollableGroupView()
 	BGroupView(B_VERTICAL, 0.0)
 {
 	AddChild(BSpaceLayoutItem::CreateGlue());
+
+	// DoLayout() sets the scroll bar from how the items are laid out at the
+	// current width. Without this flag, BScrollView::FrameResized() would
+	// then set it from PreferredSize(), which is the height at the minimum
+	// width, not the height of the wrapped text views at this width, so the
+	// end of the content could not be scrolled to.
+	SetFlags(Flags() | B_SCROLL_VIEW_AWARE);
 }
 
 

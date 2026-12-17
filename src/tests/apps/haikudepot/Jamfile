@@ -8,6 +8,9 @@ SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot ] ;
 SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot model ] ;
 SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot server ] ;
 SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot util ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot textview ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot ui ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps haikudepot ui_generic ] ;
 
 UsePrivateHeaders interface netservices shared ;
 
@@ -21,6 +24,8 @@ local sourceDirs =
 	tar
 	textview
 	edits_generic
+	ui
+	ui_generic
 ;
 
 local sourceDir ;
@@ -144,4 +149,26 @@ JsonSchemaModelAndParser
 	: $(genServerRepositoryGenFiles)
 	: [ FGristFiles DumpExportRepositoryJsonListenerTest.cpp DumpExportRepositoryTest.cpp ]
 	: [ FDirName $(HAIKU_TOP) src apps haikudepot server schema dumpexportrepository.json ]
+;
+
+Application ScrollableGroupViewTest :
+	ScrollableGroupViewTest.cpp
+
+	# ui, ui_generic
+	GeneralContentScrollView.cpp
+	ScrollableGroupView.cpp
+
+	# textview
+	Bullet.cpp
+	BulletData.cpp
+	CharacterStyle.cpp
+	CharacterStyleData.cpp
+	Paragraph.cpp
+	ParagraphLayout.cpp
+	ParagraphStyle.cpp
+	ParagraphStyleData.cpp
+	TextSpan.cpp
+	TextView.cpp
+
+	: be [ TargetLibsupc++ ]
 ;
