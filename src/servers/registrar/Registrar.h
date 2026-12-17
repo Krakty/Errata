@@ -57,6 +57,7 @@ public:
 
 private:
 	void _MessageReceived(BMessage *message);
+	void _AskApplicationsToRegister();
 	void _HandleShutDown(BMessage *message);
 	void _HandleIsShutDownInProgress(BMessage *message);
 

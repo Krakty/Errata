@@ -64,6 +64,12 @@ class BRoster::Private {
 
 		void SetWithoutRegistrar(bool noRegistrar) const
 			{ fRoster->_SetWithoutRegistrar(noRegistrar); }
+		bool IsWithoutRegistrar() const
+			{ return fRoster->fNoRegistrar; }
+
+		void Reconnect();
+			// after a registrar restart: find the new registrar, and
+			// register the roster watchers again
 
 		status_t RemoveApp(team_id team) const
 			{ return fRoster->_RemoveApp(team); }

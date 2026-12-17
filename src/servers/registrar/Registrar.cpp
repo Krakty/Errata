@@ -10,6 +10,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <syslog.h>
 
 #include <exception>
 
@@ -179,7 +181,57 @@ Registrar::ReadyToRun()
 	fRoster->CheckSanity();
 		// Clean up any teams that exited before we started watching
 
+	_AskApplicationsToRegister();
+
 	FUNCTION_END();
+}
+
+
+/*!	If the registrar was restarted after the previous one ended (crashed,
+	or was killed), the applications that are running are not in the
+	roster: ask them to register again. The BApplication objects do that
+	when they get a B_REG_REGISTRAR_RESTARTED message. On a normal boot no
+	application runs yet, and nothing is sent.
+
+	An application's looper port is found by its name: the default one of
+	BApplication, the one the roster creates for pre-registered
+	applications, or one that the launch_daemon created for a job, which
+	is named after the job's signature.
+*/
+void
+Registrar::_AskApplicationsToRegister()
+{
+	int32 count = 0;
+	team_info teamInfo;
+	int32 teamCookie = 0;
+	while (get_next_team_info(&teamCookie, &teamInfo) == B_OK) {
+		if (teamInfo.team == B_SYSTEM_TEAM || teamInfo.team == Team())
+			continue;
+
+		port_info portInfo;
+		int32 portCookie = 0;
+		while (get_next_port_info(teamInfo.team, &portCookie, &portInfo)
+				== B_OK) {
+			if (strcmp(portInfo.name, "AppLooperPort") != 0
+				&& strcmp(portInfo.name, kRAppLooperPortName) != 0
+				&& strncasecmp(portInfo.name, "x-vnd.", 6) != 0) {
+				continue;
+			}
+
+			BMessenger messenger;
+			BMessenger::Private(messenger).SetTo(teamInfo.team, portInfo.port,
+				B_PREFERRED_TOKEN);
+			BMessage message(B_REG_REGISTRAR_RESTARTED);
+			if (messenger.SendMessage(&message, (BHandler*)NULL, 0) == B_OK)
+				count++;
+		}
+	}
+
+	if (count > 0) {
+		syslog(LOG_NOTICE, "registrar: started while applications were "
+			"running, asked %" B_PRId32 " of them to register again\n",
+			count);
+	}
 }
 
 
