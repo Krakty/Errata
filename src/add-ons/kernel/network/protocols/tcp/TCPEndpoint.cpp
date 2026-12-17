@@ -1027,6 +1027,7 @@ TCPEndpoint::SendData(net_buffer *buffer)
 		tcp_read_segment(segment, header.Data(), ack);
 		int32 action = _SegmentReceived(segment, ack);
 		ASSERT((action & (DROP | REDISPATCH | RESET)) == DROP);
+		(void)action;
 		gBufferModule->free(ack);
 	}
 
