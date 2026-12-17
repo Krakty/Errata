@@ -294,15 +294,13 @@ FileMap::_InvalidateAfter(off_t offset)
 	uint32 index;
 	file_extent* extent = _FindExtent(offset, &index);
 	if (extent != NULL) {
-		uint32 resizeTo = index + 1;
-
-		if (extent->offset + extent->disk.length > offset) {
-			extent->disk.length = offset - extent->offset;
-			if (extent->disk.length == 0)
-				resizeTo = index;
-		}
-
-		_MakeSpace(resizeTo);
+		// Drop the whole extent that contains the offset. Cutting it there
+		// would end the map inside a block of the file system, and it would
+		// be asked for the rest of the map from there once the file grows
+		// again; file systems answer that for whole blocks (ext2 maps the
+		// offset to the start of its block, BFS extended the extent past
+		// the file's last block).
+		_MakeSpace(index);
 	}
 }
 
