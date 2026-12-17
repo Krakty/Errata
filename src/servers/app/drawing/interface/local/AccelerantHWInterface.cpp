@@ -100,6 +100,54 @@ use_fail_safe_video_mode()
 //	#pragma mark - AccelerantHWInterface
 
 
+/*!	A back buffer in an area of its own, which a direct window may draw to:
+	app_server shows what it drew like what it draws itself.
+*/
+class AreaBuffer : public RenderingBuffer {
+public:
+	AreaBuffer(uint32 width, uint32 height)
+		:
+		fWidth(width),
+		fHeight(height),
+		fBits(NULL)
+	{
+		size_t size = ((size_t)width * 4 * height + B_PAGE_SIZE - 1)
+			& ~(size_t)(B_PAGE_SIZE - 1);
+		fArea = create_area("app_server back buffer", &fBits,
+			B_ANY_ADDRESS, size, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		if (fArea < 0)
+			fBits = NULL;
+	}
+
+	virtual ~AreaBuffer()
+	{
+		if (fArea >= 0)
+			delete_area(fArea);
+	}
+
+	virtual status_t InitCheck() const
+		{ return fArea >= 0 ? B_OK : fArea; }
+	virtual color_space ColorSpace() const
+		{ return B_RGBA32; }
+	virtual void* Bits() const
+		{ return fBits; }
+	virtual uint32 BytesPerRow() const
+		{ return fWidth * 4; }
+	virtual uint32 Width() const
+		{ return fWidth; }
+	virtual uint32 Height() const
+		{ return fHeight; }
+
+	area_id Area() const
+		{ return fArea; }
+
+private:
+	uint32		fWidth;
+	uint32		fHeight;
+	void*		fBits;
+	area_id		fArea;
+};
+
 AccelerantHWInterface::AccelerantHWInterface()
 	:
 	HWInterface(),
@@ -153,6 +201,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fModeList(NULL),
 
 	fBackBuffer(NULL),
+	fBackBufferArea(-1),
 	fFrontBuffer(new (nothrow) AccelerantBuffer()),
 
 	fInitialModeSwitch(true),
@@ -839,8 +888,10 @@ AccelerantHWInterface::_UpdateBackBuffer()
 	}
 
 	fBackBuffer.Unset();
+	fBackBufferArea = -1;
 
-	fBackBuffer.SetTo(new(nothrow) MallocBuffer(width, height));
+	AreaBuffer* buffer = new(nothrow) AreaBuffer(width, height);
+	fBackBuffer.SetTo(buffer);
 
 	status_t status = fBackBuffer.IsSet()
 		? fBackBuffer->InitCheck() : B_NO_MEMORY;
@@ -848,6 +899,7 @@ AccelerantHWInterface::_UpdateBackBuffer()
 		fBackBuffer.Unset();
 		return status;
 	}
+	fBackBufferArea = buffer->Area();
 	// clear out backbuffer, alpha is 255 this way
 	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
 	return B_OK;
@@ -1856,6 +1908,13 @@ bool
 AccelerantHWInterface::ShowsUpdatesOnly()
 {
 	return fExplicitUpdates;
+}
+
+
+area_id
+AccelerantHWInterface::DrawingBufferArea() const
+{
+	return fBackBuffer.IsSet() && fRotation == 0 ? fBackBufferArea : -1;
 }
 
 

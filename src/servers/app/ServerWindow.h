@@ -107,6 +107,7 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			void				PresentDirectFrame();
 
 			void				ResyncDrawState();
 
@@ -138,6 +139,7 @@ private:
 
 			void				_ResizeToFullScreen();
 			void				_SetDirectlyAccessesScreen(bool accesses);
+			void				_SetDirectPresented(bool presented);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 
@@ -180,6 +182,8 @@ private:
 			bool				fIsDirectlyAccessing;
 			bool				fDirectlyAccessesScreen;
 				// the direct access goes to the frame buffer itself
+			bool				fDirectPresented;
+				// it goes to the back buffer, and app_server shows it
 };
 
 #endif	// SERVER_WINDOW_H

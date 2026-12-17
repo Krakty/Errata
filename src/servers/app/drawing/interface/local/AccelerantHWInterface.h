@@ -96,6 +96,7 @@ public:
 	virtual	void				AddUnmanagedScreenWriter();
 	virtual	void				RemoveUnmanagedScreenWriter();
 	virtual	bool				ShowsUpdatesOnly();
+	virtual	area_id				DrawingBufferArea() const;
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -186,6 +187,7 @@ private:
 
 			ObjectDeleter<RenderingBuffer>
 								fBackBuffer;
+			area_id				fBackBufferArea;
 			ObjectDeleter<AccelerantBuffer>
 								fFrontBuffer;
 

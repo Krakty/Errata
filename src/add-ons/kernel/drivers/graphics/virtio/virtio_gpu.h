@@ -208,6 +208,8 @@ typedef struct {
 	ConditionVariable		drawersCondition;
 	uint32					drawStarts;				// times drawing on it
 													// began
+	bool					copyExclusive;			// drawing on it waits
+													// for the copy
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 

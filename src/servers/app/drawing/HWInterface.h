@@ -214,6 +214,10 @@ public:
 	// it, and then is no older than it has to be.
 	virtual	bool				ShowsUpdatesOnly() { return false; }
 
+	// The area of the drawing buffer, if it is a back buffer of its own
+	// that may be shared with a client, or -1.
+	virtual	area_id				DrawingBufferArea() const { return -1; }
+
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 	// Adds where the cursor was and is now, while a frame was pending, to
