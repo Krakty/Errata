@@ -81,7 +81,13 @@ public:
 		symbolRect.top = (symbolRect.top + symbolRect.bottom) / 2 - 6;
 		symbolRect.right = symbolRect.left + 12;
 		symbolRect.bottom = symbolRect.top + 12;
-		DrawSymbol(symbolRect, updateRect, ui_color(B_CONTROL_TEXT_COLOR));
+
+		// The symbol is drawn in the control text color, dimmed when the
+		// button is disabled.
+		rgb_color symbolColor = ui_color(B_CONTROL_TEXT_COLOR);
+		if (!IsEnabled())
+			symbolColor = disable_color(symbolColor, base);
+		DrawSymbol(symbolRect, updateRect, symbolColor);
 	}
 
 	virtual void MouseMoved(BPoint where, uint32 transit,
@@ -125,14 +131,8 @@ public:
 
 	virtual void DrawSymbol(BRect frame, const BRect& updateRect, const rgb_color& base)
 	{
-		float tint = B_NO_TINT;
-		if (base.IsLight())
-			tint = IsEnabled() ? B_DARKEN_4_TINT : B_DARKEN_1_TINT;
-		else // isDark
-			tint = IsEnabled() ? B_NO_TINT : 0.5f;
-
 		be_control_look->DrawArrowShape(this, frame, updateRect, base, BControlLook::B_LEFT_ARROW,
-			0, tint);
+			0, B_NO_TINT);
 	}
 };
 
@@ -148,14 +148,8 @@ public:
 		const rgb_color& base)
 	{
 		frame.OffsetBy(1, 0);
-		float tint = B_NO_TINT;
-		if (base.IsLight())
-			tint = IsEnabled() ? B_DARKEN_4_TINT : B_DARKEN_1_TINT;
-		else // isDark
-			tint = IsEnabled() ? 0.5f : B_NO_TINT;
-
 		be_control_look->DrawArrowShape(this, frame, updateRect, base, BControlLook::B_RIGHT_ARROW,
-			0, tint);
+			0, B_NO_TINT);
 	}
 };
 
