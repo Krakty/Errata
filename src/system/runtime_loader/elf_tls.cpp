@@ -248,9 +248,12 @@ status_t
 TLSBlockTemplates::InstallStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
-	size_t size = (fStaticSize + 15) & ~(size_t)15;
-	size_t reserve = std::min(size + USER_STATIC_TLS_SURPLUS,
-		(size_t)USER_STATIC_TLS_MAX_SIZE);
+	// The size is not rounded up: a block assigned later must lie entirely
+	// below what is installed, as UpdateStaticBlocks() only installs what
+	// was added below. The reserve, which is where the stack ends, is.
+	size_t size = fStaticSize;
+	size_t reserve = std::min(((size + 15) & ~(size_t)15)
+		+ USER_STATIC_TLS_SURPLUS, (size_t)USER_STATIC_TLS_MAX_SIZE);
 
 	uint8* image = NULL;
 	if (size != 0) {
@@ -286,7 +289,7 @@ status_t
 TLSBlockTemplates::UpdateStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
-	size_t size = (fStaticSize + 15) & ~(size_t)15;
+	size_t size = fStaticSize;
 	if (fStaticReserve == 0 || size == fInstalledStaticSize)
 		return B_OK;
 
