@@ -574,11 +574,12 @@ assign_static_tls_of_references(image_t* rootImage, image_t* image)
 #endif
 
 
-/*!	Puts into the static TLS the TLS of the images loaded with the program
-	that need it: position independent executables, which may use the
-	local-exec model, and images whose TLS is referenced with the initial-exec
-	model. The others keep dynamic TLS, as do libraries loaded later; an
-	initial-exec reference to those cannot be relocated.
+/*!	Puts into the static TLS the TLS of the images not relocated yet that
+	need it: position independent executables, which may use the local-exec
+	model, images marked DF_STATIC_TLS, and images whose TLS is referenced
+	with the initial-exec model. The others keep dynamic TLS. Called for the
+	images loaded with the program and for those a dlopen() loads, which can
+	only use what is left of the reserve.
 */
 static status_t
 assign_static_tls(image_t* programImage)
@@ -785,9 +786,22 @@ load_library(char const *path, uint32 flags, bool addOn, void* caller,
 	else
 		set_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
 
+	// The new images that need static TLS get it from the reserve every
+	// thread has.
+	status = assign_static_tls(image);
+	if (status < B_OK)
+		goto err;
+
 	status = relocate_dependencies(image);
 	if (status < B_OK)
 		goto err;
+
+	status = TLSBlockTemplates::Get().UpdateStaticBlocks();
+	if (status < B_OK) {
+		FATAL("%s: Could not set up the static TLS: %s\n", image->path,
+			strerror(status));
+		goto err;
+	}
 
 	if ((flags & RTLD_GLOBAL) == 0)
 		clear_image_flags_recursively(image, RFLAG_USE_FOR_RESOLVING);
