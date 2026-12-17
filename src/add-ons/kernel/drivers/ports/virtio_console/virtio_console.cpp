@@ -883,6 +883,15 @@ virtio_console_free(void* cookie)
 
 	MutexLocker portLocker(port->lock);
 	port->opened = false;
+	// A port is open once at a time, so what is left in the pool belongs to
+	// this handle. It is left there when the port went away while a select
+	// was pending: the descriptor was disconnected and closed, and can't
+	// deselect anymore. The Port outlives the handle and is used again when
+	// the port comes back, so the entries must not stay.
+	if (port->selectPool != NULL) {
+		delete_select_sync_pool(port->selectPool);
+		port->selectPool = NULL;
+	}
 	portLocker.Unlock();
 
 	delete handle;
