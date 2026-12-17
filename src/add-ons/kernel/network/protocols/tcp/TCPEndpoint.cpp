@@ -473,6 +473,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fRetransmitInitialCount(0),
 	fPolicyTeam(-1),
 	fPolicyRecheck(0),
+	fLastTimestampTime(0),
 	fReceivedTimestamp(0),
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
@@ -2492,7 +2493,12 @@ TCPEndpoint::_PrepareSendSegment()
 		if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0) {
 			segment.options |= TCP_HAS_TIMESTAMPS;
 			segment.timestamp_reply = fReceivedTimestamp;
-			segment.timestamp_value = tcp_now();
+
+			// The SYN and its final ACK may run on different CPUs. A clock
+			// that steps back even one tick makes PAWS reject the ACK. Clamp
+			// before narrowing so the wire timestamp can still wrap normally.
+			fLastTimestampTime = max_c(fLastTimestampTime, system_time());
+			segment.timestamp_value = fLastTimestampTime / kTimestampFactor;
 		}
 
 		if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
