@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * posix_spawn_file_actions_add*() must reject bad descriptors with EBADF
  * (POSIX), and spawning a program that cannot be executed must be reported
