@@ -325,9 +325,11 @@ SystemProfiler::~SystemProfiler()
 		remove_wait_object_listener(this);
 	}
 
-	// deactivate the profiling timers on all CPUs
+	// deactivate the profiling timers on all CPUs, and wait until that's done:
+	// a timer firing meanwhile would write to the buffer we're about to
+	// delete, and re-arm itself
 	if ((fFlags & B_SYSTEM_PROFILER_SAMPLING_EVENTS) != 0)
-		call_all_cpus(_UninitTimers, this);
+		call_all_cpus_sync(_UninitTimers, this);
 
 	// cancel notifications
 	NotificationManager& notificationManager
@@ -1452,6 +1454,13 @@ SystemProfiler::_DoSample()
 SystemProfiler::_ProfilingEvent(struct timer* timer)
 {
 	SystemProfiler* self = (SystemProfiler*)timer->user_data;
+
+	// Once profiling has been stopped, the timer must neither sample nor
+	// re-arm itself: _UninitTimers() may already have run on this CPU.
+	if (!self->fProfilingActive) {
+		self->fCPUData[timer->cpu].timerScheduled = false;
+		return B_HANDLED_INTERRUPT;
+	}
 
 	self->_DoSample();
 	self->_ScheduleTimer(timer->cpu);
