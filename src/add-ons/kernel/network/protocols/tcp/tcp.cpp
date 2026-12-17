@@ -401,7 +401,8 @@ name_for_state(tcp_state state)
 */
 status_t
 add_tcp_header(net_address_module_info* addressModule,
-	tcp_segment_header& segment, net_buffer* buffer, bool partialChecksum)
+	tcp_segment_header& segment, net_buffer* buffer, bool partialChecksum,
+	bool local)
 {
 	buffer->protocol = IPPROTO_TCP;
 
@@ -446,7 +447,7 @@ add_tcp_header(net_address_module_info* addressModule,
 		*TCPChecksumField(buffer) = Checksum::PartialPseudoHeader(
 			addressModule, buffer, IPPROTO_TCP);
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_PARTIAL;
-	} else {
+	} else if (!local) {
 		*TCPChecksumField(buffer) = Checksum::PseudoHeader(addressModule,
 			gBufferModule, buffer, IPPROTO_TCP);
 	}

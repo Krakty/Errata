@@ -83,11 +83,11 @@ private:
 							uint32 flightSize);
 			status_t	_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 							bool isRetransmit, uint32 offload = 0,
-							uint32 segmentSize = 0);
+							uint32 segmentSize = 0, struct list* localQueue = NULL);
 			uint32		_DeviceOffload() const;
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
-			status_t	_SendQueued(bool force = false);
+			status_t	_SendQueued(bool force = false, struct list* localQueue = NULL);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
 			status_t	_Disconnect(bool closing);

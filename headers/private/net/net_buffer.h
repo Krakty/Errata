@@ -31,11 +31,17 @@ enum net_buffer_flags {
 	NET_BUFFER_TCP_SEGMENTATION = (1 << 3),
 	// Separate UDP datagrams with segment_size payload bytes (last may be short).
 	NET_BUFFER_UDP_SEGMENTATION = (1 << 4),
+	// Locally generated transport packet. Deliver inline, or append to
+	// local_queue for the sender to drain after releasing its lock.
+	NET_BUFFER_LOCAL_DELIVERY = (1 << 5),
 };
 
 
 typedef struct net_buffer {
-	struct list_link		link;
+	union {
+		struct list_link	link;
+		struct list*		local_queue;
+	};
 
 	struct sockaddr*		source;
 	struct sockaddr*		destination;
