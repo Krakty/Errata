@@ -4848,6 +4848,16 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 				return true;
 			}
 
+			entry_ref firstRef;
+			if (moveMode == kMoveSelectionTo
+				&& message->FindRef("refs", &firstRef) == B_OK
+				&& !CheckDevicesEqual(&firstRef, targetModel)) {
+				// As for poses dragged between windows, moving to another
+				// volume copies (the draggable folder icon of a window asks
+				// for a move).
+				moveMode = kCopySelectionTo;
+			}
+
 			// handle refs by performing a copy
 			BObjectList<entry_ref, true>* entryList = new BObjectList<entry_ref, true>(10);
 			for (int32 index = 0; ; index++) {
