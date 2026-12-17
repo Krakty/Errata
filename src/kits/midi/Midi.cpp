@@ -47,6 +47,9 @@ BMidi::BMidi()
 
 BMidi::~BMidi()
 {
+	// No more events for this object: the consumer may outlive it.
+	static_cast<BMidiGlue*>(fConsumer)->Detach();
+
 	Stop();
 
 	status_t result;

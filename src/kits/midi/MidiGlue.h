@@ -14,6 +14,7 @@
 #define _MIDI_GLUE_H
 
 #include <MidiPort.h>
+#include <Locker.h>
 #include <MidiConsumer.h>
 
 #define MAKE_TIME(t)    (t / (bigtime_t)1000)
@@ -58,7 +59,10 @@ public:
 
 	virtual void TempoChange(int32 beatsPerMinute, bigtime_t time);
 
+	void Detach();
+
 private:
+	BLocker fLock;
 	BMidi* fMidiObject;
 };
 
