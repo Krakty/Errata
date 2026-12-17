@@ -933,6 +933,7 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 				request.ResolveHostName();
 				request.OpenConnection();
 #ifdef NGHTTP2_ENABLED
+					bool learned = false;
 					if (request.NegotiatedHttp2()) {
 						// The server speaks HTTP/2: the connection becomes one that carries
 						// this and later requests to the host as streams.
@@ -943,11 +944,12 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 						auto lock = AutoLocker<BLocker>(impl->fLock);
 						impl->fHttp2Hosts[host] = connection;
 						impl->fHttp1Hosts.erase(host);
+						learned = true;
 					} else if (request.IsSecure()) {
 						auto lock = AutoLocker<BLocker>(impl->fLock);
-						impl->fHttp1Hosts.insert(request.GetHost());
+						learned = impl->fHttp1Hosts.insert(request.GetHost()).second;
 					}
-					if (request.IsSecure()) {
+					if (learned) {
 						// Requests that waited for what this connection negotiated can go now
 						release_sem(impl->fControlQueueSem);
 					}
