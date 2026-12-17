@@ -162,7 +162,7 @@ UpdateManager::HandleProblems()
 	ProblemWindow::SolverPackageSet uninstallPackages;
 	if (!fProblemWindow->Go(fSolver,installPackages, uninstallPackages))
 		throw BAbortedByUserException();
-	fProblemWindow->Hide();
+		// Go() hides the window itself
 }
 
 
