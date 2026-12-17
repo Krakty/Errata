@@ -1471,8 +1471,11 @@ Volume::_SetLatestState(VolumeState* state, bool isActive)
 {
 	AutoLocker<BLocker> locker(fLock);
 
-	bool sendNotification = fRoot->IsSystemRoot();
-		// Send a notification, if this is a system root volume.
+	bool sendNotification = fRoot != NULL && fRoot->IsSystemRoot();
+		// Send a notification, if this is a system root volume. A volume
+		// that was never registered with a root has none: the daemon deletes
+		// it when Init() fails, when it is custom mounted, or when its root
+		// has a volume of its type already.
 	BStringList addedPackageNames;
 	BStringList removedPackageNames;
 
