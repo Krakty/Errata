@@ -19,3 +19,9 @@ SimpleTest attachment_name_test :
 
 	: be [ TargetLibsupc++ ] mail
 ;
+
+SimpleTest header_parameter_comment_test :
+	header_parameter_comment_test.cpp
+
+	: be [ TargetLibsupc++ ] mail
+;
