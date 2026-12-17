@@ -57,6 +57,7 @@ respective holders. All rights reserved.
 #include <Directory.h>
 #include <Entry.h>
 #include <FindDirectory.h>
+#include <DateTimeFormat.h>
 #include <Locale.h>
 #include <LocaleRoster.h>
 #include <NodeInfo.h>
@@ -2208,16 +2209,19 @@ PreFlightNameCheck(BObjectList<entry_ref, true>* srcList, const BDirectory* dest
 void
 FileStatToString(StatStruct* stat, char* buffer, int32 length)
 {
-	tm timeData;
-	localtime_r(&stat->st_mtime, &timeData);
-
 	BString size;
 	static BStringFormat format(
 		B_TRANSLATE("{0, plural, one{# byte} other{# bytes}}"));
 	format.Format(size, stat->st_size);
-	uint32 pos = snprintf(buffer, length, "\n\t(%s ", size.String());
 
-	strftime(buffer + pos, length - pos, "%b %d %Y, %I:%M:%S %p)", &timeData);
+	// the modification time in the user's date and time format
+	BString time;
+	if (BDateTimeFormat().Format(time, stat->st_mtime, B_MEDIUM_DATE_FORMAT,
+			B_MEDIUM_TIME_FORMAT) != B_OK) {
+		time.SetToFormat("%" B_PRIdTIME, stat->st_mtime);
+	}
+
+	snprintf(buffer, length, "\n\t(%s %s)", size.String(), time.String());
 }
 
 
