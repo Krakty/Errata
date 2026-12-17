@@ -108,6 +108,11 @@ SimpleTest ScrollViewTest_r5 :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest MenuWheelScrollTest :
+	MenuWheelScrollTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ScrollViewTest :
 	ScrollViewTest.cpp
 	ScrollView.cpp
