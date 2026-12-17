@@ -4,7 +4,7 @@ UsePrivateHeaders drivers ;
 UsePrivateKernelHeaders ;
 
 KernelAddon <driver>mem :
-	mem.c
+	mem.cpp
 	;
 
 KernelAddon <driver>poke :
