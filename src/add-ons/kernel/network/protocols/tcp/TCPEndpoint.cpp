@@ -2001,12 +2001,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	}
 
 	if (fState == FINISH_ACKNOWLEDGED
+		&& (fFlags & FLAG_CLOSED) != 0
 		&& segment.AcknowledgeOnly()
 		&& (fReceiveMaxAdvertised - fReceiveNext).Number() == 0
 		&& segmentLength == 0
 		&& segment.acknowledge == fSendUnacknowledged) {
 		// reset the connection - received another ack packet
-		// while finish acknowledged and zero receive window
+		// while finish acknowledged and zero receive window; only if the
+		// socket was closed: one that only shut down its sending side still
+		// reads, and its window opens again
 		return DROP | RESET;
 	}
 

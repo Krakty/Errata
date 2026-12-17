@@ -15,6 +15,8 @@ SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_data_after_close_test : tcp_data_after_close_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest ipv46_server : ipv46_server.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
