@@ -227,8 +227,10 @@ private:
 			status_t		_AllocateBridgeWindows(PCIDev *bridge);
 			void			_FreeBridgeWindows(PCIDev *bridge);
 			void			_DisableBridgeWindows(PCIDev *bridge);
-			void			_BusAddressSpaceNeeded(PCIBus *bus,
-								uint64 &memory, uint64 &prefetchable);
+			bool			_IsHotplugBridge(PCIDev *bridge);
+			void			_BridgeWindowsNeeded(PCIDev *bridge,
+								uint64 &memory, uint64 &prefetchable,
+								uint64 &io);
 
 			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
 								uint8 function);
