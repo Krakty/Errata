@@ -910,6 +910,14 @@ Compositor::_DrawGPU(const BRegion& damage)
 	keep.IntersectWith(&bounds);
 	keep.Exclude(&damage);
 	clipping_rect keepRect = keep.FrameInt();
+	if (keep.CountRects() != 0) {
+		// The Gallium copy addresses scanout memory directly. GL row zero
+		// is the last row of that memory, including on a partial redraw.
+		int32 last = gpu.mask->Height() - 1;
+		int32 top = last - keepRect.bottom;
+		keepRect.bottom = last - keepRect.top;
+		keepRect.top = top;
+	}
 	gpu.page.ready = fWakeSem;
 	gpu.fd = gpu.scanout(&gpu.page, keep.CountRects() != 0 ? &keepRect : NULL);
 	if (gpu.fd < 0) {
