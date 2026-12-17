@@ -1650,6 +1650,68 @@ advisory_lock_intersects(struct advisory_lock* lock, struct flock* flock)
 }
 
 
+/*!	Removes the range of \a flock (all if \c NULL) from the locks bound to
+	\a boundTo, shortening or splitting those that extend beyond it.
+	The caller must hold \a locking's lock. Sets \a _changed, if any lock
+	was changed or removed.
+*/
+static status_t
+remove_advisory_lock_range(struct advisory_locking* locking, void* boundTo,
+	struct flock* flock, bool* _changed)
+{
+	// A lock of the owner contains the range at most once, as its locks don't
+	// overlap: allocate the second part of a split up front.
+	struct advisory_lock* spare = new(std::nothrow) advisory_lock;
+	if (spare == NULL)
+		return B_NO_MEMORY;
+
+	LockList::Iterator iterator = locking->locks.GetIterator();
+	while (iterator.HasNext()) {
+		struct advisory_lock* lock = iterator.Next();
+		if (lock->bound_to != boundTo || !advisory_lock_intersects(lock, flock))
+			continue;
+
+		*_changed = true;
+
+		bool endsBeyond = false;
+		bool startsBefore = false;
+		if (flock != NULL) {
+			startsBefore = lock->start < flock->l_start;
+			endsBeyond = lock->end > flock->l_start - 1 + flock->l_len;
+		}
+
+		if (!startsBefore && !endsBeyond) {
+			// lock is completely contained in flock
+			iterator.Remove();
+			delete lock;
+		} else if (startsBefore && !endsBeyond) {
+			// cut the end of the lock
+			lock->end = flock->l_start - 1;
+		} else if (!startsBefore && endsBeyond) {
+			// cut the start of the lock
+			lock->start = flock->l_start + flock->l_len;
+		} else if (spare != NULL) {
+			// divide the lock into two locks
+			spare->bound_to = lock->bound_to;
+			spare->team = lock->team;
+			spare->session = lock->session;
+			// values must already be normalized when getting here
+			spare->start = flock->l_start + flock->l_len;
+			spare->end = lock->end;
+			spare->shared = lock->shared;
+
+			lock->end = flock->l_start - 1;
+
+			locking->locks.Add(spare);
+			spare = NULL;
+		}
+	}
+
+	delete spare;
+	return B_OK;
+}
+
+
 /*!	Tests whether acquiring a lock would block.
 */
 static status_t
@@ -1701,62 +1763,18 @@ release_advisory_lock(struct vnode* vnode, struct io_context* context,
 
 	// find matching lock entries
 
-	LockList::Iterator iterator = locking->locks.GetIterator();
-	while (iterator.HasNext()) {
-		struct advisory_lock* lock = iterator.Next();
-		bool removeLock = false;
+	bool changed = false;
+	if (descriptor != NULL) {
+		// Remove flock() locks
+		remove_advisory_lock_range(locking, descriptor, NULL, &changed);
+	}
 
-		if (descriptor != NULL && lock->bound_to == descriptor) {
-			// Remove flock() locks
-			removeLock = true;
-		} else if (lock->bound_to == context
-				&& advisory_lock_intersects(lock, flock)) {
-			// Remove POSIX locks
-			bool endsBeyond = false;
-			bool startsBefore = false;
-			if (flock != NULL) {
-				startsBefore = lock->start < flock->l_start;
-				endsBeyond = lock->end > flock->l_start - 1 + flock->l_len;
-			}
-
-			if (!startsBefore && !endsBeyond) {
-				// lock is completely contained in flock
-				removeLock = true;
-			} else if (startsBefore && !endsBeyond) {
-				// cut the end of the lock
-				lock->end = flock->l_start - 1;
-			} else if (!startsBefore && endsBeyond) {
-				// cut the start of the lock
-				lock->start = flock->l_start + flock->l_len;
-			} else {
-				// divide the lock into two locks
-				struct advisory_lock* secondLock = new advisory_lock;
-				if (secondLock == NULL) {
-					// TODO: we should probably revert the locks we already
-					// changed... (ie. allocate upfront)
-					put_advisory_locking(locking);
-					return B_NO_MEMORY;
-				}
-
-				lock->end = flock->l_start - 1;
-
-				secondLock->bound_to = context;
-				secondLock->team = lock->team;
-				secondLock->session = lock->session;
-				// values must already be normalized when getting here
-				secondLock->start = flock->l_start + flock->l_len;
-				secondLock->end = lock->end;
-				secondLock->shared = lock->shared;
-
-				locking->locks.Add(secondLock);
-			}
-		}
-
-		if (removeLock) {
-			// this lock is no longer used
-			iterator.Remove();
-			delete lock;
-		}
+	// Remove POSIX locks
+	status_t status = remove_advisory_lock_range(locking, context, flock,
+		&changed);
+	if (status != B_OK) {
+		put_advisory_locking(locking);
+		return status;
 	}
 
 	bool removeLocking = locking->locks.IsEmpty();
@@ -1871,6 +1889,20 @@ acquire_advisory_lock(struct vnode* vnode, io_context* context,
 	if (lock == NULL) {
 		put_advisory_locking(locking);
 		return B_NO_MEMORY;
+	}
+
+	// The new lock replaces those of the same owner in its range: for
+	// example, a read lock downgrades a write lock to it.
+	bool replaced = false;
+	status = remove_advisory_lock_range(locking, boundTo, flock, &replaced);
+	if (status != B_OK) {
+		delete lock;
+		put_advisory_locking(locking);
+		return status;
+	}
+	if (replaced) {
+		// others may now be able to get what they wait for
+		release_sem_etc(locking->wait_sem, 1, B_RELEASE_ALL);
 	}
 
 	lock->bound_to = boundTo;
