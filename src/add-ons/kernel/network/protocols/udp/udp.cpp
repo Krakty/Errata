@@ -480,6 +480,16 @@ UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 					return EADDRNOTAVAIL;
 			}
 
+			// Endpoints on different local addresses do not share any
+			// datagrams, so they may use the same port without
+			// SO_REUSEADDR, as in BSD: the DHCPv6 clients of two interfaces
+			// bind to port 546 of their own link-local addresses. Only the
+			// wildcard address overlaps with every address.
+			if (!otherEndpoint->LocalAddress().IsEmpty(false)
+				&& !AddressModule()->is_empty_address(address, false)
+				&& !otherEndpoint->LocalAddress().EqualTo(address, false))
+				continue;
+
 			// port is already bound, SO_REUSEADDR or SO_REUSEPORT is required:
 			if ((otherEndpoint->Socket()->options
 					& (SO_REUSEADDR | SO_REUSEPORT)) == 0
