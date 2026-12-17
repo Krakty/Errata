@@ -1175,26 +1175,28 @@ BNetworkAddress::Unflatten(type_code code, const void* buffer, ssize_t size)
 	if (!AllowsTypeCode(code))
 		return fStatus = B_BAD_TYPE;
 
-	ssize_t length = min_c(size, (ssize_t)sizeof(fAddress));
-	memcpy(&fAddress, buffer, length);
+	// Check the data before taking it, so that rejected data leaves the
+	// address as it was: the length field must not claim more than was
+	// given, and a link address's own length fields must fit inside the
+	// length field.
+	sockaddr_storage address;
+	memset(&address, 0, sizeof(address));
+	ssize_t length = min_c(size, (ssize_t)sizeof(address));
+	memcpy(&address, buffer, length);
 
-	// Check that this can contain a valid address: the length field must not
-	// claim more than was given, and a link address's own length fields must
-	// fit inside the length field.
-	size_t addressLength = fAddress.ss_len;
+	size_t addressLength = address.ss_len;
 	bool valid = addressLength <= (size_t)length
-		&& (fAddress.ss_family == AF_UNSPEC
+		&& (address.ss_family == AF_UNSPEC
 			|| size >= (ssize_t)sizeof(sockaddr));
-	if (valid && fAddress.ss_family == AF_LINK) {
-		const sockaddr_dl& link = (const sockaddr_dl&)fAddress;
+	if (valid && address.ss_family == AF_LINK) {
+		const sockaddr_dl& link = (const sockaddr_dl&)address;
 		valid = offsetof(sockaddr_dl, sdl_data) + link.sdl_nlen
 			+ link.sdl_alen + link.sdl_slen <= addressLength;
 	}
-	if (!valid) {
-		Unset();
+	if (!valid)
 		return fStatus = B_BAD_VALUE;
-	}
 
+	fAddress = address;
 	return fStatus = B_OK;
 }
 
