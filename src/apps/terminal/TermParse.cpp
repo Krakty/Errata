@@ -49,6 +49,7 @@ extern int gScrTable[];				/* ESC # */
 extern int gIgnoreTable[];			/* ignore table */
 extern int gIesTable[];				/* ignore ESC table */
 extern int gEscIgnoreTable[];		/* ESC ignore table */
+extern int gCsiIgnoreTable[];		/* CSI ignore table */
 
 extern const char* gLineDrawCharacterSet[]; /* may be used for G0, G1, G2, G3 */
 
@@ -307,6 +308,7 @@ TermParse::DumpState(int *groundtable, int *parsestate, uchar c)
 		T(gIgnoreTable),
 		T(gIesTable),
 		T(gEscIgnoreTable),
+		T(gCsiIgnoreTable),
 		{ NULL, NULL }
 	};
 	int i;
@@ -633,6 +635,13 @@ TermParse::EscParse()
 				case CASE_ESC_IGNORE:
 					/* unknown escape sequence */
 					parsestate = gEscIgnoreTable;
+					break;
+
+				case CASE_CSI_IGNORE:
+					/* CSI sequence with a private "<", "=" or ">" prefix
+					   (e.g. XTMODKEYS), none of which are supported:
+					   ignore it up to its final character */
+					parsestate = gCsiIgnoreTable;
 					break;
 
 				case CASE_ESC_DIGIT:	// ESC [ number
