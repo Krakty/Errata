@@ -33,3 +33,9 @@ SimpleTest ReplaceSymlinkTest :
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+
+SimpleTest LockedFolderCreateTest :
+	LockedFolderCreateTest.cpp
+
+	: be [ TargetLibsupc++ ]
+;

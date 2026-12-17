@@ -750,6 +750,7 @@ private:
 	BStringList fMimeTypesInSelectionCache;
 		// used for mime string based icon highliting during a drag
 	BObjectList<Model, true>* fZombieList;
+	bigtime_t fLastZombieRetry;
 	BObjectList<BColumn, true>* fColumnList;
 	BStringList fMimeTypeList;
 	BObjectList<Model>* fBrokenLinks;
