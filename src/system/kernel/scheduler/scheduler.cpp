@@ -41,7 +41,6 @@
 
 namespace Scheduler {
 
-
 class ThreadEnqueuer : public ThreadProcessing {
 public:
 	void		operator()(ThreadData* thread);
@@ -61,6 +60,7 @@ using namespace Scheduler;
 
 
 static bool sSchedulerEnabled;
+static mutex sDisableCPULock = MUTEX_INITIALIZER("scheduler disable CPU");
 
 SchedulerListenerList gSchedulerListeners;
 spinlock gSchedulerListenersLock = B_SPINLOCK_INITIALIZER;
@@ -129,11 +129,25 @@ enqueue(Thread* thread, bool newOne)
 	NotifySchedulerListeners(&SchedulerListener::ThreadEnqueuedInRunQueue,
 		thread);
 
-	int32 heapPriority = CPUPriorityHeap::GetKey(targetCPU);
-	if (threadPriority > heapPriority
-		|| (threadPriority == heapPriority && rescheduleNeeded)
-		|| wasRunQueueEmpty) {
+	const int32 heapPriority = CPUPriorityHeap::GetKey(targetCPU);
+	bool reschedule = threadPriority > heapPriority
+		|| (threadPriority == heapPriority && rescheduleNeeded);
 
+	if (!reschedule && wasRunQueueEmpty) {
+		// If the other CPU is reschedule()ing, and it already dequeued the
+		// idle thread, then we must send it a message to avoid hangs.
+		if (thread->pinned_to_cpu) {
+			// The thread would've been added to the CPU's run queue, so
+			// Enqueue() would've already seen the idle thread if it was there.
+			reschedule = true;
+		} else {
+			CPURunQueueLocker _(targetCPU);
+			if (targetCPU->PeekIdleThread() == NULL)
+				reschedule = true;
+		}
+	}
+
+	if (reschedule) {
 		if (targetCPU->ID() == smp_get_current_cpu()) {
 			gCPU[targetCPU->ID()].invoke_scheduler = true;
 		} else if (atomic_get_and_set(&gCPU[targetCPU->ID()].invoke_scheduler, true) != true) {
@@ -141,6 +155,22 @@ enqueue(Thread* thread, bool newOne)
 				NULL, SMP_MSG_FLAG_ASYNC);
 		}
 	}
+}
+
+
+/*!	Note: thread and scheduler locks must be held when entering this function
+*/
+static void
+requeue(Thread* thread, ThreadData* threadData)
+{
+	T(RemoveThread(thread));
+
+	// notify listeners
+	NotifySchedulerListeners(&SchedulerListener::ThreadRemovedFromRunQueue,
+		thread);
+
+	if (threadData->Dequeue())
+		enqueue(thread, true);
 }
 
 
@@ -167,8 +197,6 @@ scheduler_enqueue_in_run_queue(Thread *thread)
 }
 
 
-/*!	Sets the priority of a thread.
-*/
 int32
 scheduler_set_thread_priority(Thread *thread, int32 priority)
 {
@@ -198,8 +226,12 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 			ASSERT(thread->cpu != NULL);
 			CPUEntry* cpu = &gCPUEntries[thread->cpu->cpu_num];
 
-			CoreCPUHeapLocker _(threadData->Core());
-			cpu->UpdatePriority(priority);
+			// A disabled CPU (which may still run a thread pinned to it) is
+			// no longer in its core's CPU heap.
+			if (!gCPU[cpu->ID()].disabled) {
+				CoreCPUHeapLocker _(threadData->Core());
+				cpu->UpdatePriority(priority);
+			}
 		}
 
 		return oldPriority;
@@ -207,17 +239,51 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 
 	// The thread is in the run queue. We need to remove it and re-insert it at
 	// a new position.
-
-	T(RemoveThread(thread));
-
-	// notify listeners
-	NotifySchedulerListeners(&SchedulerListener::ThreadRemovedFromRunQueue,
-		thread);
-
-	if (threadData->Dequeue())
-		enqueue(thread, true);
+	requeue(thread, threadData);
 
 	return oldPriority;
+}
+
+
+void
+scheduler_set_thread_affinity(Thread *thread, const CPUSet& mask)
+{
+	ASSERT(are_interrupts_enabled());
+
+	InterruptsSpinLocker schedulerLock(thread->scheduler_lock);
+	SchedulerModeLocker modeLocker;
+
+	SCHEDULER_ENTER_FUNCTION();
+	TRACE("changing thread %" B_PRId32 " affinity\n", thread->id);
+
+	ThreadData* threadData = thread->scheduler_data;
+
+	thread->cpumask = mask;
+
+	// check if running or queued on masked CPU
+	bool rescheduleSelf = false;
+	if (!mask.IsEmpty() && threadData->Core() != NULL
+			&& !mask.Matches(threadData->Core()->CPUMask())) {
+		if (thread == thread_get_current_thread()) {
+			rescheduleSelf = true;
+		} else if (thread->state == B_THREAD_RUNNING) {
+			if (atomic_get_and_set(&thread->cpu->invoke_scheduler, true) != true) {
+				smp_send_ici(thread->cpu->cpu_num, SMP_MSG_RESCHEDULE, 0, 0, 0,
+					NULL, SMP_MSG_FLAG_ASYNC);
+			}
+		} else if (thread->state == B_THREAD_READY) {
+			// The thread isn't running, but is enqueued on a masked core.
+			requeue(thread, threadData);
+		} else {
+			// The thread isn't running or queued, but still has a core set.
+			threadData->UnassignCore();
+		}
+	}
+
+	if (rescheduleSelf) {
+		modeLocker.Unlock();
+		scheduler_reschedule(B_THREAD_READY);
+	}
 }
 
 
@@ -392,19 +458,43 @@ reschedule(int32 nextState)
 	// select thread with the biggest priority and enqueue back the old thread
 	ThreadData* nextThreadData;
 	if (gCPU[thisCPU].disabled) {
+		// A disabled CPU still runs the threads pinned to it, until none is
+		// left: they can't move to another CPU (one may hold this CPU's
+		// translation map locked, for instance). Left in its run queue, they
+		// waited until the CPU was enabled again, and forever when the
+		// thread that would have enabled it waited for them (#18430). All
+		// other threads leave the CPU.
+		ThreadData* oldPinnedThread = NULL;
 		if (!oldThreadData->IsIdle()) {
 			if (oldThread->pinned_to_cpu == 0) {
 				putOldThreadAtBack = true;
 				oldThreadData->UnassignCore(true);
 			} else {
 				putOldThreadAtBack = false;
+				if (enqueueOldThread)
+					oldPinnedThread = oldThreadData;
 			}
+		}
 
-			CPURunQueueLocker cpuLocker(cpu);
-			nextThreadData = cpu->PeekIdleThread();
-			cpu->Remove(nextThreadData);
-		} else
-			nextThreadData = oldThreadData;
+		CPURunQueueLocker cpuLocker(cpu);
+		// only pinned threads and the idle thread are in the CPU's run queue
+		ThreadData* queuedThread = cpu->PeekThread();
+		if (oldThreadData->IsIdle()) {
+			if (queuedThread != NULL && !queuedThread->IsIdle()) {
+				cpu->Remove(queuedThread);
+				nextThreadData = queuedThread;
+			} else
+				nextThreadData = oldThreadData;
+		} else if (oldPinnedThread != NULL
+			&& (queuedThread == NULL || queuedThread->IsIdle()
+				|| oldPinnedThread->GetEffectivePriority()
+					>= queuedThread->GetEffectivePriority())) {
+			nextThreadData = oldPinnedThread;
+		} else {
+			ASSERT(queuedThread != NULL);
+			cpu->Remove(queuedThread);
+			nextThreadData = queuedThread;
+		}
 	} else {
 		// A thread that runs outside its CPU mask moves to a CPU of the mask,
 		// if it stays ready. One that is going to wait (or die) must not be
@@ -435,7 +525,8 @@ reschedule(int32 nextState)
 	}
 
 	Thread* nextThread = nextThreadData->GetThread();
-	ASSERT(!gCPU[thisCPU].disabled || nextThreadData->IsIdle());
+	ASSERT(!gCPU[thisCPU].disabled || nextThreadData->IsIdle()
+		|| nextThread->pinned_to_cpu > 0);
 
 	if (nextThread != oldThread) {
 		if (enqueueOldThread) {
@@ -600,49 +691,86 @@ scheduler_set_operation_mode(scheduler_mode mode)
 }
 
 
-void
+status_t
 scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 {
-#if KDEBUG
-	if (are_interrupts_enabled())
-		panic("scheduler_set_cpu_enabled: called with interrupts enabled");
-#endif
+	MutexLocker locker(sDisableCPULock);
+
+	if (gCPU[cpuID].disabled == !enabled)
+		return B_OK;
+
+	if (!enabled) {
+		// check if there are no other CPUs enabled
+		int32 i, count;
+		for (i = 0, count = 0; i < smp_get_num_cpus(); i++) {
+			if (i == cpuID)
+				continue;
+			if (!gCPU[i].disabled)
+				count++;
+		}
+
+		if (count == 0)
+			return B_NOT_ALLOWED;
+	}
 
 	dprintf("scheduler: %s CPU %" B_PRId32 "\n",
 		enabled ? "enabling" : "disabling", cpuID);
 
-	InterruptsBigSchedulerLocker _;
+	Thread* thread = thread_get_current_thread();
+	CPUSet oldMask;
+	if (!enabled) {
+		// We need to be running on the CPU we're going to disable.
+		{
+			InterruptsSpinLocker _(thread->scheduler_lock);
+			oldMask = thread->cpumask;
+		}
+
+		CPUSet temporaryMask;
+		temporaryMask.SetBit(cpuID);
+		scheduler_set_thread_affinity(thread, temporaryMask);
+	}
+
+	InterruptsLocker interruptsLocker;
+	InterruptsBigSchedulerLocker bigSchedulerLocker;
 
 	gCurrentMode->set_cpu_enabled(cpuID, enabled);
 
 	CPUEntry* cpu = &gCPUEntries[cpuID];
 	CoreEntry* core = cpu->Core();
 
-	ASSERT(core->CPUCount() >= 0);
-	if (enabled)
-		cpu->Start();
-	else {
-		cpu->UpdatePriority(B_IDLE_PRIORITY);
-
-		ThreadEnqueuer enqueuer;
-		core->RemoveCPU(cpu, enqueuer);
-	}
-
-	gCPU[cpuID].disabled = !enabled;
+	// Change gCPUEnabled first, so that rescheduling moves threads properly.
 	if (enabled)
 		gCPUEnabled.SetBitAtomic(cpuID);
 	else
 		gCPUEnabled.ClearBitAtomic(cpuID);
 
-	if (!enabled) {
-		cpu->Stop();
+	ASSERT(core->CPUCount() >= 0);
+	if (enabled) {
+		gCPU[cpuID].disabled = false;
+		cpu->Start();
+	} else {
+		cpu->UpdatePriority(B_IDLE_PRIORITY);
 
-		// don't wait until the thread quantum ends
-		if (smp_get_current_cpu() != cpuID) {
-			smp_send_ici(cpuID, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
-				SMP_MSG_FLAG_ASYNC);
-		}
+		ThreadEnqueuer enqueuer;
+		core->RemoveCPU(cpu, enqueuer);
+		cpu->Stop();
+		gCPU[cpuID].disabled = true;
+
+		bigSchedulerLocker.Unlock();
+
+		ASSERT(smp_get_current_cpu() == cpuID);
+
+		SpinLocker schedulerLocker(thread->scheduler_lock);
+		gCPU[cpuID].disabled = !enabled;
+		scheduler_reschedule(B_THREAD_READY);
+
+		// The CPU may still run threads that were pinned to it: they leave
+		// it when they unpin and reschedule (and checking its running thread
+		// from here would race with that).
+		thread->cpumask = oldMask;
 	}
+
+	return B_OK;
 }
 
 
@@ -894,7 +1022,7 @@ _user_estimate_max_scheduling_latency(thread_id id)
 	ThreadData* threadData = thread->scheduler_data;
 	CoreEntry* core = threadData->Core();
 	if (core == NULL)
-		core = &gCoreEntries[get_random<int32>() % gCoreCount];
+		core = &gCoreEntries[get_random<uint32>() % gCoreCount];
 
 	int32 threadCount = core->ThreadCount();
 	if (core->CPUCount() > 0)

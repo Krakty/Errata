@@ -280,6 +280,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	signal_stack_enabled(false),
 	in_kernel(true),
 	has_yielded(false),
+	scheduler_data(NULL),
 	user_thread(NULL),
 	fault_handler(0),
 	page_faults_allowed(1),
@@ -359,13 +360,17 @@ Thread::~Thread()
 	if (msg.read_sem >= 0)
 		delete_sem(msg.read_sem);
 
+	// remove from thread table, before the scheduler data goes away:
+	// thread_map() hands the threads in the table to the scheduler (#18430)
+	{
+		InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
+		sThreadHash.Remove(this);
+	}
+
 	scheduler_on_thread_destroy(this);
+	scheduler_data = NULL;
 
 	mutex_destroy(&fLock);
-
-	// remove from thread table
-	InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
-	sThreadHash.Remove(this);
 }
 
 
@@ -4344,17 +4349,17 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 	{
 		if (id == 0)
 			id = thread_get_current_thread_id();
-		Thread* thread = Thread::GetAndLock(id);
+		Thread* thread = Thread::Get(id);
 		if (thread == NULL)
 			return B_BAD_THREAD_ID;
 		BReference<Thread> threadReference(thread, true);
-		ThreadLocker threadLocker(thread, true);
 
 		if (thread->team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
 		if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 			return B_NOT_ALLOWED;
 
+		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
 		mask = thread->cpumask;
 	}
 
@@ -4395,34 +4400,16 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 	if (id == 0)
 		id = thread_get_current_thread_id();
 
-	Thread* thread = Thread::GetAndLock(id);
+	Thread* thread = Thread::Get(id);
 	if (thread == NULL)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
-	ThreadLocker threadLocker(thread, true);
 
 	if (thread->team == team_get_kernel_team())
 		return B_NOT_ALLOWED;
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 
-	{
-		// The scheduler reads the mask more than once while it chooses a
-		// CPU for the thread (ChooseCoreAndCPU(), then _ChooseCPU()), with
-		// this lock held: a mask that changed in between left it with a core
-		// none of whose CPUs the thread may use, and a NULL CPU.
-		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
-		thread->cpumask = mask;
-	}
-	const bool self = thread == thread_get_current_thread();
-	threadLocker.Unlock();
-
-	// The caller itself moves at once if it runs on a CPU it has just
-	// excluded. Another thread is not looked at: it has no CPU while it does
-	// not run (thread->cpu is NULL then, and this used to read through it),
-	// and one that runs leaves a masked CPU when it is next rescheduled.
-	if (self && !mask.IsEmpty() && !mask.GetBit(thread->cpu->cpu_num))
-		thread_yield();
-
+	scheduler_set_thread_affinity(thread, mask);
 	return B_OK;
 }

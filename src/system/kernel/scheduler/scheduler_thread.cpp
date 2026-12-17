@@ -239,8 +239,18 @@ ThreadData::UnassignCore(bool running)
 	SCHEDULER_ENTER_FUNCTION();
 
 	ASSERT(fCore != NULL);
-	if (running || fThread->state == B_THREAD_READY)
+	ASSERT(!fEnqueued);
+
+	if (fReady && (running || fThread->state == B_THREAD_READY)) {
+		// The thread leaves the core with its load: it adds it to its next
+		// core when it is enqueued again (as it isn't ready anymore). Left
+		// here, the core counted it until it was disabled for good, and
+		// once it was enabled again, the thread's load went missing from
+		// one core and was taken twice from another (#18430).
+		if (gTrackCoreLoad)
+			fCore->RemoveLoad(fNeededLoad, false);
 		fReady = false;
+	}
 	if (!fReady)
 		fCore = NULL;
 }
