@@ -65,14 +65,34 @@ BRoster::Private::SendTo(BMessage *message, BMessage *reply, bool mime)
 	if (fRoster == NULL)
 		return B_NO_INIT;
 
+	const BMessenger& registrar = RegistrarMessenger(fRoster);
 	const BMessenger& messenger = mime
-		? fRoster->_MimeMessenger() : fRoster->fMessenger;
+		? fRoster->_MimeMessenger() : registrar;
 	if (messenger.IsTargetLocal())
 		return B_BAD_VALUE;
 
 	return reply != NULL
 		? messenger.SendMessage(message, reply)
 		: messenger.SendMessage(message);
+}
+
+
+/*static*/ const BMessenger&
+BRoster::Private::RegistrarMessenger(const BRoster* constRoster)
+{
+	BRoster* roster = const_cast<BRoster*>(constRoster);
+	if (roster->fNoRegistrar || roster->fMessenger.IsValid())
+		return roster->fMessenger;
+
+	// The registrar is gone (or not there yet): a restarted registrar has
+	// a new port. Every team needs that, not only the applications that
+	// are told about the restart (the launch_daemons launch through us).
+	roster->_InitMessenger();
+	if (roster->fMessenger.IsValid()) {
+		roster->fMimeMessenger = BMessenger();
+		atomic_set(&roster->fMimeMessengerInitOnce, INIT_ONCE_UNINITIALIZED);
+	}
+	return roster->fMessenger;
 }
 
 

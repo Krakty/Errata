@@ -217,6 +217,8 @@ Registrar::_AskApplicationsToRegister()
 		while (get_next_port_info(teamInfo.team, &portCookie, &portInfo)
 				== B_OK) {
 			if (strcmp(portInfo.name, "AppLooperPort") != 0
+				&& strcmp(portInfo.name, "AppPort") != 0
+					// the user launch_daemon's
 				&& strcmp(portInfo.name, kRAppLooperPortName) != 0
 				&& strncasecmp(portInfo.name, "x-vnd.", 6) != 0) {
 				continue;

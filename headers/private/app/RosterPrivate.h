@@ -84,6 +84,10 @@ class BRoster::Private {
 		static void ForgetSubscription(uint32 startWhat,
 					const BMessenger& target, const char* name = NULL);
 
+		static const BMessenger& RegistrarMessenger(const BRoster* roster);
+			// the roster's registrar messenger, looked up again if the
+			// registrar it pointed to is gone (it was restarted)
+
 		status_t ReAddApplication(const char* signature,
 					const entry_ref* ref, uint32 flags, team_id team,
 					thread_id thread, port_id port) const;
