@@ -31,6 +31,12 @@
 using std::nothrow;
 
 
+// The MBR and the sectors after it that partitions don't use, as the
+// kernel's partitioning module keeps them (MBR_OFFSET in its
+// write_support.cpp).
+static const off_t kReservedBlocks = 64;
+
+
 // #pragma mark - PartitionMapAddOn
 
 
@@ -251,10 +257,13 @@ PartitionMapHandle::GetNextSupportedType(const BMutablePartition* child,
 status_t
 PartitionMapHandle::GetPartitioningInfo(BPartitioningInfo* info)
 {
-	// init to the full size (minus the first sector)
+	// init to the full size, minus the MBR and the sectors after it that the
+	// kernel's partitioning module keeps free (MBR_OFFSET there): it moves
+	// partitions that start in them, which pushes the following ones, and
+	// the last one, out of the disk
 	off_t size = Partition()->ContentSize();
-	status_t error = info->SetTo(Partition()->BlockSize(),
-		size - Partition()->BlockSize());
+	off_t reserved = kReservedBlocks * Partition()->BlockSize();
+	status_t error = info->SetTo(reserved, size - reserved);
 	if (error != B_OK)
 		return error;
 

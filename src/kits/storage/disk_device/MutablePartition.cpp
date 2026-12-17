@@ -30,7 +30,10 @@ BMutablePartition::UninitializeContents()
 	SetContentName(NULL);
 	SetContentParameters(NULL);
 	SetContentSize(0);
-	SetBlockSize(Parent()->BlockSize());
+	// The device itself has no parent; the kernel resets its block size
+	// to the sector size when the changes are committed.
+	if (Parent() != NULL)
+		SetBlockSize(Parent()->BlockSize());
 	SetContentType(NULL);
 	SetStatus(B_PARTITION_UNINITIALIZED);
 	ClearFlags(B_PARTITION_FILE_SYSTEM | B_PARTITION_PARTITIONING_SYSTEM);
