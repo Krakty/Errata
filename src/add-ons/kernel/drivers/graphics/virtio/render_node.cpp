@@ -77,6 +77,8 @@ struct render_client;
 struct render_bo {
 	virtio_gpu_watch watch;
 	bool			presented;
+	bool			asyncGrant;
+	render_fence	acquire;
 	render_bo*		original;		// GPU-only import, no mappings
 	int32			references;
 	render_bo*		nextGrant;
@@ -1449,14 +1451,14 @@ render_present(render_client* client, void* buffer, size_t length)
 
 
 static status_t
-render_share(render_client* client, void* buffer, size_t length, bool import)
+render_share(render_client* client, void* buffer, size_t length, uint32 op)
 {
 	virtgpu_render_share request;
 	status_t status = copy_request_in(request, buffer, length);
 	if (status != B_OK)
 		return status;
 
-	if (!import) {
+	if (op != VIRTGPU_RENDER_IMPORT) {
 		render_bo* bo = find_bo(client, request.handle);
 		if (bo == NULL || bo->original != NULL)
 			return B_BAD_VALUE;
@@ -1466,17 +1468,25 @@ render_share(render_client* client, void* buffer, size_t length, bool import)
 			revoke_grant(bo);
 			return B_OK;
 		}
+		bool async = op == VIRTGPU_RENDER_SHARE_ASYNC;
+		render_fence fence = bo->fence;
 		if (request.acquire != 0) {
 			render_syncobj* acquire = find_syncobj(client, request.acquire);
 			if (acquire == NULL)
 				return B_BAD_VALUE;
-			if (!acquire->hasFence || !fence_signalled(client, acquire->fence))
+			if (!acquire->hasFence || (!async && !fence_signalled(client, acquire->fence)))
 				return B_BUSY;
+			fence = acquire->fence;
 		}
-		if (bo->owner != NULL || atomic_get(&bo->references) != 1
-			|| !fence_signalled(client, bo->fence)) {
+		// A compositor can keep its imported handle until the next swap.
+		// It must still consume a fresh grant for each use.
+		if (bo->owner != NULL || (!async && !fence_signalled(client, bo->fence))
+			|| (atomic_get(&bo->references) != 1
+				&& (!async || bo->recipient != request.team))) {
 			return B_BUSY;
 		}
+		bo->asyncGrant = async;
+		bo->acquire = fence;
 		bo->owner = client;
 		bo->recipient = request.team;
 		bo->nextGrant = sGrants;
@@ -1484,8 +1494,7 @@ render_share(render_client* client, void* buffer, size_t length, bool import)
 		return B_OK;
 	}
 
-	if (find_bo(client, request.handle) != NULL)
-		return B_NAME_IN_USE;
+	render_bo* previous = find_bo(client, request.handle);
 	status = ensure_context(client);
 	if (status != B_OK)
 		return status;
@@ -1505,7 +1514,19 @@ render_share(render_client* client, void* buffer, size_t length, bool import)
 			|| bo->recipient != client->team || bo->owner->capset != client->capset)
 			return B_NOT_ALLOWED;
 
+		if (previous != NULL && (!bo->asyncGrant || previous->original != bo))
+			return B_NAME_IN_USE;
+		if (bo->asyncGrant) {
+			sem_info sem;
+			if (get_sem_info(request.ready, &sem) != B_OK || sem.team != client->team)
+				return B_BAD_VALUE;
+			status = watch_fence(bo->owner, bo, bo->acquire, request.ready);
+			if (status != B_OK)
+				return status;
+		}
 		revoke_grant(bo);
+		if (previous != NULL)
+			return B_OK;
 		atomic_add(&bo->references, 1);
 		imported->original = bo;
 		imported->size = bo->size;
@@ -1929,9 +1950,10 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return render_wait(client, buffer, length);
 		case VIRTGPU_RENDER_PRESENT:
 			return render_present(client, buffer, length);
+		case VIRTGPU_RENDER_SHARE_ASYNC:
 		case VIRTGPU_RENDER_SHARE:
 		case VIRTGPU_RENDER_IMPORT:
-			return render_share(client, buffer, length, op == VIRTGPU_RENDER_IMPORT);
+			return render_share(client, buffer, length, op);
 		case VIRTGPU_RENDER_CLOSE_HANDLE:
 			return render_close_handle(client, buffer, length);
 		case VIRTGPU_RENDER_SYNCOBJ_CREATE:

@@ -70,6 +70,7 @@ enum {
 	VIRTGPU_RENDER_SHARE,
 	VIRTGPU_RENDER_IMPORT,
 	VIRTGPU_RENDER_PRESENT,
+	VIRTGPU_RENDER_SHARE_ASYNC,
 };
 
 
@@ -240,8 +241,8 @@ struct virtgpu_render_context_init {
 struct virtgpu_render_share {
 	uint32	handle;
 	int32	team;
-	uint32	acquire;	// optional producer syncobj, must be signalled
-	uint32	pad;
+	uint32	acquire;	// optional producer syncobj
+	uint32	ready;		// IMPORT wakeup semaphore for an asynchronous grant
 };
 
 

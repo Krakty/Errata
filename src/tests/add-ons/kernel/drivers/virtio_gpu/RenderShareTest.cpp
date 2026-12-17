@@ -77,6 +77,9 @@ main()
 	CHECK(IO(producer, SYNCOBJ_CREATE, sync) == 0);
 	virtgpu_render_share grant = { handle, getpid(), sync.handle, 0 };
 	CHECK(IO(producer, SHARE, grant) != 0 && errno == B_BUSY);
+	CHECK(IO(producer, SHARE_ASYNC, grant) != 0 && errno == B_BUSY);
+	virtgpu_render_present page = {};
+	CHECK(IO(producer, PRESENT, page) != 0 && errno == B_NOT_ALLOWED);
 	virtgpu_render_syncobj_array signal = { (addr_t)&sync.handle, 1, 0 };
 	CHECK(IO(producer, SYNCOBJ_SIGNAL, signal) == 0);
 	CHECK(IO(producer, SHARE, grant) == 0);
@@ -133,6 +136,28 @@ main()
 	exec.num_bo_handles = 2;
 	exec.flags = VIRTGPU_EXECBUF_FENCE_FD_OUT;
 	CHECK(IO(consumer, EXECBUFFER, exec) == 0);
+	// Hand the copy to another context without waiting on the CPU. The
+	// driver must either return a completed buffer or arm the wakeup.
+	int reader = open_node();
+	sem_id ready = create_sem(0, "GPU acquire");
+	CHECK(ready >= 0);
+	virtgpu_render_share current = { target, getpid(), (uint32)exec.fence_fd, 0 };
+	CHECK(IO(consumer, SHARE_ASYNC, current) == 0);
+	current.ready = ready;
+	int result = IO(reader, IMPORT, current);
+	if (result != 0) {
+		CHECK(errno == B_WOULD_BLOCK);
+		CHECK(acquire_sem_etc(ready, 1, B_RELATIVE_TIMEOUT, 1000000) == B_OK);
+		CHECK(IO(reader, IMPORT, current) == 0);
+		puts("asynchronous fence wakeup passed");
+	}
+	CHECK(IO(reader, IMPORT, current) != 0);
+	CHECK(IO(consumer, SHARE_ASYNC, current) == 0);
+	CHECK(IO(reader, IMPORT, current) == 0);
+	CHECK(IO(reader, IMPORT, current) != 0);
+	close(reader);
+	delete_sem(ready);
+
 	virtgpu_render_syncobj_wait wait = {};
 	wait.handles = (addr_t)&exec.fence_fd;
 	wait.count_handles = 1;
