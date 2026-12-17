@@ -14,6 +14,7 @@
 #include <Accelerant.h>
 #include <Application.h>
 #include <Locker.h>
+#include <Screen.h>
 
 #include <VDAgentSettings.h>
 
@@ -167,6 +168,8 @@ private:
 			void				_HandleMonitorsConfig(const uint8* data,
 									size_t size);
 			status_t			_SetScreenSize(uint32 width, uint32 height);
+			void				_SetOtherWorkspaces(BScreen& screen,
+									const display_mode& mode);
 			void				_ScreenSizeRequested(uint32 width,
 									uint32 height, bool fromClient);
 			void				_LoadSettings();

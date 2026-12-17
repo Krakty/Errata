@@ -18,6 +18,7 @@
 
 #ifdef BFS_FREEZE_SUPPORT
 #	include <syscalls.h>
+#	include <vfs.h>
 #endif
 
 
@@ -388,11 +389,21 @@ Volume::Freeze(bigtime_t timeout)
 	}
 	locker.Unlock();
 
+	// Writes through shared mappings of our files wait from now on, and the
+	// pages they changed are marked modified.
+	status_t status = vfs_freeze_mapped_files(ID(), true);
+	if (status != B_OK) {
+		locker.Lock();
+		fFrozen = false;
+		fFreezeCondition.NotifyAll();
+		return status;
+	}
+
 	// Write back the file caches; Sync() of a frozen volume does nothing,
 	// and this one's journal is not locked yet.
 	_kern_sync();
 
-	status_t status = fFrozenSem = create_sem(0, "bfs frozen");
+	status = fFrozenSem = create_sem(0, "bfs frozen");
 	if (status >= B_OK)
 		status = fThawSem = create_sem(0, "bfs thaw");
 	if (status >= B_OK) {
@@ -418,6 +429,7 @@ Volume::Freeze(bigtime_t timeout)
 			release_sem(fThawSem);
 		}
 		_CollectFreezer();
+		vfs_freeze_mapped_files(ID(), false);
 		fFrozen = false;
 		fFreezeCondition.NotifyAll();
 		return status;
@@ -521,6 +533,7 @@ Volume::_Freezer()
 
 	fJournalFrozen = false;
 	fJournal->Unlock(NULL, true);
+	vfs_freeze_mapped_files(ID(), false);
 
 	MutexLocker locker(fFreezeLock);
 	fFrozen = false;
