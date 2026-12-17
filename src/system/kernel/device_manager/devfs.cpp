@@ -2108,9 +2108,22 @@ devfs_unpublish_file_device(const char* path)
 		return B_BAD_VALUE;
 	}
 
-	status = unpublish_node(sDeviceFileSystem, node, S_IFCHR);
+	struct devfs* fs = sDeviceFileSystem;
+	RecursiveLocker locker(fs->lock);
+	devfs_vnode* directory = node->parent;
 
-	put_vnode(sDeviceFileSystem->volume, node->id);
+	status = unpublish_node(fs, node, S_IFCHR);
+
+	// The disk device manager publishes each file device in a directory of
+	// its own ("disk/virtual/files/<id>/raw"); take that along once it is
+	// empty, so that unregistering an image leaves nothing behind (#16042).
+	if (status == B_OK && directory != NULL && directory != fs->root_vnode
+		&& directory->parent != NULL) {
+		remove_empty_directory(fs, directory->parent, directory);
+	}
+	locker.Unlock();
+
+	put_vnode(fs->volume, node->id);
 	return status;
 }
 
