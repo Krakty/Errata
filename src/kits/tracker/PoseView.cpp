@@ -6224,8 +6224,13 @@ BPoseView::GetDropPointList(BPoint dropStart, BPoint dropEnd, const PoseList* po
 			poseLoc = dropEnd + BPoint(0, index * fListElemHeight);
 		} else {
 			if (sourcePoseView->ViewMode() != kListMode && pose->HasLocation()) {
-				// keep the poses where they are relative to the mouse
-				poseLoc = dropEnd + (pose->Location(sourcePoseView) - dropStart);
+				// keep the poses where they are relative to the mouse, scaled
+				// from the source's icon size to ours, so that the point of
+				// the icon that was grabbed stays under the mouse
+				BPoint offset = pose->Location(sourcePoseView) - dropStart;
+				float scale = (float)IconSizeInt()
+					/ (float)sourcePoseView->IconSizeInt();
+				poseLoc = dropEnd + BPoint(offset.x * scale, offset.y * scale);
 			} else {
 				// A list view has no icon positions (a location a pose may
 				// have is from an icon view of its folder, unrelated to
