@@ -4,7 +4,8 @@
 # of all of them must run while all of them are still mapped, including when
 # a terminator calls a function for the first time (a lazily bound PLT entry
 # is looked up in the scope of the dlopen()ed library, which goes away in the
-# same call). Builds the test in the given directory, on the target system.
+# same call), and when a terminator dlclose()s another library and then goes
+# on running. Builds the test in the given directory, on the target system.
 set -eu
 
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -26,6 +27,10 @@ g++ $lib_cflags "$source_dir/dlclose_terminator_cxx.cpp" -o libdlc_cxx.so
 # itself, which is being unloaded.
 g++ -O0 -fPIC -shared "$source_dir/dlclose_terminator_cxx.cpp" \
 	-o libdlc_cxx_O0.so
+# A terminator that dlclose()s another library and then goes on running
+gcc $lib_cflags -DDLCLOSE_NESTED_INNER "$source_dir/dlclose_nested_libs.c" \
+	-o libdlc_nested_inner.so
+gcc $lib_cflags "$source_dir/dlclose_nested_libs.c" -o libdlc_nested_outer.so
 gcc -O2 -Wall -Wextra "$source_dir/dlclose_terminator_test.c" \
 	-o dlclose_terminator_test
 
@@ -68,6 +73,12 @@ for bind in lazy now; do
 		./dlclose_terminator_test libdlc_cxx.so
 	check "$bind: unoptimized C++ library, nothing called" "" \
 		./dlclose_terminator_test libdlc_cxx_O0.so
+	check "$bind: terminator dlclose()s a library, then runs on" \
+		"outer terminator finished" \
+		./dlclose_terminator_test libdlc_nested_outer.so
+	check "$bind: same, after a call through the inner library" \
+		"outer terminator finished" \
+		./dlclose_terminator_test libdlc_nested_outer.so dlclose_nested_outer
 done
 
 if [ $failures = 0 ]; then

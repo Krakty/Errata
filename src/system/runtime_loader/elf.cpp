@@ -61,6 +61,9 @@ static uint32 sPreloadedAddonCount = 0;
 static bool sBindNow = !ARCH_SUPPORTS_LAZY_BINDING;
 
 static recursive_lock sLock = RECURSIVE_LOCK_INITIALIZER(kLockName);
+// How many unload_library() calls are running their images' terminators.
+// They nest when a terminator unloads a library; sLock serializes them.
+static int32 sUnloadDepth = 0;
 
 
 static const char *
@@ -942,8 +945,11 @@ unload_library(void* handle, image_id imageID, bool addOn)
 	// PLT entry it binds lazily is looked up in the scope of the image's load
 	// root (the dlopen()ed library), which goes away in the same call: all of
 	// them have to stay mapped until the last terminator has run. The images
-	// stay in the disposable list meanwhile; a terminator that unloads
-	// another library finishes the whole list itself.
+	// stay in the disposable list meanwhile. A terminator that unloads
+	// another library runs the terminators of the images that adds to the
+	// list, but only the outermost call unmaps them: the terminator that
+	// called it is still running in an image of the list.
+	sUnloadDepth++;
 	for (;;) {
 		image = get_disposable_images().head;
 		while (image != NULL && (image->flags & RFLAG_TERMINATED) != 0)
@@ -978,6 +984,8 @@ unload_library(void* handle, image_id imageID, bool addOn)
 			call_term_functions(image);
 		}
 	}
+	if (--sUnloadDepth > 0)
+		return B_OK;
 
 	while ((image = get_disposable_images().head) != NULL) {
 		bind_lock_write_lock();
