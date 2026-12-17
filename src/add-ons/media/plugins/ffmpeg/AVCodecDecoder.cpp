@@ -140,6 +140,10 @@ AVCodecDecoder::AVCodecDecoder()
 	fVulkanErrors(0),
 	fDownloadedFrame(NULL)
 {
+	for (int i = 0; i < 2; i++) {
+		fVulkanFramePools[i] = NULL;
+		fVulkanFramePoolSizes[i] = 0;
+	}
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
 
@@ -175,6 +179,8 @@ AVCodecDecoder::~AVCodecDecoder()
 	avfilter_graph_free(&fFilterGraph);
 
 	av_frame_free(&fDownloadedFrame);
+	for (int i = 0; i < 2; i++)
+		av_buffer_pool_uninit(&fVulkanFramePools[i]);
 	release_vulkan_video_device(&fVulkanDevice);
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION

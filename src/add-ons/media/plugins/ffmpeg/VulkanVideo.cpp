@@ -12,11 +12,16 @@
 #include <string.h>
 #include <syslog.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "AVCodecDecoder.h"
 
 extern "C" {
 	#include <libavutil/hwcontext.h>
 	#include <libavutil/imgutils.h>
+	#include <libavutil/macros.h>
 }
 
 
@@ -130,35 +135,110 @@ hwaccel_decoder(AVCodecID codec)
 }
 
 
-/*!	Converts an NV12 frame into a new YUV420P frame with the same samples
-	and properties.
+static const int kFrameAlignment = 64;
+
+
+/*!	Gives \a frame buffers for \a format at \a width x \a height from
+	\a pool, which is (re)created for that size when needed.  The frames of
+	every decoded picture would otherwise be fresh allocations, and touching
+	their new pages costs more than the copies into them.
 */
 static int
-nv12_to_yuv420p(AVFrame* dst, const AVFrame* src)
+get_pooled_frame(AVBufferPool** pool, int* poolSize, AVFrame* frame,
+	enum AVPixelFormat format, int width, int height)
 {
+	int size = av_image_get_buffer_size(format, width, height,
+		kFrameAlignment);
+	if (size < 0)
+		return size;
+	if (*pool == NULL || *poolSize != size) {
+		av_buffer_pool_uninit(pool);
+		*pool = av_buffer_pool_init(size + kFrameAlignment, NULL);
+		if (*pool == NULL)
+			return AVERROR(ENOMEM);
+		*poolSize = size;
+	}
+
+	frame->buf[0] = av_buffer_pool_get(*pool);
+	if (frame->buf[0] == NULL)
+		return AVERROR(ENOMEM);
+	uint8_t* data = (uint8_t*)FFALIGN((uintptr_t)frame->buf[0]->data,
+		(uintptr_t)kFrameAlignment);
+	int error = av_image_fill_arrays(frame->data, frame->linesize, data,
+		format, width, height, kFrameAlignment);
+	if (error < 0)
+		return error;
+	frame->format = format;
+	frame->width = width;
+	frame->height = height;
+	return 0;
+}
+
+
+/*!	Splits the interleaved chroma plane of an NV12 picture into U and V. */
+static void
+split_chroma(uint8_t* u, uint8_t* v, const uint8_t* uv, int width)
+{
+	int x = 0;
+#if defined(__SSE2__)
+	const __m128i lowBytes = _mm_set1_epi16(0x00ff);
+	for (; x + 16 <= width; x += 16) {
+		__m128i a = _mm_loadu_si128((const __m128i*)(uv + 2 * x));
+		__m128i b = _mm_loadu_si128((const __m128i*)(uv + 2 * x + 16));
+		_mm_storeu_si128((__m128i*)(u + x), _mm_packus_epi16(
+			_mm_and_si128(a, lowBytes), _mm_and_si128(b, lowBytes)));
+		_mm_storeu_si128((__m128i*)(v + x), _mm_packus_epi16(
+			_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
+	}
+#endif
+	for (; x < width; x++) {
+		u[x] = uv[2 * x];
+		v[x] = uv[2 * x + 1];
+	}
+}
+
+
+/*!	Converts an NV12 frame into a YUV420P frame with the same samples and
+	properties.  The luma plane is shared with \a src; the chroma planes
+	come from \a pool.
+*/
+static int
+nv12_to_yuv420p(AVFrame* dst, const AVFrame* src, AVBufferPool** pool,
+	int* poolSize)
+{
+	const int chromaWidth = (src->width + 1) / 2;
+	const int chromaHeight = (src->height + 1) / 2;
+	const int chromaLineSize = FFALIGN(chromaWidth, kFrameAlignment);
+	const int size = 2 * chromaLineSize * chromaHeight;
+	if (*pool == NULL || *poolSize != size) {
+		av_buffer_pool_uninit(pool);
+		*pool = av_buffer_pool_init(size + kFrameAlignment, NULL);
+		if (*pool == NULL)
+			return AVERROR(ENOMEM);
+		*poolSize = size;
+	}
+
+	dst->buf[0] = av_buffer_ref(src->buf[0]);
+	dst->buf[1] = av_buffer_pool_get(*pool);
+	if (dst->buf[0] == NULL || dst->buf[1] == NULL)
+		return AVERROR(ENOMEM);
+	int error = av_frame_copy_props(dst, src);
+	if (error < 0)
+		return error;
 	dst->format = AV_PIX_FMT_YUV420P;
 	dst->width = src->width;
 	dst->height = src->height;
-	int error = av_frame_get_buffer(dst, 0);
-	if (error < 0)
-		return error;
-	error = av_frame_copy_props(dst, src);
-	if (error < 0)
-		return error;
+	dst->data[0] = src->data[0];
+	dst->linesize[0] = src->linesize[0];
+	dst->data[1] = (uint8_t*)FFALIGN((uintptr_t)dst->buf[1]->data,
+		(uintptr_t)kFrameAlignment);
+	dst->data[2] = dst->data[1] + (size_t)chromaLineSize * chromaHeight;
+	dst->linesize[1] = dst->linesize[2] = chromaLineSize;
 
-	av_image_copy_plane(dst->data[0], dst->linesize[0], src->data[0],
-		src->linesize[0], src->width, src->height);
-
-	const int chromaWidth = (src->width + 1) / 2;
-	const int chromaHeight = (src->height + 1) / 2;
 	for (int y = 0; y < chromaHeight; y++) {
-		const uint8_t* uv = src->data[1] + (size_t)y * src->linesize[1];
-		uint8_t* u = dst->data[1] + (size_t)y * dst->linesize[1];
-		uint8_t* v = dst->data[2] + (size_t)y * dst->linesize[2];
-		for (int x = 0; x < chromaWidth; x++) {
-			u[x] = uv[2 * x];
-			v[x] = uv[2 * x + 1];
-		}
+		split_chroma(dst->data[1] + (size_t)y * dst->linesize[1],
+			dst->data[2] + (size_t)y * dst->linesize[2],
+			src->data[1] + (size_t)y * src->linesize[1], chromaWidth);
 	}
 	return 0;
 }
@@ -273,8 +353,16 @@ AVCodecDecoder::_DownloadVulkanFrame()
 	}
 
 	av_frame_unref(fDownloadedFrame);
-	int error = av_hwframe_transfer_data(fDownloadedFrame, fRawDecodedPicture,
-		0);
+	int error = AVERROR(EINVAL);
+	if (fRawDecodedPicture->hw_frames_ctx != NULL) {
+		const AVHWFramesContext* frames
+			= (const AVHWFramesContext*)fRawDecodedPicture->hw_frames_ctx->data;
+		error = get_pooled_frame(&fVulkanFramePools[0],
+			&fVulkanFramePoolSizes[0], fDownloadedFrame, frames->sw_format,
+			fRawDecodedPicture->width, fRawDecodedPicture->height);
+	}
+	if (error >= 0)
+		error = av_hwframe_transfer_data(fDownloadedFrame, fRawDecodedPicture, 0);
 	if (error >= 0)
 		error = av_frame_copy_props(fDownloadedFrame, fRawDecodedPicture);
 	if (error < 0) {
@@ -289,7 +377,8 @@ AVCodecDecoder::_DownloadVulkanFrame()
 		// the color conversion takes another path for NV12 with other
 		// rounding.  Split the chroma plane so both paths produce the same
 		// pixels.
-		error = nv12_to_yuv420p(fRawDecodedPicture, fDownloadedFrame);
+		error = nv12_to_yuv420p(fRawDecodedPicture, fDownloadedFrame,
+			&fVulkanFramePools[1], &fVulkanFramePoolSizes[1]);
 		av_frame_unref(fDownloadedFrame);
 		if (error < 0) {
 			fVulkanFailed = true;

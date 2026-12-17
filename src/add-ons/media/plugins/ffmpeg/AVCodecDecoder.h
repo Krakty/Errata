@@ -201,6 +201,8 @@ private:
 			int32				fVulkanErrors;
 									// consecutive hardware decode errors
 			AVFrame*			fDownloadedFrame;
+			AVBufferPool*		fVulkanFramePools[2];
+			int					fVulkanFramePoolSizes[2];
 };
 
 #endif // AVCODEC_DECODER_H
