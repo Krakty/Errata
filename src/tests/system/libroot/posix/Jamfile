@@ -66,6 +66,7 @@ SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
 SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.c ;
+SimpleTest setvbuf_wide_test : setvbuf_wide_test.c ;
 SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.c ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.c ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
