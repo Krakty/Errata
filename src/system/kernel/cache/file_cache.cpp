@@ -1909,6 +1909,38 @@ file_cache_end_uncached_read(file_cache_ref* ref,
 }
 
 
+// A detached busy page can still be on its way to the filesystem. A
+// subsequent extension could make that old write fall inside the file
+// again. Opt in only when page callbacks can run while the caller waits.
+extern "C" status_t
+file_cache_set_size_wait(void* _cacheRef, off_t newSize)
+{
+	if (_cacheRef == NULL || newSize < 0)
+		return B_BAD_VALUE;
+
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	VMCache* cache = ref->cache;
+	AutoLocker<VMCache> locker(cache);
+	if (newSize < cache->virtual_end) {
+		// Include the page straddling EOF. Keep the cache locked from the
+		// last scan through Resize() so no new write can start in between.
+		page_num_t first = newSize >> PAGE_SHIFT;
+		VMCachePagesTree::Iterator it = cache->pages.GetIterator(first, true, true);
+		while (vm_page* page = it.Next()) {
+			if (page->busy) {
+				cache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+				it = cache->pages.GetIterator(first, true, true);
+			}
+		}
+	}
+	status_t status = cache->Resize(newSize, VM_PRIORITY_USER);
+	// as file_cache_set_size(): a truncation clips the unwritten range
+	if (status == B_OK && ref->unwritten_end > newSize)
+		ref->unwritten_end = newSize;
+	return status;
+}
+
+
 extern "C" status_t
 file_cache_sync(void* _cacheRef)
 {
