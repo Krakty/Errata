@@ -1,3 +1,11 @@
 SubDir HAIKU_TOP src tests add-ons mail ;
 
+UsePrivateHeaders mail ;
+
+SimpleTest mail_test_tool :
+	mail_test_tool.cpp
+
+	: be [ TargetLibstdc++ ] mail
+;
+
 SubInclude HAIKU_TOP src tests add-ons mail imap ;
