@@ -158,7 +158,10 @@ LastModifiedIndex::~LastModifiedIndex()
 status_t
 LastModifiedIndex::Init(Volume* volume)
 {
-	status_t error = Index::Init(volume, "last_modified", B_INT32_TYPE, true,
+	// The keys are time_t: a query gives its value in the index's type, and
+	// a lookup with a key of another size finds nothing.
+	status_t error = Index::Init(volume, "last_modified",
+		sizeof(time_t) == sizeof(int64) ? B_INT64_TYPE : B_INT32_TYPE, true,
 		sizeof(time_t));
 	if (error != B_OK)
 		return error;
@@ -260,11 +263,17 @@ LastModifiedIndex::InternalGetIterator()
 AbstractIndexIterator*
 LastModifiedIndex::InternalFind(const void* key, size_t length)
 {
-	if (length != sizeof(time_t))
+	time_t value;
+	if (length == sizeof(time_t))
+		value = *(const time_t*)key;
+	else if (length == sizeof(int32))
+		value = *(const int32*)key;
+	else
 		return NULL;
+
 	Iterator* iterator = new(std::nothrow) Iterator;
 	if (iterator != NULL) {
-		if (!iterator->SetTo(this, *(const time_t*)key)) {
+		if (!iterator->SetTo(this, value)) {
 			delete iterator;
 			iterator = NULL;
 		}
