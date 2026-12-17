@@ -3222,15 +3222,22 @@ _RestoreTask(BObjectList<entry_ref, true>* list)
 				}
 			}
 
-			if (!originalEntry.Exists()) {
-				BDirectory dir(parentPath.Path());
-				if (dir.InitCheck() == B_OK) {
-					const char* leafName = originalEntry.Name();
-					if (entry.MoveTo(&dir, leafName) == B_OK) {
-						BNode node(&entry);
-						if (node.InitCheck() == B_OK)
-							node.RemoveAttr(kAttrOriginalPath);
-					}
+			BDirectory dir(parentPath.Path());
+			if (dir.InitCheck() == B_OK) {
+				// If something else has taken the original name in the
+				// meantime, restore under a new name, as moving to the Trash
+				// does on a name conflict, rather than not at all.
+				char leafName[B_FILE_NAME_LENGTH];
+				strlcpy(leafName, originalPath.Leaf(), sizeof(leafName));
+				if (dir.Contains(leafName)) {
+					BString suffix(" ");
+					suffix << B_TRANSLATE_COMMENT("copy", "filename copy");
+					FSMakeOriginalName(leafName, &dir, suffix);
+				}
+				if (entry.MoveTo(&dir, leafName) == B_OK) {
+					BNode node(&entry);
+					if (node.InitCheck() == B_OK)
+						node.RemoveAttr(kAttrOriginalPath);
 				}
 			}
 
