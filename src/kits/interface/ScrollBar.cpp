@@ -841,13 +841,23 @@ BScrollBar::SetRange(float min, float max)
 
 	TRACE("BScrollBar(%s)::SetRange(min=%.1f, max=%.1f)\n", Name(), min, max);
 
+	bool oldEnabled = fPrivateData->fEnabled && fMin < fMax
+		&& fProportion < 1.0f && fProportion >= 0.0f;
+
 	fMin = min;
 	fMax = max;
+
+	bool newEnabled = fPrivateData->fEnabled && fMin < fMax
+		&& fProportion < 1.0f && fProportion >= 0.0f;
 
 	if (fValue < fMin || fValue > fMax)
 		SetValue(fValue);
 	else
 		_UpdateThumbFrame();
+
+	// the arrows look different as well
+	if (oldEnabled != newEnabled)
+		Invalidate();
 }
 
 
