@@ -57,30 +57,41 @@ static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
 
 
-// A legacy direct client has a single writable buffer. Its STOP reply is
-// the acquire fence for that buffer. Release it once all software helpers
-// or texture uploads have consumed the pixels, before waiting for scanout.
-class DirectWindowReader {
+// Drawing engines use parallel access to the window buffer. Take exclusive
+// access while the helpers or texture uploads consume it. A direct client
+// writes outside the engine, so first wait for its STOP acknowledgement.
+// Neither kind of writer needs to wait for the GPU presentation fence.
+class WindowBufferReader {
 public:
-	~DirectWindowReader()
+	~WindowBufferReader()
 	{
-		for (size_t i = 0; i < fStopped.size(); i++)
-			fStopped[i]->SetDirectDrawingEnabled(true);
+		while (!fWindows.empty()) {
+			Window* window = fWindows.back();
+			fWindows.pop_back();
+			window->BufferInterface()->UnlockExclusiveAccess();
+			ServerWindow* server = window->ServerWindow();
+			if (server->IsDirectlyAccessing())
+				server->SetDirectDrawingEnabled(true);
+		}
 	}
 
 	bool Acquire(Window* window)
 	{
 		ServerWindow* server = window->ServerWindow();
-		if (!server->IsDirectlyAccessing())
-			return true;
-		if (server->SetDirectDrawingEnabled(false) != B_OK)
+		bool direct = server->IsDirectlyAccessing();
+		if (direct && server->SetDirectDrawingEnabled(false) != B_OK)
 			return false;
-		fStopped.push_back(server);
+		if (!window->BufferInterface()->LockExclusiveAccess()) {
+			if (direct)
+				server->SetDirectDrawingEnabled(true);
+			return false;
+		}
+		fWindows.push_back(window);
 		return true;
 	}
 
 private:
-	std::vector<ServerWindow*> fStopped;
+	std::vector<Window*> fWindows;
 };
 
 
@@ -675,7 +686,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BRegion screenDamage(remaining);
 
-	DirectWindowReader reader;
+	WindowBufferReader reader;
 
 	// What windows are drawing again right now is left as it is on the screen
 	BRegion held;
@@ -2032,7 +2043,7 @@ Compositor::StartMinimizeLamp(Window* window, BPoint point)
 	{
 		BAutolock _(fWobbleLock);
 
-		DirectWindowReader reader;
+		WindowBufferReader reader;
 		if (!reader.Acquire(window))
 			return;
 
