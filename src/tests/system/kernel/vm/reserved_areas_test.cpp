@@ -16,12 +16,21 @@
 #include <syscalls.h>
 
 
+// The test used to run until memory ran out and then enter the debugger. It
+// is bounded now, so that it can run unattended: the eater stops after
+// sEatLimit bytes, the creator after sRounds areas.
+static size_t sEatLimit = 256 * 1024 * 1024;
+static int sRounds = 300;
+static int sCreated = 0;
+static volatile bool sCreatorDone = false;
+
+
 status_t
 memory_eater(void*)
 {
 	size_t total = 0;
 
-	while (true) {
+	while (!sCreatorDone && total < sEatLimit) {
 		size_t size = rand() % 16384 + 8;
 		if (malloc(size) == NULL) {
 			printf("out of memory after having allocated %ld bytes\n", total);
@@ -29,9 +38,10 @@ memory_eater(void*)
 		} else
 			total += size;
 
-		putchar('.');
+		snooze(10);
 	}
 
+	printf("\nmemory eater: allocated %ld bytes\n", total);
 	return B_OK;
 }
 
@@ -39,7 +49,7 @@ memory_eater(void*)
 status_t
 area_creator(void*)
 {
-	while (true) {
+	for (; sCreated < sRounds; sCreated++) {
 		status_t status = B_ERROR;
 		uint32 addressSpec = B_ANY_ADDRESS;
 		void* base;
@@ -50,29 +60,38 @@ area_creator(void*)
 			status = _kern_reserve_address_range((addr_t*)&base, B_BASE_ADDRESS,
 				128 * 1024 * 1024);
 			addressSpec = status == B_OK ? B_EXACT_ADDRESS : B_BASE_ADDRESS;
-			printf("\naddress spec = %lx, base %p (status %s)\n", addressSpec,
-				base, strerror(status));
 		}
 
 		area_id area = create_area(readOnly ? "read-only memory" : "r/w memory",
 			&base, addressSpec, B_PAGE_SIZE * 4, B_NO_LOCK,
 			B_READ_AREA | (readOnly ? 0 : B_WRITE_AREA));
-		if (area >= 0) {
-			printf("new %s area %ld at %p\n", readOnly ? "read-only" : "r/w",
-				area, base);
-		} else
+		if (area < 0) {
+			printf("create_area() failed after %d areas: %s (reservation: "
+				"%s)\n", sCreated, strerror(area), strerror(status));
 			break;
+		}
 
 		snooze(10000);
 	}
 
+	sCreatorDone = true;
 	return B_OK;
 }
 
 
+/*!	Usage: reserved_areas_test [areas [eat-MB]]
+	Creates <areas> areas (default 300), each in a newly reserved 128 MB
+	range where one fits, while another thread allocates up to <eat-MB> MB
+	(default 256).
+*/
 int
 main(int argc, char** argv)
 {
+	if (argc > 1)
+		sRounds = atoi(argv[1]);
+	if (argc > 2)
+		sEatLimit = (size_t)atoi(argv[2]) << 20;
+
 	thread_id eater = spawn_thread(&memory_eater, "memory eater",
 		B_NORMAL_PRIORITY, NULL);
 	resume_thread(eater);
@@ -81,13 +100,12 @@ main(int argc, char** argv)
 		B_NORMAL_PRIORITY, NULL);
 	resume_thread(creator);
 
-	object_wait_info waitInfos[2] = {
-		{ eater, B_OBJECT_TYPE_THREAD, 0 },
-		{ creator, B_OBJECT_TYPE_THREAD, 0 }
-	};
-	ssize_t which = wait_for_objects(waitInfos, 2);
-	printf("wait for objects: %ld\n", which);
+	status_t result;
+	wait_for_thread(creator, &result);
+	wait_for_thread(eater, &result);
 
-	debugger("Welcome to the land of tomorrow");
-	return 0;
+	bool ok = sCreated == sRounds;
+	printf("%s: created %d of %d areas\n", ok ? "PASS" : "FAIL", sCreated,
+		sRounds);
+	return ok ? 0 : 1;
 }
