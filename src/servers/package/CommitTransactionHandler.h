@@ -93,6 +93,14 @@ private:
 									const BDirectory& targetDirectory,
 									const char* targetName,
 									BWritableFileUpdateType updateType);
+			bool				_IdentifyUntaggedWritableFile(
+									Package* package,
+									const BDirectory& sourceDirectory,
+									const FSUtils::Path& relativeSourcePath,
+									const BDirectory& targetDirectory,
+									const char* targetName,
+									const struct stat& sourceStat,
+									BString& _originalPackage);
 
 			void				_RevertAddPackagesToActivate();
 			void				_RevertRemovePackagesToDeactivate();
