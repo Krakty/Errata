@@ -191,7 +191,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fCurrentDrawingRegionValid(false),
 
 	fIsDirectlyAccessing(false),
-	fDirectlyAccessesScreen(false)
+	fDirectlyAccessesScreen(false),
+	fDirectPresented(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -241,6 +242,7 @@ ServerWindow::~ServerWindow()
 
 	fDirectWindowInfo.Unset(); // TODO: is it really needed?
 	_SetDirectlyAccessesScreen(false);
+	_SetDirectPresented(false);
 	STRACE(("ServerWindow(%p) will exit NOW\n", this));
 
 	delete_sem(fDeathSemaphore);
@@ -4538,6 +4540,7 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
 	status_t status;
+	bool presented = false;
 	WindowBuffer* buffer = NULL;
 	if (fWindow->BufferInterface() != NULL) {
 		buffer = const_cast<WindowBuffer*>(
@@ -4567,6 +4570,19 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// The frame buffer isn't turned with the screen: a window that
 		// connected before the screen was rotated stays stopped.
 		return;
+	} else if (fDesktop->HWInterface()->ShowsUpdatesOnly()
+		&& fDesktop->HWInterface()->DrawingBufferArea() >= 0) {
+		// The screen only shows what it is told to: the application draws
+		// to the back buffer, which is laid out like the screen, and
+		// app_server shows what it drew there each refresh, while the
+		// application is stopped. It's never shown half drawn.
+		HWInterface* hwInterface = fDesktop->HWInterface();
+		presented = true;
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			hwInterface->DrawingBuffer(), fWindow->Frame(),
+			fWindow->VisibleContentRegion(),
+			hwInterface->DrawingBufferArea());
 	} else {
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
@@ -4586,13 +4602,59 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// Deleting this member should make it crash.
 		fDirectWindowInfo.Unset();
 		_SetDirectlyAccessesScreen(false);
+		_SetDirectPresented(false);
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-		_SetDirectlyAccessesScreen(buffer == NULL);
+		_SetDirectlyAccessesScreen(buffer == NULL && !presented);
+		_SetDirectPresented(presented);
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
 		_SetDirectlyAccessesScreen(false);
+		_SetDirectPresented(false);
 	}
+}
+
+
+/*!	Shows what a direct window drew to the back buffer since the last time.
+	The application is stopped meanwhile, as when its window is moved: what
+	it is in the middle of drawing isn't shown. The windows must be locked.
+*/
+void
+ServerWindow::PresentDirectFrame()
+{
+	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
+
+	if (!fDirectWindowInfo.IsSet() || !fIsDirectlyAccessing
+		|| !fDirectPresented) {
+		return;
+	}
+
+	HWInterface* hwInterface = fDesktop->HWInterface();
+	if (!hwInterface->ShowsUpdatesOnly()
+		|| hwInterface->DrawingBufferArea() < 0) {
+		return;
+	}
+
+	BRegion region(fWindow->VisibleContentRegion());
+	if (region.CountRects() == 0)
+		return;
+
+	if (fDirectWindowInfo->SetState(B_DIRECT_STOP,
+			(direct_driver_state)-1, hwInterface->DrawingBuffer(),
+			fWindow->Frame(), region, hwInterface->DrawingBufferArea())
+				!= B_OK) {
+		return;
+	}
+
+	DrawingEngine* engine = fDesktop->GetDrawingEngine();
+	if (engine->LockParallelAccess()) {
+		engine->CopyToFront(region);
+		engine->UnlockParallelAccess();
+	}
+
+	fDirectWindowInfo->SetState(B_DIRECT_START, (direct_driver_state)-1,
+		hwInterface->DrawingBuffer(), fWindow->Frame(), region,
+		hwInterface->DrawingBufferArea());
 }
 
 
@@ -4610,6 +4672,20 @@ ServerWindow::_SetDirectlyAccessesScreen(bool accesses)
 		fDesktop->HWInterface()->AddUnmanagedScreenWriter();
 	else
 		fDesktop->HWInterface()->RemoveUnmanagedScreenWriter();
+}
+
+
+void
+ServerWindow::_SetDirectPresented(bool presented)
+{
+	if (presented == fDirectPresented)
+		return;
+
+	fDirectPresented = presented;
+	if (presented)
+		fDesktop->AddDirectPresentedWindow();
+	else
+		fDesktop->RemoveDirectPresentedWindow();
 }
 
 
