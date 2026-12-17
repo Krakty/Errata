@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku tickets #16905, #13229 and #16493: once one mail check failed because
 # the IMAP server could not be reached (network down, not up yet, server
