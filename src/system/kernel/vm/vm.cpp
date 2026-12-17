@@ -993,8 +993,9 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		// for instance). So unlock everything, wait while the page writer
 		// starts no new writes in this cache, and let the caller start over;
 		// the cache stays blocked until the caller is done.
-		// (Pages that a fault is reading in don't move either, but nobody
-		// needs to wait for those, see VMCache::Adopt().)
+		// (Pages that a fault is reading in (in RAM caches) don't move
+		// either, but nobody needs to wait for those, see VMCache::Adopt().
+		// Vnode caches mark such pages busy_io, but they are never cut.)
 		ASSERT_PRINT(addressSpace->IsWriteLockedOnce(),
 			"address space %p must be write locked exactly once",
 			addressSpace);

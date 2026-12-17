@@ -1327,7 +1327,8 @@ VMCache::Adopt(VMCache* source, off_t offset, off_t size, off_t newOffset)
 				page != NULL && page->cache_offset < endPage;
 				page = it.Next()) {
 		if (page->busy && !page->busy_io) {
-			// A page fault is reading this page in (from swap). It unlocked
+			// A page fault is reading this page in (from swap, in RAM caches;
+			// page-ins of vnode caches are busy_io instead). It unlocked
 			// everything while doing so and finishes with the page in the
 			// source cache, so the page must not move. Remove it instead, as
 			// _FreePageRange() does with pages being written: the fault frees
