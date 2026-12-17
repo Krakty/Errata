@@ -74,3 +74,5 @@ rule WebPositiveInProcessTest
 		SimpleTest $(1) : $(2) : $(webPositiveTestLibraries) ;
 	}
 }
+SimpleTest WindowsAnswerScriptingTest : WindowsAnswerScriptingTest.cpp
+	: be [ TargetLibsupc++ ] ;

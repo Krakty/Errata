@@ -68,6 +68,11 @@ ConsoleWindow::ConsoleWindow(BRect frame)
 	);
 	if (!frame.IsValid())
 		CenterOnScreen();
+
+	// Run the window hidden, so that it handles the console messages sent to
+	// it (and scripting) before it is first shown.
+	Hide();
+	Show();
 }
 
 
