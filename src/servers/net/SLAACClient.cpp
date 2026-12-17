@@ -38,6 +38,9 @@
 static const int kMaxSolicits = 3;
 static const bigtime_t kSolicitInterval = 4000000;
 static const bigtime_t kRetryInterval = 60000000;
+// RFC 7559: without an answer, keep soliciting, each time after twice the
+// previous interval, up to MAX_RTR_SOLICITATION_INTERVAL.
+static const bigtime_t kMaxRetryInterval = 3600000000LL;
 static const uint8 kRdnsOption = 25;
 
 
@@ -1009,6 +1012,7 @@ SLAACClient::_Run()
 
 	int32 solicits = 0;
 	bigtime_t nextSolicit = 0;
+	bigtime_t retryInterval = kRetryInterval;
 	bool configured = false;
 
 	while (!_Stopped()) {
@@ -1020,8 +1024,10 @@ SLAACClient::_Run()
 			solicits++;
 			if (solicits < kMaxSolicits)
 				nextSolicit = now + kSolicitInterval;
-			else
-				nextSolicit = now + kRetryInterval;
+			else {
+				nextSolicit = now + retryInterval;
+				retryInterval = min_c(retryInterval * 2, kMaxRetryInterval);
+			}
 		}
 
 		fd_set readSet;
