@@ -28,7 +28,9 @@
 // don't separate parameters from addon, device and sensor
 #define SINGLE_PARAMETER_GROUP 1
 
-// CodyCam and eXposer prefer 320x240
+// CodyCam and eXposer prefer 320x240, which is used unless a size was chosen
+// through the resolution parameter, or the consumer asks for a size the
+// camera sends
 #define FORCE_320_240 1
 //#define FORCE_160_120 1
 //#define FORCE_MAX_FRAME 1
@@ -44,10 +46,6 @@
 		} while (0)
 
 #include "Producer.h"
-
-//#define FIELD_RATE 30.f
-//#define FIELD_RATE 29.97f
-#define FIELD_RATE 5.f
 
 
 int32 VideoProducer::fInstances = 0;
@@ -217,7 +215,8 @@ VideoProducer::NodeRegistered()
 	fOutput.format.u.raw_video = media_raw_video_format::wildcard;
 	fOutput.format.u.raw_video.interlace = 1;
 	fOutput.format.u.raw_video.display.format = B_RGB32;
-	fOutput.format.u.raw_video.field_rate = FIELD_RATE; // XXX: mmu
+	// the rate of the camera with the size that is connected
+	fOutput.format.u.raw_video.field_rate = 0;
 
 	/* Start the BMediaEventLooper control loop running */
 	Run();
@@ -345,8 +344,8 @@ VideoProducer::FormatSuggestionRequested(
 	if (fCamDevice && fCamDevice->SuggestVideoFrame(width, height) == B_OK) {
 		format->u.raw_video.display.line_width = width;
 		format->u.raw_video.display.line_count = height;
+		format->u.raw_video.field_rate = fCamDevice->FrameRate();
 	}
-	format->u.raw_video.field_rate = FIELD_RATE;
 	return B_OK;
 }
 
@@ -379,6 +378,7 @@ VideoProducer::FormatProposal(const media_source &output, media_format *format)
 		if (err >= B_OK) {
 			format->u.raw_video.display.line_width = width;
 			format->u.raw_video.display.line_count = height;
+			format->u.raw_video.field_rate = fCamDevice->FrameRate();
 		}
 	}
 
@@ -499,11 +499,20 @@ VideoProducer::PrepareToConnect(const media_source &source,
 
 #ifdef FORCE_320_240
 	{
-		// unless a size was chosen through the resolution parameter
-		uint32 width = 320;
-		uint32 height = 240;
-		if (fCamDevice != NULL)
-			fCamDevice->PreferredVideoFrame(width, height);
+		uint32 width = format->u.raw_video.display.line_width;
+		uint32 height = format->u.raw_video.display.line_count;
+		uint32 acceptedWidth = width;
+		uint32 acceptedHeight = height;
+		if (fCamDevice != NULL
+			&& fCamDevice->PreferredVideoFrame(width, height) == B_OK) {
+			// chosen through the resolution parameter
+		} else if (fCamDevice == NULL || width == 0 || height == 0
+			|| fCamDevice->AcceptVideoFrame(acceptedWidth, acceptedHeight)
+				!= B_OK
+			|| acceptedWidth != width || acceptedHeight != height) {
+			width = 320;
+			height = 240;
+		}
 		format->u.raw_video.display.line_width = width;
 		format->u.raw_video.display.line_count = height;
 	}
@@ -528,8 +537,9 @@ VideoProducer::PrepareToConnect(const media_source &source,
 			return err;
 	}
 
-	if (format->u.raw_video.field_rate == 0)
-		format->u.raw_video.field_rate = FIELD_RATE;
+	// The frames are sent as the camera sends them.
+	format->u.raw_video.field_rate
+		= fCamDevice != NULL ? fCamDevice->FrameRate() : 5.f;
 
 	*out_source = fOutput.source;
 	strcpy(out_name, fOutput.name);
@@ -893,6 +903,10 @@ int32
 VideoProducer::FrameGenerator()
 {
 	bigtime_t wait_until = system_time();
+	// While the device fills buffers, FillFrameBuffer() waits for its next
+	// frame, so a frame is sent as soon as the camera has sent it; the timer
+	// only paces when it does not, as for a device without frames of its own.
+	bool live = false;
 
 	while (1) {
 		PRINTF(1, ("FrameGenerator: " \
@@ -905,7 +919,7 @@ VideoProducer::FrameGenerator()
 		/* The only acceptable responses are B_OK and B_TIMED_OUT. Everything
 		 * else means the thread should quit. Deleting the semaphore, as in
 		 * VideoProducer::HandleStop(), will trigger this behavior. */
-		if ((err != B_OK) && (err != B_TIMED_OUT))
+		if (err != B_OK && err != B_TIMED_OUT && err != B_WOULD_BLOCK)
 			break;
 
 		fFrame++;
@@ -919,9 +933,11 @@ VideoProducer::FrameGenerator()
 						(1000000 / fConnectedFormat.field_rate)) -
 				fProcessingLatency;
 		PRINT(("PS: %" B_PRIdBIGTIME "\n", fProcessingLatency));
+		if (live && fRunning && fEnabled)
+			wait_until = system_time();
 
 		/* Drop frame if it's at least a frame late */
-		if (wait_until < system_time())
+		if (!live && wait_until < system_time())
 			continue;
 
 		PRINTF(1, ("FrameGenerator: wait until %" B_PRIdBIGTIME ", "
@@ -935,7 +951,7 @@ VideoProducer::FrameGenerator()
 		 * changed the timing information (see VideoProducer::Connect()) and
 		 * so the thread should go back to sleep until the newly-calculated
 		 * wait_until time. */
-		if (err == B_OK)
+		if (err == B_OK && !live)
 			continue;
 
 		/* Send buffers only if the node is running and the output has been
@@ -949,8 +965,11 @@ VideoProducer::FrameGenerator()
 		BBuffer *buffer = fBufferGroup->RequestBuffer(
 						4 * fConnectedFormat.display.line_width *
 						fConnectedFormat.display.line_count, 0LL);
-		if (!buffer)
+		if (!buffer) {
+			// the consumer holds them all: wait for the timer
+			live = false;
 			continue;
+		}
 
 		/* Fill out the details about this buffer. */
 		media_header *h = buffer->Header();
@@ -994,6 +1013,7 @@ VideoProducer::FrameGenerator()
 		bigtime_t stamp;
 //#ifdef UseFillFrameBuffer
 		err = fCamDevice->FillFrameBuffer(buffer, &stamp);
+		live = err >= B_OK;
 		if (err < B_OK) {
 			;//XXX handle error
 			fStats[0].missed++;
