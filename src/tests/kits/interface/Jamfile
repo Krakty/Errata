@@ -93,6 +93,11 @@ SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
 
+SimpleTest BilinearWhiteTest :
+	BilinearWhiteTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ListViewTest :
 	ListViewTest.cpp
 	: be [ TargetLibsupc++ ]
