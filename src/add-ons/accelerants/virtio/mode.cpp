@@ -5,6 +5,7 @@
  */
 
 
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -146,6 +147,22 @@ virtio_gpu_get_mode_list(display_mode* modeList)
 	TRACE(("virtio_gpu_get_mode_info()\n"));
 	memcpy(modeList, gInfo->mode_list,
 		gInfo->shared_info->mode_count * sizeof(display_mode));
+	return B_OK;
+}
+
+
+status_t
+virtio_gpu_get_display_change(display_mode* mode)
+{
+	if (ioctl(gInfo->device, VIRTIO_GPU_GET_LAYOUT, mode, sizeof(*mode)) != 0)
+		return errno;
+
+	status_t status = compute_display_timing(mode->virtual_width,
+		mode->virtual_height, 60, false, &mode->timing);
+	if (status != B_OK)
+		return status;
+	fill_display_mode(mode->virtual_width, mode->virtual_height, mode);
+	mode->space = B_RGB32;
 	return B_OK;
 }
 

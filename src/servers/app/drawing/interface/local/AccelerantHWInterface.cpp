@@ -409,6 +409,8 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		B_PROPOSE_DISPLAY_MODE, NULL);
 	fAccGetPreferredDisplayMode = (get_preferred_display_mode)fAccelerantHook(
 		B_GET_PREFERRED_DISPLAY_MODE, NULL);
+	fAccGetDisplayChange = (get_preferred_display_mode)fAccelerantHook(
+		B_GET_DISPLAY_CHANGE, NULL);
 	fAccGetMonitorInfo
 		= (get_monitor_info)fAccelerantHook(B_GET_MONITOR_INFO, NULL);
 	fAccGetEDIDInfo = (get_edid_info)fAccelerantHook(B_GET_EDID_INFO, NULL);
@@ -954,6 +956,15 @@ AccelerantHWInterface::ProposeMode(display_mode* candidate,
 	low = *_low;
 
 	return fAccProposeDisplayMode(candidate, &low, &high);
+}
+
+
+status_t
+AccelerantHWInterface::GetDisplayChange(display_mode* mode)
+{
+	if (fAccGetDisplayChange == NULL)
+		return B_NOT_SUPPORTED;
+	return fAccGetDisplayChange(mode);
 }
 
 

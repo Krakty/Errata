@@ -46,6 +46,7 @@ public:
 									const display_mode* low,
 									const display_mode* high);
 	virtual	status_t			GetPreferredMode(display_mode* mode);
+	virtual	status_t			GetDisplayChange(display_mode* mode);
 	virtual status_t			GetMonitorInfo(monitor_info* info);
 
 	virtual sem_id				RetraceSemaphore();
@@ -147,6 +148,7 @@ private:
 			get_timing_constraints	fAccGetTimingConstraints;
 			propose_display_mode	fAccProposeDisplayMode;
 			get_preferred_display_mode fAccGetPreferredDisplayMode;
+			get_preferred_display_mode fAccGetDisplayChange;
 			get_monitor_info		fAccGetMonitorInfo;
 			get_edid_info			fAccGetEDIDInfo;
 			set_cursor_shape		fAccSetCursorShape;

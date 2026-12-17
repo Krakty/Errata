@@ -30,6 +30,7 @@ status_t virtio_gpu_accelerant_draw_on_display_page(uint32 page,
 	bool drawing);
 
 // modes & constraints
+status_t virtio_gpu_get_display_change(display_mode* mode);
 uint32 virtio_gpu_accelerant_mode_count(void);
 status_t virtio_gpu_get_mode_list(display_mode *dm);
 status_t virtio_gpu_get_preferred_mode(display_mode *mode);

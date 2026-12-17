@@ -422,12 +422,9 @@ virtio_gpu_response_status(const virtio_gpu_ctrl_hdr& response)
 }
 
 
-/*!	Asks the host for the configuration of scanout 0. Called with the
-	commandLock held.
-*/
-status_t
-virtio_gpu_get_display_info(virtio_gpu_driver_info* info, uint32& width,
-	uint32& height, bool& enabled)
+// Called with commandLock held. Ignore disabled slots, including holes.
+static status_t
+virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 {
 	CALLED();
 	struct virtio_gpu_ctrl_hdr hdr = {};
@@ -442,13 +439,22 @@ virtio_gpu_get_display_info(virtio_gpu_driver_info* info, uint32& width,
 		return B_ERROR;
 	}
 
-	enabled = displayInfo.pmodes[0].enabled != 0;
-	width = displayInfo.pmodes[0].r.width;
-	height = displayInfo.pmodes[0].r.height;
-	TRACE("virtio_gpu_get_display_info width %" B_PRIu32 " height %" B_PRIu32
-		" enabled %d\n", width, height, enabled);
-
-	return B_OK;
+	memset(&layout, 0, sizeof(layout));
+	for (uint32 i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+		if (!displayInfo.pmodes[i].enabled)
+			continue;
+		const virtio_gpu_rect& rect = displayInfo.pmodes[i].r;
+		if (rect.width < 16 || rect.height < 16
+			|| rect.width > info->framebufferWidth - layout.width
+			|| rect.height > info->framebufferHeight) {
+			return B_BAD_VALUE;
+		}
+		layout.widths[i] = rect.width;
+		layout.heights[i] = rect.height;
+		layout.width += rect.width;
+		layout.height = max_c(layout.height, rect.height);
+	}
+	return layout.width >= 320 && layout.height >= 200 ? B_OK : B_BAD_VALUE;
 }
 
 
@@ -599,7 +605,7 @@ virtio_gpu_detach_backing(virtio_gpu_driver_info* info, int resourceId)
 
 status_t
 virtio_gpu_set_scanout(virtio_gpu_driver_info* info, int scanoutId, int resourceId,
-    uint32 width, uint32 height)
+	uint32 width, uint32 height, uint32 x = 0)
 {
 	CALLED();
 	struct virtio_gpu_set_scanout set_scanout = {};
@@ -608,6 +614,7 @@ virtio_gpu_set_scanout(virtio_gpu_driver_info* info, int scanoutId, int resource
 	set_scanout.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
 	set_scanout.scanout_id = scanoutId;
 	set_scanout.resource_id = resourceId;
+	set_scanout.r.x = x;
 	set_scanout.r.width = width;
 	set_scanout.r.height = height;
 
@@ -691,6 +698,58 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 }
 
 
+// Map each output to a disjoint rectangle of the completed resource.
+// A user-selected desktop mode scales the host's suggested partition.
+static status_t
+virtio_gpu_bind_heads(virtio_gpu_driver_info* info,
+	const virtio_gpu_layout& layout, uint32 resource, uint32 width,
+	uint32 height, uint32 stride = 0, bool blob = false)
+{
+	uint32 end = 0;
+	uint32 x = 0;
+	for (uint32 i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+		if (layout.widths[i] == 0 || resource == 0) {
+			if (info->layout.widths[i] != 0) {
+				status_t status = virtio_gpu_set_scanout(info, i, 0, 0, 0);
+				if (status != B_OK)
+					return status;
+			}
+			continue;
+		}
+
+		end += layout.widths[i];
+		uint32 right = end * width / layout.width;
+		uint32 rows = layout.heights[i] * height / layout.height;
+		status_t status;
+		if (blob) {
+			struct virtio_gpu_set_scanout_blob cmd = {};
+			cmd.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
+			cmd.scanout_id = i;
+			cmd.resource_id = resource;
+			cmd.width = width;
+			cmd.height = height;
+			cmd.r.x = x;
+			cmd.r.width = right - x;
+			cmd.r.height = rows;
+			cmd.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+			cmd.strides[0] = stride;
+			virtio_gpu_ctrl_hdr response = {};
+			status = virtio_gpu_submit(info, &cmd, sizeof(cmd), NULL, 0, false,
+				&response, sizeof(response));
+			if (status == B_OK)
+				status = virtio_gpu_response_status(response);
+		} else {
+			status = virtio_gpu_set_scanout(info, i, resource, right - x,
+				rows, x);
+		}
+		if (status != B_OK)
+			return status;
+		x = right;
+	}
+	return B_OK;
+}
+
+
 // commandLock serializes scanout changes with mode changes and the
 // framebuffer update thread. Only completed render targets reach here.
 status_t
@@ -702,27 +761,14 @@ virtio_gpu_present(virtio_gpu_driver_info* info, uint32 handle, uint32 stride,
 	if (handle == 0 && info->scanout == 0)
 		return B_OK;
 
-	status_t status;
-	if (blob) {
-		struct virtio_gpu_set_scanout_blob cmd = {};
-		cmd.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
-		cmd.resource_id = handle;
-		cmd.r.width = cmd.width = width;
-		cmd.r.height = cmd.height = height;
-		cmd.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
-		cmd.strides[0] = stride;
-		virtio_gpu_ctrl_hdr response = {};
-		status = virtio_gpu_submit(info, &cmd, sizeof(cmd), NULL, 0, false,
-			&response, sizeof(response));
-		if (status == B_OK)
-			status = virtio_gpu_response_status(response);
-	} else {
-		status = virtio_gpu_set_scanout(info, 0,
-			handle != 0 ? handle : info->displayResourceId, width, height);
-	}
+	status_t status = virtio_gpu_bind_heads(info, info->layout,
+		handle != 0 ? handle : info->displayResourceId, width, height, stride,
+		blob);
 	if (status != B_OK)
 		return status;
 	info->scanout = handle;
+	info->scanoutStride = stride;
+	info->scanoutBlob = blob;
 	if (handle == 0)
 		return B_OK;
 
@@ -1186,7 +1232,11 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 	TRACE("virtio_gpu_set_display_mode %" B_PRIu32 " %" B_PRIu32 ", %"
 		B_PRIu16 " rows\n", width, height, mode->virtual_height);
 
-	status_t status = virtio_gpu_create_2d(info, newResourceId, width, height);
+	virtio_gpu_layout layout;
+	status_t status = virtio_gpu_get_layout(info, layout);
+	if (status != B_OK)
+		return status;
+	status = virtio_gpu_create_2d(info, newResourceId, width, height);
 	if (status != B_OK)
 		return status;
 
@@ -1199,9 +1249,13 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 	if (status != B_OK)
 		goto err2;
 
-	status = virtio_gpu_set_scanout(info, 0, newResourceId, width, height);
-	if (status != B_OK)
+	status = virtio_gpu_bind_heads(info, layout, newResourceId, width, height);
+	if (status != B_OK) {
+		virtio_gpu_bind_heads(info, info->layout, oldResourceId,
+			info->displayWidth, info->displayHeight);
 		goto err2;
+	}
+	info->layout = layout;
 
 	// the new mode is on screen: from here on there is no going back
 	{
@@ -1545,7 +1599,7 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 
 	if (info->displayResourceId > 0) {
 		MutexLocker commandLocker(&info->commandLock);
-		virtio_gpu_set_scanout(info, 0, 0, 0, 0);
+		virtio_gpu_bind_heads(info, info->layout, 0, 0, 0);
 		virtio_gpu_detach_backing(info, info->displayResourceId);
 		virtio_gpu_unref(info, info->displayResourceId);
 		info->scanout = 0;
@@ -1577,7 +1631,6 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	CALLED();
 	size_t sharedSize = (sizeof(virtio_gpu_shared_info) + 7) & ~7;
 	status_t status;
-	bool enabled;
 
 	info->sharedArea = create_area("virtio_gpu shared info",
 		(void**)&info->sharedInfo, B_ANY_KERNEL_ADDRESS,
@@ -1596,14 +1649,11 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		info->sharedInfo->max_width = info->framebufferWidth;
 		info->sharedInfo->max_height = info->framebufferHeight;
 
-		status = virtio_gpu_get_display_info(info, info->displayWidth,
-			info->displayHeight, enabled);
-		if (status == B_OK && !enabled) {
-			ERROR("pmodes[0] is not enabled\n");
-			status = B_BAD_VALUE;
-		}
+		status = virtio_gpu_get_layout(info, info->layout);
 		if (status != B_OK)
 			goto error;
+		info->displayWidth = info->layout.width;
+		info->displayHeight = info->layout.height;
 
 		if ((info->features & VIRTIO_GPU_F_EDID) != 0)
 			virtio_gpu_get_edids(info, 0);
@@ -1653,7 +1703,7 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		if (status != B_OK)
 			goto error;
 
-		status = virtio_gpu_set_scanout(info, 0, info->displayResourceId,
+		status = virtio_gpu_bind_heads(info, info->layout, info->displayResourceId,
 			info->displayWidth, info->displayHeight);
 		if (status != B_OK)
 			goto error;
@@ -1828,6 +1878,56 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 					B_PATH_NAME_LENGTH) < B_OK)
 				return B_BAD_ADDRESS;
 			return B_OK;
+
+		case VIRTIO_GPU_GET_LAYOUT:
+		{
+			if (length != sizeof(display_mode))
+				return B_BAD_VALUE;
+			uint32 count = 0;
+			if (info->virtio->read_device_config(info->virtio_device,
+					offsetof(struct virtio_gpu_config, num_scanouts),
+					&count, sizeof(count)) != B_OK || count <= 1) {
+				return B_NOT_SUPPORTED;
+			}
+			MutexLocker locker(&info->commandLock);
+			if (info->explicitOwner != NULL && info->explicitOwner != handle)
+				return B_NOT_ALLOWED;
+			uint32 events = 0;
+			status_t status = info->virtio->read_device_config(info->virtio_device,
+				offsetof(struct virtio_gpu_config, events_read), &events,
+				sizeof(events));
+			if (status != B_OK || (events & VIRTIO_GPU_EVENT_DISPLAY) == 0)
+				return B_WOULD_BLOCK;
+			events = VIRTIO_GPU_EVENT_DISPLAY;
+			info->virtio->write_device_config(info->virtio_device,
+				offsetof(struct virtio_gpu_config, events_clear), &events,
+				sizeof(events));
+			virtio_gpu_layout layout;
+			status = virtio_gpu_get_layout(info, layout);
+			if (status != B_OK)
+				return status;
+			// The partition can change without changing the desktop size.
+			if (layout.width == info->displayWidth
+				&& layout.height == info->displayHeight) {
+				if (memcmp(&layout, &info->layout, sizeof(layout)) == 0)
+					return B_WOULD_BLOCK;
+				uint32 resource = info->scanout != 0
+					? info->scanout : info->displayResourceId;
+				status = virtio_gpu_bind_heads(info, layout, resource,
+					layout.width, layout.height, info->scanoutStride,
+					info->scanout != 0 && info->scanoutBlob);
+				if (status != B_OK)
+					return status;
+				info->layout = layout;
+				virtio_gpu_flush_resource(info, resource, layout.width,
+					layout.height);
+				return B_WOULD_BLOCK;
+			}
+			display_mode mode = {};
+			mode.virtual_width = layout.width;
+			mode.virtual_height = layout.height;
+			return user_memcpy(buffer, &mode, sizeof(mode));
+		}
 
 		case VIRTIO_GPU_SET_DISPLAY_MODE:
 		{

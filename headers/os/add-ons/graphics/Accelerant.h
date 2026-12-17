@@ -83,6 +83,7 @@ enum {
 	B_UPDATE_DISPLAY = 0x500,			/* optional */
 	B_SET_DISPLAY_UPDATES,				/* optional, with B_UPDATE_DISPLAY */
 	B_DRAW_ON_DISPLAY_PAGE,				/* optional, with B_UPDATE_DISPLAY */
+	B_GET_DISPLAY_CHANGE,				/* optional, pending host layout */
 
 	/* 3D acceleration */
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000

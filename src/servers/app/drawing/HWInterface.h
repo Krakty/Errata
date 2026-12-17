@@ -122,6 +122,8 @@ public:
 									const display_mode* low,
 									const display_mode* high) = 0;
 	virtual	status_t			GetPreferredMode(display_mode* mode);
+	virtual	status_t			GetDisplayChange(display_mode* mode)
+									{ return B_NOT_SUPPORTED; }
 	virtual status_t			GetMonitorInfo(monitor_info* info);
 
 	virtual sem_id				RetraceSemaphore() = 0;

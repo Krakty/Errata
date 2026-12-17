@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <Autolock.h>
+#include <PrivateScreen.h>
 #include <SurfaceProtocol.h>
 #include <ByteOrder.h>
 
@@ -344,9 +345,29 @@ Compositor::_Run()
 		_InitGPU();
 	}
 #endif
+	bigtime_t nextCheck = 0;
 	while (!fQuit) {
-		status_t status = acquire_sem(fWakeSem);
-		if (status == B_INTERRUPTED)
+		// Only hot-pluggable displays need an idle wakeup. Change modes
+		// between presentations, outside the desktop and damage locks.
+		if (system_time() >= nextCheck) {
+			nextCheck = system_time() + 250000;
+#ifdef HAVE_GPU_COMPOSITOR
+			if (!fSubmitted)
+#endif
+			{
+				display_mode mode;
+				status_t change = fDesktop->HWInterface()->GetDisplayChange(&mode);
+				if (change == B_NOT_SUPPORTED)
+					nextCheck = B_INFINITE_TIMEOUT;
+				else if (change == B_OK) {
+					fDesktop->SetScreenMode(B_CURRENT_WORKSPACE_INDEX,
+						B_MAIN_SCREEN_ID.id, mode, false);
+				}
+			}
+		}
+		status_t status = acquire_sem_etc(fWakeSem, 1, B_ABSOLUTE_TIMEOUT,
+			nextCheck);
+		if (status == B_INTERRUPTED || status == B_TIMED_OUT)
 			continue;
 		if (status != B_OK)
 			break;

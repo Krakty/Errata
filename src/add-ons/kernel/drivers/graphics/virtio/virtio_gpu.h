@@ -91,6 +91,15 @@ typedef struct virtio_gpu_hostmem_range {
 
 struct virtio_gpu_handle;
 
+
+// Active heads share one horizontal desktop and one presentation clock.
+struct virtio_gpu_layout {
+	uint32	width;
+	uint32	height;
+	uint32	widths[VIRTIO_GPU_MAX_SCANOUTS];
+	uint32	heights[VIRTIO_GPU_MAX_SCANOUTS];
+};
+
 typedef struct {
 	uint32				page;
 	display_update_rect	rect;
@@ -132,6 +141,8 @@ typedef struct {
 	virtio_gpu_watch*		watches;	// protected by poolLock
 	team_id					displayTeam;
 	uint32					scanout;	// GPU resource, 0 for framebuffer
+	uint32					scanoutStride;
+	bool					scanoutBlob;
 
 	// the queues, interrupts and buffers above are set up while either the
 	// display or the render node is open
@@ -165,6 +176,7 @@ typedef struct {
 	addr_t					displayCopy;
 	size_t					displayCopySize;
 	bool					displayCopyValid;
+	virtio_gpu_layout		layout;
 	uint32					displayWidth;
 	uint32					displayHeight;
 	// pages of displayHeight rows in the framebuffer, and the one shown
