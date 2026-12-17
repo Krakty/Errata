@@ -617,6 +617,31 @@ void _mi_error_message(int err, const char* fmt, ...) {
 #include <string.h> // strstr
 
 
+#if defined(MI_LIBROOT)
+// RenkuOS: strtol() consults the thread's locale, and libroot creates that
+// on first use with operator new. Options are read during the first
+// allocation, so strtol() would recurse into the allocator until the stack
+// overflows. Parse the decimal number here instead.
+static long mi_parse_long(const char* s, char** end) {
+  const char* const original = s;
+  bool negative = false;
+  if (*s == '+' || *s == '-') { negative = (*s == '-'); s++; }
+  const char* start = s;
+  unsigned long value = 0;
+  const unsigned long limit = (unsigned long)LONG_MAX + (negative ? 1 : 0);
+  bool overflow = false;
+  for (; *s >= '0' && *s <= '9'; s++) {
+    const unsigned long digit = (unsigned long)(*s - '0');
+    if (value > (limit - digit) / 10) { overflow = true; }
+    else { value = value*10 + digit; }
+  }
+  if (s == start) { *end = (char*)original; return 0; }
+  *end = (char*)s;
+  if (overflow) { errno = ERANGE; return (negative ? LONG_MIN : LONG_MAX); }
+  return (negative ? -(long)(value - 1) - 1 : (long)value);
+}
+#endif
+
 // Return the reason to ignore an environment option, or NULL if it can be used.
 static const char* mi_option_env_ignore_reason(mi_option_t option) {
   #if MI_SECURE_ENV
@@ -677,7 +702,11 @@ static void mi_option_init(mi_option_desc_t* desc) {
     else {
       char* end = buf;
       errno = 0;
+      #if defined(MI_LIBROOT)
+      long value = mi_parse_long(buf, &end);
+      #else
       long value = strtol(buf, &end, 10);
+      #endif
       if (errno==0 && mi_option_has_size_in_kib(desc->option)) {
         // this option is interpreted in KiB to prevent overflow of `long` for large allocations
         // (long is 32-bit on 64-bit windows, which allows for 4TiB max.)

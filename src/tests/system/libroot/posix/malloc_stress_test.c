@@ -3,8 +3,9 @@
  * Stress test for libroot's allocator: many threads allocating, resizing
  * and freeing blocks of all size classes, blocks freed by other threads
  * (also after their owner exited), aligned allocations, fork() while other
- * threads allocate, and memory given back to the system after large and
- * many small blocks were freed.
+ * threads allocate, memory given back to the system after large and
+ * many small blocks were freed, and programs started with allocator
+ * options in the environment.
  *
  *   malloc_stress_test [seconds]
  */
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -364,12 +366,71 @@ test_errors(void)
 }
 
 
+static int
+environment_child(void)
+{
+	// The first allocation reads the options from the environment.
+	void* volatile small = malloc(24);
+	void* volatile large = malloc(64 << 20);
+	int ok = small != NULL && large != NULL
+		&& strtol("42", NULL, 10) == 42;
+	free(large);
+	free(small);
+	return ok ? 0 : 1;
+}
+
+
+static void
+test_environment(const char* program)
+{
+	// Options with values the allocator has to parse, valid and invalid.
+	static const char* const kSettings[] = {
+		"MIMALLOC_ARENA_RESERVE=16MiB",
+		"MIMALLOC_ARENA_RESERVE=65536",
+		"MIMALLOC_PURGE_DELAY=0",
+		"MIMALLOC_PURGE_DELAY=-1",
+		"MIMALLOC_ARENA_RESERVE=nonsense",
+		"MIMALLOC_ARENA_RESERVE=99999999999999999999999",
+		"MIMALLOC_VERBOSE=no"
+	};
+	for (size_t i = 0; i < sizeof(kSettings) / sizeof(kSettings[0]); i++) {
+		char setting[128];
+		snprintf(setting, sizeof(setting), "%s", kSettings[i]);
+		pid_t child = fork();
+		if (child == 0) {
+			putenv(setting);
+			execl(program, program, "--environment-child", (char*)NULL);
+			_exit(2);
+		}
+		int status = -1;
+		pid_t result = 0;
+		for (int wait = 0; wait < 200 && result == 0; wait++) {
+			result = waitpid(child, &status, WNOHANG);
+			if (result == 0)
+				usleep(50000);
+		}
+		if (result == 0) {
+			kill(child, SIGKILL);
+			waitpid(child, &status, 0);
+		}
+		char what[192];
+		snprintf(what, sizeof(what), "program started with %s", setting);
+		check(result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+			what);
+	}
+}
+
+
 int
 main(int argc, char** argv)
 {
+	if (argc > 1 && strcmp(argv[1], "--environment-child") == 0)
+		return environment_child();
+
 	int seconds = argc > 1 ? atoi(argv[1]) : 10;
 
 	test_errors();
+	test_environment(argv[0]);
 
 	pthread_t threads[kThreadCount];
 	for (int i = 0; i < kThreadCount; i++)
