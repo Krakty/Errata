@@ -1,5 +1,7 @@
 SubDir HAIKU_TOP src tests kits app bapplication ;
 
+UsePrivateHeaders interface ;
+
 SimpleTest ScriptingUnstartedWindowTest
 	: ScriptingUnstartedWindowTest.cpp
 	: be [ TargetLibsupc++ ]
