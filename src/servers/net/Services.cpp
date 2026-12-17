@@ -1,5 +1,5 @@
 /*
- * Copyright 2006-2015, Haiku, Inc. All Rights Reserved.
+ * Copyright 2006-2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -12,15 +12,21 @@
 #include <new>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <spawn.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <syslog.h>
 
+#include <Application.h>
 #include <Autolock.h>
 #include <AutoDeleter.h>
+#include <MessageRunner.h>
 #include <NetworkAddress.h>
 #include <NetworkSettings.h>
 
@@ -58,11 +64,118 @@ struct service {
 	uint32			update;
 	bool			stand_alone;
 	pid_t			process;
+	uint32			serial;
+		// tells a restarted or replaced service from the old one
+	bigtime_t		started;
+	bigtime_t		restart_delay;
 
 	~service();
 	bool operator!=(const struct service& other) const;
 	bool operator==(const struct service& other) const;
 };
+
+
+static const bigtime_t kMinRestartDelay = 1000000LL;
+static const bigtime_t kMaxRestartDelay = 60000000LL;
+	// a stand-alone service that dies is started again after a delay that
+	// doubles each time it dies again within kMaxRestartDelay of its start
+
+
+struct service_output {
+	int				fd;
+	std::string		name;
+	pid_t			pid;
+};
+
+
+struct service_child {
+	std::string		name;
+	uint32			serial;
+	pid_t			pid;
+	bool			report;
+};
+
+
+/*!	Writes what a stand-alone service prints to the syslog, a line at a
+	time: the net_server's own standard output goes nowhere.
+*/
+static status_t
+service_output_reader(void* data)
+{
+	service_output* output = (service_output*)data;
+	char buffer[1024];
+	size_t length = 0;
+
+	while (true) {
+		ssize_t bytesRead = read(output->fd, buffer + length,
+			sizeof(buffer) - 1 - length);
+		if (bytesRead < 0 && errno == B_INTERRUPTED)
+			continue;
+		if (bytesRead <= 0)
+			break;
+		length += bytesRead;
+
+		char* start = buffer;
+		char* end = buffer + length;
+		char* newLine;
+		while ((newLine = (char*)memchr(start, '\n', end - start)) != NULL) {
+			*newLine = '\0';
+			if (newLine > start) {
+				syslog(LOG_NOTICE, "%s[%" B_PRId32 "]: %s",
+					output->name.c_str(), output->pid, start);
+			}
+			start = newLine + 1;
+		}
+		length = end - start;
+		if (length == sizeof(buffer) - 1) {
+			// line too long: log what we have
+			buffer[length] = '\0';
+			syslog(LOG_NOTICE, "%s[%" B_PRId32 "]: %s", output->name.c_str(),
+				output->pid, buffer);
+			length = 0;
+		} else
+			memmove(buffer, start, length);
+	}
+
+	if (length > 0) {
+		buffer[length] = '\0';
+		syslog(LOG_NOTICE, "%s[%" B_PRId32 "]: %s", output->name.c_str(),
+			output->pid, buffer);
+	}
+
+	close(output->fd);
+	delete output;
+	return B_OK;
+}
+
+
+/*!	Waits for a service process to exit (so that it does not stay around as
+	a dead child), and tells the Services handler about it, through the
+	application, for a stand-alone service.
+*/
+static status_t
+service_child_waiter(void* data)
+{
+	service_child* child = (service_child*)data;
+
+	int status;
+	pid_t result;
+	do {
+		result = waitpid(child->pid, &status, 0);
+	} while (result < 0 && errno == B_INTERRUPTED);
+
+	if (result == child->pid && child->report) {
+		BMessage message(kMsgServiceExited);
+		message.AddString("name", child->name.c_str());
+		message.AddUInt32("serial", child->serial);
+		message.AddInt32("pid", child->pid);
+		message.AddInt32("status", status);
+		be_app_messenger.SendMessage(&message);
+	}
+
+	delete child;
+	return B_OK;
+}
 
 
 //	#pragma mark -
@@ -143,6 +256,7 @@ Services::Services(const BMessage& services)
 	:
 	fListener(-1),
 	fUpdate(0),
+	fNextSerial(1),
 	fMaxSocket(0)
 {
 	// setup pipe to communicate with the listener thread - as the listener
@@ -198,6 +312,14 @@ Services::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kMsgUpdateServices:
 			_Update(*message);
+			break;
+
+		case kMsgServiceExited:
+			_ServiceExited(*message);
+			break;
+
+		case kMsgRestartService:
+			_RestartService(*message);
 			break;
 
 		case kMsgIsServiceRunning:
@@ -293,7 +415,7 @@ Services::_StartService(struct service& service)
 	}
 
 	_NotifyListener();
-	printf("Starting service '%s'\n", service.name.c_str());
+	syslog(LOG_INFO, "Starting service '%s'", service.name.c_str());
 	return B_OK;
 }
 
@@ -301,7 +423,7 @@ Services::_StartService(struct service& service)
 status_t
 Services::_StopService(struct service* service)
 {
-	printf("Stop service '%s'\n", service->name.c_str());
+	syslog(LOG_INFO, "Stop service '%s'", service->name.c_str());
 
 	// remove service from maps
 	{
@@ -327,7 +449,8 @@ Services::_StopService(struct service* service)
 
 	// Shutdown the running server, if any
 	if (service->process != -1) {
-		printf("  Sending SIGTERM to process %" B_PRId32 "\n", service->process);
+		syslog(LOG_INFO, "Sending SIGTERM to service %s (%" B_PRId32 ")",
+			service->name.c_str(), service->process);
 		kill(-service->process, SIGTERM);
 	}
 
@@ -353,6 +476,9 @@ Services::_ToService(const BMessage& message, struct service*& service)
 	service->name = settings.Name();
 	service->stand_alone = settings.IsStandAlone();
 	service->process = -1;
+	service->serial = fNextSerial++;
+	service->started = 0;
+	service->restart_delay = 0;
 
 	// Copy launch arguments
 	for (int32 i = 0; i < settings.CountArguments(); i++)
@@ -389,13 +515,13 @@ Services::_Update(const BMessage& services)
 		ServiceNameMap::iterator iterator = fNameMap.find(service->name);
 		if (iterator == fNameMap.end()) {
 			// this service does not exist yet, start it
-			printf("New service %s\n", service->name.c_str());
+			syslog(LOG_INFO, "New service %s", service->name.c_str());
 			_StartService(*service);
 		} else {
 			// this service does already exist - check for any changes
 
 			if (*service != *iterator->second) {
-				printf("Restart service %s\n", service->name.c_str());
+				syslog(LOG_INFO, "Restart service %s", service->name.c_str());
 				_StopService(iterator->second);
 				_StartService(*service);
 			} else
@@ -421,7 +547,7 @@ Services::_Update(const BMessage& services)
 status_t
 Services::_LaunchService(struct service& service, int socket)
 {
-	printf("Launch service: %s\n", service.arguments[0].c_str());
+	syslog(LOG_INFO, "Launch service: %s", service.arguments[0].c_str());
 
 	if (socket != -1 && fcntl(socket, F_SETFD, 0) < 0) {
 		// could not clear FD_CLOEXEC on socket
@@ -446,11 +572,33 @@ Services::_LaunchService(struct service& service, int socket)
 	// the net_server
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
 
-	// replace standard input/output in the child
-	posix_spawn_file_actions_adddup2(&fileActions, socket, STDIN_FILENO);
-	posix_spawn_file_actions_adddup2(&fileActions, socket, STDOUT_FILENO);
-	posix_spawn_file_actions_adddup2(&fileActions, socket, STDERR_FILENO);
-	posix_spawn_file_actions_addclose(&fileActions, socket);
+	int outputPipe[2] = { -1, -1 };
+	if (socket != -1) {
+		// replace standard input/output in the child
+		posix_spawn_file_actions_adddup2(&fileActions, socket, STDIN_FILENO);
+		posix_spawn_file_actions_adddup2(&fileActions, socket, STDOUT_FILENO);
+		posix_spawn_file_actions_adddup2(&fileActions, socket, STDERR_FILENO);
+		posix_spawn_file_actions_addclose(&fileActions, socket);
+	} else {
+		// A stand-alone service: no input, and its output goes to the
+		// syslog, so that it is not lost when it fails to start.
+		posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO,
+			"/dev/null", O_RDONLY, 0);
+		if (pipe(outputPipe) == 0) {
+			fcntl(outputPipe[0], F_SETFD, FD_CLOEXEC);
+			fcntl(outputPipe[1], F_SETFD, FD_CLOEXEC);
+			posix_spawn_file_actions_adddup2(&fileActions, outputPipe[1],
+				STDOUT_FILENO);
+			posix_spawn_file_actions_adddup2(&fileActions, outputPipe[1],
+				STDERR_FILENO);
+		} else {
+			outputPipe[0] = outputPipe[1] = -1;
+			posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO,
+				"/dev/null", O_WRONLY, 0);
+			posix_spawn_file_actions_adddup2(&fileActions, STDOUT_FILENO,
+				STDERR_FILENO);
+		}
+	}
 
 	// build argument array
 	const char** args = (const char**)malloc(
@@ -468,17 +616,140 @@ Services::_LaunchService(struct service& service, int socket)
 	status = posix_spawn(&child, service.arguments[0].c_str(),
 		&fileActions, &attr, (char* const*)args, NULL);
 
+	if (outputPipe[1] != -1)
+		close(outputPipe[1]);
+
 	if (status != 0 || child < 0) {
-		fprintf(stderr, "Could not start service %s\n",
-			service.name.c_str());
-	} else if (service.stand_alone)
-		service.process = child;
+		syslog(LOG_ERR, "Could not start service %s: %s",
+			service.name.c_str(), strerror(status != 0 ? status : child));
+		if (outputPipe[0] != -1)
+			close(outputPipe[0]);
+	} else {
+		if (service.stand_alone) {
+			service.process = child;
+			service.started = system_time();
+		}
+
+		if (outputPipe[0] != -1) {
+			service_output* output = new(std::nothrow) service_output;
+			thread_id thread = -1;
+			if (output != NULL) {
+				output->fd = outputPipe[0];
+				output->name = service.name;
+				output->pid = child;
+				thread = spawn_thread(service_output_reader,
+					"service output", B_LOW_PRIORITY, output);
+			}
+			if (thread >= 0)
+				resume_thread(thread);
+			else {
+				close(outputPipe[0]);
+				delete output;
+			}
+		}
+
+		service_child* waiter = new(std::nothrow) service_child;
+		thread_id thread = -1;
+		if (waiter != NULL) {
+			waiter->name = service.name;
+			waiter->serial = service.serial;
+			waiter->pid = child;
+			waiter->report = service.stand_alone;
+			thread = spawn_thread(service_child_waiter, "service waiter",
+				B_LOW_PRIORITY, waiter);
+		}
+		if (thread >= 0)
+			resume_thread(thread);
+		else
+			delete waiter;
+	}
 
 	// the server does not need the socket anymore
 	if (socket != -1)
 		close(socket);
 
 	return B_OK;
+}
+
+
+struct service*
+Services::_FindService(const char* name, uint32 serial)
+{
+	if (name == NULL)
+		return NULL;
+
+	ServiceNameMap::iterator iterator = fNameMap.find(name);
+	if (iterator == fNameMap.end() || iterator->second->serial != serial)
+		return NULL;
+
+	return iterator->second;
+}
+
+
+/*!	A stand-alone service process exited. Unless the service was stopped or
+	replaced meanwhile, or it exited normally (like a daemon that forks into
+	the background does), start it again after a delay.
+*/
+void
+Services::_ServiceExited(const BMessage& message)
+{
+	BAutolock locker(fLock);
+
+	pid_t pid = message.GetInt32("pid", -1);
+	int status = message.GetInt32("status", 0);
+	struct service* service = _FindService(message.GetString("name"),
+		message.GetUInt32("serial", 0));
+	if (service == NULL || service->process != pid)
+		return;
+
+	service->process = -1;
+
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+		syslog(LOG_INFO, "Service %s (%" B_PRId32 ") exited",
+			service->name.c_str(), pid);
+		return;
+	}
+
+	bigtime_t ran = system_time() - service->started;
+	if (ran >= kMaxRestartDelay || service->restart_delay == 0)
+		service->restart_delay = kMinRestartDelay;
+	else {
+		service->restart_delay = min_c(service->restart_delay * 2,
+			kMaxRestartDelay);
+	}
+
+	if (WIFSIGNALED(status)) {
+		syslog(LOG_WARNING, "Service %s (%" B_PRId32 ") was killed by signal "
+			"%d, restarting it in %" B_PRIdBIGTIME " s", service->name.c_str(),
+			pid, WTERMSIG(status), service->restart_delay / 1000000);
+	} else {
+		syslog(LOG_WARNING, "Service %s (%" B_PRId32 ") exited with status "
+			"%d, restarting it in %" B_PRIdBIGTIME " s", service->name.c_str(),
+			pid, WEXITSTATUS(status), service->restart_delay / 1000000);
+	}
+
+	BMessage restart(kMsgRestartService);
+	restart.AddString("name", service->name.c_str());
+	restart.AddUInt32("serial", service->serial);
+	if (BMessageRunner::StartSending(BMessenger(this), &restart,
+			service->restart_delay, 1) != B_OK) {
+		syslog(LOG_ERR, "Could not schedule the restart of service %s",
+			service->name.c_str());
+	}
+}
+
+
+void
+Services::_RestartService(const BMessage& message)
+{
+	BAutolock locker(fLock);
+
+	struct service* service = _FindService(message.GetString("name"),
+		message.GetUInt32("serial", 0));
+	if (service == NULL || !service->stand_alone || service->process != -1)
+		return;
+
+	_LaunchService(*service, -1);
 }
 
 

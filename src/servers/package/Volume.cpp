@@ -1,5 +1,5 @@
 /*
- * Copyright 2013-2021, Haiku, Inc. All Rights Reserved.
+ * Copyright 2013-2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -37,6 +37,7 @@
 
 #include <AutoDeleter.h>
 #include <AutoLocker.h>
+#include <ObjectList.h>
 #include <NotOwningEntryRef.h>
 #include <package/DaemonDefs.h>
 #include <RosterPrivate.h>
@@ -153,6 +154,7 @@ Volume::Volume(BLooper* looper)
 	fLatestState(NULL),
 	fActiveState(NULL),
 	fChangeCount(0),
+	fAllPackagesAssumedActive(false),
 	fLock("volume"),
 	fPendingNodeMonitorEventsLock("pending node monitor events"),
 	fPendingNodeMonitorEvents(),
@@ -297,6 +299,14 @@ Volume::Init(const node_ref& rootDirectoryRef, node_ref& _packageRootRef)
 status_t
 Volume::InitPackages(Listener* listener)
 {
+#ifdef PACKAGE_DAEMON_TEST_DELAY_WATCHING
+	// Test builds only: widen the window between the mount and the start
+	// of the node monitoring, in which package files can be added unseen.
+	INFORM("Volume::InitPackages(): test build, delaying watching by %d us\n",
+		(int)PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+	snooze(PACKAGE_DAEMON_TEST_DELAY_WATCHING);
+#endif
+
 	// node-monitor the volume's packages directory
 	status_t error = watch_node(&PackagesDirectoryRef(), B_WATCH_DIRECTORY,
 		BMessenger(this));
@@ -938,6 +948,14 @@ Volume::_QueueNodeMonitorEvent(const BString& name, bool wasCreated)
 void
 Volume::_ScheduleNodeMonitorEventHandling(bigtime_t delay)
 {
+#ifdef PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE
+	// Test builds only: send the message this many microseconds before the
+	// handling time, as if it had arrived early. Used by
+	// src/tests/servers/package/node_monitor_liveness_test.cpp.
+	if (delay > PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE)
+		delay -= PACKAGE_DAEMON_TEST_EARLY_NODE_MONITOR_MESSAGE;
+#endif
+
 	BMessage message(kHandleNodeMonitorEvents);
 	status_t error = BMessageRunner::StartSending(this, &message, delay, 1);
 	if (error == B_OK) {
@@ -1078,6 +1096,7 @@ Volume::_InitLatestState()
 		" Assuming all package files in package directory are activated.\n");
 
 	AutoLocker<BLocker> locker(fLock);
+	fAllPackagesAssumedActive = true;
 
 	for (PackageFileNameHashTable::Iterator it
 				= fLatestState->ByFileNameIterator();
@@ -1225,6 +1244,8 @@ Volume::_GetActivePackages(int fd)
 	_DumpState(fLatestState);
 #endif
 
+	_HandlePackagesAddedBeforeWatching(request);
+
 	// check whether that matches the expected state
 	if (_CheckActivePackagesMatchLatestState(request)) {
 		INFORM("The latest volume state is also the currently active one\n");
@@ -1265,6 +1286,64 @@ Volume::_GetActivePackages(int fd)
 	AutoLocker<BLocker> locker(fLock);
 	fActiveState = stateDeleter.Detach();
 	return B_OK;
+}
+
+
+/*!	Without an activation file packagefs activated all packages that were in
+	the packages directory when it was mounted. A package that is in the
+	directory but not active was moved there after the mount and before
+	InitPackages() started watching the directory (haikuporter does that
+	with the build packages of a freshly mounted chroot), so no node monitor
+	event for it will come. Forget it, so that the latest state matches what
+	packagefs activated, and handle it like a package that was just added,
+	as the event would have.
+*/
+void
+Volume::_HandlePackagesAddedBeforeWatching(
+	const PackageFSGetPackageInfosRequest* request)
+{
+	AutoLocker<BLocker> locker(fLock);
+
+	BObjectList<Package> addedPackages;
+	for (PackageFileNameHashTable::Iterator it
+				= fLatestState->ByFileNameIterator();
+			Package* package = it.Next();) {
+		bool active = false;
+		for (uint32 i = 0; i < request->packageCount; i++) {
+			const PackageFSPackageInfo& info = request->infos[i];
+			if (node_ref(info.packageDeviceID, info.packageNodeID)
+					== package->NodeRef()) {
+				active = true;
+				break;
+			}
+		}
+		// With an activation file, the packages it does not list were not
+		// activated by packagefs either (unless it named a package that is
+		// gone, then packagefs activates all): a stale file, or packages
+		// copied in while the volume was not mounted. Unless the latest state
+		// has them active (a transaction for the next boot), no event will
+		// come for them either.
+		if (!active && (fAllPackagesAssumedActive || !package->IsActive()))
+			addedPackages.AddItem(package);
+	}
+
+	for (int32 i = 0; Package* package = addedPackages.ItemAt(i); i++) {
+		INFORM("Volume::InitPackages(): package \"%s\" was added before the "
+			"packages directory was watched, activating it\n",
+			package->FileName().String());
+
+		BMessage message(B_NODE_MONITOR);
+		message.AddInt32("opcode", B_ENTRY_CREATED);
+		message.AddInt32("device", PackagesDeviceID());
+		message.AddInt64("directory", PackagesDirectoryRef().node);
+		message.AddString("name", package->FileName());
+
+		fLatestState->RemovePackage(package);
+		fChangeCount++;
+		delete package;
+
+		BMessenger(this).SendMessage(&message);
+	}
 }
 
 

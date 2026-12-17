@@ -1,5 +1,6 @@
 /*
  * Copyright 2009-2013, Ingo Weinhold, ingo_weinhold@gmx.de.
+ * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
  */
 #ifndef UNPACKING_DIRECTORY_H
@@ -51,8 +52,18 @@ public:
 	virtual	void*				IndexCookieForAttribute(const StringKey& name)
 									const;
 
+			void				EntriesChanged(const timespec& time);
+									// caller must hold the write lock
+
+protected:
+			timespec			_LatestTime(const timespec& time) const;
+
 private:
 			PackageDirectoryList fPackageDirectories;
+			timespec			fEntriesChangedTime;
+									// when a package activated or
+									// deactivated while mounted last added
+									// or removed an entry; { 0, 0 } if never
 };
 
 

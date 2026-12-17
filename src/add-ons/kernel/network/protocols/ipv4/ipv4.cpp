@@ -1136,8 +1136,14 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 
 	switch (option) {
 		case IP_ADD_MEMBERSHIP:
-		case IP_ADD_SOURCE_MEMBERSHIP:
 			status = filter.GetState(*groupAddr, interface, state, true);
+			break;
+
+		case IP_ADD_SOURCE_MEMBERSHIP:
+			// more sources can be added to a group joined before
+			filter.GetState(*groupAddr, interface, state, false);
+			if (state == NULL)
+				status = filter.GetState(*groupAddr, interface, state, true);
 			break;
 
 		case IP_DROP_MEMBERSHIP:
@@ -1805,20 +1811,28 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 
 	if ((buffer->msg_flags & MSG_MCAST) != 0
 		&& (protocol != NULL && protocol->multicast_loopback)) {
-		// copy an IP multicast packet to the input queue of the loopback
-		// interface
+		// Deliver a copy of an IP multicast packet to this host, as if it
+		// had been received on the interface it is sent on: group
+		// memberships are per interface, so a socket that joined the group
+		// on that interface (the default one, for INADDR_ANY) gets it.
 		net_buffer *loopbackBuffer = gBufferModule->duplicate(buffer);
 		if (loopbackBuffer == NULL)
 			return B_NO_MEMORY;
 		status_t status = B_ERROR;
 
-		// get the IPv4 loopback address
-		struct sockaddr loopbackAddress;
-		gIPv4AddressModule.get_loopback_address(&loopbackAddress);
-
-		// get the matching interface address if any
-		net_interface_address* address =
-			sDatalinkModule->get_interface_address(&loopbackAddress);
+		net_interface_address* address = NULL;
+		if (route->interface_address != NULL
+			&& route->interface_address->local != NULL) {
+			address = sDatalinkModule->get_interface_address(
+				route->interface_address->local);
+		}
+		if (address == NULL) {
+			// fall back to the loopback interface
+			struct sockaddr loopbackAddress;
+			gIPv4AddressModule.get_loopback_address(&loopbackAddress);
+			address = sDatalinkModule->get_interface_address(
+				&loopbackAddress);
+		}
 		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
 			sDatalinkModule->put_interface_address(address);
 		} else {
