@@ -15,6 +15,7 @@
 #include <Looper.h>
 
 #include <algorithm>
+#include <new>
 #include <string.h>
 
 
@@ -22,7 +23,17 @@ using std::vector;
 
 namespace BPrivate {
 
-BLooperList gLooperList;
+// The looper list must stay usable until the team is gone. exit() runs the
+// static destructors (__cxa_finalize()) while loopers in other threads still
+// lock and unlock (an application thread that a program did not quit, such as
+// SDL's, when it returns from main()), and image fini functions that run
+// after the static destructors may still use loopers (libusb-compat's
+// calls libusb_exit()). A destroyed list made IsLooperValid() read freed
+// memory: BLooper::Lock() then failed and Unlock() called the debugger with
+// "looper must be locked before proceeding". So the list lives in static
+// storage and is never destroyed.
+alignas(BLooperList) static char sLooperListStorage[sizeof(BLooperList)];
+BLooperList& gLooperList = *new(sLooperListStorage) BLooperList;
 
 
 BLooperList::BLooperList()

@@ -14,10 +14,18 @@
 #include <PthreadMutexLocker.h>
 
 
+#include <new>
+
+
 namespace BPrivate {
 
-BTokenSpace gDefaultTokens;
-	// the default token space - all handlers will go into that one
+// The default token space - all handlers will go into that one. Like the
+// looper list (see LooperList.cpp) it must stay usable while a team exits:
+// loopers in other threads and fini functions still look up their handlers
+// after exit() ran the static destructors. So it lives in static storage and
+// is never destroyed.
+alignas(BTokenSpace) static char sDefaultTokensStorage[sizeof(BTokenSpace)];
+BTokenSpace& gDefaultTokens = *new(sDefaultTokensStorage) BTokenSpace;
 
 
 static int32
