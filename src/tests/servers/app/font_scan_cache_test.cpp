@@ -193,9 +193,9 @@ write_font(const char* family)
 	}
 	replace_all(data, size, from, to, length * 2, count);
 
+	// written elsewhere first, so that the font appears in one piece
 	BString path = user_font_path(family);
-	BString temporaryPath(path);
-	temporaryPath << ".tmp";
+	BString temporaryPath("/boot/home/laneD-font.tmp");
 	FILE* target = fopen(temporaryPath.String(), "wb");
 	bool written = target != NULL && fwrite(data, 1, size, target) == size;
 	if (target != NULL)
@@ -203,7 +203,6 @@ write_font(const char* family)
 	free(data);
 	if (!written || count == 0)
 		return false;
-	// let the font appear in one piece
 	return rename(temporaryPath.String(), path.String()) == 0;
 }
 
