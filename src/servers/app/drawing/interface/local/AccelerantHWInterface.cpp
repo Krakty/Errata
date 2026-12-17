@@ -1636,10 +1636,12 @@ AccelerantHWInterface::InvalidateRegion(const BRegion& region)
 	sCollectedPage = -1;
 	status_t status = HWInterface::InvalidateRegion(region);
 	sCollectedUpdates = NULL;
-	_DrawOnDisplayPage(page, false);
 
+	// Given before drawing ends: a copy the display makes meanwhile, of
+	// something drawn earlier where this was drawn too, is redone with it.
 	if (collected.CountRects() > 0)
 		_UpdateDisplay(sCollectedPage, collected);
+	_DrawOnDisplayPage(page, false);
 	return status;
 }
 

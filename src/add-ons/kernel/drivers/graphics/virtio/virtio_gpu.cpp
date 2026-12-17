@@ -909,6 +909,90 @@ virtio_gpu_add_pending_locked(virtio_gpu_driver_info* info,
 }
 
 
+/*!	The page updates are for, as the client sees it too. Called with the
+	update lock held.
+*/
+static void
+virtio_gpu_set_shown_page_locked(virtio_gpu_driver_info* info, int32 page)
+{
+	info->shownPage = page;
+	if (info->sharedInfo != NULL)
+		atomic_set(&info->sharedInfo->shown_page, page);
+}
+
+
+/*!	Empties the damage ring the client shares with the driver, and lets
+	it start over. Called with the update lock held, while nobody gives
+	updates through it.
+*/
+static void
+virtio_gpu_reset_damage_locked(virtio_gpu_driver_info* info)
+{
+	virtio_gpu_shared_info* shared = info->sharedInfo;
+	info->damageTail = 0;
+	if (shared == NULL)
+		return;
+	for (int32 i = 0; i < VIRTIO_GPU_DAMAGE_SLOTS; i++)
+		atomic_set(&shared->damage[i].sequence, i);
+	atomic_set(&shared->damage_head, 0);
+	atomic_set(&shared->damage_idle, 0);
+}
+
+
+/*!	Queues the whole updates the client wrote to the shared damage ring,
+	as if it had given them with VIRTIO_GPU_UPDATE_DISPLAY: an update whose
+	rectangles aren't all written yet stays there until they are, so the
+	display never shows part of one. Called with the update lock held.
+*/
+static void
+virtio_gpu_take_damage_locked(virtio_gpu_driver_info* info)
+{
+	virtio_gpu_shared_info* shared = info->sharedInfo;
+	if (shared == NULL || info->explicitOwner == NULL)
+		return;
+
+	const uint32 mask = VIRTIO_GPU_DAMAGE_SLOTS - 1;
+	const uint32 tail = info->damageTail;
+	uint32 end = tail;
+	for (uint32 position = tail; position - tail < VIRTIO_GPU_DAMAGE_SLOTS;
+			position++) {
+		virtio_gpu_damage_slot& slot = shared->damage[position & mask];
+		if ((uint32)atomic_get(&slot.sequence) != position + 1)
+			break;
+		if (slot.last != 0)
+			end = position + 1;
+	}
+	if (end == tail)
+		return;
+
+	for (uint32 position = tail; position != end; position++) {
+		virtio_gpu_damage_slot& slot = shared->damage[position & mask];
+		// The client may write the slot any time: everything is read once.
+		const uint32 page = slot.page;
+		const bigtime_t time = slot.time;
+		const display_update_rect rect = slot.rect;
+		atomic_set(&slot.sequence,
+			(int32)(position + VIRTIO_GPU_DAMAGE_SLOTS));
+		if (page >= info->pageCount)
+			continue;
+
+		if (info->pendingCount == 0) {
+			info->firstPending = time;
+			info->pendingFlip = false;
+		}
+		if (page != info->shownPage) {
+			info->pendingFlip = true;
+			virtio_gpu_set_shown_page_locked(info, page);
+		}
+		if (time > info->lastPending)
+			info->lastPending = time;
+		virtio_gpu_add_pending_locked(info, &rect, 1,
+			sizeof(display_update_rect));
+	}
+	info->damageTail = end;
+}
+
+
 /*!	Puts updates the update thread took back in the queue, for the page
 	shown now. Called with the update lock held.
 */
@@ -968,14 +1052,24 @@ virtio_update_thread(void *arg)
 			continue;
 		}
 
+		virtio_gpu_take_damage_locked(info);
 		if (info->pendingCount == 0) {
 			// Nothing to show: the display stays as it is, and the next
 			// update may come at any time, as after a vertical blank.
+			// The client wakes this for one it gives in the damage ring
+			// once it sees damage_idle; one it gave before is seen here.
 			ConditionVariableEntry entry;
 			info->updateCondition.Add(&entry);
+			atomic_get_and_set(&info->sharedInfo->damage_idle, 1);
+			virtio_gpu_take_damage_locked(info);
+			if (info->pendingCount > 0) {
+				atomic_set(&info->sharedInfo->damage_idle, 0);
+				continue;
+			}
 			locker.Unlock();
 			virtio_gpu_release_retrace(info);
 			entry.Wait(B_RELATIVE_TIMEOUT, 100000);
+			atomic_set(&info->sharedInfo->damage_idle, 0);
 			continue;
 		}
 
@@ -1032,6 +1126,7 @@ virtio_update_thread(void *arg)
 		// Everything is copied from the newest page. What an older update
 		// queued is up to date there too: a client that flips draws each
 		// page again where the one before it changed.
+		virtio_gpu_take_damage_locked(info);
 		const int32 page = info->shownPage;
 		const uint32 count = info->pendingCount;
 		memcpy(updates, info->pendingUpdates,
@@ -1128,6 +1223,7 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 
 	// The thread only waits for the first update: it takes the ones that
 	// come after it along.
+	virtio_gpu_take_damage_locked(info);
 	const bool first = info->pendingCount == 0;
 	if (first) {
 		info->firstPending = system_time();
@@ -1135,7 +1231,7 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 	}
 	if (page != info->shownPage)
 		info->pendingFlip = true;
-	info->shownPage = page;
+	virtio_gpu_set_shown_page_locked(info, page);
 	info->lastPending = system_time();
 	virtio_gpu_add_pending_locked(info, rects, count,
 		sizeof(display_update_rect));
@@ -1213,6 +1309,8 @@ virtio_gpu_set_display_updates(virtio_gpu_driver_info* info,
 	if (mode == B_DISPLAY_UPDATES_EXPLICIT) {
 		if (info->explicitOwner != NULL && info->explicitOwner != handle)
 			return B_BUSY;
+		if (info->explicitOwner == NULL)
+			virtio_gpu_reset_damage_locked(info);
 		info->explicitOwner = handle;
 	} else if (mode == B_DISPLAY_UPDATES_AUTOMATIC) {
 		if (info->explicitOwner != NULL && info->explicitOwner != handle)
@@ -1299,7 +1397,7 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 		info->displayHeight = height;
 		info->displayCopyValid = false;
 		info->pageCount = mode->virtual_height / height;
-		info->shownPage = 0;
+		virtio_gpu_set_shown_page_locked(info, 0);
 		info->frameInterval = interval;
 		info->pendingCount = 0;
 	}
@@ -1765,7 +1863,8 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	info->readPage = -1;
 	info->explicitOwner = NULL;
 	info->pageCount = 1;
-	info->shownPage = 0;
+	virtio_gpu_set_shown_page_locked(info, 0);
+	virtio_gpu_reset_damage_locked(info);
 	info->frameInterval = 16667;
 	info->pendingCount = 0;
 	memset(&info->displayTimeline, 0, sizeof(info->displayTimeline));
@@ -1948,6 +2047,14 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_NOT_ALLOWED;
 			return virtio_gpu_queue_updates(info, update.page, update.rects,
 				update.count);
+		}
+
+		case VIRTIO_GPU_DAMAGE_GIVEN:
+		{
+			if (info->explicitOwner != handle)
+				return B_NOT_ALLOWED;
+			info->updateCondition.NotifyAll();
+			return B_OK;
 		}
 
 		case VIRTIO_GPU_SET_DISPLAY_UPDATES:

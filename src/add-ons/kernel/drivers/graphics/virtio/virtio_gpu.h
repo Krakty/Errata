@@ -176,6 +176,9 @@ typedef struct {
 													// queued update came
 	bigtime_t				lastPending;			// and the newest
 	bool					pendingFlip;			// a whole new page
+	uint32					damageTail;				// the next position to
+													// take from the shared
+													// damage ring
 	int32					readPage;				// -1, or the page the device
 													// is being given
 	ConditionVariable		readCondition;

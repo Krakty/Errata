@@ -212,10 +212,69 @@ virtio_gpu_accelerant_retrace_semaphore()
 /*!	Passes the rectangles to the driver, which copies them from the page to
 	the display. More than fit into one call are merged into their bounds.
 */
+/*!	Writes an update of the page shown to the damage ring in the shared
+	info: see virtio_gpu_shared_info. Returns false if it doesn't fit, or is
+	for another page; it is then given with an ioctl.
+*/
+static bool
+give_damage(uint32 page, const display_update_rect* rects, uint32 count)
+{
+	virtio_gpu_shared_info* shared = gInfo->shared_info;
+	if (!gInfo->explicit_updates || count == 0
+		|| count > VIRTIO_GPU_DAMAGE_SLOTS / 4
+		|| (int32)page != atomic_get(&shared->shown_page)) {
+		return false;
+	}
+
+	const uint32 mask = VIRTIO_GPU_DAMAGE_SLOTS - 1;
+	uint32 head;
+	while (true) {
+		head = (uint32)atomic_get(&shared->damage_head);
+		bool free = true;
+		for (uint32 i = 0; i < count; i++) {
+			const int32 sequence
+				= atomic_get(&shared->damage[(head + i) & mask].sequence);
+			if (sequence != (int32)(head + i)) {
+				free = false;
+				if ((int32)(sequence - (int32)(head + i)) < 0)
+					return false;
+						// the driver hasn't taken it yet: the ring is full
+				break;
+			}
+		}
+		if (!free)
+			continue;
+			// another thread took it meanwhile
+		if ((uint32)atomic_test_and_set(&shared->damage_head,
+				(int32)(head + count), (int32)head) == head) {
+			break;
+		}
+	}
+
+	const bigtime_t now = system_time();
+	for (uint32 i = 0; i < count; i++) {
+		virtio_gpu_damage_slot& slot = shared->damage[(head + i) & mask];
+		slot.page = page;
+		slot.last = i == count - 1;
+		slot.time = now;
+		slot.rect = rects[i];
+		// a full barrier: the driver may only see it written, and this has
+		// to see damage_idle after it does
+		atomic_get_and_set(&slot.sequence, (int32)(head + i + 1));
+	}
+	if (atomic_get(&shared->damage_idle) != 0)
+		ioctl(gInfo->device, VIRTIO_GPU_DAMAGE_GIVEN, NULL, 0);
+	return true;
+}
+
+
 status_t
 virtio_gpu_accelerant_update_display(uint32 page, const display_update_rect* rects,
 	uint32 count)
 {
+	if (give_damage(page, rects, count))
+		return B_OK;
+
 	virtio_gpu_update_display update;
 	update.page = page;
 	if (count <= VIRTIO_GPU_MAX_UPDATE_RECTS) {
