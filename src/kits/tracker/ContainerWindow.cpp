@@ -1496,7 +1496,7 @@ BContainerWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kSelectMatchingEntries:
-			PoseView()->SelectMatchingEntries(message);
+			PoseView()->SelectMatchingEntriesWhenAdded(message);
 			break;
 
 		case kFindButton:
