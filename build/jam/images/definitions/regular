@@ -153,6 +153,7 @@ rule HaikuImageGetPrivateSystemLibs
 
 
 SYSTEM_SERVERS += [ FFilterByBuildFeatures
+	guest_agent
 	mail_daemon
 	media_addon_server
 	media_server
