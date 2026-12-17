@@ -322,10 +322,14 @@ VirtioQueue::Interrupt()
 	CALLED();
 
 	while (true) {
+		uint16 consumedBefore;
+		uint16 completedBefore;
 		{
 			InterruptsSpinLocker locker(fLock);
 			if (!fDriverDisabledInterrupts)
 				_SetInterruptsEnabled(false);
+			consumedBefore = fRingUsedIndex;
+			completedBefore = used_index(fRing);
 		}
 
 		if (fCallback != NULL)
@@ -347,8 +351,17 @@ VirtioQueue::Interrupt()
 		// wrote those before this reads the index. Either the device sees
 		// interrupts enabled and raises one, or this sees what is left and
 		// runs the callback again, which then also moves used_event on.
+		//
+		// Drivers that only wake a thread from the callback, and dequeue
+		// there (like the balloon), leave what they were called for in the
+		// ring: do not spin on that in interrupt context. Run the callback
+		// again only if it consumed something, or if the device completed
+		// more while it ran.
 		memory_full_barrier();
-		if (fCallback == NULL || used_index(fRing) == fRingUsedIndex)
+		const uint16 completed = used_index(fRing);
+		if (fCallback == NULL || completed == fRingUsedIndex
+			|| (fRingUsedIndex == consumedBefore
+				&& completed == completedBefore))
 			return B_OK;
 	}
 }

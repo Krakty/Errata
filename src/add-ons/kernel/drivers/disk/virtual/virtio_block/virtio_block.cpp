@@ -721,7 +721,16 @@ do_io(virtio_block_driver_info* info, io_request* request)
 
 	IOBuffer* buffer = request->Buffer();
 	const uint32 blockSize = info->block_size;
+	if (request->Length() == 0) {
+		request->SetTransferredBytes(false, 0);
+		request->SetStatusAndNotify(B_OK);
+		return B_OK;
+	}
+
+	// (copying from another team's memory needs it locked, though)
 	if (!buffer->IsPhysical() && request->Length() <= kSmallRequestSize
+		&& (!buffer->IsUser()
+			|| request->TeamID() == team_get_current_team_id())
 		&& (request->Offset() % blockSize) == 0
 		&& (request->Length() % blockSize) == 0) {
 		status_t status = do_small_io(info, request);
@@ -840,6 +849,10 @@ virtio_block_trim(virtio_block_driver_info* info, fs_trim_data* trimData)
 	maxSectors = std::min(maxSectors, (uint64)UINT32_MAX);
 	// whole blocks only
 	maxSectors -= maxSectors % (info->block_size / VIRTIO_SECTOR_SIZE);
+	if (maxSectors == 0) {
+		// the device cannot take a single block at once
+		return B_NOT_SUPPORTED;
+	}
 	if (maxSegments == 0)
 		maxSegments = 1;
 	maxSegments = std::min(maxSegments, (uint32)MAX_TRIM_SEGMENTS);
@@ -1035,13 +1048,14 @@ virtio_block_init_device(void* _info, void** _cookie)
 
 	// Data segments per request: the device limit, and what an indirect
 	// table (256 entries, two of them for header and status) holds.
-	uint32 maxSegments = 254;
+	// A device that does not state its limit gets one data segment.
+	uint32 maxSegments = 1;
 	if ((info->features & VIRTIO_BLK_F_SEG_MAX) != 0) {
 		if (info->config.seg_max == 0) {
 			ERROR("invalid zero maximum segment count\n");
 			return B_BAD_DATA;
 		}
-		maxSegments = std::min(maxSegments, info->config.seg_max);
+		maxSegments = std::min((uint32)254, info->config.seg_max);
 	}
 	info->virtio->set_indirect_size(info->virtio_device, maxSegments + 2);
 
@@ -1074,9 +1088,9 @@ virtio_block_init_device(void* _info, void** _cookie)
 		info->queues[i].freeSlots = NULL;
 	}
 
-	// Without indirect descriptors, a request takes header, status, and
-	// data descriptors from the ring.
-	if ((info->features & VIRTIO_FEATURE_RING_INDIRECT_DESC) == 0) {
+	// A descriptor chain, indirect or not, must not be longer than the
+	// queue; it holds header, status, and data descriptors.
+	{
 		uint16 ringSize = info->virtio->queue_size(virtioQueues[0]);
 		if (ringSize <= 2) {
 			ERROR("virtqueue size %u is too small\n", ringSize);

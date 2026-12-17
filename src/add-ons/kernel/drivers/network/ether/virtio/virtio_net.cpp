@@ -288,6 +288,12 @@ parse_headers(net_buffer* buffer, packet_headers& headers)
 		headers.protocol = ip->ip_p;
 		headers.l4Offset = offset + ip->ip_hl * 4;
 		hash = ip->ip_src.s_addr ^ ip->ip_dst.s_addr;
+		if ((ntohs(ip->ip_off) & (IP_MF | IP_OFFMASK)) != 0) {
+			// A fragment: only the first has the ports, and none can be
+			// checksummed alone. Hash the addresses only, so that all
+			// fragments of a datagram take the same queue.
+			headers.protocol = IPPROTO_FRAGMENT;
+		}
 	} else if (headers.etherType == ETHER_TYPE_IPV6) {
 		const struct ip6_hdr* ip6 = (const struct ip6_hdr*)(bytes + offset);
 		if (offset + sizeof(struct ip6_hdr) > length)
@@ -758,9 +764,12 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 	uint32 entryCount = 1;
 	net_buffer* source = buffer;
 	net_buffer* compacted = NULL;
+	// a descriptor chain must not be longer than the queue
+	const uint32 maxSegments = min_c((uint32)MAX_TX_SEGMENTS,
+		(uint32)queue->slotCount - 1);
 	while (true) {
 		status_t status = B_BUFFER_OVERFLOW;
-		if (sBufferModule->count_iovecs(source) <= MAX_TX_SEGMENTS) {
+		if (sBufferModule->count_iovecs(source) <= maxSegments) {
 			uint32 vecCount = sBufferModule->get_iovecs(source, vecs,
 				MAX_TX_SEGMENTS);
 			entryCount = 1;
@@ -768,7 +777,7 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 			for (uint32 i = 0; i < vecCount && status == B_OK; i++) {
 				if (vecs[i].iov_len == 0)
 					continue;
-				uint32 count = MAX_TX_SEGMENTS + 1 - entryCount;
+				uint32 count = maxSegments + 1 - entryCount;
 				if (count == 0) {
 					status = B_BUFFER_OVERFLOW;
 					break;
@@ -795,10 +804,16 @@ virtio_net_send(virtio_net_driver_info* info, net_buffer* buffer)
 		source = compacted;
 	}
 
+	// Without indirect descriptors, the packet takes a ring descriptor per
+	// segment, and the ring may run out of them before the slots do.
+	const uint16 descriptorsNeeded
+		= (info->features & VIRTIO_FEATURE_RING_INDIRECT_DESC) != 0
+			&& entryCount > 1 ? 1 : entryCount;
 	MutexLocker locker(queue->lock);
 
 	tx_queue_reclaim(queue);
-	while (queue->freeCount == 0) {
+	while (queue->freeCount == 0
+		|| info->virtio->queue_free_count(queue->queue) < descriptorsNeeded) {
 		if (info->nonblocking || atomic_get(&info->closed) != 0) {
 			if (compacted != NULL)
 				sBufferModule->free(compacted);
@@ -1098,18 +1113,26 @@ virtio_net_init_device(void* _info, void** _cookie)
 		return status;
 	}
 
+	// Both arrays are cleared before anything can fail, so that the error
+	// path only sees initialized queues.
 	info->rxQueues = new(std::nothrow) rx_queue[maxPairs];
-	info->txQueues = new(std::nothrow) tx_queue[maxPairs];
-	if (info->rxQueues == NULL || info->txQueues == NULL) {
+	if (info->rxQueues == NULL) {
 		status = B_NO_MEMORY;
 		goto err;
 	}
 	for (uint32 i = 0; i < maxPairs; i++) {
 		memset((void*)&info->rxQueues[i], 0, sizeof(rx_queue));
+		info->rxQueues[i].queue = virtioQueues[i * 2];
+	}
+	info->txQueues = new(std::nothrow) tx_queue[maxPairs];
+	if (info->txQueues == NULL) {
+		status = B_NO_MEMORY;
+		goto err;
+	}
+	for (uint32 i = 0; i < maxPairs; i++) {
 		memset((void*)&info->txQueues[i], 0, sizeof(tx_queue));
 		info->txQueues[i].headerArea = -1;
 		info->txQueues[i].done = -1;
-		info->rxQueues[i].queue = virtioQueues[i * 2];
 		info->txQueues[i].queue = virtioQueues[i * 2 + 1];
 	}
 	if ((info->features & VIRTIO_NET_F_CTRL_VQ) != 0)
@@ -1351,9 +1374,11 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			if (info->promiscuous == (value != 0))
 				return B_OK;
-			info->promiscuous = value != 0;
-			return virtio_net_set_rx_mode(info, VIRTIO_NET_CTRL_RX_PROMISC,
-				value != 0);
+			status_t status = virtio_net_set_rx_mode(info,
+				VIRTIO_NET_CTRL_RX_PROMISC, value != 0);
+			if (status == B_OK)
+				info->promiscuous = value != 0;
+			return status;
 		}
 		case ETHER_NONBLOCK:
 		{
