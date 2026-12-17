@@ -153,7 +153,7 @@ find_route(net_domain* _domain, const sockaddr* address)
 {
 	net_domain_private* domain = (net_domain_private*)_domain;
 
-	// find last matching route
+	// Find the first matching route with a link.
 
 	RouteList::Iterator iterator = domain->routes.GetIterator();
 	net_route_private* candidate = NULL;
@@ -515,6 +515,27 @@ add_route(struct net_domain* _domain, const struct net_route* newRoute)
 		// we can insert it before that route.
 		if (domain->address_module->first_mask_bit(before->mask)
 				> domain->address_module->first_mask_bit(route->mask))
+			break;
+
+		// A local host route must also precede a connected /128.
+		if (domain->family == AF_INET6 && route->mask == NULL
+			&& (route->flags & RTF_LOCAL) != 0 && before->mask != NULL)
+			break;
+
+		// SLAAC can install an on-link route before the address passes
+		// duplicate address detection. Prefer the connected route with
+		// an in-prefix source once available on the same interface.
+		if (domain->family == AF_INET6 && route->flags == 0
+			&& before->flags == RTF_STATIC && route->mask != NULL
+			&& route->interface_address->interface
+				== before->interface_address->interface
+			&& domain->address_module->equal_addresses(route->mask, before->mask)
+			&& domain->address_module->equal_addresses(route->destination,
+				before->destination)
+			&& domain->address_module->equal_masked_addresses(
+				route->interface_address->local, route->destination, route->mask)
+			&& !domain->address_module->equal_masked_addresses(
+				before->interface_address->local, route->destination, route->mask))
 			break;
 
 		if ((route->flags & RTF_DEFAULT) != 0

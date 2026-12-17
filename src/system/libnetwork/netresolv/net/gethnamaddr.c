@@ -695,8 +695,7 @@ gethostbyaddr_r(const void *addr, int len, int af,
 	_DIAGASSERT(addr != NULL);
 
 	if (af == AF_INET6 && len == NS_IN6ADDRSZ &&
-	    (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)addr) ||
-	     IN6_IS_ADDR_SITELOCAL((const struct in6_addr *)addr))) {
+	    IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)addr)) {
 		*he = HOST_NOT_FOUND;
 		return NULL;
 	}
