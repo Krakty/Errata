@@ -30,13 +30,58 @@ struct check_index {
 };
 
 
+/*!	A block run of a data stream that the repair has to deal with, once the
+	block bitmap is right: an invalid one, where the stream is cut off, or
+	one that shares blocks with another node, which gets a copy of its own.
+	The run is found again through its place in the stream: \a where, and
+	\a index (and \a subIndex) in the array the run is in.
+*/
+struct stream_repair {
+	ino_t		inode;
+	block_run	run;
+	off_t		offset;
+		// where the run's data begins in the stream
+	uint8		kind;
+	uint8		where;
+	int32		index;
+	int32		subIndex;
+	uint8*		own;
+		// a copy: the blocks of the run no other node uses
+};
+
+enum {
+	kRepairCut = 0,
+	kRepairCopy
+};
+
+enum {
+	kStreamDirect = 0,
+		// data->direct[index]
+	kStreamIndirectArray,
+		// data->indirect
+	kStreamIndirect,
+		// entry index of the indirect array
+	kStreamDoubleArray,
+		// data->double_indirect
+	kStreamDoubleArrayEntry,
+		// entry index of the double indirect array
+	kStreamDouble
+		// entry subIndex of the array in entry index of the double indirect
+		// array
+};
+
+
 CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
 	fChangedBitmap(NULL),
 	fSkipInode(-1),
-	fRecoveredOrphans(0)
+	fRecoveredOrphans(0),
+	fRepairs(NULL),
+	fRepairCount(0),
+	fRepairCapacity(0),
+	fStopStream(false)
 {
 }
 
@@ -45,6 +90,7 @@ CheckVisitor::~CheckVisitor()
 {
 	free(fCheckBitmap);
 	free(fChangedBitmap);
+	_FreeRepairs();
 }
 
 
@@ -218,7 +264,14 @@ CheckVisitor::WriteBackCheckBitmap()
 			}
 			transaction.Done();
 		}
+
+		// The allocator still has the free ranges of the bitmap as it was;
+		// blocks that were missing in it might be handed out again.
+		GetVolume()->Allocator().RescanGroups();
 	}
+
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
+		_RepairStreams();
 
 	return B_OK;
 }
@@ -740,6 +793,7 @@ CheckVisitor::StopChecking()
 		FATAL(("CheckVisitor didn't run through\n"));
 
 	_FreeIndices();
+	_FreeRepairs();
 
 	free(fChangedBitmap);
 	fChangedBitmap = NULL;
@@ -1103,18 +1157,27 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 	}
 
 	data_stream* data = &inode->Node().data;
+	uint32 blockShift = GetVolume()->BlockShift();
+
+	// When the stream is repaired, it ends before its first invalid run
+	// (_CheckStreamRun() sets fStopStream): the blocks after it are not
+	// marked, and become free.
+	fStopStream = false;
 
 	// check the direct range
 
 	if (data->max_direct_range) {
+		off_t offset = 0;
 		for (int32 i = 0; i < NUM_DIRECT_BLOCKS; i++) {
 			if (data->direct[i].IsZero())
 				break;
 
-			status = _CheckAllocated(data->direct[i], "direct");
-			if (status < B_OK)
+			status = _CheckStreamRun(inode, data->direct[i], "direct",
+				kStreamDirect, i, 0, offset);
+			if (status < B_OK || fStopStream)
 				return status;
 
+			offset += (off_t)data->direct[i].Length() << blockShift;
 			Control().stats.direct_block_runs++;
 			Control().stats.blocks_in_direct
 				+= data->direct[i].Length();
@@ -1126,11 +1189,13 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 	// check the indirect range
 
 	if (data->max_indirect_range) {
-		status = _CheckAllocated(data->indirect, "indirect");
-		if (status != B_OK)
+		status = _CheckStreamRun(inode, data->indirect, "indirect",
+			kStreamIndirectArray, 0, 0, data->MaxDirectRange());
+		if (status != B_OK || fStopStream)
 			return status;
 
 		off_t block = GetVolume()->ToBlock(data->indirect);
+		off_t offset = data->MaxDirectRange();
 
 		for (int32 i = 0; i < data->indirect.Length(); i++) {
 			status = cached.SetTo(block + i);
@@ -1144,13 +1209,16 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 				if (runs[index].IsZero())
 					break;
 
-				status = _CheckAllocated(runs[index], "indirect->run");
-				if (status < B_OK)
+				block_run run = runs[index];
+				status = _CheckStreamRun(inode, run, "indirect->run",
+					kStreamIndirect, i * runsPerBlock + index, 0, offset);
+				if (status < B_OK || fStopStream)
 					return status;
 
+				offset += (off_t)run.Length() << blockShift;
 				Control().stats.indirect_block_runs++;
 				Control().stats.blocks_in_indirect
-					+= runs[index].Length();
+					+= run.Length();
 			}
 			Control().stats.indirect_array_blocks++;
 
@@ -1162,11 +1230,17 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 	// check the double indirect range
 
 	if (data->max_double_indirect_range) {
-		status = _CheckAllocated(data->double_indirect, "double indirect");
-		if (status != B_OK)
+		status = _CheckStreamRun(inode, data->double_indirect,
+			"double indirect", kStreamDoubleArray, 0, 0,
+			data->MaxIndirectRange());
+		if (status != B_OK || fStopStream)
 			return status;
 
-		int32 runsPerBlock = runs_per_block(GetVolume()->BlockSize());
+		int32 runsPerBlock;
+		int32 directSize;
+		int32 indirectSize;
+		get_double_indirect_sizes(data->double_indirect.Length(),
+			GetVolume()->BlockSize(), runsPerBlock, directSize, indirectSize);
 		int32 runsPerArray = runsPerBlock * data->double_indirect.Length();
 
 		CachedBlock cachedDirect(GetVolume());
@@ -1185,8 +1259,11 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 			if (indirect.IsZero())
 				return B_OK;
 
-			status = _CheckAllocated(indirect, "double indirect->runs");
-			if (status != B_OK)
+			off_t indirectOffset = data->MaxIndirectRange()
+				+ (off_t)indirectIndex * indirectSize;
+			status = _CheckStreamRun(inode, indirect, "double indirect->runs",
+				kStreamDoubleArrayEntry, indirectIndex, 0, indirectOffset);
+			if (status != B_OK || fStopStream)
 				return status;
 
 			int32 maxIndex
@@ -1203,17 +1280,20 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 
 				do {
 					// are we finished yet?
-					if (runs[index % runsPerBlock].IsZero())
+					block_run run = runs[index % runsPerBlock];
+					if (run.IsZero())
 						return B_OK;
 
-					status = _CheckAllocated(runs[index % runsPerBlock],
-						"double indirect->runs->run");
-					if (status != B_OK)
+					status = _CheckStreamRun(inode, run,
+						"double indirect->runs->run", kStreamDouble,
+						indirectIndex, index,
+						indirectOffset + (off_t)index * directSize);
+					if (status != B_OK || fStopStream)
 						return status;
 
 					Control().stats.double_indirect_block_runs++;
 					Control().stats.blocks_in_double_indirect
-						+= runs[index % runsPerBlock].Length();
+						+= run.Length();
 				} while ((++index % runsPerBlock) != 0);
 			}
 
@@ -1221,6 +1301,474 @@ CheckVisitor::_CheckInodeBlocks(Inode* inode, const char* name)
 		}
 	}
 
+	return B_OK;
+}
+
+
+/*!	Checks a block run of the data stream of \a inode, as _CheckAllocated()
+	does. When errors are to be fixed, it remembers what the repair has to
+	do: cut the stream before a run that is invalid (and sets fStopStream),
+	or give the node a copy of a run whose blocks another node uses as well.
+*/
+status_t
+CheckVisitor::_CheckStreamRun(Inode* inode, block_run run, const char* type,
+	uint8 where, int32 index, int32 subIndex, off_t offset)
+{
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) == 0
+		|| GetVolume()->IsReadOnly()) {
+		return _CheckAllocated(run, type);
+	}
+
+	stream_repair repair;
+	repair.inode = inode->ID();
+	repair.run = run;
+	repair.offset = offset;
+	repair.where = where;
+	repair.index = index;
+	repair.subIndex = subIndex;
+	repair.own = NULL;
+
+	if (!GetVolume()->Allocator().IsValidBlockRun(run, type)) {
+		Control().errors |= BFS_INVALID_BLOCK_RUN;
+		repair.kind = kRepairCut;
+		_AddRepair(repair);
+		fStopStream = true;
+		return B_OK;
+	}
+
+	off_t start = GetVolume()->ToBlock(run);
+	uint16 length = run.Length();
+	bool shared = false;
+	for (uint16 i = 0; i < length && !shared; i++)
+		shared = _CheckBitmapIsUsedAt(start + i);
+	if (!shared)
+		return _CheckAllocated(run, type);
+
+	repair.own = (uint8*)calloc(1, (length + 7) / 8);
+	for (uint16 i = 0; i < length && repair.own != NULL; i++) {
+		if (!_CheckBitmapIsUsedAt(start + i))
+			repair.own[i / 8] |= 1 << (i % 8);
+	}
+
+	status_t status = _CheckAllocated(run, type);
+	if (status != B_OK || repair.own == NULL) {
+		free(repair.own);
+		return status;
+	}
+
+	repair.kind = kRepairCopy;
+	if (_AddRepair(repair) != B_OK)
+		free(repair.own);
+	return B_OK;
+}
+
+
+status_t
+CheckVisitor::_AddRepair(const stream_repair& repair)
+{
+	if (fRepairCount == fRepairCapacity) {
+		int32 capacity = fRepairCapacity == 0 ? 16 : fRepairCapacity * 2;
+		stream_repair* repairs = (stream_repair*)realloc(fRepairs,
+			capacity * sizeof(stream_repair));
+		if (repairs == NULL)
+			return B_NO_MEMORY;
+		fRepairs = repairs;
+		fRepairCapacity = capacity;
+	}
+	fRepairs[fRepairCount++] = repair;
+	return B_OK;
+}
+
+
+void
+CheckVisitor::_FreeRepairs()
+{
+	for (int32 i = 0; i < fRepairCount; i++)
+		free(fRepairs[i].own);
+	free(fRepairs);
+	fRepairs = NULL;
+	fRepairCount = fRepairCapacity = 0;
+}
+
+
+/*!	Finds the entry of the data stream of \a inode that \a repair refers
+	to, writable in \a transaction if that is given. The entry is either in
+	the inode, or in the block \a cached is set to.
+*/
+status_t
+CheckVisitor::_StreamEntry(Transaction* transaction, Inode* inode,
+	const stream_repair& repair, CachedBlock& cached, block_run** _entry)
+{
+	Volume* volume = GetVolume();
+	BlockAllocator& allocator = volume->Allocator();
+	data_stream* data = &inode->Node().data;
+	int32 runsPerBlock = runs_per_block(volume->BlockSize());
+
+	block_run array;
+	int32 index = repair.index;
+
+	switch (repair.where) {
+		case kStreamDirect:
+			if (index >= NUM_DIRECT_BLOCKS)
+				return B_BAD_VALUE;
+			*_entry = &data->direct[index];
+			return B_OK;
+		case kStreamIndirectArray:
+			*_entry = &data->indirect;
+			return B_OK;
+		case kStreamDoubleArray:
+			*_entry = &data->double_indirect;
+			return B_OK;
+
+		case kStreamIndirect:
+			array = data->indirect;
+			break;
+		case kStreamDoubleArrayEntry:
+			array = data->double_indirect;
+			break;
+		case kStreamDouble:
+		{
+			if (data->double_indirect.IsZero()
+				|| !allocator.IsValidBlockRun(data->double_indirect)
+				|| repair.index / runsPerBlock
+					>= data->double_indirect.Length()) {
+				return B_ENTRY_NOT_FOUND;
+			}
+			status_t status = cached.SetTo(
+				volume->ToBlock(data->double_indirect)
+					+ repair.index / runsPerBlock);
+			if (status != B_OK)
+				return status;
+			array = ((const block_run*)cached.Block())[
+				repair.index % runsPerBlock];
+			index = repair.subIndex;
+			break;
+		}
+		default:
+			return B_BAD_VALUE;
+	}
+
+	if (array.IsZero() || !allocator.IsValidBlockRun(array)
+		|| index / runsPerBlock >= array.Length()) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	off_t block = volume->ToBlock(array) + index / runsPerBlock;
+	status_t status = transaction != NULL
+		? cached.SetToWritable(*transaction, block)
+		: cached.SetTo(block);
+	if (status != B_OK)
+		return status;
+
+	*_entry = (block_run*)cached.WritableBlock() + index % runsPerBlock;
+	return B_OK;
+}
+
+
+/*!	Clears the entries of the block run array \a array from \a first on. */
+status_t
+CheckVisitor::_ClearEntries(Transaction& transaction, block_run array,
+	int32 first)
+{
+	Volume* volume = GetVolume();
+	if (array.IsZero() || !volume->Allocator().IsValidBlockRun(array))
+		return B_OK;
+
+	int32 runsPerBlock = runs_per_block(volume->BlockSize());
+	for (int32 i = first / runsPerBlock; i < array.Length(); i++) {
+		CachedBlock cached(volume);
+		status_t status = cached.SetToWritable(transaction,
+			volume->ToBlock(array) + i);
+		if (status != B_OK)
+			return status;
+
+		int32 start = i == first / runsPerBlock ? first % runsPerBlock : 0;
+		memset((block_run*)cached.WritableBlock() + start, 0,
+			(runsPerBlock - start) * sizeof(block_run));
+	}
+	return B_OK;
+}
+
+
+/*!	Repairs the data streams the check found broken, now that the block
+	bitmap is right: first cuts off streams before their invalid runs, then
+	gives nodes copies of the runs they share with others.
+*/
+status_t
+CheckVisitor::_RepairStreams()
+{
+	if (fRepairCount == 0)
+		return B_OK;
+
+	int32 cut = 0;
+	int32 copied = 0;
+	for (int32 i = 0; i < fRepairCount; i++) {
+		if (fRepairs[i].kind == kRepairCut && _CutStream(fRepairs[i]) == B_OK)
+			cut++;
+	}
+	for (int32 i = 0; i < fRepairCount; i++) {
+		if (fRepairs[i].kind == kRepairCopy
+			&& _CopyRun(fRepairs[i]) == B_OK) {
+			copied++;
+		}
+	}
+
+	INFORM(("check: %" B_PRId32 " streams cut at an invalid block run, %"
+		B_PRId32 " shared block runs copied\n", cut, copied));
+
+	_FreeRepairs();
+	return B_OK;
+}
+
+
+/*!	Ends the data stream of a node before its invalid block run. The runs
+	after it were not marked in the check bitmap, so they are free already.
+*/
+status_t
+CheckVisitor::_CutStream(const stream_repair& repair)
+{
+	Volume* volume = GetVolume();
+	Vnode vnode(volume, repair.inode);
+	Inode* inode;
+	status_t status = vnode.Get(&inode);
+	if (status != B_OK) {
+		FATAL(("check: could not open node %" B_PRIdINO " to cut its "
+			"stream: %s\n", repair.inode, strerror(status)));
+		return status;
+	}
+
+	Transaction transaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(transaction);
+
+	CachedBlock cached(volume);
+	block_run* entry;
+	status = _StreamEntry(&transaction, inode, repair, cached, &entry);
+	if (status != B_OK || *entry != repair.run) {
+		FATAL(("check: node %" B_PRIdINO ": the invalid block run is gone"
+			"\n", repair.inode));
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	data_stream* data = &inode->Node().data;
+	off_t offset = repair.offset;
+	int32 index = repair.index;
+
+	switch (repair.where) {
+		case kStreamDirect:
+			memset(&data->direct[index], 0,
+				(NUM_DIRECT_BLOCKS - index) * sizeof(block_run));
+			data->max_direct_range = HOST_ENDIAN_TO_BFS_INT64(offset);
+			memset(&data->indirect, 0, sizeof(block_run));
+			data->max_indirect_range = 0;
+			memset(&data->double_indirect, 0, sizeof(block_run));
+			data->max_double_indirect_range = 0;
+			break;
+
+		case kStreamIndirectArray:
+			memset(&data->indirect, 0, sizeof(block_run));
+			data->max_indirect_range = 0;
+			memset(&data->double_indirect, 0, sizeof(block_run));
+			data->max_double_indirect_range = 0;
+			break;
+
+		case kStreamIndirect:
+			cached.Unset();
+			status = _ClearEntries(transaction, data->indirect, index);
+			data->max_indirect_range = HOST_ENDIAN_TO_BFS_INT64(offset);
+			memset(&data->double_indirect, 0, sizeof(block_run));
+			data->max_double_indirect_range = 0;
+			break;
+
+		case kStreamDoubleArray:
+			memset(&data->double_indirect, 0, sizeof(block_run));
+			data->max_double_indirect_range = 0;
+			break;
+
+		case kStreamDoubleArrayEntry:
+			cached.Unset();
+			status = _ClearEntries(transaction, data->double_indirect, index);
+			data->max_double_indirect_range
+				= HOST_ENDIAN_TO_BFS_INT64(offset);
+			break;
+
+		case kStreamDouble:
+		{
+			// the rest of this array, and the arrays after it
+			cached.Unset();
+			int32 runsPerBlock = runs_per_block(volume->BlockSize());
+			CachedBlock arrayBlock(volume);
+			status = arrayBlock.SetTo(volume->ToBlock(data->double_indirect)
+				+ index / runsPerBlock);
+			if (status == B_OK) {
+				block_run array = ((const block_run*)arrayBlock.Block())[
+					index % runsPerBlock];
+				arrayBlock.Unset();
+				status = _ClearEntries(transaction, array, repair.subIndex);
+			}
+			if (status == B_OK) {
+				status = _ClearEntries(transaction, data->double_indirect,
+					index + 1);
+			}
+			data->max_double_indirect_range
+				= HOST_ENDIAN_TO_BFS_INT64(offset);
+			break;
+		}
+	}
+	if (status != B_OK)
+		return status;
+
+	off_t oldSize = data->Size();
+	if (oldSize > offset)
+		data->size = HOST_ENDIAN_TO_BFS_INT64(offset);
+
+	status = inode->WriteBack(transaction);
+	if (status != B_OK)
+		return status;
+	status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	if (inode->FileCache() != NULL)
+		file_cache_set_size(inode->FileCache(), data->Size());
+	if (inode->Map() != NULL) {
+		file_map_set_size(inode->Map(), data->Size());
+		file_map_invalidate(inode->Map(), 0, oldSize);
+	}
+
+	INFORM(("check: node %" B_PRIdINO " had an invalid block run (%"
+		B_PRId32 ", %u, %u): it ends at %" B_PRIdOFF " now\n", repair.inode,
+		repair.run.AllocationGroup(), repair.run.Start(), repair.run.Length(),
+		offset));
+	return B_OK;
+}
+
+
+/*!	Gives a node a copy of a block run it shares with another node, and
+	frees the blocks of the run only it used.
+*/
+status_t
+CheckVisitor::_CopyRun(const stream_repair& repair)
+{
+	Volume* volume = GetVolume();
+	BlockAllocator& allocator = volume->Allocator();
+	Vnode vnode(volume, repair.inode);
+	Inode* inode;
+	status_t status = vnode.Get(&inode);
+	if (status != B_OK) {
+		FATAL(("check: could not open node %" B_PRIdINO " to copy its shared "
+			"blocks: %s\n", repair.inode, strerror(status)));
+		return status;
+	}
+
+	// Arrays of block runs, and the streams of directories (B+tree nodes),
+	// are in the block cache; file data is not
+	bool metadata = repair.where == kStreamIndirectArray
+		|| repair.where == kStreamDoubleArray
+		|| repair.where == kStreamDoubleArrayEntry
+		|| inode->IsContainer() || inode->IsAttributeDirectory()
+		|| inode->IsIndex();
+	if (!metadata && inode->FileCache() != NULL)
+		file_cache_sync(inode->FileCache());
+
+	Transaction transaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(transaction);
+
+	CachedBlock cached(volume);
+	block_run* entry;
+	status = _StreamEntry(NULL, inode, repair, cached, &entry);
+	if (status != B_OK || *entry != repair.run)
+		return B_ENTRY_NOT_FOUND;
+	cached.Unset();
+
+	uint16 length = repair.run.Length();
+	block_run copy;
+	status = allocator.AllocateBlocks(transaction,
+		inode->BlockRun().AllocationGroup(), 0, length, length, copy);
+	if (status != B_OK) {
+		FATAL(("check: no room to copy the shared block run (%" B_PRId32
+			", %u, %u) of node %" B_PRIdINO ": %s\n",
+			repair.run.AllocationGroup(), repair.run.Start(), length,
+			repair.inode, strerror(status)));
+		return status;
+	}
+
+	off_t from = volume->ToBlock(repair.run);
+	off_t to = volume->ToBlock(copy);
+	if (metadata) {
+		for (uint16 i = 0; i < length; i++) {
+			CachedBlock source(volume);
+			CachedBlock target(volume);
+			status = source.SetTo(from + i);
+			if (status == B_OK)
+				status = target.SetToWritable(transaction, to + i, true);
+			if (status != B_OK)
+				return status;
+			memcpy(target.WritableBlock(), source.Block(),
+				volume->BlockSize());
+		}
+	} else {
+		size_t bufferSize = 64 * 1024;
+		uint8* buffer = (uint8*)malloc(bufferSize);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		off_t size = (off_t)length << volume->BlockShift();
+		off_t fromPos = from << volume->BlockShift();
+		off_t toPos = to << volume->BlockShift();
+		for (off_t done = 0; done < size && status == B_OK;) {
+			size_t chunk = (size_t)min_c((off_t)bufferSize, size - done);
+			if (read_pos(volume->Device(), fromPos + done, buffer, chunk)
+					!= (ssize_t)chunk
+				|| write_pos(volume->Device(), toPos + done, buffer, chunk)
+					!= (ssize_t)chunk) {
+				status = B_IO_ERROR;
+			}
+			done += chunk;
+		}
+		free(buffer);
+		if (status != B_OK)
+			return status;
+		// the copy has to be on disk before the stream points to it
+		ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE);
+	}
+
+	status = _StreamEntry(&transaction, inode, repair, cached, &entry);
+	if (status != B_OK)
+		return status;
+	*entry = copy;
+	cached.Unset();
+	status = inode->WriteBack(transaction);
+	if (status != B_OK)
+		return status;
+
+	// free the blocks of the old run nobody else uses
+	int32 group = repair.run.AllocationGroup();
+	uint16 start = repair.run.Start();
+	for (uint16 i = 0; i < length;) {
+		if ((repair.own[i / 8] & (1 << (i % 8))) == 0) {
+			i++;
+			continue;
+		}
+		uint16 end = i;
+		while (end < length && (repair.own[end / 8] & (1 << (end % 8))) != 0)
+			end++;
+		status = allocator.Free(transaction,
+			block_run::Run(group, start + i, end - i));
+		if (status != B_OK)
+			return status;
+		i = end;
+	}
+
+	status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	if (!metadata && inode->Map() != NULL)
+		file_map_invalidate(inode->Map(), 0, inode->Size());
+
+	INFORM(("check: node %" B_PRIdINO " shared the block run (%" B_PRId32
+		", %u, %u): it has a copy at (%" B_PRId32 ", %u, %u) now\n",
+		repair.inode, group, start, length, copy.AllocationGroup(),
+		copy.Start(), copy.Length()));
 	return B_OK;
 }
 

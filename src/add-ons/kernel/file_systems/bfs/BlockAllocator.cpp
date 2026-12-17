@@ -663,6 +663,29 @@ BlockAllocator::Reinitialize()
 }
 
 
+/*!	Recomputes the free block counters and hints of all allocation groups
+	from the block bitmap as the block cache has it, after it was written
+	without the allocator (as checkfs does when it repairs it).
+	The allocator lock must be held.
+*/
+status_t
+BlockAllocator::RescanGroups()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	status_t result = B_OK;
+	for (int32 i = 0; i < fNumGroups; i++) {
+		status_t status = _RescanGroup(i);
+		if (status != B_OK) {
+			FATAL(("could not reread allocation group %" B_PRId32 ": %s\n",
+				i, strerror(status)));
+			result = status;
+		}
+	}
+	return result;
+}
+
+
 status_t
 BlockAllocator::_Initialize(BlockAllocator* allocator)
 {
