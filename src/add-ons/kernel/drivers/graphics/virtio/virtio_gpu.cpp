@@ -597,6 +597,28 @@ virtio_gpu_set_scanout(virtio_gpu_driver_info* info, int scanoutId, int resource
 }
 
 
+/*!	Queues a transfer of \a rect, whose top left pixel is \a offset bytes into
+	the framebuffer, to the resource. Doesn't wait: the device processes the
+	control queue in order, so a later command's answer says it is done.
+*/
+static status_t
+virtio_gpu_queue_transfer(virtio_gpu_driver_info* info, int resourceId,
+	const display_update_rect& rect, uint64 offset)
+{
+	struct virtio_gpu_transfer_to_host_2d transferToHost = {};
+	transferToHost.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+	transferToHost.resource_id = resourceId;
+	transferToHost.r.x = rect.left;
+	transferToHost.r.y = rect.top;
+	transferToHost.r.width = rect.right - rect.left + 1;
+	transferToHost.r.height = rect.bottom - rect.top + 1;
+	transferToHost.offset = offset;
+
+	return virtio_gpu_submit(info, &transferToHost, sizeof(transferToHost),
+		NULL, 0, false, NULL, 0);
+}
+
+
 status_t
 virtio_gpu_transfer_to_host_2d(virtio_gpu_driver_info* info, int resourceId,
     uint32 width, uint32 height)
@@ -644,25 +666,294 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 }
 
 
-status_t
+/*!	Tells whoever waits for the retrace that the display shows the last
+	update, and that the next one may be drawn. Never more than one release
+	is pending, like a vertical blank that is either due or not.
+*/
+static void
+virtio_gpu_release_retrace(virtio_gpu_driver_info* info)
+{
+	// everyone waiting gets it, and the next one to ask
+	int32 count;
+	if (info->retraceSem >= 0 && get_sem_count(info->retraceSem, &count) == B_OK
+		&& count < 1) {
+		release_sem_etc(info->retraceSem, 1 - count, B_DO_NOT_RESCHEDULE);
+	}
+}
+
+
+/*!	Copies \a count rectangles of the framebuffer, each from its page, to the
+	display resource and flushes them to the screen, in one go: the display
+	shows all of them, or none yet. Returns once the device has done so, which
+	means it has read the pages, too. Called by the update thread.
+*/
+static void
+virtio_gpu_show_updates(virtio_gpu_driver_info* info,
+	const virtio_gpu_pending_update* updates, uint32 count)
+{
+	MutexLocker commandLocker(&info->commandLock);
+	if (info->displayResourceId == 0)
+		return;
+
+	const int32 width = info->displayWidth;
+	const int32 height = info->displayHeight;
+	const uint64 stride = (uint64)width * 4;
+	display_update_rect bounds = { width, height, -1, -1 };
+	for (uint32 i = 0; i < count; i++) {
+		display_update_rect rect = updates[i].rect;
+		rect.left = max_c(rect.left, 0);
+		rect.top = max_c(rect.top, 0);
+		rect.right = min_c(rect.right, width - 1);
+		rect.bottom = min_c(rect.bottom, height - 1);
+		if (rect.left > rect.right || rect.top > rect.bottom
+			|| updates[i].page >= info->pageCount) {
+			continue;
+		}
+
+		uint64 offset = (uint64)updates[i].page * height * stride
+			+ rect.top * stride + rect.left * 4;
+		if (virtio_gpu_queue_transfer(info, info->displayResourceId, rect,
+				offset) != B_OK) {
+			continue;
+		}
+		bounds.left = min_c(bounds.left, rect.left);
+		bounds.top = min_c(bounds.top, rect.top);
+		bounds.right = max_c(bounds.right, rect.right);
+		bounds.bottom = max_c(bounds.bottom, rect.bottom);
+	}
+	if (bounds.left > bounds.right)
+		return;
+
+	// The flush's answer comes after the transfers'. Waiting for it with
+	// the lock held would keep everyone else off the device while a display
+	// that is still drawing the frame before holds the queue up.
+	struct virtio_gpu_resource_flush resourceFlush = {};
+	resourceFlush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+	resourceFlush.resource_id = info->displayResourceId;
+	resourceFlush.r.x = bounds.left;
+	resourceFlush.r.y = bounds.top;
+	resourceFlush.r.width = bounds.right - bounds.left + 1;
+	resourceFlush.r.height = bounds.bottom - bounds.top + 1;
+
+	virtio_gpu_timeline* timeline = &info->displayTimeline;
+	uint64 seqno = ++timeline->submitted;
+	if (virtio_gpu_submit(info, &resourceFlush, sizeof(resourceFlush), NULL,
+			0, false, NULL, 0, timeline, seqno) != B_OK) {
+		return;
+	}
+	commandLocker.Unlock();
+
+	bigtime_t timeout = system_time() + 1000000;
+	while (!virtio_gpu_timeline_signalled(timeline, seqno)) {
+		ConditionVariableEntry entry;
+		info->fenceCondition.Add(&entry);
+		if (virtio_gpu_timeline_signalled(timeline, seqno))
+			break;
+		if (entry.Wait(B_ABSOLUTE_TIMEOUT, timeout) == B_TIMED_OUT) {
+			ERROR("display update not done after 1 s\n");
+			break;
+		}
+	}
+}
+
+
+/*!	Copies the framebuffer to the display. Without explicit updates it copies
+	all of the shown page every 20 ms, whatever is being drawn there. With
+	them, it copies what it is given as soon as it is given, but not more
+	often than the display refreshes; what comes in meanwhile is merged into
+	the next copy.
+*/
+static status_t
 virtio_update_thread(void *arg)
 {
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)arg;
+	virtio_gpu_pending_update* updates = (virtio_gpu_pending_update*)malloc(
+		sizeof(virtio_gpu_pending_update) * VIRTIO_GPU_MAX_PENDING_UPDATES);
+	if (updates == NULL)
+		return B_NO_MEMORY;
 
+	bigtime_t lastUpdate = 0;
+	bigtime_t lastFlip = 0;
 	while (info->updateThreadRunning) {
-		bigtime_t start = system_time();
-		{
-			// not held while sleeping: every other command waits for it
-			MutexLocker commandLocker(&info->commandLock);
-			virtio_gpu_transfer_to_host_2d(info, info->displayResourceId,
-				info->displayWidth, info->displayHeight);
-			virtio_gpu_flush_resource(info, info->displayResourceId,
-				info->displayWidth, info->displayHeight);
+		InterruptsSpinLocker locker(info->updateLock);
+		if (info->explicitOwner == NULL) {
+			virtio_gpu_pending_update update;
+			update.page = info->shownPage;
+			update.rect.left = 0;
+			update.rect.top = 0;
+			update.rect.right = info->displayWidth - 1;
+			update.rect.bottom = info->displayHeight - 1;
+			info->pendingCount = 0;
+			locker.Unlock();
+
+			bigtime_t start = system_time();
+			virtio_gpu_show_updates(info, &update, 1);
+			virtio_gpu_release_retrace(info);
+			bigtime_t delay = system_time() - start;
+			if (delay < 20000)
+				snooze(20000 - delay);
+			continue;
 		}
-		bigtime_t delay = system_time() - start;
-		if (delay < 20000)
-			snooze(20000 - delay);
+
+		if (info->pendingCount == 0) {
+			// Nothing to show: the display stays as it is, and the next
+			// update may come at any time, as after a vertical blank.
+			ConditionVariableEntry entry;
+			info->updateCondition.Add(&entry);
+			locker.Unlock();
+			virtio_gpu_release_retrace(info);
+			entry.Wait(B_RELATIVE_TIMEOUT, 100000);
+			continue;
+		}
+
+		// What comes within a refresh after the last update goes with the
+		// next one. An update rarely comes alone: drawing one change, as
+		// moving a window, takes a few of them, close together. They are
+		// gathered until none has come for a little while, but for no more
+		// than a refresh, so that the display doesn't show the change half
+		// done until the next update.
+		// A client that flips pages gives whole frames, at most one a
+		// refresh, which go at once: what it drew on the shown page in
+		// between, as the cursor, doesn't hold its next frame up.
+		const bool flip = info->pendingFlip;
+		bigtime_t due;
+		if (flip)
+			due = lastFlip + info->frameInterval;
+		else {
+			due = max_c(lastUpdate + info->frameInterval,
+				min_c(info->lastPending + info->frameInterval / 4,
+					info->firstPending + info->frameInterval));
+		}
+		if (system_time() < due) {
+			locker.Unlock();
+			snooze_until(due, B_SYSTEM_TIMEBASE);
+			continue;
+		}
+
+		// Everything is copied from the newest page. What an older update
+		// queued is up to date there too: a client that flips draws each
+		// page again where the one before it changed.
+		const int32 page = info->shownPage;
+		const uint32 count = info->pendingCount;
+		memcpy(updates, info->pendingUpdates,
+			sizeof(virtio_gpu_pending_update) * count);
+		for (uint32 i = 0; i < count; i++)
+			updates[i].page = page;
+		info->pendingCount = 0;
+		info->readPage = page;
+		locker.Unlock();
+
+		lastUpdate = system_time();
+		if (flip)
+			lastFlip = lastUpdate;
+		virtio_gpu_show_updates(info, updates, count);
+
+		locker.Lock();
+		info->readPage = -1;
+		locker.Unlock();
+		info->readCondition.NotifyAll();
+		virtio_gpu_release_retrace(info);
 	}
+
+	free(updates);
+	return B_OK;
+}
+
+
+/*!	Queues \a count rectangles of \a page for the update thread, which
+	shows them as soon as it may. Too many are merged into what they cover
+	together.
+*/
+static status_t
+virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
+	const display_update_rect* rects, uint32 count)
+{
+	InterruptsSpinLocker locker(info->updateLock);
+	if (page >= info->pageCount)
+		return B_BAD_VALUE;
+
+	// The client draws its next frame to another page as soon as this
+	// returns. If the device is still being given that page, it would get
+	// some of the next frame with this one: the client waits until it has
+	// all of it. That's what keeps a client that doesn't wait for the
+	// retrace, or gives up waiting, from tearing the display.
+	bigtime_t timeout = system_time() + 1000000;
+	while (info->readPage >= 0 && info->readPage != (int32)page
+		&& info->explicitOwner != NULL) {
+		ConditionVariableEntry entry;
+		info->readCondition.Add(&entry);
+		locker.Unlock();
+		status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT,
+			timeout);
+		locker.Lock();
+		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
+			break;
+	}
+
+	// The thread only waits for the first update: it takes the ones that
+	// come after it along.
+	const bool first = info->pendingCount == 0;
+	if (first) {
+		info->firstPending = system_time();
+		info->pendingFlip = false;
+	}
+	if (page != info->shownPage)
+		info->pendingFlip = true;
+	info->shownPage = page;
+	info->lastPending = system_time();
+	if (info->pendingCount + count > VIRTIO_GPU_MAX_PENDING_UPDATES) {
+		// Too many: what they cover together goes as one.
+		display_update_rect bounds = { INT32_MAX, INT32_MAX, INT32_MIN,
+			INT32_MIN };
+		for (uint32 i = 0; i < info->pendingCount + count; i++) {
+			const display_update_rect& rect = i < info->pendingCount
+				? info->pendingUpdates[i].rect
+				: rects[i - info->pendingCount];
+			bounds.left = min_c(bounds.left, rect.left);
+			bounds.top = min_c(bounds.top, rect.top);
+			bounds.right = max_c(bounds.right, rect.right);
+			bounds.bottom = max_c(bounds.bottom, rect.bottom);
+		}
+		info->pendingUpdates[0].page = page;
+		info->pendingUpdates[0].rect = bounds;
+		info->pendingCount = 1;
+	} else {
+		for (uint32 i = 0; i < count; i++) {
+			virtio_gpu_pending_update& update
+				= info->pendingUpdates[info->pendingCount++];
+			update.page = page;
+			update.rect = rects[i];
+		}
+	}
+	locker.Unlock();
+
+	if (first)
+		info->updateCondition.NotifyAll();
+	return B_OK;
+}
+
+
+/*!	Switches between automatic and explicit updates. Explicit updates belong
+	to the handle that asked for them, and end with it.
+*/
+static status_t
+virtio_gpu_set_display_updates(virtio_gpu_driver_info* info,
+	virtio_gpu_handle* handle, uint32 mode)
+{
+	InterruptsSpinLocker locker(info->updateLock);
+	if (mode == B_DISPLAY_UPDATES_EXPLICIT) {
+		if (info->explicitOwner != NULL && info->explicitOwner != handle)
+			return B_BUSY;
+		info->explicitOwner = handle;
+	} else if (mode == B_DISPLAY_UPDATES_AUTOMATIC) {
+		if (info->explicitOwner != NULL && info->explicitOwner != handle)
+			return B_NOT_ALLOWED;
+		info->explicitOwner = NULL;
+	} else
+		return B_BAD_VALUE;
+	locker.Unlock();
+
+	info->updateCondition.NotifyAll();
 	return B_OK;
 }
 
@@ -672,14 +963,22 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 {
 	CALLED();
 
+	// The display shows a page of the mode's height, from its timing; a
+	// mode that is higher than that has room for more pages, which a client
+	// flips between with explicit updates.
+	const uint32 width = mode->virtual_width;
+	uint32 height = mode->timing.v_display;
+	if (height == 0 || height > mode->virtual_height)
+		height = mode->virtual_height;
+
 	// every resource is backed by the one framebuffer area, so a mode must
 	// fit into it (the host would otherwise read past its end)
-	if (mode->virtual_width == 0 || mode->virtual_height == 0
-		|| mode->virtual_width > info->framebufferWidth
-		|| mode->virtual_height > info->framebufferHeight) {
+	if (width == 0 || height == 0 || width > info->framebufferWidth
+		|| height > info->framebufferHeight
+		|| (uint64)width * mode->virtual_height * 4 > info->framebufferSize) {
 		ERROR("set_display_mode: %" B_PRIu16 " x %" B_PRIu16 " does not fit the "
-			"%" B_PRIu32 " x %" B_PRIu32 " framebuffer\n", mode->virtual_width,
-			mode->virtual_height, info->framebufferWidth, info->framebufferHeight);
+			"%" B_PRIuSIZE " byte framebuffer\n", mode->virtual_width,
+			mode->virtual_height, info->framebufferSize);
 		return B_BAD_VALUE;
 	}
 
@@ -689,11 +988,9 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 	// new one, so the current mode stays exactly as it was.
 	const int oldResourceId = info->displayResourceId;
 	const int newResourceId = oldResourceId + 1;
-	const uint32 width = mode->virtual_width;
-	const uint32 height = mode->virtual_height;
 
-	TRACE("virtio_gpu_set_display_mode %" B_PRIu32 " %" B_PRIu32 "\n", width,
-		height);
+	TRACE("virtio_gpu_set_display_mode %" B_PRIu32 " %" B_PRIu32 ", %"
+		B_PRIu16 " rows\n", width, height, mode->virtual_height);
 
 	status_t status = virtio_gpu_create_2d(info, newResourceId, width, height);
 	if (status != B_OK)
@@ -713,16 +1010,32 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 		goto err2;
 
 	// the new mode is on screen: from here on there is no going back
-	info->displayResourceId = newResourceId;
-	info->displayWidth = width;
-	info->displayHeight = height;
+	{
+		bigtime_t interval = 16667;
+		const display_timing& timing = mode->timing;
+		if (timing.pixel_clock > 0 && timing.h_total > 0
+			&& timing.v_total > 0) {
+			interval = (bigtime_t)timing.h_total * timing.v_total * 1000
+				/ timing.pixel_clock;
+			interval = max_c(4000, min_c(interval, 50000));
+		}
+
+		InterruptsSpinLocker locker(info->updateLock);
+		info->displayResourceId = newResourceId;
+		info->displayWidth = width;
+		info->displayHeight = height;
+		info->pageCount = mode->virtual_height / height;
+		info->shownPage = 0;
+		info->frameInterval = interval;
+		info->pendingCount = 0;
+	}
 	{
 		virtio_gpu_shared_info& sharedInfo = *info->sharedInfo;
 		sharedInfo.frame_buffer_area = info->framebufferArea;
 		sharedInfo.frame_buffer = (uint8*)info->framebuffer;
 		sharedInfo.bytes_per_row = width * 4;
 		sharedInfo.current_mode.virtual_width = width;
-		sharedInfo.current_mode.virtual_height = height;
+		sharedInfo.current_mode.virtual_height = mode->virtual_height;
 		sharedInfo.current_mode.space = B_RGB32;
 		sharedInfo.current_mode.timing = mode->timing;
 	}
@@ -1010,9 +1323,26 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 	// stop the update thread first: it uses the resource and the framebuffer
 	if (info->updateThread >= 0) {
 		info->updateThreadRunning = false;
+		info->updateCondition.NotifyAll();
 		status_t result;
 		wait_for_thread(info->updateThread, &result);
 		info->updateThread = -1;
+		info->readPage = -1;
+		info->readCondition.NotifyAll();
+	}
+	info->explicitOwner = NULL;
+	if (info->retraceSem >= 0) {
+		delete_sem(info->retraceSem);
+		info->retraceSem = -1;
+	}
+
+	// a display update the device has not answered yet still counts
+	while (atomic_get(&info->displayTimeline.pending) > 0) {
+		ConditionVariableEntry entry;
+		info->fenceCondition.Add(&entry);
+		if (atomic_get(&info->displayTimeline.pending) == 0)
+			break;
+		entry.Wait(B_RELATIVE_TIMEOUT, 100000);
 	}
 
 	if (info->displayResourceId > 0) {
@@ -1074,15 +1404,28 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		if ((info->features & VIRTIO_GPU_F_EDID) != 0)
 			virtio_gpu_get_edids(info, 0);
 
-		// create framebuffer area
-		info->framebufferSize = 4 * info->framebufferWidth * info->framebufferHeight;
+		// The framebuffer has room for two pages of the largest mode, and
+		// one row more, so that app_server can draw a frame into one while
+		// the display shows the other. One page is enough to run.
+		const size_t pageSize = 4 * info->framebufferWidth
+			* info->framebufferHeight;
+		info->framebufferSize = ROUND_TO_PAGE_SIZE(2 * pageSize
+			+ 4 * info->framebufferWidth);
 		info->framebufferArea = create_area("virtio_gpu framebuffer",
 			(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS, info->framebufferSize,
 			B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
 		if (info->framebufferArea < B_OK) {
+			info->framebufferSize = pageSize;
+			info->framebufferArea = create_area("virtio_gpu framebuffer",
+				(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS,
+				info->framebufferSize, B_FULL_LOCK | B_CONTIGUOUS,
+				B_READ_AREA | B_WRITE_AREA);
+		}
+		if (info->framebufferArea < B_OK) {
 			status = info->framebufferArea;
 			goto error;
 		}
+		info->sharedInfo->frame_buffer_size = info->framebufferSize;
 
 		status = virtio_gpu_create_2d(info, 1, info->displayWidth,
 			info->displayHeight);
@@ -1109,6 +1452,39 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		sharedInfo.current_mode.virtual_height = info->displayHeight;
 		sharedInfo.current_mode.space = B_RGB32;
 	}
+
+	B_INITIALIZE_SPINLOCK(&info->updateLock);
+	info->updateCondition.Init(info, "virtio_gpu updates");
+	info->readCondition.Init(info, "virtio_gpu page read");
+	info->firstPending = 0;
+	info->lastPending = 0;
+	info->pendingFlip = false;
+	info->readPage = -1;
+	info->explicitOwner = NULL;
+	info->pageCount = 1;
+	info->shownPage = 0;
+	info->frameInterval = 16667;
+	info->pendingCount = 0;
+	memset(&info->displayTimeline, 0, sizeof(info->displayTimeline));
+
+	// Released whenever an update is on the display, or when there is none
+	// to wait for. Anyone may wait for it, like for a vertical blank.
+	info->retraceSem = create_sem(1, "virtio_gpu retrace");
+	if (info->retraceSem < B_OK) {
+		status = info->retraceSem;
+		goto error;
+	}
+	{
+		// A semaphore of the kernel's can't be waited for by applications:
+		// it belongs to the team that opens the display, app_server.
+		thread_info threadInfo;
+		if (get_thread_info(find_thread(NULL), &threadInfo) != B_OK
+			|| set_sem_owner(info->retraceSem, threadInfo.team) != B_OK) {
+			delete_sem(info->retraceSem);
+			info->retraceSem = -1;
+		}
+	}
+	info->sharedInfo->retrace_sem = info->retraceSem;
 
 	info->updateThreadRunning = true;
 	info->updateThread = spawn_kernel_thread(virtio_update_thread,
@@ -1175,6 +1551,8 @@ virtio_gpu_free(void* cookie)
 	virtio_gpu_driver_info* info = handle->info;
 
 	MutexLocker openLocker(&info->openLock);
+	// explicit updates end with the handle that asked for them
+	virtio_gpu_set_display_updates(info, handle, B_DISPLAY_UPDATES_AUTOMATIC);
 	if (--info->openCount == 0)
 		virtio_gpu_teardown_display(info);
 
@@ -1243,6 +1621,40 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			MutexLocker commandLocker(&info->commandLock);
 
 			return virtio_gpu_set_display_mode(info, &mode);
+		}
+
+		case VIRTIO_GPU_UPDATE_DISPLAY:
+		{
+			virtio_gpu_update_display update;
+			if (length < offsetof(virtio_gpu_update_display, rects)
+				|| user_memcpy(&update, buffer,
+					offsetof(virtio_gpu_update_display, rects)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (update.count > VIRTIO_GPU_MAX_UPDATE_RECTS
+				|| length < offsetof(virtio_gpu_update_display, rects)
+					+ update.count * sizeof(display_update_rect)) {
+				return B_BAD_VALUE;
+			}
+			if (user_memcpy(update.rects,
+					(uint8*)buffer + offsetof(virtio_gpu_update_display, rects),
+					update.count * sizeof(display_update_rect)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (info->explicitOwner != handle)
+				return B_NOT_ALLOWED;
+			return virtio_gpu_queue_updates(info, update.page, update.rects,
+				update.count);
+		}
+
+		case VIRTIO_GPU_SET_DISPLAY_UPDATES:
+		{
+			uint32 mode;
+			if (length < sizeof(mode)
+				|| user_memcpy(&mode, buffer, sizeof(mode)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			return virtio_gpu_set_display_updates(info, handle, mode);
 		}
 		default:
 			ERROR("ioctl: unknown message %" B_PRIx32 "\n", op);
@@ -1314,6 +1726,7 @@ virtio_gpu_init_driver(device_node* node, void** cookie)
 	info->requestArea = -1;
 	info->stagingArea = -1;
 	info->updateThread = -1;
+	info->retraceSem = -1;
 	info->nextResourceId = VIRTIO_GPU_FIRST_RENDER_RESOURCE;
 	info->nextContextId = 1;
 	mutex_init(&info->hostmemLock, "virtio_gpu host memory");

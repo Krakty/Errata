@@ -77,6 +77,18 @@ typedef struct virtio_gpu_hostmem_range {
 } virtio_gpu_hostmem_range;
 
 
+// updates queued for the update thread before they are merged into one
+#define VIRTIO_GPU_MAX_PENDING_UPDATES	64
+
+
+struct virtio_gpu_handle;
+
+typedef struct {
+	uint32				page;
+	display_update_rect	rect;
+} virtio_gpu_pending_update;
+
+
 typedef struct {
 	device_node*			node;
 	::virtio_device			virtio_device;
@@ -136,9 +148,31 @@ typedef struct {
 	size_t					framebufferSize;
 	uint32					displayWidth;
 	uint32					displayHeight;
+	// pages of displayHeight rows in the framebuffer, and the one shown
+	uint32					pageCount;
+	uint32					shownPage;
+	bigtime_t				frameInterval;
 
+	// The update thread copies the framebuffer to the display resource:
+	// all of the shown page every so often, or, with explicit updates, only
+	// what the client that asked for them queues. updateLock guards the
+	// queue and the mode, the thread waits on updateCondition.
 	thread_id				updateThread;
 	bool					updateThreadRunning;
+	spinlock				updateLock;
+	ConditionVariable		updateCondition;
+	struct virtio_gpu_handle*	explicitOwner;		// NULL: automatic
+	virtio_gpu_pending_update	pendingUpdates[VIRTIO_GPU_MAX_PENDING_UPDATES];
+	uint32					pendingCount;
+	bigtime_t				firstPending;			// when the oldest
+													// queued update came
+	bigtime_t				lastPending;			// and the newest
+	bool					pendingFlip;			// a whole new page
+	int32					readPage;				// -1, or the page the device
+													// is being given
+	ConditionVariable		readCondition;
+	virtio_gpu_timeline		displayTimeline;
+	sem_id					retraceSem;
 
 	area_id					sharedArea;
 	virtio_gpu_shared_info* sharedInfo;
@@ -151,7 +185,7 @@ typedef struct {
 } virtio_gpu_driver_info;
 
 
-typedef struct {
+typedef struct virtio_gpu_handle {
 	virtio_gpu_driver_info*		info;
 } virtio_gpu_handle;
 

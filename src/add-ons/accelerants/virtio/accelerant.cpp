@@ -8,6 +8,7 @@
 #include "accelerant_protos.h"
 #include "accelerant.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -198,9 +199,55 @@ virtio_gpu_get_accelerant_device_info(accelerant_device_info *info)
 }
 
 
+/*!	Released by the driver when the display shows the last update, or when
+	none is due, like a vertical blank.
+*/
 sem_id
 virtio_gpu_accelerant_retrace_semaphore()
 {
-	return -1;
+	return gInfo->shared_info->retrace_sem;
+}
+
+
+/*!	Passes the rectangles to the driver, which copies them from the page to
+	the display. More than fit into one call are merged into their bounds.
+*/
+status_t
+virtio_gpu_accelerant_update_display(uint32 page, const display_update_rect* rects,
+	uint32 count)
+{
+	virtio_gpu_update_display update;
+	update.page = page;
+	if (count <= VIRTIO_GPU_MAX_UPDATE_RECTS) {
+		update.count = count;
+		memcpy(update.rects, rects, count * sizeof(display_update_rect));
+	} else {
+		display_update_rect& bounds = update.rects[0];
+		bounds = rects[0];
+		for (uint32 i = 1; i < count; i++) {
+			bounds.left = min_c(bounds.left, rects[i].left);
+			bounds.top = min_c(bounds.top, rects[i].top);
+			bounds.right = max_c(bounds.right, rects[i].right);
+			bounds.bottom = max_c(bounds.bottom, rects[i].bottom);
+		}
+		update.count = 1;
+	}
+
+	size_t size = offsetof(virtio_gpu_update_display, rects)
+		+ update.count * sizeof(display_update_rect);
+	if (ioctl(gInfo->device, VIRTIO_GPU_UPDATE_DISPLAY, &update, size) != 0)
+		return errno;
+	return B_OK;
+}
+
+
+status_t
+virtio_gpu_accelerant_set_display_updates(uint32 mode)
+{
+	if (ioctl(gInfo->device, VIRTIO_GPU_SET_DISPLAY_UPDATES, &mode,
+			sizeof(mode)) != 0) {
+		return errno;
+	}
+	return B_OK;
 }
 

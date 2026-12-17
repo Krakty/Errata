@@ -23,6 +23,9 @@ status_t virtio_gpu_clone_accelerant(void *data);
 void virtio_gpu_uninit_accelerant(void);
 status_t virtio_gpu_get_accelerant_device_info(accelerant_device_info *adi);
 sem_id virtio_gpu_accelerant_retrace_semaphore(void);
+status_t virtio_gpu_accelerant_update_display(uint32 page,
+	const display_update_rect* rects, uint32 count);
+status_t virtio_gpu_accelerant_set_display_updates(uint32 mode);
 
 // modes & constraints
 uint32 virtio_gpu_accelerant_mode_count(void);

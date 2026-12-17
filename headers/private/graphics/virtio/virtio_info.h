@@ -31,6 +31,9 @@ struct virtio_gpu_shared_info {
 
 	uint32			max_width;			// the framebuffer's size, which
 	uint32			max_height;			// limits the display modes
+	size_t			frame_buffer_size;	// in bytes: room for the pages
+
+	sem_id			retrace_sem;		// released when an update is shown
 };
 
 //----------------- ioctl() interface ----------------
@@ -40,6 +43,18 @@ enum {
 	VIRTIO_GPU_GET_PRIVATE_DATA = B_DEVICE_OP_CODES_END + 1,
 	VIRTIO_GPU_GET_DEVICE_NAME,
 	VIRTIO_GPU_SET_DISPLAY_MODE,
+	VIRTIO_GPU_UPDATE_DISPLAY,			// virtio_gpu_update_display
+	VIRTIO_GPU_SET_DISPLAY_UPDATES,		// uint32, B_DISPLAY_UPDATES_*
+};
+
+
+// the most rectangles one update passes; more are merged by the accelerant
+#define VIRTIO_GPU_MAX_UPDATE_RECTS	64
+
+struct virtio_gpu_update_display {
+	uint32				page;
+	uint32				count;
+	display_update_rect	rects[VIRTIO_GPU_MAX_UPDATE_RECTS];
 };
 
 
