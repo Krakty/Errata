@@ -40,6 +40,8 @@ public:
 			bool				IsRunning();
 			bool				WasStopped();
 			process_state		ProcessState();
+			status_t			WaitForProcessState(uint32 statesMask,
+									bigtime_t timeout);
 
 	virtual	BString				LogReport();
 
@@ -58,9 +60,12 @@ protected:
 			BLocker				fLock;
 
 private:
+			void				_SetProcessState(process_state value);
+
 			ProcessListener*	fListener;
 			bool				fWasStopped;
 			process_state		fProcessState;
+			sem_id				fStateChanged;
 			status_t			fErrorStatus;
 			double				fDurationSeconds;
 			bigtime_t			fLastProgressUpdate;

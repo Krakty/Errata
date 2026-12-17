@@ -12,9 +12,6 @@
 #include "Logger.h"
 
 
-#define SPIN_DELAY_MI 500 * 1000
-	// half of a second
-
 #define TIMEOUT_UNTIL_STARTED_SECS 10
 #define TIMEOUT_UNTIL_STOPPED_SECS 10
 
@@ -58,30 +55,23 @@ AbstractProcessNode::SetListener(ProcessListener* listener)
 }
 
 
-/*! This method will spin-lock the thread until the process is in one of the
-    states defined by the mask.
+/*! This method blocks the thread until the process is in one of the states
+    defined by the mask. It used to poll every half second, which delayed the
+    start of every process of a bulk load by that much.
  */
 
 status_t
 AbstractProcessNode::_SpinUntilProcessState(
 	uint32 desiredStatesMask, int32 timeoutSeconds)
 {
-	bigtime_t start = system_time();
-	while (true) {
-		if ((Process()->ProcessState() & desiredStatesMask) != 0)
-			return B_OK;
+	bigtime_t timeout = timeoutSeconds > 0
+		? static_cast<bigtime_t>(timeoutSeconds) * 1000000 : 0;
+	if (Process()->WaitForProcessState(desiredStatesMask, timeout) == B_OK)
+		return B_OK;
 
-		usleep(SPIN_DELAY_MI);
-
-		int32 secondElapsed = static_cast<int32>(
-			(system_time() - start) / (1000 * 1000));
-
-		if (timeoutSeconds > 0 && secondElapsed > timeoutSeconds) {
-			HDERROR("[Node<%s>] timeout waiting for process state after %"
-				B_PRIi32 " seconds", Process()->Name(), secondElapsed);
-			return B_ERROR;
-		}
-	}
+	HDERROR("[Node<%s>] timeout waiting for process state after %"
+		B_PRIi32 " seconds", Process()->Name(), timeoutSeconds);
+	return B_ERROR;
 }
 
 
