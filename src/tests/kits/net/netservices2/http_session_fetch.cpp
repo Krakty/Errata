@@ -14,6 +14,8 @@
 	-q  only print the summary
 	-k  cancel all requests this many milliseconds after starting them, then
 	    fetch the first URL again on the same session (it must still work)
+	-x  send the requests through the HTTP proxy at host:port
+	-a  user:password for the proxy (Basic, sent only to the proxy)
 
 	Each line: index, HTTP status, body bytes, FNV-1a hash of the body (or
 	the error). The exit status is 0 only if every request got a 2xx status.
@@ -61,8 +63,12 @@ main(int argc, char** argv)
 	ssize_t postBytes = -1;
 	bool quiet = false;
 	bigtime_t cancelAfter = -1;
+	BString proxyHost;
+	uint16 proxyPort = 0;
+	BString proxyUser;
+	BString proxyPassword;
 	int option;
-	while ((option = getopt(argc, argv, "r:p:qk:")) != -1) {
+	while ((option = getopt(argc, argv, "r:p:qk:x:a:")) != -1) {
 		switch (option) {
 			case 'r':
 				repeat = atoi(optarg);
@@ -76,18 +82,42 @@ main(int argc, char** argv)
 			case 'k':
 				cancelAfter = atol(optarg) * 1000LL;
 				break;
+			case 'x':
+			{
+				const char* colon = strrchr(optarg, ':');
+				if (colon == NULL)
+					return 2;
+				proxyHost.SetTo(optarg, colon - optarg);
+				proxyPort = atoi(colon + 1);
+				break;
+			}
+			case 'a':
+			{
+				const char* colon = strchr(optarg, ':');
+				if (colon == NULL)
+					return 2;
+				proxyUser.SetTo(optarg, colon - optarg);
+				proxyPassword = colon + 1;
+				break;
+			}
 			default:
-				fprintf(stderr, "usage: %s [-r repeat] [-p post-bytes] [-q] <url>...\n",
+				fprintf(stderr, "usage: %s [-r repeat] [-p post-bytes] [-q] [-k ms] [-x host:port] [-a user:pass] <url>...\n",
 					argv[0]);
 				return 2;
 		}
 	}
 	if (optind >= argc) {
-		fprintf(stderr, "usage: %s [-r repeat] [-p post-bytes] [-q] <url>...\n", argv[0]);
+		fprintf(stderr, "usage: %s [-r repeat] [-p post-bytes] [-q] [-k ms] [-x host:port] [-a user:pass] <url>...\n", argv[0]);
 		return 2;
 	}
 
 	BHttpSession session;
+	if (proxyPort != 0) {
+		if (proxyUser.IsEmpty())
+			session.SetProxy(proxyHost, proxyPort);
+		else
+			session.SetProxy(proxyHost, proxyPort, proxyUser, proxyPassword);
+	}
 	std::vector<BHttpResult> results;
 	std::vector<BExclusiveBorrow<BMallocIO>> bodies;
 		// the bodies go to memory, so that binary data is kept as it is
