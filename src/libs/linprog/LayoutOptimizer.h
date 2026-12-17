@@ -52,6 +52,8 @@ private:
 
 
 			int32				fVariableCount;
+			int32				fConstraintCount;
+				// the sizes the matrices are allocated for
 			ConstraintList*		fConstraints;
 
 			double**			fTemp1;
