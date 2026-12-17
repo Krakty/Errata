@@ -339,8 +339,11 @@ enum {
 	FLAG_DELETING				= 0x2000,
 	FLAG_POLICY_PENDING			= 0x4000,
 		// connect()'s SYN waits for the connection policy to decide
-	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000
+	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000,
 		// the send buffer grows with the connection (no SO_SNDBUF set)
+	FLAG_CLOSE_REFERENCE		= 0x10000
+		// Free() holds a socket reference for the endpoint to stay after
+		// close(); whoever ends the endpoint releases it, once
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -644,6 +647,7 @@ TCPEndpoint::Free()
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
 		// we'll be freed later when the 2MSL timer expires
 		gSocketModule->acquire_socket(socket);
+		fFlags |= FLAG_CLOSE_REFERENCE;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -2381,9 +2385,13 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 	MutexLocker locker(fLock);
 
 	int32 segmentAction = _SegmentReceived(segment, buffer);
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE | FLAG_CLOSE_REFERENCE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE | FLAG_CLOSE_REFERENCE)) {
+		// Only the reference Free() took is ours to release. Without it
+		// (the endpoint was to be deleted already when the socket was
+		// closed), the socket's own reference is still held by
+		// socket_free(), and releasing it deleted the socket under it.
+		fFlags &= ~FLAG_CLOSE_REFERENCE;
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
 			segmentAction |= DELETED_ENDPOINT;
@@ -3441,6 +3449,11 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 		endpoint->fFlags |= FLAG_DELETE_ON_CLOSE;
 		return;
 	}
+	if ((endpoint->fFlags & FLAG_CLOSE_REFERENCE) == 0) {
+		// a segment has released it already
+		return;
+	}
+	endpoint->fFlags &= ~FLAG_CLOSE_REFERENCE;
 
 	locker.Unlock();
 
