@@ -10,6 +10,7 @@
 
 
 #include <GameSoundDefs.h>
+#include <Locker.h>
 #include <MediaDefs.h>
 #include <MediaNode.h>
 
@@ -76,7 +77,11 @@ private:
 			float					fGain;
 			float					fPan, fPanLeft, fPanRight;
 			_gs_ramp*				fGainRamp;
-			_gs_ramp*				fPanRamp;				
+			_gs_ramp*				fPanRamp;
+
+			BLocker					fLock;
+				// Protects the gain and pan state against Play(), which
+				// runs on the producer thread.				
 };
 
 
