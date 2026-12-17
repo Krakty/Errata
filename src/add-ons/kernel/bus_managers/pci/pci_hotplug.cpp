@@ -5,7 +5,14 @@
  */
 
 
-/*!	ACPI based PCI hot plug.
+/*!	PCI hot plug.
+
+	Two kinds of hot plug controllers are handled: the firmware, through
+	ACPI, which this file deals with, and native PCIe hot plug ports, which
+	pcie_hotplug.cpp deals with. The _OSC method of the host bridge decides
+	which one the OS uses: when the firmware grants the OS native PCIe hot
+	plug control, the ports are used directly; otherwise ACPI stays in
+	charge.
 
 	Firmware that does the hot plug of a PCI slot itself (QEMU by default,
 	and many machines whose _OSC keeps hot plug control) announces it with
@@ -78,6 +85,9 @@ static acpi_module_info* sACPI;
 // protects everything below, and the hot plug state of each PCIDev
 static mutex sLock = MUTEX_INITIALIZER("pci hotplug");
 static ConditionVariable sCondition;
+	// also notified from the interrupt handlers of native hot plug ports
+static int32 sWakeUps;
+	// set when the condition was notified without the lock
 static hotplug_event* sFirstEvent;
 static hotplug_event* sLastEvent;
 static bool sCheckRemovals;
@@ -86,6 +96,17 @@ static bool sInitialized;
 // devices whose node was unregistered; only the hot plug thread uses it
 static PCIDev* sRemovals[DEVICES_PER_BUS * FUNCTIONS_PER_DEVICE];
 static uint32 sRemovalCount;
+
+#define MAX_DOMAINS					8
+#define OSC_CONTROL_NATIVE_HOTPLUG	(1 << 0)
+#define OSC_CONTROL_PCIE_CAPABILITY	(1 << 4)
+#define OSC_SUPPORT_EXT_CONFIG		(1 << 0)
+#define OSC_SUPPORT_MSI				(1 << 4)
+#define OSC_RESULT_ERRORS			0x0e
+	// _OSC failure, unrecognized UUID, unrecognized revision
+
+// what _OSC granted the OS, per domain; set before the thread starts
+static uint32 sOSCControl[MAX_DOMAINS];
 
 
 static const char*
@@ -150,6 +171,27 @@ is_host_bridge(const char* path)
 }
 
 
+/*!	Finds the domain and the root bus of the host bridge \a handle.
+*/
+static status_t
+host_bridge_bus(acpi_handle handle, uint8* _domain, uint8* _bus)
+{
+	uint64 busNumber = 0;
+	evaluate_integer(handle, "_BBN", &busNumber);
+
+	// Our domains are numbered in the order the host bridges were
+	// found, not by _SEG: look for the one that has this bus.
+	for (uint8 domain = 0; domain < gPCI->DomainCount(); domain++) {
+		if (gPCI->FindBus(domain, busNumber) != NULL) {
+			*_domain = domain;
+			*_bus = busNumber;
+			return B_OK;
+		}
+	}
+	return B_ENTRY_NOT_FOUND;
+}
+
+
 /*!	Finds the PCI bus that the device described by the ACPI object \a path
 	is on: the bus of a host bridge, or the secondary bus of a PCI bridge.
 */
@@ -170,21 +212,8 @@ find_bus_of(const char* path, int32 depth, uint8* _domain, uint8* _bus)
 	if (sACPI->get_handle(NULL, parentPath, &parent) != B_OK)
 		return B_ENTRY_NOT_FOUND;
 
-	if (is_host_bridge(parentPath)) {
-		uint64 busNumber = 0;
-		evaluate_integer(parent, "_BBN", &busNumber);
-
-		// Our domains are numbered in the order the host bridges were
-		// found, not by _SEG: look for the one that has this bus.
-		for (uint8 domain = 0; domain < gPCI->DomainCount(); domain++) {
-			if (gPCI->FindBus(domain, busNumber) != NULL) {
-				*_domain = domain;
-				*_bus = busNumber;
-				return B_OK;
-			}
-		}
-		return B_ENTRY_NOT_FOUND;
-	}
+	if (is_host_bridge(parentPath))
+		return host_bridge_bus(parent, _domain, _bus);
 
 	// the parent must be a PCI bridge
 	uint64 address;
@@ -223,6 +252,82 @@ eject_slot(acpi_handle handle)
 	if (sACPI->ns_handle_to_pathname(handle, &buffer) != B_OK)
 		strlcpy(path, "?", sizeof(path));
 	HP_INFO("%s._EJ0: %s\n", path, strerror(status));
+}
+
+
+/*!	Asks the firmware for native PCIe hot plug control through the _OSC
+	method of each host bridge (PCI Firmware Specification 3.3, 4.5), and
+	remembers what it granted. The OS has to ask for control of the PCIe
+	capability structure as well.
+*/
+static void
+negotiate_hotplug_control()
+{
+	// 33DB4D5B-1FF7-401C-9657-7441C03DD766, in the byte order of ToUUID
+	static const uint8 kPCIHostBridgeUUID[16] = {
+		0x5b, 0x4d, 0xdb, 0x33, 0xf7, 0x1f, 0x1c, 0x40,
+		0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66
+	};
+
+	char path[256];
+	for (uint32 index = 0; sACPI->get_device("PNP0A03", index, path,
+			sizeof(path)) == B_OK; index++) {
+		acpi_handle handle;
+		uint8 domain, bus;
+		if (sACPI->get_handle(NULL, path, &handle) != B_OK
+			|| host_bridge_bus(handle, &domain, &bus) != B_OK
+			|| domain >= MAX_DOMAINS) {
+			continue;
+		}
+
+		uint32 capabilities[3] = {
+			0,
+			OSC_SUPPORT_EXT_CONFIG | OSC_SUPPORT_MSI,
+			OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_PCIE_CAPABILITY
+		};
+		acpi_object_type arguments[4];
+		arguments[0].object_type = ACPI_TYPE_BUFFER;
+		arguments[0].buffer.length = sizeof(kPCIHostBridgeUUID);
+		arguments[0].buffer.buffer = (void*)kPCIHostBridgeUUID;
+		arguments[1].object_type = ACPI_TYPE_INTEGER;
+		arguments[1].integer.integer = 1;
+		arguments[2].object_type = ACPI_TYPE_INTEGER;
+		arguments[2].integer.integer = B_COUNT_OF(capabilities);
+		arguments[3].object_type = ACPI_TYPE_BUFFER;
+		arguments[3].buffer.length = sizeof(capabilities);
+		arguments[3].buffer.buffer = capabilities;
+		acpi_objects argumentList = { B_COUNT_OF(arguments), arguments };
+
+		// the result buffer follows the object in the same memory
+		union {
+			acpi_object_type object;
+			uint8 space[sizeof(acpi_object_type) + 64];
+		} result;
+		if (sACPI->evaluate_object(handle, "_OSC", &argumentList,
+				&result.object, sizeof(result)) != B_OK) {
+			HP_INFO("%s: no _OSC, the firmware keeps hot plug control\n",
+				path);
+			continue;
+		}
+		if (result.object.object_type != ACPI_TYPE_BUFFER
+			|| result.object.buffer.length < sizeof(capabilities)) {
+			HP_INFO("%s: _OSC returned no capabilities\n", path);
+			continue;
+		}
+
+		uint32 returned[3];
+		memcpy(returned, result.object.buffer.buffer, sizeof(returned));
+		if ((returned[0] & OSC_RESULT_ERRORS) != 0) {
+			HP_INFO("%s: _OSC failed: 0x%" B_PRIx32 "\n", path, returned[0]);
+			continue;
+		}
+
+		sOSCControl[domain] = returned[2];
+		HP_INFO("%s: _OSC granted control 0x%" B_PRIx32 " (asked for 0x%"
+			B_PRIx32 "): %s PCIe hot plug\n", path, returned[2],
+			capabilities[2],
+			pci_hotplug_native_control(domain) ? "native" : "ACPI");
+	}
 }
 
 
@@ -301,17 +406,19 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 }
 
 
-/*!	Starts removing \a device. \a ejectHandle is the slot to eject once all
-	of its functions are gone, if any.
+/*!	Starts removing \a device. \a ejectHandle is the ACPI slot to eject, or \a slot the native hot plug
+	slot to turn off, once all of its functions are gone, if any.
 */
 static void
-remove_device(PCIDev* device, acpi_handle ejectHandle)
+remove_device(PCIDev* device, acpi_handle ejectHandle, pcie_slot* slot)
 {
 	{
 		MutexLocker locker(sLock);
 		if (device->removing) {
 			if (ejectHandle != NULL)
 				device->eject_handle = ejectHandle;
+			if (slot != NULL)
+				device->native_slot = slot;
 			return;
 		}
 		if (sRemovalCount == B_COUNT_OF(sRemovals)) {
@@ -321,6 +428,7 @@ remove_device(PCIDev* device, acpi_handle ejectHandle)
 		}
 		device->removing = true;
 		device->eject_handle = ejectHandle;
+		device->native_slot = slot;
 		sRemovals[sRemovalCount++] = device;
 	}
 
@@ -344,30 +452,36 @@ slot_is_empty(PCIBus* bus, uint8 deviceNumber)
 
 
 /*!	Takes the devices that were unregistered and whose driver is gone out of
-	the tree, and ejects their slots once they are empty.
+	the tree, and ejects or turns off their slots once they are empty.
 */
 static void
 finish_removals()
 {
-	uint32 index = 0;
-	while (true) {
-		PCIDev* device;
+	bool progress = true;
+	while (progress) {
+		progress = false;
+
+		PCIDev* device = NULL;
 		{
 			MutexLocker locker(sLock);
-			while (index < sRemovalCount
-				&& sRemovals[index]->driver_initialized) {
-				index++;
-			}
-			if (index == sRemovalCount)
-				return;
+			for (uint32 index = 0; index < sRemovalCount; index++) {
+				PCIDev* candidate = sRemovals[index];
+				if (candidate->driver_initialized)
+					continue;
 
-			device = sRemovals[index];
-			sRemovals[index] = sRemovals[--sRemovalCount];
+				device = candidate;
+				sRemovals[index] = sRemovals[--sRemovalCount];
+				break;
+			}
 		}
+		if (device == NULL)
+			break;
+		progress = true;
 
 		PCIBus* bus = device->parent;
 		uint8 deviceNumber = device->device;
 		acpi_handle ejectHandle = device->eject_handle;
+		pcie_slot* slot = device->native_slot;
 
 		HP_INFO("removed %02x:%02x.%u\n", device->bus, device->device,
 			device->function);
@@ -376,6 +490,8 @@ finish_removals()
 
 		if (ejectHandle != NULL && slot_is_empty(bus, deviceNumber))
 			eject_slot(ejectHandle);
+		if (slot != NULL && bus->child == NULL)
+			pcie_hotplug_slot_emptied(slot);
 	}
 }
 
@@ -406,7 +522,7 @@ check_slot(PCIBus* bus, uint8 deviceNumber)
 			deviceNumber, function);
 		if (device != NULL && !present) {
 			// surprise removal: the device is gone already
-			remove_device(device, NULL);
+			remove_device(device, NULL, NULL);
 		} else if (device == NULL && present)
 			add_device(bus, deviceNumber, function);
 	}
@@ -424,7 +540,7 @@ eject_request(PCIBus* bus, uint8 deviceNumber, acpi_handle handle)
 			continue;
 
 		found = true;
-		remove_device(device, handle);
+		remove_device(device, handle, NULL);
 	}
 
 	// nothing of ours in it: it can go right away
@@ -496,18 +612,32 @@ handle_notify(acpi_handle handle, uint32 value)
 static status_t
 hotplug_thread(void*)
 {
+	// native PCIe hot plug, if the firmware lets us
+	pcie_hotplug_init();
+	bigtime_t timeout = pcie_hotplug_handle_events();
+	finish_removals();
+
 	while (true) {
 		hotplug_event* event;
 		{
+			ConditionVariableEntry entry;
+			sCondition.Add(&entry);
+
 			MutexLocker locker(sLock);
-			while (sFirstEvent == NULL && !sCheckRemovals) {
-				ConditionVariableEntry entry;
-				sCondition.Add(&entry);
-				locker.Unlock();
-				entry.Wait();
-				locker.Lock();
+			bool work = sFirstEvent != NULL || sCheckRemovals
+				|| atomic_get_and_set(&sWakeUps, 0) != 0;
+			locker.Unlock();
+
+			if (!work && (timeout == B_INFINITE_TIMEOUT
+					|| timeout > system_time())) {
+				if (timeout == B_INFINITE_TIMEOUT)
+					entry.Wait();
+				else
+					entry.Wait(B_ABSOLUTE_TIMEOUT, timeout);
 			}
 
+			locker.Lock();
+			atomic_set(&sWakeUps, 0);
 			event = sFirstEvent;
 			if (event != NULL) {
 				sFirstEvent = event->next;
@@ -521,6 +651,9 @@ hotplug_thread(void*)
 			handle_notify(event->handle, event->value);
 			free(event);
 		}
+
+		// native hot plug ports: their interrupts, and timeouts
+		timeout = pcie_hotplug_handle_events();
 
 		// also after an event: its devices may not have had a driver
 		finish_removals();
@@ -557,11 +690,70 @@ acpi_notify(acpi_handle device, uint32 value, void* context)
 }
 
 
+//	#pragma mark - for native hot plug
+
+
+/*!	Wakes up the hot plug thread. Can be called from interrupt handlers.
+*/
+void
+pci_hotplug_wake_up()
+{
+	atomic_set(&sWakeUps, 1);
+	sCondition.NotifyAll();
+}
+
+
+void
+pci_hotplug_check_slot(PCIBus* bus, uint8 deviceNumber)
+{
+	check_slot(bus, deviceNumber);
+}
+
+
+/*!	Starts removing all functions of a slot; \a slot is turned off once
+	they are gone.
+*/
+void
+pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber, pcie_slot* slot)
+{
+	bool found = false;
+	for (uint8 function = 0; function < FUNCTIONS_PER_DEVICE; function++) {
+		PCIDev* device = gPCI->FindDevice(bus->domain, bus->bus,
+			deviceNumber, function);
+		if (device == NULL)
+			continue;
+
+		found = true;
+		remove_device(device, NULL, slot);
+	}
+
+	if (!found && bus->child == NULL)
+		pcie_hotplug_slot_emptied(slot);
+}
+
+
+/*!	Returns whether the OS controls the native PCIe hot plug ports of
+	\a domain. Without ACPI, nobody else can.
+*/
+bool
+pci_hotplug_native_control(uint8 domain)
+{
+	if (sACPI == NULL)
+		return true;
+	if (domain >= MAX_DOMAINS)
+		return false;
+
+	uint32 needed = OSC_CONTROL_NATIVE_HOTPLUG | OSC_CONTROL_PCIE_CAPABILITY;
+	return (sOSCControl[domain] & needed) == needed;
+}
+
+
 //	#pragma mark - API
 
 
 /*!	Starts handling hot plug notifications; called once the devices that are
-	present have been registered. Without ACPI, there is no hot plug.
+	present have been registered. Without ACPI, only native PCIe hot plug
+	ports are used.
 */
 void
 pci_hotplug_init()
@@ -574,24 +766,27 @@ pci_hotplug_init()
 		sCondition.Init(&sCondition, "pci hotplug");
 	}
 
-	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sACPI) != B_OK) {
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sACPI) != B_OK)
 		sACPI = NULL;
-		return;
-	}
+	else
+		negotiate_hotplug_control();
 
 	thread_id thread = spawn_kernel_thread(&hotplug_thread, "pci hotplug",
 		B_NORMAL_PRIORITY, NULL);
 	if (thread < 0) {
-		put_module(B_ACPI_MODULE_NAME);
+		if (sACPI != NULL)
+			put_module(B_ACPI_MODULE_NAME);
 		sACPI = NULL;
 		return;
 	}
 	resume_thread(thread);
 
+	if (sACPI == NULL)
+		return;
+
 	if (sACPI->install_notify_handler(ACPI_ROOT_OBJECT, ACPI_SYSTEM_NOTIFY,
 			&acpi_notify, NULL) != B_OK) {
-		// The thread stays; it has nothing to do.
-		HP_INFO("could not install the notify handler\n");
+		HP_INFO("could not install the ACPI notify handler\n");
 		return;
 	}
 	HP_TRACE("listening to ACPI hot plug notifications\n");
