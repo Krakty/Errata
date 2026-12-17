@@ -1517,7 +1517,18 @@ BContainerWindow::MessageReceived(BMessage* message)
 			if (message->FindRef("refs", &ref) != B_OK)
 				break;
 
-			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()) {
+			// A virtual directory (the parent of one of Deskbar's
+			// automatic folders, for example) has a window of its own and
+			// cannot be switched to in place: open it in a new window also
+			// in single window mode.
+			bool newWindow = !TrackerSettings().SingleWindowBrowse();
+			if (!newWindow) {
+				Model model(&ref, true);
+				newWindow = model.InitCheck() == B_OK
+					&& model.IsVirtualDirectory();
+			}
+
+			if (!PoseView()->IsFilePanel() && newWindow) {
 				message->what = B_REFS_RECEIVED;
 				const node_ref* nodeRef = TargetModel()->NodeRef();
 
