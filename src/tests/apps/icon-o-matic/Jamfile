@@ -1,0 +1,18 @@
+SubDir HAIKU_TOP src tests apps icon-o-matic ;
+
+local iomDir = [ FDirName $(HAIKU_TOP) src apps icon-o-matic ] ;
+SubDirHdrs [ FDirName $(iomDir) generic gui panel color_picker ] ;
+SubDirHdrs [ FDirName $(iomDir) generic support ] ;
+UseLibraryHeaders agg ;
+UsePrivateHeaders shared ;
+
+SEARCH_SOURCE += [ FDirName $(iomDir) generic gui panel color_picker ] ;
+SEARCH_SOURCE += [ FDirName $(iomDir) generic support ] ;
+
+SimpleTest IconOMaticColorFieldEdgesTest :
+	ColorFieldEdgesTest.cpp
+
+	ColorField.cpp
+	support_ui.cpp
+	: be [ TargetLibsupc++ ] [ TargetLibstdc++ ]
+;
