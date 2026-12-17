@@ -57,3 +57,14 @@ SimpleTest imap_test_tool :
 
 	: be [ TargetLibstdc++ ] mail
 ;
+
+# IMAPFolder.cpp with a stub IMAPProtocol (tickets #16939, #12733)
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons mail_daemon inbound_protocols
+	imap ] ;
+UsePublicHeaders [ FDirName add-ons mail_daemon ] ;
+
+SimpleTest imap_folder_lock_test :
+	imap_folder_lock_test.cpp
+
+	: be mail [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
