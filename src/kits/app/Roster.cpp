@@ -39,9 +39,11 @@
 #include <Query.h>
 #include <RegistrarDefs.h>
 #include <String.h>
+#include <StringList.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
 
+#include <AutoDeleter.h>
 #include <locks.h>
 
 #include <AppMisc.h>
@@ -425,6 +427,16 @@ app_info::app_info()
 
 app_info::~app_info()
 {
+}
+
+
+//! Adds the path of \a ref to \a paths, if it has one and isn't there yet.
+static void
+add_document_path(BStringList& paths, const entry_ref* ref)
+{
+	BPath path;
+	if (path.SetTo(ref) == B_OK && !paths.HasString(path.Path()))
+		paths.Add(path.Path());
 }
 
 
@@ -1948,6 +1960,9 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 	bool wasDocument = true;
 	status_t error = B_OK;
 	ArgVector argVector;
+	BStringList docPaths;
+	ArrayDeleter<const char*> docArgsDeleter;
+		// keep the document arguments of a B_ARGV_ONLY app for argVector
 	team_id team = -1;
 	thread_id appThread = -1;
 	port_id appPort = -1;
@@ -1967,8 +1982,41 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 			return error;
 
 		// build an argument vector
-		error = argVector.Init(argc, args, &appRef,
-			wasDocument ? docRef : NULL);
+		// A B_ARGV_ONLY application gets no messages when it is launched,
+		// so it can only learn about its documents from its arguments:
+		// when the caller passed none, pass the documents.
+		int docArgc = 0;
+		const char** docArgs = NULL;
+		if ((appFlags & B_ARGV_ONLY) != 0 && argc == 0) {
+			docPaths.MakeEmpty();
+			if (wasDocument && docRef != NULL && *docRef != appRef)
+				add_document_path(docPaths, docRef);
+			for (int32 i = 0; messageList != NULL
+					&& i < messageList->CountItems(); i++) {
+				BMessage* message = (BMessage*)messageList->ItemAt(i);
+				if (message == NULL || message->what != B_REFS_RECEIVED)
+					continue;
+				entry_ref messageRef;
+				for (int32 j = 0; message->FindRef("refs", j, &messageRef)
+						== B_OK; j++) {
+					add_document_path(docPaths, &messageRef);
+				}
+			}
+			docArgc = docPaths.CountStrings();
+			docArgsDeleter.SetTo(new(std::nothrow) const char*[docArgc + 1]);
+			docArgs = docArgsDeleter.Get();
+			if (docArgs == NULL)
+				return B_NO_MEMORY;
+			for (int i = 0; i < docArgc; i++)
+				docArgs[i] = docPaths.StringAt(i).String();
+			docArgs[docArgc] = NULL;
+		}
+		if (docArgc > 0)
+			error = argVector.Init(docArgc, docArgs, &appRef, NULL);
+		else {
+			error = argVector.Init(argc, args, &appRef,
+				wasDocument ? docRef : NULL);
+		}
 		DBG(OUT("  build argv: %s (%" B_PRIx32 ")\n", strerror(error), error));
 		if (error != B_OK)
 			return error;
