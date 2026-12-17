@@ -576,25 +576,37 @@ setup_interrupt(void* cookie, uint16 queueCount)
 				virtio_pci_queue_cookie[queueCount];
 			if (bus->cookies != NULL
 				&& bus->pci->configure_msix(bus->device, vectorCount,
-					&vector) == B_OK
-				&& bus->pci->enable_msix(bus->device) == B_OK) {
-				TRACE_ALWAYS("using MSI-X count %" B_PRIu32 " starting at %" B_PRIu32 "\n",
-					vectorCount, vector);
-				bus->irq = vector;
-				bus->irq_type = VIRTIO_IRQ_MSI_X;
-			} else {
-				ERROR("couldn't use MSI-X\n");
+					&vector) == B_OK) {
+				if (bus->pci->enable_msix(bus->device) == B_OK) {
+					TRACE_ALWAYS("using MSI-X count %" B_PRIu32 " starting at %"
+						B_PRIu32 "\n", vectorCount, vector);
+					bus->irq = vector;
+					bus->irq_type = VIRTIO_IRQ_MSI_X;
+				} else
+					bus->pci->unconfigure_msi(bus->device);
 			}
-		} else {
+			if (bus->irq_type != VIRTIO_IRQ_MSI_X) {
+				// Too many vectors (one per queue): share one for the
+				// queues instead.
+				ERROR("couldn't use MSI-X with %" B_PRIu32 " vectors\n",
+					vectorCount);
+				delete[] bus->cookies;
+				bus->cookies = NULL;
+			}
+		}
+		if (bus->irq_type == VIRTIO_IRQ_LEGACY) {
 			uint32 vector;
-			if (bus->pci->configure_msix(bus->device, 2, &vector) == B_OK
-				&& bus->pci->enable_msix(bus->device) == B_OK) {
-				TRACE_ALWAYS("using MSI-X vector shared %" B_PRIu32 "\n", vector);
-				bus->irq = vector;
-				bus->irq_type = VIRTIO_IRQ_MSI_X_SHARED;
-			} else {
-				ERROR("couldn't use MSI-X SHARED\n");
+			if (bus->pci->configure_msix(bus->device, 2, &vector) == B_OK) {
+				if (bus->pci->enable_msix(bus->device) == B_OK) {
+					TRACE_ALWAYS("using MSI-X vector shared %" B_PRIu32 "\n",
+						vector);
+					bus->irq = vector;
+					bus->irq_type = VIRTIO_IRQ_MSI_X_SHARED;
+				} else
+					bus->pci->unconfigure_msi(bus->device);
 			}
+			if (bus->irq_type == VIRTIO_IRQ_LEGACY)
+				ERROR("couldn't use MSI-X SHARED\n");
 		}
 	}
 
@@ -605,8 +617,8 @@ setup_interrupt(void* cookie, uint16 queueCount)
 		TRACE_ALWAYS("using legacy interrupt %" B_PRIu32 "\n", bus->irq);
 	}
 	if (bus->irq == 0) {
+		// The bus belongs to the device node: uninit_bus() deletes it.
 		ERROR("PCI IRQ not assigned\n");
-		delete bus;
 		return B_ERROR;
 	}
 
@@ -788,6 +800,8 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_NO_MEMORY;
 	}
 	memset(bus, 0, sizeof(virtio_pci_sim_info));
+	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++)
+		bus->registersArea[i] = -1;
 
 	pci_device_module_info* pci;
 	pci_device* device;
@@ -959,11 +973,11 @@ uninit_bus(void* bus_cookie)
 		remove_io_interrupt_handler(bus->irq, virtio_pci_interrupt, bus);
 
 	if (bus->virtio1) {
-		for (int i = 0; i < 6; i++) {
+		// The registers are usually in a BAR other than the first one (BAR 4
+		// on QEMU): an unused one does not end the list.
+		for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
 			if (bus->registersArea[i] >= 0)
 				delete_area(bus->registersArea[i]);
-			else
-				break;
 		}
 		delete[] bus->notifyOffsets;
 	} else if (bus->legacyMmio)
