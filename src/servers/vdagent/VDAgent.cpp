@@ -33,6 +33,8 @@
 #include <Clipboard.h>
 #include <Directory.h>
 #include <Entry.h>
+#include <File.h>
+#include <FindDirectory.h>
 #include <Path.h>
 #include <Screen.h>
 #include <View.h>
@@ -43,6 +45,7 @@
 
 static const char* kPortPath = "/dev/ports/virtio/com.redhat.spice.0";
 static const char* kGraphicsPath = "/dev/graphics/virtio";
+static const char* kSettingsName = "vdagent_settings";
 
 static const uint32 kMaxMessageSize = 64 * 1024 * 1024;
 static const uint32 kDefaultMaxClipboard = 16 * 1024 * 1024;
@@ -255,9 +258,13 @@ VDAgent::VDAgent()
 	fGuestOwnsClipboard(false),
 	fOwnClipboardCount(-1),
 	fPointerPort(-1),
-	fLastButtons(0)
+	fLastButtons(0),
+	fAutoResize(true),
+	fRequestedWidth(0),
+	fRequestedHeight(0)
 {
 	memset(fClientCaps, 0, sizeof(fClientCaps));
+	_LoadSettings();
 }
 
 
@@ -333,8 +340,29 @@ VDAgent::MessageReceived(BMessage* message)
 				&& message->FindUInt32("height", &height) == B_OK) {
 				syslog(LOG_INFO, "vdagent: the display asks for %" B_PRIu32
 					" x %" B_PRIu32, width, height);
-				_SetScreenSize(width, height);
+				_ScreenSizeRequested(width, height, false);
 			}
+			break;
+		}
+
+		case VDAGENT_GET_AUTO_RESIZE:
+		case VDAGENT_SET_AUTO_RESIZE:
+		{
+			bool enabled;
+			if (message->what == VDAGENT_SET_AUTO_RESIZE
+				&& message->FindBool("enabled", &enabled) == B_OK
+				&& enabled != fAutoResize) {
+				fAutoResize = enabled;
+				_SaveSettings();
+				syslog(LOG_INFO, "vdagent: resizing with the viewer window "
+					"turned %s", enabled ? "on" : "off");
+				// back to the size of the window right away
+				if (enabled && fRequestedWidth > 0 && fRequestedHeight > 0)
+					_SetScreenSize(fRequestedWidth, fRequestedHeight);
+			}
+			BMessage reply(B_REPLY);
+			reply.AddBool("enabled", fAutoResize);
+			message->SendReply(&reply);
 			break;
 		}
 
@@ -597,13 +625,20 @@ VDAgent::_HandleMouse(const VDAgentMouseStateData& state)
 	if ((buttons & VD_AGENT_MBUTTON_MASK) != 0)
 		event.buttons |= B_TERTIARY_MOUSE_BUTTON;
 
-	// the wheel comes as presses of the up and down "buttons"
+	// The wheel comes as presses of "buttons": up and down, and side and
+	// extra for left and right, as the SPICE clients send horizontal
+	// scrolling.
 	event.wheel_y = 0;
+	event.wheel_x = 0;
 	uint32 pressed = buttons & ~fLastButtons;
 	if ((pressed & VD_AGENT_UBUTTON_MASK) != 0)
 		event.wheel_y--;
 	if ((pressed & VD_AGENT_DBUTTON_MASK) != 0)
 		event.wheel_y++;
+	if ((pressed & VD_AGENT_SBUTTON_MASK) != 0)
+		event.wheel_x--;
+	if ((pressed & VD_AGENT_EBUTTON_MASK) != 0)
+		event.wheel_x++;
 	fLastButtons = buttons;
 
 	for (int attempt = 0; attempt < 2; attempt++) {
@@ -648,7 +683,12 @@ VDAgent::_HandleMonitorsConfig(const uint8* data, size_t size)
 
 		syslog(LOG_INFO, "vdagent: the client asks for %" B_PRIu32 " x %"
 			B_PRIu32, width, height);
-		if (_SetScreenSize(width, height) == B_OK)
+		fRequestedWidth = width;
+		fRequestedHeight = height;
+		if (!fAutoResize) {
+			syslog(LOG_INFO, "vdagent: keeping the resolution the user "
+				"chose");
+		} else if (_SetScreenSize(width, height) == B_OK)
 			reply.error = B_HOST_TO_LENDIAN_INT32(VD_AGENT_SUCCESS);
 		break;
 	}
@@ -705,6 +745,53 @@ VDAgent::_SetScreenSize(uint32 width, uint32 height)
 		"%" B_PRIu32 " x %" B_PRIu32, mode.virtual_width, mode.virtual_height,
 		width, height);
 	return B_OK;
+}
+
+
+void
+VDAgent::_ScreenSizeRequested(uint32 width, uint32 height, bool fromClient)
+{
+	fRequestedWidth = width;
+	fRequestedHeight = height;
+	if (!fAutoResize) {
+		syslog(LOG_INFO, "vdagent: keeping the resolution the user chose");
+		return;
+	}
+	_SetScreenSize(width, height);
+}
+
+
+void
+VDAgent::_LoadSettings()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append(kSettingsName) != B_OK) {
+		return;
+	}
+	BFile file(path.Path(), B_READ_ONLY);
+	BMessage settings;
+	if (file.InitCheck() != B_OK || settings.Unflatten(&file) != B_OK)
+		return;
+	bool enabled;
+	if (settings.FindBool("auto_resize", &enabled) == B_OK)
+		fAutoResize = enabled;
+}
+
+
+void
+VDAgent::_SaveSettings()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append(kSettingsName) != B_OK) {
+		return;
+	}
+	BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	BMessage settings;
+	settings.AddBool("auto_resize", fAutoResize);
+	if (file.InitCheck() == B_OK)
+		settings.Flatten(&file);
 }
 
 
