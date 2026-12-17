@@ -147,6 +147,8 @@ main(int argc, char** argv)
 		hogSize >> 20, touchers, pause);
 
 	bigtime_t end = system_time() + (bigtime_t)seconds * 1000000;
+	static area_id hogAreas[1024];
+	int hogCount = 0;
 	int64_t cuts = 0, cutErrors = 0, pagesIn = 0;
 	int rounds = 0;
 	while (system_time() < end && sBadPages == 0) {
@@ -169,19 +171,36 @@ main(int argc, char** argv)
 
 		// Push the area out to swap (unless hog-MB is 0).
 		bigtime_t hogStart = system_time();
-		if (hogSize > 0) {
+		// The hog is made of areas of at most 256 MB: a 32-bit address space
+		// has no room for one as big as the RAM. It stops at the first area
+		// that doesn't fit, which pushes out less of the area.
+		size_t hogDone = 0;
+		while (hogDone < hogSize) {
+			size_t chunk = hogSize - hogDone;
+			if (chunk > (256 << 20))
+				chunk = 256 << 20;
 			void* hogAddress = NULL;
 			area_id hog = create_area("mmap_cut_busy_test hog", &hogAddress,
-				B_ANY_ADDRESS, hogSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+				B_ANY_ADDRESS, chunk, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
 			if (hog < 0) {
-				report("mmap_cut_busy_test: hog create_area: %s\n",
-					strerror(hog));
-				return 1;
+				if (hogDone == 0) {
+					report("mmap_cut_busy_test: hog create_area: %s\n",
+						strerror(hog));
+					return 1;
+				}
+				if (rounds == 0) {
+					report("mmap_cut_busy_test: the hog only got %zu MB: %s\n",
+						hogDone >> 20, strerror(hog));
+				}
+				break;
 			}
-			for (size_t offset = 0; offset < hogSize; offset += B_PAGE_SIZE)
+			for (size_t offset = 0; offset < chunk; offset += B_PAGE_SIZE)
 				((volatile uint8_t*)hogAddress)[offset] = 1;
-			delete_area(hog);
+			hogDone += chunk;
+			hogAreas[hogCount++] = hog;
 		}
+		while (hogCount > 0)
+			delete_area(hogAreas[--hogCount]);
 		bigtime_t cutStart = system_time();
 
 		size_t resident = resident_pages(area);
