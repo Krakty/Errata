@@ -8067,9 +8067,7 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 		if (selectionRect.Intersects(poseRect)) {
 			bool selected = pose->IsSelected();
 			pose->Select(!fSelectionList->HasItem(pose));
-			newList->AddItem((void*)(addr_t)index);
-				// this sucks, need to clean up using a vector class instead
-				// of BList
+			newList->AddItem(pose);
 
 			if (selected != pose->IsSelected())
 				Invalidate(poseRect);
@@ -8091,12 +8089,17 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 
 	// take the old set of enclosed poses and invert selection state
 	// on those which are no longer enclosed
+	// The old set holds poses, not indices: poses may have been added or
+	// removed since the last call (DeletePose() drops deleted ones).
 	int32 count = (*oldList)->CountItems();
 	for (int32 index = 0; index < count; index++) {
-		int32 oldIndex = (addr_t)(*oldList)->ItemAt(index);
+		BPose* pose = (BPose*)(*oldList)->ItemAt(index);
 
-		if (!newList->HasItem((void*)(addr_t)oldIndex)) {
-			BPose* pose = poseList->ItemAt(oldIndex);
+		if (!newList->HasItem(pose)) {
+			int32 oldIndex = poseList->IndexOf(pose);
+			if (oldIndex < 0)
+				continue;
+
 			pose->Select(!pose->IsSelected());
 
 			BRect poseRect;
@@ -8267,6 +8270,8 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 			fSelectionPivotPose = NULL;
 		if (fRealPivotPose == pose)
 			fRealPivotPose = NULL;
+		if (fSelectionRectInfo.selection != NULL)
+			fSelectionRectInfo.selection->RemoveItem(pose);
 
 		if (pose->IsSelected() && fSelectionChangedHook)
 			ContainerWindow()->SelectionChanged();
@@ -8595,6 +8600,8 @@ BPoseView::ClearPoses()
 	fVSPoseList->MakeEmpty();
 	fZombieList->MakeEmpty();
 	fSelectionList->MakeEmpty();
+	if (fSelectionRectInfo.selection != NULL)
+		fSelectionRectInfo.selection->MakeEmpty();
 	fSelectionPivotPose = NULL;
 	fRealPivotPose = NULL;
 	fMimeTypesInSelectionCache.MakeEmpty();
