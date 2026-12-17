@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests apps filetypes ;
+
+SimpleTest mime_rule_tool :
+	mime_rule_tool.cpp
+	: be [ TargetLibsupc++ ]
+;
