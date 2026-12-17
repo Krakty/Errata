@@ -26,7 +26,10 @@
 
 enum {
 	kThreadCount = 16,
-	kSlotCount = 4096,
+	// Each slot holds 135 KB on average once all are in use (one block in 16
+	// is up to 4 MB), so 16 threads with 4096 slots each need about 9 GB of
+	// address space. A 32-bit team has 2 GB: there they get 256 slots each.
+	kSlotCount = sizeof(void*) >= 8 ? 4096 : 256,
 	kHandoffCount = 1024
 };
 
