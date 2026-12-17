@@ -26,3 +26,9 @@ SimpleTest reply_account_test :
 	: be [ TargetLibsupc++ ] mail
 ;
 
+SimpleTest attachment_name_test :
+	attachment_name_test.cpp
+
+	: be [ TargetLibsupc++ ] mail
+;
+
