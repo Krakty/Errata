@@ -769,7 +769,13 @@ POP3Protocol::ReceiveLine(BString& line)
 		if (bytesReceived < 0)
 			return bytesReceived;
 
-		if (c == '\n' || bytesReceived == 0)
+		if (bytesReceived == 0) {
+			// The server closed the connection
+			if (length == 0 && !flag)
+				return B_IO_ERROR;
+			break;
+		}
+		if (c == '\n')
 			break;
 
 		if (length >= kMaxLineLength) {
@@ -806,6 +812,14 @@ POP3Protocol::SendCommand(const char* cmd)
 			sizeof(buffer) - 1);
 		if (amountReceived < 0)
 			return amountReceived;
+		if (amountReceived == 0) {
+			// Readable without data: the server closed the connection.
+			// Waiting again would return at once, forever.
+			fLog = "Connection closed by the server";
+			printf("POP3Protocol::SendCommand \"%s\": the server closed "
+				"the connection\n", cmd);
+			return B_IO_ERROR;
+		}
 
 		buffer[amountReceived] = 0;
 		printf("POP3Protocol::SendCommand Bug! Had to flush %" B_PRIdSSIZE
