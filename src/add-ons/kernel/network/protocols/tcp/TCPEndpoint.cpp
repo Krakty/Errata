@@ -1775,9 +1775,16 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	fOptions = parent->fOptions;
 	fAcceptSemaphore = parent->fAcceptSemaphore;
-	// an SO_SNDBUF set on the listening socket applies to its connections
-	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
-		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
+
+	// socket_spawn_pending() copies the listener's limits after the
+	// endpoint constructor has initialized its queues.
+	fSendQueue.SetMaxBytes(socket->send.buffer_size);
+	fReceiveQueue.SetMaxBytes(socket->receive.buffer_size);
+	fReceiveWindow = socket->receive.buffer_size;
+	const uint32 autoFlags = FLAG_AUTO_SEND_BUFFER_SIZE
+		| FLAG_AUTO_RECEIVE_BUFFER_SIZE;
+	fFlags = (fFlags & ~autoFlags) | (parent->fFlags & autoFlags);
+
 	// A connection accepted is a connection like one connected: once it has
 	// ended, reading and writing fail at once, and select()/poll() have to
 	// report that, or they wait forever.
