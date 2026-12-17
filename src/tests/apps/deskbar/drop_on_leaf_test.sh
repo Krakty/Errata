@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Ticket #3076: after a file was dragged onto the Deskbar's leaf, held there
 # until the menu opened, and dropped, the next click on the leaf opened the
 # menu with its items disabled, as during a drag.
