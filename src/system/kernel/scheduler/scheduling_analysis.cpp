@@ -5,6 +5,7 @@
 
 #include <scheduling_analysis.h>
 
+#include <arch/cpu.h>
 #include <elf.h>
 #include <kernel.h>
 #include <scheduler_defs.h>
@@ -841,6 +842,12 @@ _user_analyze_scheduling(bigtime_t from, bigtime_t until, void* buffer,
 	if (error != B_OK)
 		return error;
 
+	// The analysis is built in place in the (wired) user buffer, so that
+	// userland can follow its pointers. With SMAP, the kernel may only touch
+	// user memory with user access enabled. Nothing below blocks, and an
+	// interrupt or a preemption saves and restores the flag in its frame.
+	arch_cpu_enable_user_access();
+
 	SchedulingAnalysisManager manager(buffer, size);
 
 	InterruptsLocker locker;
@@ -853,6 +860,8 @@ _user_analyze_scheduling(bigtime_t from, bigtime_t until, void* buffer,
 
 	if (error == B_OK)
 		error = manager.FinishAnalysis();
+
+	arch_cpu_disable_user_access();
 
 	unlock_memory(buffer, size, B_READ_DEVICE);
 
