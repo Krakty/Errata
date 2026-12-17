@@ -21,6 +21,8 @@ SimpleTest tcp_data_after_close_test : tcp_data_after_close_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_bind_in_use_test : tcp_bind_in_use_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
 	: $(TARGET_NETWORK_LIBS) ;
