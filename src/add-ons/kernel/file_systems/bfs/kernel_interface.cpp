@@ -685,6 +685,31 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			uint32 version = 0x10000;
 			return user_memcpy(buffer, &version, sizeof(uint32));
 		}
+#ifdef BFS_FREEZE_SUPPORT
+		case BFS_IOCTL_FREEZE:
+		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+
+			bfs_freeze freeze;
+			if (buffer == NULL
+				|| user_memcpy(&freeze, buffer, sizeof(freeze)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (freeze.timeout < 1 || freeze.timeout > 3600)
+				return B_BAD_VALUE;
+
+			return volume->Freeze(freeze.timeout * 1000000LL);
+		}
+		case BFS_IOCTL_THAW:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			return volume->Thaw();
+		case BFS_IOCTL_FREEZE_STATUS:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			return volume->IsFrozen() ? 1 : 0;
+#endif
 		case BFS_IOCTL_START_CHECKING:
 		{
 			// start checking
@@ -1447,6 +1472,11 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	file_cookie* cookie = (file_cookie*)_cookie;
 
+#ifdef BFS_FREEZE_SUPPORT
+	// no writes start while the volume is frozen
+	volume->EnterWrite();
+#endif
+
 	if (cookie->open_mode & O_APPEND)
 		pos = inode->Size();
 
@@ -1459,6 +1489,9 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		_length);
 	if (status == B_OK)
 		status = transaction.Done();
+#ifdef BFS_FREEZE_SUPPORT
+	volume->ExitWrite();
+#endif
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
 

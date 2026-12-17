@@ -218,11 +218,11 @@ VDAgentPointer::_Handle(const vdagent_pointer_event& event)
 			delete message;
 	}
 
-	if (event.wheel_y != 0) {
+	if (event.wheel_x != 0 || event.wheel_y != 0) {
 		BMessage* message = new(std::nothrow) BMessage(B_MOUSE_WHEEL_CHANGED);
 		if (message != NULL) {
 			message->AddInt64("when", when);
-			message->AddFloat("be:wheel_delta_x", 0.0f);
+			message->AddFloat("be:wheel_delta_x", (float)event.wheel_x);
 			message->AddFloat("be:wheel_delta_y", (float)event.wheel_y);
 			if (EnqueueMessage(message) != B_OK)
 				delete message;

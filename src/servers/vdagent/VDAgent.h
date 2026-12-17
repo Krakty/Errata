@@ -15,8 +15,7 @@
 #include <Application.h>
 #include <Locker.h>
 
-
-#define VDAGENT_SIGNATURE "application/x-vnd.RenkuOS-vdagent"
+#include <VDAgentSettings.h>
 
 
 // The SPICE agent protocol, as spice-protocol's vd_agent.h defines it. All
@@ -76,6 +75,8 @@ enum {
 #define VD_AGENT_RBUTTON_MASK (1 << 3)
 #define VD_AGENT_UBUTTON_MASK (1 << 4)
 #define VD_AGENT_DBUTTON_MASK (1 << 5)
+#define VD_AGENT_SBUTTON_MASK (1 << 6)
+#define VD_AGENT_EBUTTON_MASK (1 << 7)
 
 struct VDAgentMessageHeader {
 	uint32	protocol;
@@ -166,6 +167,10 @@ private:
 			void				_HandleMonitorsConfig(const uint8* data,
 									size_t size);
 			status_t			_SetScreenSize(uint32 width, uint32 height);
+			void				_ScreenSizeRequested(uint32 width,
+									uint32 height, bool fromClient);
+			void				_LoadSettings();
+			void				_SaveSettings();
 			void				_GuestClipboardChanged();
 			void				_HandleClipboardRequest(uint32 type);
 			void				_HandleClipboardGrab(const uint8* data,
@@ -188,6 +193,10 @@ private:
 
 			port_id				fPointerPort;
 			uint32				fLastButtons;
+
+			bool				fAutoResize;
+			uint32				fRequestedWidth;
+			uint32				fRequestedHeight;
 };
 
 

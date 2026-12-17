@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers vdagent ;
 
-UsePrivateHeaders input ;
+UsePrivateHeaders input interface ;
 UsePrivateHeaders graphics [ FDirName graphics common ]
 	[ FDirName graphics virtio ] ;
 

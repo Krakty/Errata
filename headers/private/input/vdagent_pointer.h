@@ -25,6 +25,7 @@ struct vdagent_pointer_event {
 	float	y;
 	uint32	buttons;	// B_PRIMARY_MOUSE_BUTTON etc.
 	int32	wheel_y;	// steps, down is positive
+	int32	wheel_x;	// steps, right is positive
 };
 
 
