@@ -161,7 +161,8 @@ FileSystemVisitor::Next()
 		// If the inode has an attribute directory that we want to visit,
 		// push it on the stack
 		if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES)
-				&& !inode->Attributes().IsZero()) {
+				&& !inode->Attributes().IsZero()
+				&& ShouldVisitAttributes(inode)) {
 			fStack.Push(inode->Attributes());
 
 			// We may already be keeping the associated Vnode, so we can't
@@ -270,6 +271,17 @@ FileSystemVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 	const char* treeName)
 {
 	return B_OK;
+}
+
+
+/*!	Called before the attribute directory of \a inode is queued for a
+	visit. Return \c false to leave it out, when the inode will be visited
+	through another entry.
+*/
+bool
+FileSystemVisitor::ShouldVisitAttributes(Inode* inode)
+{
+	return true;
 }
 
 

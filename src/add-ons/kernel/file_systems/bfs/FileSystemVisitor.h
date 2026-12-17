@@ -40,6 +40,7 @@ public:
 
 	virtual status_t			VisitDirectoryEntry(Inode* inode,
 									Inode* parent, const char* treeName);
+	virtual bool				ShouldVisitAttributes(Inode* inode);
 	virtual status_t			VisitInode(Inode* inode, const char* treeName);
 
 	virtual status_t			OpenInodeFailed(status_t reason, ino_t id,

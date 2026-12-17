@@ -37,6 +37,7 @@ public:
 
 	virtual status_t			VisitDirectoryEntry(Inode* inode,
 									Inode* parent, const char* treeName);
+	virtual bool				ShouldVisitAttributes(Inode* inode);
 	virtual status_t			VisitInode(Inode* inode, const char* treeName);
 
 	virtual status_t			OpenInodeFailed(status_t reason, ino_t id,
@@ -50,6 +51,9 @@ private:
 			status_t			_RemoveInvalidNode(Inode* parent,
 									BPlusTree* tree, Inode* inode,
 									const char* name);
+
+			bool				_IsStaleEntry(Inode* inode,
+									const char* localName);
 
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
@@ -70,6 +74,7 @@ private:
 			IndexStack			indices;
 
 			uint32*				fCheckBitmap;
+			ino_t				fSkipInode;
 };
 
 

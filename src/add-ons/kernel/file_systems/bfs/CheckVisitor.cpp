@@ -32,7 +32,8 @@ struct check_index {
 CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
-	fCheckBitmap(NULL)
+	fCheckBitmap(NULL),
+	fSkipInode(-1)
 {
 }
 
@@ -214,20 +215,49 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 
 	// check if the inode's name is the same as in the b+tree
 	if (inode->IsRegularNode()) {
-		RecursiveLocker locker(inode->SmallDataLock());
-		NodeGetter node(GetVolume());
-		status_t status = node.SetTo(inode);
-		if (status != B_OK) {
-			Control().errors |= BFS_COULD_NOT_OPEN;
-			Control().status = status;
-			return B_OK;
+		char localName[B_FILE_NAME_LENGTH];
+		bool hasName = false;
+		{
+			RecursiveLocker locker(inode->SmallDataLock());
+			NodeGetter node(GetVolume());
+			status_t status = node.SetTo(inode);
+			if (status != B_OK) {
+				Control().errors |= BFS_COULD_NOT_OPEN;
+				Control().status = status;
+				return B_OK;
+			}
+
+			const char* name = inode->Name(node.Node());
+			if (name != NULL) {
+				strlcpy(localName, name, sizeof(localName));
+				hasName = true;
+			}
 		}
 
-		const char* localName = inode->Name(node.Node());
-		if (localName == NULL || strcmp(localName, treeName)) {
+		if (!hasName || strcmp(localName, treeName)) {
 			Control().errors |= BFS_NAMES_DONT_MATCH;
 			FATAL(("Names differ: tree \"%s\", inode \"%s\"\n", treeName,
-				localName));
+				hasName ? localName : "(none)"));
+
+			if (hasName && !inode->IsContainer()
+				&& _IsStaleEntry(inode, localName)) {
+				// BFS has no hard links: this entry was left behind when its
+				// own inode was freed, and the block got reused for the inode
+				// that another entry, with the inode's name, points to.
+				// Renaming the inode would only move the mismatch to that
+				// entry; remove this one instead. The inode is checked
+				// through its other entry, so skip it here.
+				FATAL(("Stale entry \"%s\" points to inode %" B_PRIdINO
+					" \"%s\"\n", treeName, inode->ID(), localName));
+				fSkipInode = inode->ID();
+				if ((Control().flags & BFS_FIX_NAME_MISMATCHES) != 0) {
+					status_t status = _RemoveInvalidNode(parent, parent->Tree(),
+						NULL, treeName);
+					if (status != B_OK)
+						Control().status = status;
+				}
+				return B_OK;
+			}
 
 			if ((Control().flags & BFS_FIX_NAME_MISMATCHES) != 0) {
 				// Rename the inode
@@ -274,12 +304,29 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 }
 
 
+bool
+CheckVisitor::ShouldVisitAttributes(Inode* inode)
+{
+	// not when reached through a stale entry (see VisitDirectoryEntry())
+	return fSkipInode != inode->ID();
+}
+
+
 status_t
 CheckVisitor::VisitInode(Inode* inode, const char* treeName)
 {
 	Control().inode = inode->ID();
 	Control().mode = inode->Mode();
 		// (we might have set these in VisitDirectoryEntry already)
+
+	if (fSkipInode == inode->ID()) {
+		// reached through a stale entry (see VisitDirectoryEntry())
+		fSkipInode = -1;
+		if (treeName != NULL)
+			strlcpy(Control().name, treeName, sizeof(Control().name));
+		Control().status = B_OK;
+		return B_OK;
+	}
 
 	// set name
 	if (treeName == NULL) {
@@ -387,6 +434,30 @@ CheckVisitor::TreeIterationFailed(status_t reason, Inode* parent)
 	// TODO: maybe have a force parameter that actually does that.
 	// TODO: we also need to be able to repair broken B+trees!
 	return reason;
+}
+
+
+/*!	Returns whether the entry that points to \a inode is not its own: the
+	inode's parent directory has an entry with the inode's name, \a localName,
+	that points to the inode, too.
+*/
+bool
+CheckVisitor::_IsStaleEntry(Inode* inode, const char* localName)
+{
+	Vnode vnode(GetVolume(), inode->Parent());
+	Inode* owner;
+	if (vnode.Get(&owner) != B_OK || !owner->IsContainer())
+		return false;
+
+	InodeReadLocker locker(owner);
+	BPlusTree* tree = owner->Tree();
+	if (tree == NULL)
+		return false;
+
+	off_t id;
+	return tree->Find((const uint8*)localName, (uint16)strlen(localName), &id)
+			== B_OK
+		&& id == inode->ID();
 }
 
 
