@@ -12,6 +12,7 @@
 
 #include "BlockAllocator.h"
 #include "BPlusTree.h"
+#include "Index.h"
 #include "Inode.h"
 #include "Volume.h"
 
@@ -34,7 +35,8 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
 	fChangedBitmap(NULL),
-	fSkipInode(-1)
+	fSkipInode(-1),
+	fRecoveredOrphans(0)
 {
 }
 
@@ -98,6 +100,24 @@ CheckVisitor::WriteBackCheckBitmap()
 {
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
+
+	// Nodes in blocks the check did not reach belong to no directory any
+	// more (one whose B+tree was broken, for example): put them back before
+	// their blocks would be freed. This allocates and frees blocks, so it
+	// has to happen before the changed blocks are merged below.
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
+		_RecoverOrphans();
+	else {
+		ino_t* orphans;
+		int32 count;
+		if (_FindOrphans(&orphans, &count) == B_OK) {
+			if (count > 0) {
+				INFORM(("check: %" B_PRId32 " nodes are in no directory; a "
+					"repair puts them back\n", count));
+			}
+			free(orphans);
+		}
+	}
 
 	// Blocks that were allocated or freed while we checked keep the state
 	// they have now: the check may have passed their file before (or, freed,
@@ -201,6 +221,473 @@ CheckVisitor::WriteBackCheckBitmap()
 	}
 
 	return B_OK;
+}
+
+
+/*!	Collects the nodes in blocks that are allocated on disk but were not
+	reached by the check: nodes that are in no directory. Blocks that changed
+	while the check ran are left out; the check might just not have seen
+	their node yet.
+*/
+status_t
+CheckVisitor::_FindOrphans(ino_t** _orphans, int32* _count)
+{
+	Volume* volume = GetVolume();
+	size_t blockSize = volume->BlockSize();
+	size_t wordsPerBlock = blockSize / sizeof(uint32);
+	size_t words = _BitmapSize() / sizeof(uint32);
+
+	ino_t* orphans = NULL;
+	int32 count = 0;
+	int32 capacity = 0;
+
+	CachedBlock bitmap(volume);
+	CachedBlock cached(volume);
+	for (size_t bitmapBlock = 0; bitmapBlock * wordsPerBlock < words;
+			bitmapBlock++) {
+		status_t status = bitmap.SetTo(1 + bitmapBlock);
+		if (status != B_OK) {
+			free(orphans);
+			return status;
+		}
+		const uint32* onDisk = (const uint32*)bitmap.Block();
+
+		size_t first = bitmapBlock * wordsPerBlock;
+		size_t end = min_c(first + wordsPerBlock, words);
+		for (size_t i = first; i < end; i++) {
+			uint32 unreached = BFS_ENDIAN_TO_HOST_INT32(onDisk[i - first])
+				& ~BFS_ENDIAN_TO_HOST_INT32(fCheckBitmap[i]);
+			if (fChangedBitmap != NULL)
+				unreached &= ~BFS_ENDIAN_TO_HOST_INT32(fChangedBitmap[i]);
+
+			while (unreached != 0) {
+				int bit = __builtin_ctz(unreached);
+				unreached &= unreached - 1;
+
+				off_t block = (off_t)i * 32 + bit;
+				if (!volume->IsValidInodeBlock(block)
+					|| cached.SetTo(block) != B_OK) {
+					continue;
+				}
+
+				const bfs_inode* node = (const bfs_inode*)cached.Block();
+				if (node->InitCheck(volume) != B_OK
+					|| volume->ToBlock(node->inode_num) != block) {
+					continue;
+				}
+
+				if (count == capacity) {
+					capacity = capacity == 0 ? 32 : capacity * 2;
+					ino_t* newOrphans = (ino_t*)realloc(orphans,
+						capacity * sizeof(ino_t));
+					if (newOrphans == NULL) {
+						free(orphans);
+						return B_NO_MEMORY;
+					}
+					orphans = newOrphans;
+				}
+				orphans[count++] = block;
+			}
+		}
+	}
+
+	*_orphans = orphans;
+	*_count = count;
+	return B_OK;
+}
+
+
+/*!	Puts nodes that are in no directory back: into the directory their node
+	names as parent, as long as that one is reached, or into "lost+found".
+	Attribute directories and attributes come back with the node they
+	belong to. Nothing is freed here; what stays unreached (index nodes, or
+	attributes of nothing) is freed with the rest of the unreached blocks.
+*/
+status_t
+CheckVisitor::_RecoverOrphans()
+{
+	ino_t* orphans;
+	int32 count;
+	status_t status = _FindOrphans(&orphans, &count);
+	if (status != B_OK || count == 0)
+		return status;
+
+	Volume* volume = GetVolume();
+	ino_t* parents = (ino_t*)malloc(count * sizeof(ino_t));
+	uint32* modes = (uint32*)malloc(count * sizeof(uint32));
+	bool* done = (bool*)calloc(count, sizeof(bool));
+	if (parents == NULL || modes == NULL || done == NULL) {
+		free(orphans);
+		free(parents);
+		free(modes);
+		free(done);
+		return B_NO_MEMORY;
+	}
+
+	CachedBlock cached(volume);
+	for (int32 i = 0; i < count; i++) {
+		if (cached.SetTo(orphans[i]) != B_OK) {
+			done[i] = true;
+			continue;
+		}
+		const bfs_inode* node = (const bfs_inode*)cached.Block();
+		parents[i] = volume->ToVnode(node->parent);
+		modes[i] = node->Mode();
+		if ((modes[i] & S_INDEX_DIR) != 0)
+			done[i] = true;
+	}
+	cached.Unset();
+
+	INFORM(("check: %" B_PRId32 " nodes are in no directory\n", count));
+
+	while (true) {
+		bool progress = false;
+		for (int32 i = 0; i < count; i++) {
+			if (done[i] || !_CheckBitmapIsUsedAt(parents[i]))
+				continue;
+
+			done[i] = true;
+			progress = true;
+
+			if ((modes[i] & (S_ATTR_DIR | S_ATTR)) != 0) {
+				// it belongs to a node that is reached now
+				Vnode vnode;
+				Inode* inode;
+				if (_OpenOrphan(orphans[i], vnode, &inode) == B_OK)
+					_CheckInodeBlocks(inode, NULL);
+				continue;
+			}
+
+			_RestoreOrphan(orphans[i], parents[i]);
+		}
+		if (progress)
+			continue;
+
+		// Nothing left goes back to where it was: move the first remaining
+		// node to lost+found, directories first, as their contents can then
+		// go back into them.
+		int32 next = -1;
+		for (int32 i = 0; i < count; i++) {
+			if (done[i] || (modes[i] & (S_ATTR_DIR | S_ATTR)) != 0)
+				continue;
+			if (next < 0 || (S_ISDIR(modes[i]) && !S_ISDIR(modes[next])))
+				next = i;
+		}
+		if (next < 0)
+			break;
+
+		done[next] = true;
+		_RestoreOrphan(orphans[next], -1);
+	}
+
+	free(orphans);
+	free(parents);
+	free(modes);
+	free(done);
+	return B_OK;
+}
+
+
+/*!	Links the node into the directory, or into lost+found if that is not
+	possible (\a directoryID is -1, no directory, or another node has its
+	name there), and marks its blocks as used.
+*/
+status_t
+CheckVisitor::_RestoreOrphan(ino_t id, ino_t directoryID)
+{
+	Volume* volume = GetVolume();
+
+	Vnode vnode;
+	Inode* inode;
+	status_t status = _OpenOrphan(id, vnode, &inode);
+	if (status != B_OK) {
+		FATAL(("check: could not open node %" B_PRIdINO " that is in no "
+			"directory: %s\n", id, strerror(status)));
+		return status;
+	}
+
+	char name[B_FILE_NAME_LENGTH];
+	bool hasName = inode->GetName(name) == B_OK && name[0] != '\0'
+		&& strcmp(name, ".") != 0 && strcmp(name, "..") != 0
+		&& strchr(name, '/') == NULL;
+
+	bool linked = false;
+	if (hasName && directoryID >= 0) {
+		Vnode directoryVnode(volume, directoryID);
+		Inode* directory;
+		if (directoryVnode.Get(&directory) == B_OK && directory->IsDirectory()
+			&& directory->Tree() != NULL) {
+			off_t existing;
+			status = directory->Tree()->Find((const uint8*)name,
+				(uint16)strlen(name), &existing);
+			if (status == B_OK && existing == id)
+				linked = true;
+			else if (status == B_ENTRY_NOT_FOUND) {
+				linked = _LinkOrphan(directory, inode, name, false) == B_OK;
+				if (linked) {
+					INFORM(("check: node %" B_PRIdINO " is \"%s\" in %"
+						B_PRIdINO " again\n", id, name, directoryID));
+				}
+			}
+		}
+	}
+
+	if (!linked) {
+		Vnode lostAndFoundVnode;
+		Inode* lostAndFound;
+		status = _GetLostAndFound(lostAndFoundVnode, &lostAndFound);
+		if (status != B_OK) {
+			FATAL(("check: no lost+found for node %" B_PRIdINO ": %s\n", id,
+				strerror(status)));
+			return status;
+		}
+
+		char newName[B_FILE_NAME_LENGTH];
+		off_t existing;
+		if (hasName && lostAndFound->Tree()->Find((const uint8*)name,
+				(uint16)strlen(name), &existing) == B_ENTRY_NOT_FOUND) {
+			strlcpy(newName, name, sizeof(newName));
+		} else if (hasName) {
+			snprintf(newName, sizeof(newName), "%.*s-%" B_PRIdINO,
+				(int)(B_FILE_NAME_LENGTH - 24), name, id);
+		} else
+			snprintf(newName, sizeof(newName), "%" B_PRIdINO, id);
+
+		status = _LinkOrphan(lostAndFound, inode, newName,
+			!hasName || strcmp(name, newName) != 0);
+		if (status != B_OK) {
+			FATAL(("check: could not put node %" B_PRIdINO " into "
+				"lost+found: %s\n", id, strerror(status)));
+			return status;
+		}
+		INFORM(("check: node %" B_PRIdINO " is \"lost+found/%s\"\n", id,
+			newName));
+	}
+
+	fRecoveredOrphans++;
+	return _CheckInodeBlocks(inode, NULL);
+}
+
+
+status_t
+CheckVisitor::_OpenOrphan(ino_t id, Vnode& vnode, Inode** _inode)
+{
+	status_t status = vnode.SetTo(GetVolume(), id);
+	if (status == B_BAD_DATA) {
+		// A directory whose B+tree is broken cannot be opened: give it an
+		// empty one. Its entries come back from their own nodes, which name
+		// the directory as their parent.
+		status = _ResetTree(id);
+		if (status == B_OK)
+			status = vnode.SetTo(GetVolume(), id);
+	}
+	if (status != B_OK)
+		return status;
+
+	return vnode.Get(_inode);
+}
+
+
+/*!	Writes the header and the empty root node of a B+tree over the start of
+	the data stream of \a raw, a directory that is not published.
+*/
+status_t
+CheckVisitor::_WriteEmptyTree(Inode* raw, int32 nodeSize)
+{
+	Volume* volume = GetVolume();
+	if (raw->Node().InitCheck(volume) != B_OK || !raw->IsDirectory()
+		|| raw->IsIndex() || raw->Size() < 2 * nodeSize) {
+		return B_BAD_DATA;
+	}
+
+	FATAL(("check: the B+tree of directory %" B_PRIdINO " is broken; it "
+		"gets an empty one\n", raw->ID()));
+
+	Transaction transaction(volume, raw->BlockNumber());
+	CachedBlock cached(volume);
+	for (off_t offset = 0; offset < 2 * nodeSize; offset += nodeSize) {
+		block_run run;
+		off_t fileOffset;
+		status_t status = raw->FindBlockRun(offset, run, fileOffset);
+		if (status != B_OK)
+			return status;
+
+		off_t block = volume->ToBlock(run)
+			+ (offset - fileOffset) / volume->BlockSize();
+		status = cached.SetToWritable(transaction, block);
+		if (status != B_OK)
+			return status;
+
+		uint8* data = cached.WritableBlock()
+			+ (offset - fileOffset) % volume->BlockSize();
+		if (offset == 0) {
+			bplustree_header* header = (bplustree_header*)data;
+			memset(header, 0, sizeof(bplustree_header));
+			header->magic = HOST_ENDIAN_TO_BFS_INT32(BPLUSTREE_MAGIC);
+			header->node_size = HOST_ENDIAN_TO_BFS_INT32(nodeSize);
+			header->max_number_of_levels = HOST_ENDIAN_TO_BFS_INT32(1);
+			header->data_type
+				= HOST_ENDIAN_TO_BFS_INT32(BPLUSTREE_STRING_TYPE);
+			header->root_node_pointer = HOST_ENDIAN_TO_BFS_INT64(nodeSize);
+			header->free_node_pointer
+				= HOST_ENDIAN_TO_BFS_INT64((uint64)BPLUSTREE_NULL);
+			header->maximum_size = HOST_ENDIAN_TO_BFS_INT64(raw->Size());
+		} else
+			((bplustree_node*)data)->Initialize();
+		cached.Unset();
+	}
+	return transaction.Done();
+}
+
+
+/*!	Writes an empty B+tree over the broken one of the directory \a id, which
+	cannot be opened: its header and root node, at the start of its data
+	stream. Then shrinks the stream to that and adds "." and "..".
+*/
+status_t
+CheckVisitor::_ResetTree(ino_t id)
+{
+	Volume* volume = GetVolume();
+	const int32 nodeSize = BPLUSTREE_NODE_SIZE;
+
+	Inode* raw = new(std::nothrow) Inode(volume, id);
+	if (raw == NULL)
+		return B_NO_MEMORY;
+
+	status_t status = _WriteEmptyTree(raw, nodeSize);
+	delete raw;
+	if (status != B_OK)
+		return status;
+
+	// It can be opened now; drop the rest of the old tree, and add the
+	// entries every directory has
+	Vnode vnode(volume, id);
+	Inode* inode;
+	status = vnode.Get(&inode);
+	if (status != B_OK)
+		return status;
+
+	Transaction treeTransaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(treeTransaction);
+
+	CachedBlock header(volume);
+	{
+		block_run run;
+		off_t fileOffset;
+		status = inode->FindBlockRun(0, run, fileOffset);
+		if (status == B_OK)
+			status = header.SetToWritable(treeTransaction, run);
+		if (status != B_OK)
+			return status;
+		((bplustree_header*)header.WritableBlock())->maximum_size
+			= HOST_ENDIAN_TO_BFS_INT64(2 * nodeSize);
+		header.Unset();
+	}
+	status = inode->SetFileSize(treeTransaction, 2 * nodeSize);
+	if (status == B_OK) {
+		BPlusTree* tree = inode->Tree();
+		status = tree->SetTo(inode);
+		if (status == B_OK)
+			status = tree->Insert(treeTransaction, ".", id);
+		if (status == B_OK)
+			status = tree->Insert(treeTransaction, "..", inode->ParentID());
+	}
+	if (status == B_OK)
+		status = inode->WriteBack(treeTransaction);
+	if (status == B_OK)
+		status = treeTransaction.Done();
+	return status;
+}
+
+
+status_t
+CheckVisitor::_LinkOrphan(Inode* directory, Inode* inode, const char* name,
+	bool rename)
+{
+	Volume* volume = GetVolume();
+	Transaction transaction(volume, directory->BlockNumber());
+	directory->WriteLockInTransaction(transaction);
+	inode->WriteLockInTransaction(transaction);
+
+	status_t status = directory->Tree()->Insert(transaction, name,
+		inode->ID());
+	if (status == B_OK && rename) {
+		char oldName[B_FILE_NAME_LENGTH];
+		bool hadName = inode->GetName(oldName) == B_OK;
+		status = inode->SetName(transaction, name);
+		if (status == B_OK) {
+			Index index(volume);
+			if (hadName)
+				index.UpdateName(transaction, oldName, name, inode);
+			else
+				index.InsertName(transaction, name, inode);
+		}
+	}
+	if (status == B_OK && inode->ParentID() != directory->ID()) {
+		inode->Parent() = directory->BlockRun();
+		if (inode->IsDirectory() && inode->Tree() != NULL) {
+			status = inode->Tree()->Replace(transaction, (const uint8*)"..",
+				2, directory->ID());
+		}
+	}
+	if (status == B_OK)
+		status = inode->WriteBack(transaction);
+	if (status == B_OK)
+		status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	entry_cache_add(volume->ID(), directory->ID(), name, inode->ID());
+	notify_entry_created(volume->ID(), directory->ID(), name, inode->ID());
+	return B_OK;
+}
+
+
+status_t
+CheckVisitor::_GetLostAndFound(Vnode& vnode, Inode** _directory)
+{
+	Volume* volume = GetVolume();
+	static const char* kName = "lost+found";
+
+	Vnode rootVnode(volume, volume->Root());
+	Inode* root;
+	status_t status = rootVnode.Get(&root);
+	if (status != B_OK)
+		return status;
+
+	off_t id;
+	status = root->Tree()->Find((const uint8*)kName, strlen(kName), &id);
+	if (status == B_OK) {
+		status = vnode.SetTo(volume, id);
+		if (status == B_OK)
+			status = vnode.Get(_directory);
+		if (status == B_OK && !(*_directory)->IsDirectory())
+			status = B_NOT_A_DIRECTORY;
+		return status;
+	}
+	if (status != B_ENTRY_NOT_FOUND)
+		return status;
+
+	Transaction transaction(volume, root->BlockNumber());
+	status = Inode::Create(transaction, root, kName, S_DIRECTORY | 0700, 0, 0,
+		NULL, &id);
+	if (status != B_OK)
+		return status;
+	put_vnode(volume->FSVolume(), id);
+
+	status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	entry_cache_add(volume->ID(), root->ID(), kName, id);
+	notify_entry_created(volume->ID(), root->ID(), kName, id);
+
+	status = vnode.SetTo(volume, id);
+	if (status == B_OK)
+		status = vnode.Get(_directory);
+	if (status == B_OK)
+		_CheckInodeBlocks(*_directory, kName);
+	return status;
 }
 
 

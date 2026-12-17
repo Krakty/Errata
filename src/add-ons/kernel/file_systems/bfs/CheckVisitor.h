@@ -14,6 +14,9 @@
 #include "FileSystemVisitor.h"
 
 
+class Vnode;
+
+
 class BlockAllocator;
 class BPlusTree;
 struct check_index;
@@ -67,6 +70,18 @@ private:
 
 			size_t				_BitmapSize() const;
 
+			status_t			_FindOrphans(ino_t** _orphans, int32* _count);
+			status_t			_RecoverOrphans();
+			status_t			_RestoreOrphan(ino_t id, ino_t directoryID);
+			status_t			_OpenOrphan(ino_t id, Vnode& vnode,
+									Inode** _inode);
+			status_t			_ResetTree(ino_t id);
+			status_t			_WriteEmptyTree(Inode* raw, int32 nodeSize);
+			status_t			_LinkOrphan(Inode* directory, Inode* inode,
+									const char* name, bool rename);
+			status_t			_GetLostAndFound(Vnode& vnode,
+									Inode** _directory);
+
 			status_t			_PrepareIndices();
 			void				_FreeIndices();
 			status_t			_AddInodeToIndex(Inode* inode);
@@ -78,6 +93,7 @@ private:
 			uint32*				fCheckBitmap;
 			uint32*				fChangedBitmap;
 			ino_t				fSkipInode;
+			int32				fRecoveredOrphans;
 };
 
 
