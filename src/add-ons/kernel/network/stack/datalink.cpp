@@ -408,8 +408,18 @@ datalink_send_routed_data(struct net_route* route, net_buffer* buffer)
 		if (atomic_get(&interface->DeviceInterface()->monitor_count) > 0)
 			device_interface_monitor_receive(interface->DeviceInterface(), buffer);
 
-		// this one goes back to the domain directly
 		const size_t packetSize = buffer->size;
+		if ((buffer->buffer_flags & NET_BUFFER_LOCAL_DELIVERY) != 0) {
+			buffer->buffer_flags &= ~NET_BUFFER_LOCAL_DELIVERY;
+			buffer->index = interface->device->index;
+			update_device_send_stats(interface->device, B_OK, packetSize);
+			if (buffer->local_queue != NULL)
+				list_add_item(buffer->local_queue, buffer);
+			else if (address->domain->module->receive_data(buffer) != B_OK)
+				gNetBufferModule.free(buffer);
+			return B_OK;
+		}
+
 		status_t status = fifo_enqueue_buffer(
 			&interface->DeviceInterface()->receive_queue, buffer);
 		update_device_send_stats(interface->DeviceInterface()->device,

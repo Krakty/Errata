@@ -137,12 +137,13 @@ protected:
 	virtual	status_t			SocketStatus(bool peek) const;
 
 private:
-			status_t			_Enqueue(net_buffer* buffer);
+			status_t			_Enqueue(net_buffer* buffer,
+									typename LockingBase::AutoLocker& locker);
 			net_buffer*			_Dequeue(bool peek);
 			void				_Clear();
 
 			status_t			_Wait(bigtime_t timeout);
-			void				_NotifyOneReader(bool notifySocket);
+			void				_NotifyOneReader();
 
 			bigtime_t			_SocketTimeout(uint32 flags) const;
 
@@ -196,7 +197,7 @@ DECL_DATAGRAM_SOCKET(inline status_t)::InitCheck() const
 DECL_DATAGRAM_SOCKET(inline status_t)::Enqueue(net_buffer* buffer)
 {
 	AutoLocker _(fLock);
-	return _Enqueue(buffer);
+	return _Enqueue(buffer, _);
 }
 
 
@@ -208,7 +209,7 @@ DECL_DATAGRAM_SOCKET(inline status_t)::EnqueueClone(net_buffer* _buffer)
 	if (buffer == NULL)
 		return B_NO_MEMORY;
 
-	status_t status = _Enqueue(buffer);
+	status_t status = _Enqueue(buffer, _);
 	if (status != B_OK)
 		ModuleBundle::Buffer()->free(buffer);
 
@@ -244,7 +245,7 @@ DECL_DATAGRAM_SOCKET(inline status_t)::BlockingDequeue(bool peek,
 		status_t status = SocketStatus(peek);
 		if (status != B_OK) {
 			if (peek)
-				_NotifyOneReader(false);
+				_NotifyOneReader();
 			return status;
 		}
 
@@ -259,7 +260,7 @@ DECL_DATAGRAM_SOCKET(inline status_t)::BlockingDequeue(bool peek,
 	if (peek && waited) {
 		// There is a new buffer in the list; but since we are only peeking,
 		// notify the next waiting reader.
-		_NotifyOneReader(false);
+		_NotifyOneReader();
 	}
 
 	if (*_buffer == NULL)
@@ -308,7 +309,7 @@ DECL_DATAGRAM_SOCKET(inline void)::WakeAll()
 DECL_DATAGRAM_SOCKET(inline void)::NotifyOne()
 {
 	AutoLocker _(fLock);
-	_NotifyOneReader(false);
+	_NotifyOneReader();
 }
 
 
@@ -324,7 +325,8 @@ DECL_DATAGRAM_SOCKET(inline status_t)::SocketStatus(bool peek) const
 }
 
 
-DECL_DATAGRAM_SOCKET(inline status_t)::_Enqueue(net_buffer* buffer)
+DECL_DATAGRAM_SOCKET(inline status_t)::_Enqueue(net_buffer* buffer,
+	typename LockingBase::AutoLocker& locker)
 {
 	if (fSocket->receive.buffer_size > 0
 		&& (fCurrentBytes + buffer->size) > fSocket->receive.buffer_size)
@@ -333,7 +335,18 @@ DECL_DATAGRAM_SOCKET(inline status_t)::_Enqueue(net_buffer* buffer)
 	fBuffers.Add(buffer);
 	fCurrentBytes += buffer->size;
 
-	_NotifyOneReader(true);
+	// Reserve the wakeup while holding the queue lock. The reader can
+	// then take the packet immediately, without waiting for the sender
+	// to finish notifying select() under the socket lock.
+	const size_t bytes = fCurrentBytes;
+	const bool wake = fWaiting > 0;
+	if (wake)
+		fWaiting--;
+	locker.Unlock();
+
+	if (wake)
+		release_sem_etc(fNotify, 1, B_DO_NOT_RESCHEDULE);
+	ModuleBundle::Stack()->notify_socket(fSocket, B_SELECT_READ, bytes);
 
 	return B_OK;
 }
@@ -385,16 +398,11 @@ DECL_DATAGRAM_SOCKET(inline status_t)::_Wait(bigtime_t timeout)
 }
 
 
-DECL_DATAGRAM_SOCKET(inline void)::_NotifyOneReader(bool notifySocket)
+DECL_DATAGRAM_SOCKET(inline void)::_NotifyOneReader()
 {
 	if (fWaiting > 0) {
 		fWaiting--;
 		release_sem_etc(fNotify, 1, B_DO_NOT_RESCHEDULE);
-	}
-
-	if (notifySocket) {
-		ModuleBundle::Stack()->notify_socket(fSocket, B_SELECT_READ,
-			fCurrentBytes);
 	}
 }
 

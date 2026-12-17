@@ -1804,8 +1804,11 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		return EMSGSIZE;
 
 	if (checksumNeeded) {
-		*IPChecksumField(buffer) = gBufferModule->checksum(buffer, 0,
-			sizeof(ipv4_header), true);
+		if (headerIncluded || (route->flags & RTF_LOCAL) == 0
+			|| (buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
+			*IPChecksumField(buffer) = gBufferModule->checksum(buffer, 0,
+				sizeof(ipv4_header), true);
+		}
 		buffer->buffer_flags |= NET_BUFFER_L3_CHECKSUM_VALID;
 	}
 

@@ -13,6 +13,7 @@
 
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/ip6.h>
 #include <netinet/tcp.h>
 #include <new>
 #include <signal.h>
@@ -991,6 +992,22 @@ TCPEndpoint::SendData(net_buffer *buffer)
 
 	if (fState != ESTABLISHED || force) {
 		_SendQueued(force);
+		return B_OK;
+	}
+
+	if (IsLocal()) {
+		// The peer can send in the opposite direction at the same time.
+		// Enter IP input only after committing the send and dropping fLock.
+		// Sends from input, timers and before a wait still use the FIFO.
+		struct list packets;
+		list_init(&packets);
+		_SendQueued(false, &packets);
+		lock.Unlock();
+		while (net_buffer* packet = (net_buffer*)list_remove_head_item(&packets)) {
+			net_domain* domain = packet->interface_address->domain;
+			if (domain->module->receive_data(packet) != B_OK)
+				gBufferModule->free(packet);
+		}
 		return B_OK;
 	}
 
@@ -2557,7 +2574,7 @@ TCPEndpoint::_PrepareSendSegment()
 
 status_t
 TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
-	bool isRetransmit, uint32 offload, uint32 segmentSize)
+	bool isRetransmit, uint32 offload, uint32 segmentSize, struct list* localQueue)
 {
 	LocalAddress().CopyTo(buffer->source);
 	PeerAddress().CopyTo(buffer->destination);
@@ -2588,9 +2605,22 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 		segmentCount = (segmentLength + segmentSize - 1) / segmentSize;
 	}
 
+	bool local = false;
+	if ((fRoute->flags & RTF_LOCAL) != 0) {
+		uint32 mtu = fRoute->mtu != 0 ? fRoute->mtu
+			: fRoute->interface_address->interface->device->mtu;
+		size_t ipSize = Domain()->family == AF_INET
+			? sizeof(struct ip) : sizeof(ip6_hdr);
+		local = size + ipSize + sizeof(tcp_header) + tcp_options_length(segment) <= mtu;
+		if (local && localQueue != NULL) {
+			buffer->buffer_flags |= NET_BUFFER_LOCAL_DELIVERY;
+			buffer->local_queue = localQueue;
+		}
+	}
+
 	status_t status = add_tcp_header(AddressModule(), segment, buffer,
 		(offload & kOffloadChecksum) != 0
-			|| (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) != 0);
+			|| (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) != 0, local);
 	if (status != B_OK) {
 		gBufferModule->free(buffer);
 		return status;
@@ -2832,7 +2862,7 @@ TCPEndpoint::_RetransmitSynchronizeAcknowledge()
 
 /*!	Sends one or more TCP segments with the data waiting in the queue. */
 status_t
-TCPEndpoint::_SendQueued(bool force)
+TCPEndpoint::_SendQueued(bool force, struct list* localQueue)
 {
 	if (fRoute == NULL || fState < ESTABLISHED)
 		return B_ERROR;
@@ -2945,7 +2975,7 @@ TCPEndpoint::_SendQueued(bool force)
 		sendWindow -= buffer->size;
 
 		status = _PrepareAndSend(segment, buffer, retransmit, offload,
-			tsoSegmentSize);
+			tsoSegmentSize, localQueue);
 		if (status != B_OK)
 			return status;
 

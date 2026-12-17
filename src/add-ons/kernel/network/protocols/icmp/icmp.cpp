@@ -695,6 +695,17 @@ icmp_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	// Append IP header + 8 byte of the original datagram
 	status_t status = gBufferModule->append_restored_header(reply, buffer, 0,
 		std::min(header.HeaderLength() + 8, (int)header.TotalLength()));
+	// A locally generated packet can carry verification metadata instead
+	// of an IPv4 checksum. The ICMP quote has no such metadata. Complete
+	// its header before checksumming the reply, leaving the cause alone.
+	if (status == B_OK && header.checksum == 0
+		&& (buffer->buffer_flags & NET_BUFFER_L3_CHECKSUM_VALID) != 0) {
+		uint16 checksum = gBufferModule->checksum(reply, sizeof(icmp_header),
+			header.HeaderLength(), true);
+		status = gBufferModule->write(reply,
+			sizeof(icmp_header) + offsetof(ipv4_header, checksum), &checksum,
+			sizeof(checksum));
+	}
 	if (status == B_OK) {
 		net_domain* domain = get_domain(buffer);
 		if (domain == NULL)

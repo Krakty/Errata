@@ -942,7 +942,7 @@ check_max_fds(int numFDs)
 
 	struct io_context *context = get_current_io_context(false);
 	ReadLocker locker(&context->lock);
-	return (size_t)numFDs <= context->table_size;
+	return (size_t)numFDs <= context->fd_limit;
 }
 
 

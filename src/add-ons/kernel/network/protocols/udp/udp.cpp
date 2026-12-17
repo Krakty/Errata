@@ -130,7 +130,7 @@ public:
 
 private:
 			status_t			_SendDatagram(net_buffer* buffer, net_route* route,
-									bool partial);
+									bool partial, bool local = false);
 
 			UdpDomainSupport*	fManager;
 			bool				fActive;
@@ -1182,6 +1182,7 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 			&((sockaddr_in6*)buffer->destination)->sin6_addr))
 		partial = false;
 
+	const bool local = (route->flags & RTF_LOCAL) != 0;
 	const uint32 segmentSize = SegmentSize();
 	if (segmentSize != 0 && buffer->size > segmentSize) {
 		if (segmentSize + headers > mtu || buffer->size + headers > 65535
@@ -1203,7 +1204,7 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 			if (status == B_OK && part->size > segmentSize)
 				status = gBufferModule->trim(part, segmentSize);
 			if (status == B_OK)
-				status = _SendDatagram(part, route, partial);
+				status = _SendDatagram(part, route, partial, local);
 			if (status != B_OK) {
 				gBufferModule->free(part);
 				return status;
@@ -1214,12 +1215,14 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 	}
 
 	// IP fragments must carry the checksum of the entire datagram.
-	return _SendDatagram(buffer, route, partial && buffer->size + headers <= mtu);
+	const bool fits = buffer->size + headers <= mtu;
+	return _SendDatagram(buffer, route, partial && fits, local && fits);
 }
 
 
 status_t
-UdpEndpoint::_SendDatagram(net_buffer* buffer, net_route* route, bool partial)
+UdpEndpoint::_SendDatagram(net_buffer* buffer, net_route* route, bool partial,
+	bool local)
 {
 	buffer->protocol = IPPROTO_UDP;
 
@@ -1236,7 +1239,12 @@ UdpEndpoint::_SendDatagram(net_buffer* buffer, net_route* route, bool partial)
 
 	header.Sync();
 
-	if (partial) {
+	if (local) {
+		// IPv6 requires a nonzero field even when marked verified.
+		*UDPChecksumField(buffer) = 0xffff;
+		buffer->local_queue = NULL;
+		buffer->buffer_flags |= NET_BUFFER_LOCAL_DELIVERY;
+	} else if (partial) {
 		*UDPChecksumField(buffer) = Checksum::PartialPseudoHeader(
 			AddressModule(), buffer, IPPROTO_UDP);
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_PARTIAL;

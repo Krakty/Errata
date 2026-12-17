@@ -522,20 +522,28 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 
 	UnixRequest request(vecs, vecCount, ancillaryData,
 		(struct sockaddr_storage*)address);
-	fWriters.Add(&request);
-	fWriteRequested += request.TotalSize();
+	// A complete stream write fits without taking any space promised to
+	// queued writers. Append under the FIFO lock without a queue handoff.
+	status_t error;
+	if (fType == UnixFifoType::Stream && request.TotalSize() > 0
+		&& request.TotalSize() <= (off_t)Writable()) {
+		error = fBuffer.Write(request);
+	} else {
+		fWriters.Add(&request);
+		fWriteRequested += request.TotalSize();
 
-	status_t error = _Write(request, timeout);
+		error = _Write(request, timeout);
 
-	bool firstInQueue = fWriters.Head() == &request;
-	fWriters.Remove(&request);
-	fWriteRequested -= request.TotalSize();
+		bool firstInQueue = fWriters.Head() == &request;
+		fWriters.Remove(&request);
+		fWriteRequested -= request.TotalSize();
 
-	if (firstInQueue && !fWriters.IsEmpty() && fBuffer.Writable() > 0
-			&& !IsWriteShutdown()) {
-		// There's more space for writing, other writers, and we were first in
-		// the queue. So we need to notify the others.
-		fWriteCondition.NotifyAll();
+		if (firstInQueue && !fWriters.IsEmpty() && fBuffer.Writable() > 0
+				&& !IsWriteShutdown()) {
+			// There's more space for writing, other writers, and we were first in
+			// the queue. So we need to notify the others.
+			fWriteCondition.NotifyAll();
+		}
 	}
 
 	bool wroteMessage = request.BytesTransferred() > 0

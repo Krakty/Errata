@@ -134,26 +134,34 @@ fd_set_close_on_fork(struct io_context* context, int fd, bool closeFD)
 }
 
 
+// The caller holds the context write lock and has checked the soft limit.
+static status_t
+grow_fd_table(io_context* context, uint32 fd)
+{
+	uint32 size = max_c(context->table_size * 2, fd + 1);
+	return vfs_resize_fd_table(context, min_c(size, context->fd_limit));
+}
+
+
 static int
 insert_fd(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex, bool duplicate)
 {
-	int fd = -1;
-	uint32 i;
-
-	if (firstIndex < 0 || (uint32)firstIndex >= context->table_size)
-		return B_BAD_VALUE;
-
 	WriteLocker locker(context->lock);
 
-	for (i = firstIndex; i < context->table_size; i++) {
-		if (!context->fds[i]) {
-			fd = i;
-			break;
-		}
+	if (firstIndex < 0 || (uint32)firstIndex >= context->fd_limit)
+		return B_BAD_VALUE;
+
+	uint32 fd = firstIndex;
+	while (fd < context->table_size && context->fds[fd] != NULL)
+		fd++;
+	if (fd >= context->table_size) {
+		if (fd >= context->fd_limit)
+			return B_NO_MORE_FDS;
+		status_t status = grow_fd_table(context, fd);
+		if (status != B_OK)
+			return status;
 	}
-	if (fd < 0)
-		return B_NO_MORE_FDS;
 
 	if (duplicate) {
 		// The descriptor was looked up without holding the lock of its
@@ -448,7 +456,7 @@ dup2_fd(int oldfd, int newfd, int flags, bool kernel)
 	// Check if the fds are valid (mutex must be locked because
 	// the table size could be changed)
 	if ((uint32)oldfd >= context->table_size
-		|| (uint32)newfd >= context->table_size
+		|| (uint32)newfd >= context->fd_limit
 		|| context->fds[oldfd] == NULL
 		|| (context->fds[oldfd]->open_mode & O_DISCONNECTED) != 0) {
 		return B_FILE_ERROR;
@@ -458,6 +466,12 @@ dup2_fd(int oldfd, int newfd, int flags, bool kernel)
 	// because we always want to return an error on invalid
 	// handles
 	if (oldfd != newfd) {
+		if ((uint32)newfd >= context->table_size) {
+			status_t status = grow_fd_table(context, newfd);
+			if (status != B_OK)
+				return status;
+		}
+
 		// Now do the work
 		TFD(Dup2FD(context, oldfd, newfd));
 

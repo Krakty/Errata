@@ -1145,7 +1145,8 @@ copy_metadata(net_buffer* destination, const net_buffer* source)
 		min_c(source->destination->sa_len, sizeof(sockaddr_storage)));
 
 	destination->msg_flags = source->msg_flags;
-	destination->buffer_flags = source->buffer_flags;
+	// The local delivery list belongs to the original send call only.
+	destination->buffer_flags = source->buffer_flags & ~NET_BUFFER_LOCAL_DELIVERY;
 	destination->segment_size = source->segment_size;
 	destination->interface_address = source->interface_address;
 	if (destination->interface_address != NULL)

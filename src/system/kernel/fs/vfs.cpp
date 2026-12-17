@@ -3510,7 +3510,8 @@ dump_io_context(int argc, char** argv)
 	kprintf(" root vnode:\t%p\n", context->root);
 	kprintf(" cwd vnode:\t%p\n", context->cwd);
 	kprintf(" used fds:\t%" B_PRIu32 "\n", context->num_used_fds);
-	kprintf(" max fds:\t%" B_PRIu32 "\n", context->table_size);
+	kprintf(" fd slots:\t%" B_PRIu32 "\n", context->table_size);
+	kprintf(" max fds:\t%" B_PRIu32 "\n", context->fd_limit);
 
 	if (context->num_used_fds) {
 		kprintf("   no.    %*s  ref  open  mode         pos    %*s\n",
@@ -5117,9 +5118,11 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 	if (parentContext != NULL) {
 		parentLocker.SetTo(parentContext->lock, false);
 		tableSize = parentContext->table_size;
+		context->fd_limit = parentContext->fd_limit;
 		context->max_table_size = parentContext->max_table_size;
 	} else {
 		tableSize = DEFAULT_FD_TABLE_SIZE;
+		context->fd_limit = MAX_FD_TABLE_SIZE;
 		context->max_table_size = MAX_FD_TABLE_SIZE;
 	}
 
@@ -5401,7 +5404,7 @@ vfs_getrlimit(int resource, struct rlimit* rlp)
 			struct io_context* context = get_current_io_context(false);
 			ReadLocker _(context->lock);
 
-			rlp->rlim_cur = context->table_size;
+			rlp->rlim_cur = context->fd_limit;
 			rlp->rlim_max = context->max_table_size;
 			return 0;
 		}
@@ -5448,16 +5451,16 @@ vfs_setrlimit(int resource, const struct rlimit* rlp)
 			WriteLocker locker(context->lock);
 			if (max > context->max_table_size && geteuid() != 0)
 				return B_NOT_ALLOWED;
-			uint32 previousMax = context->max_table_size;
-			context->max_table_size = max;
-			locker.Unlock();
-
-			status_t status = vfs_resize_fd_table(context, current);
-			if (status != B_OK) {
-				locker.Lock();
-				context->max_table_size = previousMax;
+			// Shrinking can fail if a descriptor would be lost. Publish both
+			// limits only after that check, under the same write lock.
+			if (current < context->table_size) {
+				status_t status = vfs_resize_fd_table(context, current);
+				if (status != B_OK)
+					return status;
 			}
-			return status;
+			context->fd_limit = current;
+			context->max_table_size = max;
+			return B_OK;
 		}
 
 		case RLIMIT_NOVMON:
