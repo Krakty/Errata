@@ -13,6 +13,11 @@ SimpleTest MediaPlayerShortAudioTest
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest MediaPlayerQuitWhilePlayingTest
+	: QuitWhilePlayingTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 UnitTestLib libmediaplayertest.so
 	: MediaPlayerTestAddon.cpp
 
