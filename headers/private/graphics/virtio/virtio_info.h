@@ -34,6 +34,15 @@ struct virtio_gpu_shared_info {
 	size_t			frame_buffer_size;	// in bytes: room for the pages
 
 	sem_id			retrace_sem;		// released when an update is shown
+
+	// Drawing on the page shown, as the client with explicit updates
+	// counts it without calling the driver; see VIRTIO_GPU_DRAW_ON_PAGE.
+	int32			page_drawers;		// drawing on it now
+	int32			draw_starts;		// times drawing on it began
+	int32			copy_exclusive;		// set while the driver copies it:
+										// drawing waits in the driver
+	int32			drawers_awaited;	// the driver waits for page_drawers
+										// to come to 0
 };
 
 //----------------- ioctl() interface ----------------
@@ -58,6 +67,16 @@ struct virtio_gpu_update_display {
 	display_update_rect	rects[VIRTIO_GPU_MAX_UPDATE_RECTS];
 };
 
+
+// VIRTIO_GPU_DRAW_ON_PAGE: the client counts drawing on the page shown in
+// the shared info itself. It calls the driver to begin drawing only while
+// copy_exclusive is set, and when it ends drawing while drawers_awaited is.
+enum {
+	VIRTIO_GPU_DRAWING_ENDS = 0,		// counts it down and wakes the driver
+	VIRTIO_GPU_DRAWING_BEGINS = 1,		// waits for the copy and counts it
+	VIRTIO_GPU_DRAWING_ENDED = 2,		// counted down already: wakes the
+										// driver only
+};
 
 struct virtio_gpu_draw_on_page {
 	uint32				page;

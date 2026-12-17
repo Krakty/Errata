@@ -21,6 +21,9 @@ typedef struct accelerant_info {
 		// cloned list of standard display modes
 	display_mode		*mode_list;
 	uint16				current_mode;
+
+	bool				explicit_updates;
+		// this client counts its drawing on the page shown in shared_info
 } accelerant_info;
 
 extern accelerant_info *gInfo;
