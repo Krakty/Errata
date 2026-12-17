@@ -57,23 +57,15 @@ apic_timer_set_hardware_timer(bigtime_t relativeTimeout)
 	if (ticks > UINT32_MAX)
 		ticks = UINT32_MAX;
 
-	cpu_status state = disable_interrupts();
-
-	// mask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
-
-	apic_set_lvt_initial_timer_count(0); // zero out the timer
-
-	// unmask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase);
-
-	TRACE("arch_smp_set_apic_timer: config 0x%" B_PRIx32 ", timeout %" B_PRIdBIGTIME
-		", tics/sec %" B_PRIu32 ", tics %" B_PRId64 "\n", config, relativeTimeout,
+	TRACE("arch_smp_set_apic_timer: timeout %" B_PRIdBIGTIME
+		", tics/sec %" B_PRIu32 ", tics %" B_PRId64 "\n", relativeTimeout,
 		sApicTicsPerSec, ticks);
 
-	apic_set_lvt_initial_timer_count(ticks); // start it up
-
-	restore_interrupts(state);
+	// The timer stays unmasked in one-shot mode. Writing the initial count
+	// (re)starts it, a pending expiry included, so this is all it takes.
+	// Each APIC register write is a VM exit when running virtualized, and
+	// the timer is set on most context switches.
+	apic_set_lvt_initial_timer_count(ticks);
 
 	return B_OK;
 }
@@ -82,15 +74,9 @@ apic_timer_set_hardware_timer(bigtime_t relativeTimeout)
 static status_t
 apic_timer_clear_hardware_timer()
 {
-	cpu_status state = disable_interrupts();
-
-	// mask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
-
-	// zero out the timer
+	// An initial count of zero stops the timer. An interrupt that is already
+	// pending is harmless, timer_interrupt() only handles due events.
 	apic_set_lvt_initial_timer_count(0);
-
-	restore_interrupts(state);
 	return B_OK;
 }
 
@@ -178,14 +164,15 @@ apic_timer_init(struct kernel_args *args)
 status_t
 apic_timer_per_cpu_init(struct kernel_args *args, int32 cpu)
 {
-	// setup timer
-	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
-
-	 // zero out the clock
+	// stop the timer
 	apic_set_lvt_initial_timer_count(0);
 
 	// clock division by 1
 	apic_set_lvt_timer_divide_config(APIC_TIMER_DIVIDE_CONFIG_1);
+
+	// One-shot mode, unmasked. With a zero initial count it doesn't fire
+	// until apic_timer_set_hardware_timer() starts it.
+	apic_set_lvt_timer(sApicTimerConfigBase);
 
 	return B_OK;
 }
