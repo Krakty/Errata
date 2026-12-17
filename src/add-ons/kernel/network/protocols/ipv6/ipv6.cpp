@@ -812,110 +812,76 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	if (originalHeader.Status() != B_OK)
 		return originalHeader.Status();
 
-	// TODO: currently FragHeader goes always as the last one, but in theory
-	// ext. headers like AuthHeader and DestOptions should go after it.
-	uint16 headersLength = originalHeader->GetHeaderOffset(buffer);
-	uint16 extensionHeadersLength = headersLength
-		- sizeof(ip6_hdr) + sizeof(ip6_frag);
-	uint32 bytesLeft = buffer->size - headersLength;
-	uint32 fragmentOffset = 0;
-	status_t status = B_OK;
-
-	// Reject before allocating anything: the fragment offset granularity
-	// requires the MTU to fit at least one 8-byte fragment besides the header.
-	if (mtu < (uint32)headersLength + sizeof(ip6_frag) + 8)
-		return EMSGSIZE;
-
-	// TODO: this is rather inefficient
-	net_buffer* headerBuffer = gBufferModule->clone(buffer, false);
-	if (headerBuffer == NULL)
-		return B_NO_MEMORY;
-
-	status = gBufferModule->remove_trailer(headerBuffer, bytesLeft);
-	if (status != B_OK)
-		return status;
-
-	BStackOrHeapArray<uint8, 128> data(bytesLeft);
-	if (!data.IsValid())
-		return B_NO_MEMORY;
-	status = gBufferModule->read(buffer, headersLength, data, bytesLeft);
-	if (status != B_OK)
-		return status;
-
-	// TODO (from ipv4): we need to make sure all header space is contiguous or
-	// use another construct.
-	NetBufferHeaderReader<IPv6Header> bufferHeader(headerBuffer);
-
-	// Adapt MTU to be a multiple of 8 (fragment offsets can only be specified
-	// this way)
-	mtu -= headersLength + sizeof(ip6_frag);
-	mtu &= ~7;
-	TRACE("  adjusted MTU to %" B_PRIu32 " bytesLeft %" B_PRIu32, mtu,
-		bytesLeft);
-
-	while (bytesLeft > 0) {
-		uint32 fragmentLength = min_c(bytesLeft, mtu);
-		bytesLeft -= fragmentLength;
-		bool lastFragment = bytesLeft == 0;
-
-		bufferHeader->header.ip6_nxt = IPPROTO_FRAGMENT;
-		bufferHeader->header.ip6_plen
-			= htons(fragmentLength + extensionHeadersLength);
-		bufferHeader.Sync();
-
-		ip6_frag fragmentHeader;
-		fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
-		fragmentHeader.ip6f_reserved = 0;
-		fragmentHeader.ip6f_offlg = htons(fragmentOffset) & IP6F_OFF_MASK;
-		if (!lastFragment)
-			fragmentHeader.ip6f_offlg |= IP6F_MORE_FRAG;
-		fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
-
-		TRACE("  send fragment of %" B_PRIu32 " bytes (%" B_PRIu32
-			" bytes left)", fragmentLength, bytesLeft);
-
-		net_buffer* fragmentBuffer;
-		if (!lastFragment)
-			fragmentBuffer = gBufferModule->clone(headerBuffer, false);
-		else
-			fragmentBuffer = buffer;
-
-		if (fragmentBuffer == NULL) {
-			status = B_NO_MEMORY;
-			break;
-		}
-
-		// copy data to fragment
-		do {
-			status = gBufferModule->append(
-				fragmentBuffer, &fragmentHeader, sizeof(ip6_frag));
-			if (status != B_OK)
-				break;
-
-			status = gBufferModule->append(
-				fragmentBuffer, &data[fragmentOffset], fragmentLength);
-			if (status != B_OK)
-				break;
-
-			// send fragment
-			status = sDatalinkModule->send_routed_data(route, fragmentBuffer);
-		} while (false);
-
-		if (lastFragment) {
-			// we don't own the last buffer, so we don't have to free it
-			break;
-		}
-
-		if (status != B_OK) {
-			gBufferModule->free(fragmentBuffer);
-			break;
-		}
-
-		fragmentOffset += fragmentLength;
+	// Repeat the headers through the Routing header or, without one,
+	// just the IPv6 and optional Hop-by-Hop headers (RFC 8200, section 4.5).
+	uint32 headersLength = sizeof(ip6_hdr);
+	uint32 nextOffset = offsetof(ip6_hdr, ip6_nxt);
+	uint32 last = originalHeader->GetHeaderOffset(buffer, IPPROTO_ROUTING);
+	if (last == 0 && originalHeader->NextHeader() == IPPROTO_HOPOPTS)
+		last = sizeof(ip6_hdr);
+	if (last != 0) {
+		ip6_ext extension;
+		if (gBufferModule->read(buffer, last, &extension, sizeof(extension))
+				!= B_OK)
+			return B_BAD_DATA;
+		headersLength = last + (extension.ip6e_len + 1) * 8;
+		nextOffset = last;
 	}
 
-	gBufferModule->free(headerBuffer);
-	return status;
+	if (headersLength >= buffer->size)
+		return B_BAD_DATA;
+	if (mtu < headersLength + sizeof(ip6_frag) + 8)
+		return EMSGSIZE;
+
+	BStackOrHeapArray<uint8, 128> headers(headersLength);
+	if (!headers.IsValid())
+		return B_NO_MEMORY;
+	status_t status = gBufferModule->read(buffer, 0, headers, headersLength);
+	if (status != B_OK)
+		return status;
+
+	ip6_frag fragmentHeader;
+	fragmentHeader.ip6f_nxt = headers[nextOffset];
+	fragmentHeader.ip6f_reserved = 0;
+	fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
+	headers[nextOffset] = IPPROTO_FRAGMENT;
+
+	// The fragment offset is in units of eight bytes. Split off each
+	// payload once and give it its own header, including the final part.
+	mtu = (mtu - headersLength - sizeof(ip6_frag)) & ~7U;
+	status = gBufferModule->remove_header(buffer, headersLength);
+	if (status != B_OK)
+		return status;
+
+	uint32 offset = 0;
+	while (true) {
+		bool lastFragment = buffer->size <= mtu;
+		net_buffer* part = lastFragment ? buffer : gBufferModule->split(buffer, mtu);
+		if (part == NULL)
+			return B_NO_MEMORY;
+
+		uint16 length = htons(headersLength - sizeof(ip6_hdr)
+			+ sizeof(ip6_frag) + part->size);
+		memcpy(&headers[offsetof(ip6_hdr, ip6_plen)], &length, sizeof(length));
+		fragmentHeader.ip6f_offlg = htons(offset);
+		if (!lastFragment)
+			fragmentHeader.ip6f_offlg |= IP6F_MORE_FRAG;
+
+		status = gBufferModule->prepend(part, &fragmentHeader, sizeof(ip6_frag));
+		if (status == B_OK)
+			status = gBufferModule->prepend(part, headers, headersLength);
+		if (status == B_OK)
+			status = sDatalinkModule->send_routed_data(route, part);
+
+		// The caller retains the original buffer on failure.
+		if (lastFragment)
+			return status;
+		if (status != B_OK) {
+			gBufferModule->free(part);
+			return status;
+		}
+		offset += mtu;
+	}
 }
 
 
