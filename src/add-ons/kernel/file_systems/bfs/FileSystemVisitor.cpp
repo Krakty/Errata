@@ -73,6 +73,8 @@ FileSystemVisitor::Next()
 					NULL, NULL, NULL);
 				if (status == B_OK)
 					continue;
+				if (status == kReturnFailure)
+					return B_OK;
 				return status;
 			}
 
@@ -137,6 +139,8 @@ FileSystemVisitor::Next()
 					fIterator);
 				if (status == B_OK)
 					continue;
+				if (status == kReturnFailure)
+					return B_OK;
 				return status;
 			}
 
@@ -308,6 +312,8 @@ FileSystemVisitor::VisitInode(Inode* inode, const char* treeName)
 
 	\return
 	- \c B_OK : The traversal continues to the next inode
+	- \c kReturnFailure : Next() returns \c B_OK without visiting another
+	  inode; the next call continues the traversal
 	- Other : The traversal stops and the error code is propagated to the
 	  caller of Next().
 */

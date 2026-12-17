@@ -27,6 +27,10 @@ enum visitor_flags {
 
 class FileSystemVisitor {
 public:
+	// Returned by OpenInodeFailed() to have Next() return B_OK right away,
+	// so that its caller sees the failure before the next inode is visited
+	static const status_t		kReturnFailure = 1;
+
 								FileSystemVisitor(Volume* volume);
 	virtual						~FileSystemVisitor();
 

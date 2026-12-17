@@ -959,7 +959,8 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		Control().status = B_OK;
 	}
 
-	return B_OK;
+	// report this node now; visiting the next one would overwrite its name
+	return kReturnFailure;
 }
 
 
