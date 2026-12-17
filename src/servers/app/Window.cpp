@@ -2290,7 +2290,7 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	}
 	link.Attach<int32>(count);
 	if (count > 0)
-		link.Attach(infos.data(), transferCount * sizeof(ViewUpdateInfo));
+		link.Attach(&infos[0], transferCount * sizeof(ViewUpdateInfo));
 	link.Flush();
 
 	// suppress back to front buffer copies in the drawing engine
