@@ -194,6 +194,14 @@ ethernet_up(net_device *_device)
 			device->supports_net_buffer = true;
 	}
 
+	device->offload = 0;
+	if (device->supports_net_buffer
+		&& ioctl(device->fd, ETHER_GET_OFFLOAD, &device->offload,
+			sizeof(device->offload)) != 0) {
+		// optional
+		device->offload = 0;
+	}
+
 	if (ioctl(device->fd, ETHER_GETFRAMESIZE, &device->frame_size, sizeof(uint32)) < 0) {
 		// this call is obviously optional
 		device->frame_size = ETHER_MAX_FRAME_SIZE;
@@ -246,6 +254,8 @@ ethernet_down(net_device *_device)
 
 	MutexLocker _(sListLock);
 
+	device->offload = 0;
+
 	// if the device is still part of the list, remove it
 	if (device->GetDoublyLinkedListLink()->next != NULL
 		|| device->GetDoublyLinkedListLink()->previous != NULL
@@ -274,8 +284,15 @@ ethernet_send_data(net_device *_device, net_buffer *buffer)
 	ethernet_device *device = (ethernet_device *)_device;
 
 //dprintf("try to send ethernet packet of %lu bytes (flags %ld):\n", buffer->size, buffer->flags);
-	if (buffer->size > device->frame_size || buffer->size < ETHER_HEADER_LENGTH)
+	if (buffer->size < ETHER_HEADER_LENGTH)
 		return B_BAD_VALUE;
+	if (buffer->size > device->frame_size) {
+		// only the device can split a segmentation buffer
+		if ((buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0
+			|| !device->supports_net_buffer
+			|| buffer->size > NET_DEVICE_TSO_MAX_SIZE + ETHER_HEADER_LENGTH)
+			return B_BAD_VALUE;
+	}
 
 	if (device->supports_net_buffer) {
 		if (ioctl(device->fd, ETHER_SEND_NET_BUFFER, buffer, sizeof(net_buffer)) != 0)

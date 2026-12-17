@@ -1848,8 +1848,10 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	}
 
 	uint32 mtu = route->mtu ? route->mtu : interface->device->mtu;
-	if (buffer->size > mtu) {
+	if (buffer->size > mtu
+		&& (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0) {
 		// we need to fragment the packet
+		// (the device splits segmentation buffers to the MTU)
 		return send_fragments(protocol, route, buffer, mtu);
 	}
 
@@ -1924,6 +1926,15 @@ ipv6_read_avail(net_protocol* _protocol)
 		return B_ERROR;
 
 	return raw->AvailableData();
+}
+
+
+bool
+ipv6_has_message(net_protocol* _protocol)
+{
+	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+	RawSocket* raw = protocol->raw;
+	return raw != NULL && raw->HasMessage();
 }
 
 
@@ -2360,7 +2371,8 @@ net_protocol_module_info gIPv6Module = {
 	NULL,		// process_ancillary_data()
 	ipv6_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	ipv6_has_message
 };
 
 module_dependency module_dependencies[] = {

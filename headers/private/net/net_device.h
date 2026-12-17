@@ -35,7 +35,23 @@ typedef struct net_device {
 	struct net_hardware_address address;
 
 	struct ifreq_stats stats;
+
+	uint32	offload;	// NET_DEVICE_OFFLOAD_*
 } net_device;
+
+
+// net_device::offload: what the device can do for outgoing packets
+enum {
+	NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4	= (1 << 0),
+		// TCP and UDP checksums over IPv4 (NET_BUFFER_L4_CHECKSUM_PARTIAL)
+	NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV6	= (1 << 1),
+	NET_DEVICE_OFFLOAD_TSO_IPV4			= (1 << 2),
+		// TCP segmentation over IPv4 (NET_BUFFER_TCP_SEGMENTATION)
+	NET_DEVICE_OFFLOAD_TSO_IPV6			= (1 << 3),
+};
+
+// largest TCP segment (headers included) a device must segment
+#define NET_DEVICE_TSO_MAX_SIZE		65535
 
 
 struct net_device_module_info {

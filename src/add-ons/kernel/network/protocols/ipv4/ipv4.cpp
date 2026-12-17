@@ -1855,7 +1855,9 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		ntohl(destination.sin_addr.s_addr));
 
 	uint32 mtu = route->mtu ? route->mtu : interface->device->mtu;
-	if (buffer->size > mtu) {
+	if (buffer->size > mtu
+		&& (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) == 0) {
+		// (the device splits segmentation buffers to the MTU)
 		if (protocol != NULL && (protocol->flags & IP_FLAG_DONT_FRAGMENT) != 0)
 			return EMSGSIZE;
 
@@ -1953,6 +1955,15 @@ ipv4_read_avail(net_protocol* _protocol)
 		return B_ERROR;
 
 	return raw->AvailableData();
+}
+
+
+bool
+ipv4_has_message(net_protocol* _protocol)
+{
+	ipv4_protocol* protocol = (ipv4_protocol*)_protocol;
+	RawSocket* raw = protocol->raw;
+	return raw != NULL && raw->HasMessage();
 }
 
 
@@ -2396,7 +2407,8 @@ net_protocol_module_info gIPv4Module = {
 	NULL,		// process_ancillary_data()
 	ipv4_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	ipv4_has_message
 };
 
 module_dependency module_dependencies[] = {

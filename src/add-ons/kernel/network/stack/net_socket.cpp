@@ -951,6 +951,18 @@ socket_aborted(net_socket* _socket)
 //	#pragma mark - notifications
 
 
+/*!	Whether the socket receives messages: then it is readable whenever one
+	is queued, whatever the receive low water mark, as on other systems.
+	A datagram socket of a protocol that also does streams (AF_UNIX) is one.
+*/
+static bool
+is_message_based(net_socket_private* socket)
+{
+	return (socket->first_info->flags & NET_PROTOCOL_ATOMIC_MESSAGES) != 0
+		|| socket->type == SOCK_DGRAM;
+}
+
+
 status_t
 socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 {
@@ -973,8 +985,26 @@ socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 		case B_SELECT_READ:
 		{
 			ssize_t available = socket_read_avail(socket);
-			if ((ssize_t)socket->receive.low_water_mark <= available
-				|| available < B_OK)
+			if (available < B_OK) {
+				notify_select_event(sync, event);
+				break;
+			}
+
+			if (is_message_based(socket)) {
+				// Any queued message can be read, whatever the low water
+				// mark (as socket_notify() treats them), and an empty
+				// datagram is a message although read_avail() counts
+				// no bytes for it.
+				if (available > 0
+					|| (socket->first_info->has_message != NULL
+						&& socket->first_info->has_message(
+							socket->first_protocol))) {
+					notify_select_event(sync, event);
+				}
+				break;
+			}
+
+			if ((ssize_t)socket->receive.low_water_mark <= available)
 				notify_select_event(sync, event);
 			break;
 		}
@@ -1025,7 +1055,7 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	bool notify = true;
-	bool atomic = (socket->first_info->flags & NET_PROTOCOL_ATOMIC_MESSAGES) != 0;
+	bool atomic = is_message_based(socket);
 
 	switch (event) {
 		case B_SELECT_READ:

@@ -76,6 +76,8 @@ public:
 
 	size_t	Readable() const;
 	size_t	Writable() const;
+	bool	IsEmpty() const;
+				// nothing to read, not even an empty datagram
 
 	status_t Read(UnixRequest& request);
 	status_t Write(UnixRequest& request);
@@ -144,6 +146,7 @@ public:
 
 	size_t Readable() const;
 	size_t Writable() const;
+	bool HasMessage() const				{ return !fBuffer.IsEmpty(); }
 
 	status_t SetBufferCapacity(size_t capacity);
 
