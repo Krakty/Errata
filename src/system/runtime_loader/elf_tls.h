@@ -14,8 +14,19 @@
 	get_tls_address() reads without the loader lock. gcc 2, which builds the
 	runtime loader of x86_gcc2, has no __atomic builtins; there it is x86
 	only, where plain aligned loads and stores already have these semantics,
-	and only the compiler must not move other accesses across them.
+	and compiler barriers on both sides keep the compiler from moving other
+	accesses across them or reusing an earlier load.
 */
+#if __GNUC__ < 4
+static inline void
+tls_compiler_barrier()
+{
+	// Not in the templates below: gcc 2 rejects asm in a template function.
+	__asm__ __volatile__("" : : : "memory");
+}
+#endif
+
+
 template<typename Type>
 static inline Type
 tls_load_acquire(const Type* pointer)
@@ -23,8 +34,9 @@ tls_load_acquire(const Type* pointer)
 #if __GNUC__ >= 4
 	return __atomic_load_n(pointer, __ATOMIC_ACQUIRE);
 #else
-	Type value = *(const volatile Type*)pointer;
-	__asm__ __volatile__("" : : : "memory");
+	tls_compiler_barrier();
+	Type value = *pointer;
+	tls_compiler_barrier();
 	return value;
 #endif
 }
@@ -37,8 +49,9 @@ tls_store_release(Type* pointer, Type value)
 #if __GNUC__ >= 4
 	__atomic_store_n(pointer, value, __ATOMIC_RELEASE);
 #else
-	__asm__ __volatile__("" : : : "memory");
-	*(volatile Type*)pointer = value;
+	tls_compiler_barrier();
+	*pointer = value;
+	tls_compiler_barrier();
 #endif
 }
 
