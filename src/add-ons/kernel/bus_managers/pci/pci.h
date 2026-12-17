@@ -97,15 +97,16 @@ struct hotplug_reserve {
 };
 
 
-/*!	QEMU's resource reserve capability (a vendor specific capability of
-	Red Hat bridges); fields that are not set are 0.
-*/
 // a range of bus numbers, as from the _CRS of a host bridge
 struct pci_bus_range {
 	uint8	first;
 	uint8	last;
 };
 
+
+/*!	QEMU's resource reserve capability (a vendor specific capability of
+	Red Hat bridges); fields that are not set are 0.
+*/
 struct bridge_resource_reserve {
 	uint32	busses;
 	uint64	io;
