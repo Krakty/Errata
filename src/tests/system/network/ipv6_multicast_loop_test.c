@@ -20,11 +20,12 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include "multicast_probe.h"
 
 
 static const char* kGroup = "ff05::4242";
@@ -58,26 +59,14 @@ static int
 receives(int receiver, int sender, const struct sockaddr_in6* group,
 	unsigned* arrivedOn)
 {
-	if (sendto(sender, "PING", 4, 0, (const struct sockaddr*)group,
-			sizeof(*group)) != 4) {
-		printf("note: sendto(): %s\n", strerror(errno));
-		return -1;
-	}
-	struct pollfd pollFD = { receiver, POLLIN, 0 };
-	if (poll(&pollFD, 1, 1000) != 1)
-		return 0;
-
-	char buffer[16];
 	char control[256];
-	struct iovec vector = { buffer, sizeof(buffer) };
-	struct msghdr message;
-	memset(&message, 0, sizeof(message));
-	message.msg_iov = &vector;
-	message.msg_iovlen = 1;
+	struct msghdr message = { 0 };
 	message.msg_control = control;
 	message.msg_controllen = sizeof(control);
-	if (recvmsg(receiver, &message, 0) != 4)
-		return 0;
+	int result = multicast_probe(receiver, sender, (const struct sockaddr*)group,
+		sizeof(*group), 1000, &message);
+	if (result != 1)
+		return result;
 
 	*arrivedOn = 0;
 	for (struct cmsghdr* header = CMSG_FIRSTHDR(&message); header != NULL;

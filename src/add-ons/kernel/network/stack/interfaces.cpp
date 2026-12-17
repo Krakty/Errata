@@ -17,6 +17,7 @@
 #include <sys/sockio.h>
 
 #include <KernelExport.h>
+#include <StackOrHeapArray.h>
 
 #include <net_device.h>
 #include <NetUtilities.h>
@@ -1563,14 +1564,33 @@ get_interface_address(const sockaddr* local)
 }
 
 
+// Address changes hold the interface lock and can look up an interface
+// again (e.g. when IPv6 joins a solicited-node multicast group). Keep
+// the interfaces alive without holding sLock while inspecting addresses.
+static void
+reference_interfaces(BReference<Interface>* interfaces)
+{
+	ASSERT_LOCKED_RECURSIVE(&sLock);
+	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
+	while (Interface* interface = iterator.Next())
+		(interfaces++)->SetTo(interface);
+}
+
+
 InterfaceAddress*
 get_interface_address_for_destination(net_domain* domain,
 	const sockaddr* destination)
 {
 	RecursiveLocker locker(sLock);
+	const int32 count = sInterfaces.Count();
+	BStackOrHeapArray<BReference<Interface>, 8> interfaces(count);
+	if (!interfaces.IsValid())
+		return NULL;
+	reference_interfaces(interfaces);
+	locker.Unlock();
 
-	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
-	while (Interface* interface = iterator.Next()) {
+	for (int32 i = 0; i < count; i++) {
+		Interface* interface = interfaces[i].Get();
 		if (interface->IsBusy())
 			continue;
 
@@ -1609,6 +1629,9 @@ get_interface_address_for_link(net_domain* domain, const sockaddr* address,
 			&& memcmp(LLADDR(&linkAddress), interface->device->address.data,
 				linkAddress.sdl_alen) == 0) {
 			TRACE("  %s matches\n", interface->name);
+			BReference<Interface> interfaceRef(interface);
+			locker.Unlock();
+
 			// link address matches
 			if (unconfiguredOnly)
 				return interface->FirstUnconfiguredForFamily(domain->family);
@@ -1638,11 +1661,16 @@ status_t
 list_interfaces(int family, void* _buffer, size_t* bufferSize)
 {
 	RecursiveLocker locker(sLock);
+	const int32 count = sInterfaces.Count();
+	BStackOrHeapArray<BReference<Interface>, 8> interfaces(count);
+	if (!interfaces.IsValid())
+		return B_NO_MEMORY;
+	reference_interfaces(interfaces);
+	locker.Unlock();
 
 	UserBuffer buffer(_buffer, *bufferSize);
-
-	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
-	while (Interface* interface = iterator.Next()) {
+	for (int32 i = 0; i < count; i++) {
+		Interface* interface = interfaces[i].Get();
 		// Copy name
 		buffer.Push(interface->name, IF_NAMESIZE);
 
