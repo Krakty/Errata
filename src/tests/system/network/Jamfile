@@ -69,6 +69,8 @@ SimpleTest getifaddrs_scope_test : getifaddrs_scope_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest localhost_without_settings_test
 	: localhost_without_settings_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest own_hostname_lookup_test : own_hostname_lookup_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest alias_route_test : alias_route_test.c : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs udp_bind_distinct_addresses_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
