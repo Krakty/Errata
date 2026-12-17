@@ -110,7 +110,6 @@ public:
 			bool				NeedsDirectSampling() const
 									{ return fIsDirectlyAccessing
 										&& !fDirectFramesComplete; }
-			status_t			SetDirectDrawingEnabled(bool enabled);
 			void				PresentDirectFrame();
 
 			void				ResyncDrawState();
@@ -145,7 +144,7 @@ private:
 			void				_SetDirectlyAccessesScreen(bool accesses);
 			void				_SetDirectPresented(bool presented);
 			status_t			_CompleteDirectFrame();
-			void				_PresentDirectFrame(bool stop);
+			status_t			_PresentDirectFrame(bool completed);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 
@@ -189,13 +188,12 @@ private:
 			bool				fDirectlyAccessesScreen;
 				// the direct access goes to the frame buffer itself
 			bool				fDirectPresented;
+				// the desktop presents this window without a compositor
 			bool				fDirectFramesComplete;
+				// the client signals when it has drawn a frame
+			bigtime_t			fDirectSampleAfter;
 			BRegion				fDirectRegion;
-				// what a presented direct window shows: set with the
-				// windows write locked, read with them read locked
-									// the direct window says when it has
-									// drawn a frame
-				// it goes to the back buffer, and app_server shows it
+				// set with the windows write locked, read under the read lock
 };
 
 #endif	// SERVER_WINDOW_H

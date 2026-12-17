@@ -195,7 +195,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fIsDirectlyAccessing(false),
 	fDirectlyAccessesScreen(false),
 	fDirectPresented(false),
-	fDirectFramesComplete(false)
+	fDirectFramesComplete(false),
+	fDirectSampleAfter(0)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -4643,20 +4644,24 @@ ServerWindow::MakeWindow(BRect frame, const char* name,
 }
 
 
-// Both buffers have the same screen layout. Copy only the client's clip,
-// leaving the window decoration and any holes untouched.
+// Only copy the client's clip, leaving decorations and holes untouched.
 static void
-copy_direct_frame(const WindowBuffer& source, WindowBuffer& target,
+copy_direct_frame(const RenderingBuffer& source, RenderingBuffer& target,
 	const BRegion& clip)
 {
-	uint32 stride = source.BytesPerRow();
+	const uint32 srcStride = source.BytesPerRow();
+	const uint32 dstStride = target.BytesPerRow();
 	for (int32 i = 0; i < clip.CountRects(); i++) {
 		clipping_rect rect = clip.RectAtInt(i);
 		size_t bytes = (rect.right - rect.left + 1) * 4;
+		const uint8* src = (const uint8*)source.Bits()
+			+ (size_t)rect.top * srcStride + rect.left * 4;
+		uint8* dst = (uint8*)target.Bits()
+			+ (size_t)rect.top * dstStride + rect.left * 4;
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			size_t offset = (size_t)y * stride + rect.left * 4;
-			memcpy((uint8*)target.Bits() + offset,
-				(const uint8*)source.Bits() + offset, bytes);
+			memcpy(dst, src, bytes);
+			src += srcStride;
+			dst += dstStride;
 		}
 	}
 }
@@ -4674,66 +4679,47 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
 	status_t status;
-	bool presented = false;
-	WindowBuffer* buffer = NULL;
-	if (fWindow->BufferInterface() != NULL) {
-		buffer = const_cast<WindowBuffer*>(
-			&fWindow->BufferInterface()->Buffer());
+	const bool stop = (bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP;
+	HWInterface* screen = fDesktop->HWInterface();
+	WindowBufferHWInterface* interface = fWindow->BufferInterface();
+	RenderingBuffer* target = NULL;
+	if (interface != NULL) {
+		const WindowBuffer& buffer = interface->Buffer();
+		if (buffer.HasScreenLayout() && buffer.Area() >= 0) {
+			target = interface->FrontBuffer();
+			fWindow->GetContentRegion(&fDirectRegion);
+			BRegion bounds(buffer.Frame());
+			fDirectRegion.IntersectWith(&bounds);
+		} else if (!stop)
+			return;
+	} else if (screen->Rotation() != 0 && !stop) {
+		// A window connected before the screen was rotated stays stopped.
+		return;
+	} else if (screen->ShowsUpdatesOnly() && screen->DrawingBufferArea() >= 0) {
+		target = screen->DrawingBuffer();
+		fDirectRegion = fWindow->VisibleContentRegion();
 	}
-	if (buffer != NULL && buffer->HasScreenLayout() && buffer->Area() >= 0) {
-		// When compositing, the application draws to the window's buffer,
-		// which is laid out like the screen, and the compositor puts that on
-		// the screen like everything else. Everything else is as without
-		// compositing, screen coordinates included.
-		BRegion clip;
-		fWindow->GetContentRegion(&clip);
-		BRegion screen(BRect(0, 0, buffer->ScreenWidth() - 1,
-			buffer->ScreenHeight() - 1));
-		clip.IntersectWith(&screen);
 
-		if (fDirectFramesComplete) {
-			WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
-			drawing.SetScreenLayout(buffer->ScreenWidth(),
-				buffer->ScreenHeight());
+	if (target != NULL) {
+		// Start in a private area. Neither an expose nor a compositor
+		// refresh may sample the first frame while it is being drawn.
+		WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
+		if (!stop) {
+			drawing.SetScreenLayout(target->Width(), target->Height());
 			if (drawing.SetFrame(fWindow->Frame()))
-				copy_direct_frame(*buffer, drawing, clip);
-			buffer = &drawing;
+				copy_direct_frame(*target, drawing, fDirectRegion);
 		}
-
-		status = buffer->InitCheck();
+		status = drawing.InitCheck();
 		if (status == B_OK) {
 			status = fDirectWindowInfo->SetState(
 				(direct_buffer_state)bufferState,
-				(direct_driver_state)driverState, buffer, fWindow->Frame(),
-				clip, buffer->Area());
+				(direct_driver_state)driverState, &drawing, fWindow->Frame(),
+				fDirectRegion, drawing.Area());
 		}
-	} else if (buffer != NULL
-		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
-		// There is nothing to draw to yet: the buffer gets its layout when
-		// the clipping is rebuilt, which comes first.
-		return;
-	} else if (fDesktop->HWInterface()->Rotation() != 0
-		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
-		// The frame buffer isn't turned with the screen: a window that
-		// connected before the screen was rotated stays stopped.
-		return;
-	} else if (fDesktop->HWInterface()->ShowsUpdatesOnly()
-		&& fDesktop->HWInterface()->DrawingBufferArea() >= 0) {
-		// The screen only shows what it is told to: the application draws
-		// to the back buffer, which is laid out like the screen, and
-		// app_server shows what it drew there each refresh, while the
-		// application is stopped. It's never shown half drawn.
-		HWInterface* hwInterface = fDesktop->HWInterface();
-		presented = true;
-		fDirectRegion = fWindow->VisibleContentRegion();
-		status = fDirectWindowInfo->SetState(
-			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			hwInterface->DrawingBuffer(), fWindow->Frame(), fDirectRegion,
-			hwInterface->DrawingBufferArea());
 	} else {
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
+			screen->FrontBuffer(), fWindow->Frame(),
 			fWindow->VisibleContentRegion());
 	}
 
@@ -4752,8 +4738,13 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		_SetDirectPresented(false);
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-		_SetDirectlyAccessesScreen(buffer == NULL && !presented);
-		_SetDirectPresented(presented);
+		_SetDirectlyAccessesScreen(target == NULL);
+		_SetDirectPresented(target != NULL && interface == NULL);
+		// A legacy writer sends no ready message. Allow one refresh to
+		// start drawing and one to finish before the first legacy STOP.
+		// Explicit completion bypasses this delay and disables polling.
+		if (fDirectSampleAfter == 0)
+			fDirectSampleAfter = system_time() + 2 * 16667;
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
 		_SetDirectlyAccessesScreen(false);
@@ -4768,113 +4759,69 @@ ServerWindow::_CompleteDirectFrame()
 	if (!fDirectWindowInfo.IsSet())
 		return B_BAD_TYPE;
 
-	const bool first = !fDirectFramesComplete;
-	if (first)
+	if (!fDirectFramesComplete)
 		fDirectFramesComplete = true;
-	WindowBufferHWInterface* interface = fWindow->BufferInterface();
-	if (interface == NULL) {
-		_PresentDirectFrame(false);
+	if (!fIsDirectlyAccessing || fDirectlyAccessesScreen
+		|| fDirectRegion.CountRects() == 0) {
 		return B_OK;
 	}
-	if (!fIsDirectlyAccessing)
-		return B_OK;
 
-	// The first frame is already in the window buffer. Remap the client
-	// once, while it waits for the reply. Even an unrelated repaint can
-	// then only sample completed pixels from the window buffer.
-	if (first) {
-		HandleDirectConnection(B_DIRECT_MODIFY | B_BUFFER_RESET);
-		if (!fDirectWindowInfo.IsSet())
-			return B_ERROR;
-	}
-
-	BRegion clip(fWindow->CompositeContentRegion());
-	BRegion bounds(interface->Buffer().Frame());
-	clip.IntersectWith(&bounds);
-	if (clip.CountRects() == 0)
-		return B_OK;
-
-	if (!interface->LockExclusiveAccess())
-		return B_ERROR;
-	if (!first) {
-		copy_direct_frame(fDirectWindowInfo->DrawingBuffer(),
-			*static_cast<WindowBuffer*>(interface->FrontBuffer()), clip);
-	}
-	interface->InvalidateRegion(clip);
-	interface->UnlockExclusiveAccess();
-	return B_OK;
+	return _PresentDirectFrame(true);
 }
 
 
-status_t
-ServerWindow::SetDirectDrawingEnabled(bool enabled)
-{
-	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
-
-	if (!fDirectWindowInfo.IsSet() || !fIsDirectlyAccessing)
-		return B_NO_INIT;
-
-	return fDirectWindowInfo->SetDrawingEnabled(enabled);
-}
-
-
-/*!	Shows what a direct window drew to the back buffer since the last time.
-	The application is stopped meanwhile, as when its window is moved: what
-	it is in the middle of drawing isn't shown. The windows must be locked.
-*/
+// A legacy client must hold its DirectConnected lock for the whole draw.
+// Once it acknowledges STOP, snapshot it before allowing it to resume.
 void
 ServerWindow::PresentDirectFrame()
 {
-	// A window that says when it has drawn a frame is shown then.
-	if (!fDirectFramesComplete)
-		_PresentDirectFrame(true);
+	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
+
+	if (!NeedsDirectSampling() || fDirectlyAccessesScreen
+		|| !fDirectWindowInfo.IsSet() || fDirectRegion.CountRects() == 0
+		|| system_time() < fDirectSampleAfter) {
+		return;
+	}
+
+	if (fDirectWindowInfo->SetDrawingEnabled(false) == B_OK) {
+		_PresentDirectFrame(false);
+		fDirectWindowInfo->SetDrawingEnabled(true);
+	}
 }
 
 
-/*!	Shows what the direct window drew to the back buffer. With \a stop, the
-	window is stopped meanwhile, as when it moves; otherwise it is known not
-	to draw.
-*/
-void
-ServerWindow::_PresentDirectFrame(bool stop)
+// The writer is waiting for a FrameComplete reply or has acknowledged STOP.
+// The region was set under the windows write lock by HandleDirectConnection.
+status_t
+ServerWindow::_PresentDirectFrame(bool completed)
 {
-	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
-
-	if (!fDirectWindowInfo.IsSet() || !fIsDirectlyAccessing
-		|| !fDirectPresented) {
-		return;
+	WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
+	WindowBufferHWInterface* interface = fWindow->BufferInterface();
+	if (interface != NULL) {
+		if (!interface->LockExclusiveAccess())
+			return B_ERROR;
+		copy_direct_frame(drawing, *interface->FrontBuffer(), fDirectRegion);
+		// The legacy presenter is already composing this region.
+		if (completed)
+			interface->InvalidateRegion(fDirectRegion);
+		interface->UnlockExclusiveAccess();
+		return B_OK;
 	}
 
-	HWInterface* hwInterface = fDesktop->HWInterface();
-	if (!hwInterface->ShowsUpdatesOnly()
-		|| hwInterface->DrawingBufferArea() < 0) {
-		return;
-	}
-
-	// The window's own regions are made again whenever they are asked
-	// for, by its thread, too: only the windows read lock is held here.
-	BRegion region(fDirectRegion);
-	if (region.CountRects() == 0)
-		return;
-
-	if (stop && fDirectWindowInfo->SetState(B_DIRECT_STOP,
-			(direct_driver_state)-1, hwInterface->DrawingBuffer(),
-			fWindow->Frame(), region, hwInterface->DrawingBufferArea())
-				!= B_OK) {
-		return;
+	HWInterface* screen = fDesktop->HWInterface();
+	if (!fDirectPresented || !screen->ShowsUpdatesOnly()
+		|| screen->DrawingBufferArea() < 0) {
+		return B_OK;
 	}
 
 	DrawingEngine* engine = fDesktop->GetDrawingEngine();
-	if (engine->LockParallelAccess()) {
-		engine->CopyToFront(region);
-		engine->UnlockParallelAccess();
-	}
-
-	if (stop) {
-		fDirectWindowInfo->SetState(B_DIRECT_START, (direct_driver_state)-1,
-			hwInterface->DrawingBuffer(), fWindow->Frame(), region,
-			hwInterface->DrawingBufferArea());
-	}
+	if (!engine->LockParallelAccess())
+		return B_ERROR;
+	copy_direct_frame(drawing, *screen->DrawingBuffer(), fDirectRegion);
+	BRegion region(fDirectRegion);
+	engine->CopyToFront(region);
+	engine->UnlockParallelAccess();
+	return B_OK;
 }
 
 

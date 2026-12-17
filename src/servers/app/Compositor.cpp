@@ -57,10 +57,8 @@ static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
 
 
-// Drawing engines use parallel access to the window buffer. Take exclusive
-// access during software composition or texture upload. For legacy direct
-// writers, first wait for the STOP acknowledgement.
-// Neither kind of writer needs to wait for the GPU presentation fence.
+// Take exclusive access during software composition or texture upload.
+// Legacy writers only need to stop while their snapshot is copied.
 class WindowBufferReader {
 public:
 	~WindowBufferReader()
@@ -69,23 +67,16 @@ public:
 			Window* window = fWindows.back();
 			fWindows.pop_back();
 			window->BufferInterface()->UnlockExclusiveAccess();
-			ServerWindow* server = window->ServerWindow();
-			if (server->NeedsDirectSampling())
-				server->SetDirectDrawingEnabled(true);
 		}
 	}
 
 	bool Acquire(Window* window)
 	{
 		ServerWindow* server = window->ServerWindow();
-		bool direct = server->NeedsDirectSampling();
-		if (direct && server->SetDirectDrawingEnabled(false) != B_OK)
+		if (server->NeedsDirectSampling())
+			server->PresentDirectFrame();
+		if (!window->BufferInterface()->LockExclusiveAccess())
 			return false;
-		if (!window->BufferInterface()->LockExclusiveAccess()) {
-			if (direct)
-				server->SetDirectDrawingEnabled(true);
-			return false;
-		}
 		fWindows.push_back(window);
 		return true;
 	}
