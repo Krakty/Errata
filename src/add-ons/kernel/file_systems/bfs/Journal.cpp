@@ -1136,8 +1136,13 @@ Journal::_TransactionDone(bool success)
 			fUnwrittenTransactions = 0;
 		}
 
+		// the block bitmap is back to before the transaction, the
+		// allocator's counters need to follow
+		fVolume->Allocator().TransactionDone(false);
 		return B_OK;
 	}
+
+	fVolume->Allocator().TransactionDone(true);
 
 	// Up to a maximum size, we will just batch several
 	// transactions together to improve speed
