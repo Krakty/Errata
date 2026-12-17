@@ -78,6 +78,8 @@ SimpleTest unix_recv_test : unix_recv_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_send_test : unix_send_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_connect_non_socket_test : unix_connect_non_socket_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest unix_fifo_many_waiters_test : unix_fifo_many_waiters_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest socket_fchmod_test : socket_fchmod_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_stream_send_test : unix_stream_send_test.cpp

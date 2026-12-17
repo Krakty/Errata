@@ -476,10 +476,14 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 	fReaders.Remove(&request);
 	fReadRequested -= request.TotalSize();
 
-	if (firstInQueue && !fReaders.IsEmpty() && !fBuffer.IsEmpty()
-			&& !IsReadShutdown()) {
-		// There's more to read, other readers, and we were first in the queue.
-		// So we need to notify the others.
+	if (firstInQueue && !fReaders.IsEmpty()
+			&& (!fBuffer.IsEmpty() || IsReadShutdown()
+				|| IsWriteShutdown())) {
+		// We were first in the queue and there are other readers. If there's
+		// more to read, or if one side has been shut down, so that the next
+		// reader gets data, an error or end of file without waiting, we need
+		// to notify the others: none of them can get going before it has
+		// become the first in the queue.
 		fReadCondition.NotifyAll();
 	}
 
