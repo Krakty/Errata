@@ -881,6 +881,14 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		// The wanted maximum is smaller than the largest free block in the
 		// group or already smaller than the minimum
 
+		// All bits before fFirstFree are in use: a scan that starts at or
+		// before it sees all of the group's free space, and so can tell the
+		// group's largest free range. (Requiring a start at bit 0 meant the
+		// largest range was almost never known after the first allocations,
+		// and every allocation scanned the bitmap of the group again.)
+		bool scansWholeGroup = start <= group.fFirstFree
+			&& end == group.NumBits();
+
 		if (start < group.fFirstFree)
 			start = group.fFirstFree;
 
@@ -914,7 +922,7 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		int32 groupLargestStart = -1;
 		int32 groupLargestLength = -1;
 		int32 currentBit = start;
-		bool canFindGroupLargest = start == 0 && end == group.NumBits();
+		bool canFindGroupLargest = scansWholeGroup;
 
 		// If end is the first bit in a block, the last block considered is the
 		// previous one, and the end bit is bitsPerFullBlock.
@@ -938,6 +946,17 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 			// find a block large enough to hold the allocation
 			for (uint32 bit = start % bitsPerFullBlock; bit < endBit; bit++) {
+				if ((bit & 31) == 0 && bit + 32 <= endBit
+					&& cached.Chunk(bit >> 5) == 0
+					&& currentLength + 32 < maximum) {
+					// 32 free bits at once
+					if (currentLength == 0)
+						currentStart = currentBit;
+					currentLength += 32;
+					bit += 31;
+					currentBit += 32;
+					continue;
+				}
 				if (!cached.IsUsed(bit)) {
 					if (currentLength == 0) {
 						// start new range

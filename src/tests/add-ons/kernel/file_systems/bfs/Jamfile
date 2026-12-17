@@ -8,6 +8,10 @@ SimpleTest bfs_checkfs_concurrent_test :
 	bfs_checkfs_concurrent_test.c
 ;
 
+SimpleTest bfs_fragmented_create_bench :
+	bfs_fragmented_create_bench.c
+;
+
 SimpleTest bfs_file_map_regrow_test :
 	bfs_file_map_regrow_test.c
 ;
