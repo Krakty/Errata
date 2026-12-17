@@ -136,6 +136,8 @@ private:
 									float* _width);
 			BString				_FullSpeedString();
 			BString				_ShortSpeedString();
+			bool				_CountsItems() const;
+			BString				_ItemSpeedString();
 
 			BString				_TimeStatusString(float availableSpace,
 									float* _width);

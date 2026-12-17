@@ -752,9 +752,36 @@ BStatusView::_SpeedStatusString(float availableSpace, float* _width)
 }
 
 
+bool
+BStatusView::_CountsItems() const
+{
+	// These operations report one unit per item, not bytes.
+	return fType == kTrashState || fType == kDeleteState
+		|| fType == kRestoreFromTrashState;
+}
+
+
+BString
+BStatusView::_ItemSpeedString()
+{
+	BString buffer;
+	if (fBytesPerSecond != 0.0) {
+		char rate[32];
+		snprintf(rate, sizeof(rate), "%.0f", fBytesPerSecond);
+		buffer.SetTo(B_TRANSLATE("%ItemsPerSecond items/s"));
+		buffer.ReplaceFirst("%ItemsPerSecond", rate);
+	}
+
+	return buffer;
+}
+
+
 BString
 BStatusView::_FullSpeedString()
 {
+	if (_CountsItems())
+		return _ItemSpeedString();
+
 	BString buffer;
 	if (fBytesPerSecond != 0.0) {
 		char sizeBuffer[128];
@@ -777,6 +804,9 @@ BStatusView::_FullSpeedString()
 BString
 BStatusView::_ShortSpeedString()
 {
+	if (_CountsItems())
+		return _ItemSpeedString();
+
 	BString buffer;
 	if (fBytesPerSecond != 0.0) {
 		char sizeBuffer[128];
