@@ -44,3 +44,9 @@ SEARCH on [ FGristFiles $(libSources) ]
 
 SEARCH on [ FGristFiles argv.c ] = [ FDirName $(HAIKU_TOP) src tests add-ons
 	kernel file_systems fs_shell ] ;
+
+SimpleTest imap_test_tool :
+	imap_test_tool.cpp
+
+	: be [ TargetLibstdc++ ] mail
+;

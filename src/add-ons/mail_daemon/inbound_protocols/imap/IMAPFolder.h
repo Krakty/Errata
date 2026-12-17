@@ -113,6 +113,7 @@ private:
 			void				_IMAPToMailFlags(uint32 flags,
 									BMessage& attributes);
 			status_t			_MailToIMAPFlags(BNode& node, uint32& flags);
+			bool				_HasCustomStatus(BNode& node);
 			void				_TestMessageFlags(uint32 previousFlags,
 									uint32 mailboxFlags, uint32 currentFlags,
 									uint32 testFlag, uint32& nextFlags);
