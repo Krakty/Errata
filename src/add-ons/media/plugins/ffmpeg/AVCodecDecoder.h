@@ -147,6 +147,9 @@ private:
 									// the caller's buffer while decoding a
 									// video frame in _DecodeVideo()
 			bool				fConvertedToTarget;
+			uint8_t*			fPaddedRowsBuffer;
+				// conversion buffer for rows that are not whole blocks
+			size_t				fPaddedRowsBufferSize;
 			AVFrame*			fPostProcessedDecodedPicture;
 			AVFrame*			fRawDecodedPicture;
 			AVFrame*			fRawDecodedAudio;

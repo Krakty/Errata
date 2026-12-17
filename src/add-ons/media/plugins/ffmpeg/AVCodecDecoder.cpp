@@ -100,6 +100,8 @@ AVCodecDecoder::AVCodecDecoder()
 	fDecodedDataSizeInBytes(0),
 	fConvertTarget(NULL),
 	fConvertedToTarget(false),
+	fPaddedRowsBuffer(NULL),
+	fPaddedRowsBufferSize(0),
 	fPostProcessedDecodedPicture(av_frame_alloc()),
 	fRawDecodedPicture(av_frame_alloc()),
 	fRawDecodedAudio(av_frame_alloc()),
@@ -163,6 +165,7 @@ AVCodecDecoder::~AVCodecDecoder()
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
 	free(fDecodedData);
+	free(fPaddedRowsBuffer);
 
 	av_frame_free(&fPostProcessedDecodedPicture);
 	av_frame_free(&fRawDecodedPicture);
@@ -1874,8 +1877,37 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		target = fConvertTarget;
 	}
 
-	fPostProcessedDecodedPicture->data[0] = target;
-	fPostProcessedDecodedPicture->linesize[0] = bytesPerRow;
+	// Rows that are not whole blocks are converted into a buffer with
+	// padded rows, and copied: the converters do not write the last pixels
+	// of a row that is not a multiple of their block (libswscale's x86
+	// YUV to RGB code leaves width % 8 pixels of each row out when the
+	// stride has no room for a whole block), which would leave whatever
+	// the buffer held there.
+	uint32 convertBytesPerRow = bytesPerRow;
+	uint8_t* convertTarget = target;
+	if (!wholeBlockRows) {
+		convertBytesPerRow = (bytesPerRow + 64 + 63) & ~(uint32)63;
+		size_t size = (size_t)convertBytesPerRow * displayHeight + 64;
+		if (fPaddedRowsBufferSize < size) {
+			free(fPaddedRowsBuffer);
+			fPaddedRowsBuffer = NULL;
+			fPaddedRowsBufferSize = 0;
+			if (posix_memalign(reinterpret_cast<void**>(&fPaddedRowsBuffer),
+					64, size) != 0) {
+				fPaddedRowsBuffer = NULL;
+			} else
+				fPaddedRowsBufferSize = size;
+		}
+		if (fPaddedRowsBuffer == NULL) {
+			if (useDeinterlacedPicture)
+				av_freep(&deinterlacedPicture.data[0]);
+			return B_NO_MEMORY;
+		}
+		convertTarget = fPaddedRowsBuffer;
+	}
+
+	fPostProcessedDecodedPicture->data[0] = convertTarget;
+	fPostProcessedDecodedPicture->linesize[0] = convertBytesPerRow;
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	if (fSwsContext != NULL) {
@@ -1924,6 +1956,13 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 
 	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED)
 		av_freep(&deinterlacedPicture.data[0]);
+
+	if (convertTarget != target) {
+		for (int y = 0; y < displayHeight; y++) {
+			memcpy(target + (size_t)y * bytesPerRow,
+				convertTarget + (size_t)y * convertBytesPerRow, bytesPerRow);
+		}
+	}
 
 	fConvertedToTarget = target != fDecodedData;
 	return B_OK;
