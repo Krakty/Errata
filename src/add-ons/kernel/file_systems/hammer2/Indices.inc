@@ -117,8 +117,9 @@ PageCount(Key entries)
 static status_t
 SaveTree(Volume& volume, Node& index, Records& keys)
 {
-	uint8* previous = (uint8*)malloc(kBlock);
-	if (!previous)
+	size_t capacity = keys.count < kFanout ? keys.count : kFanout;
+	uint8* previous = capacity ? (uint8*)malloc(capacity * sizeof(IndexRecord)) : NULL;
+	if (capacity && !previous)
 		return B_NO_MEMORY;
 	status_t result = B_OK;
 	size_t count = keys.count;

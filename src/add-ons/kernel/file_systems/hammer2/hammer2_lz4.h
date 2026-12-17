@@ -70,6 +70,11 @@ LZ4_decompress_safe() :
 // Advanced Functions
 //****************************
 
+// A caller processing 64 KiB blocks may reuse the encoder hash table.
+#define HAMMER2_LZ4_MEMORY_USAGE 14
+int LZ4_compress64k_heap_limitedOutput(void* table, char* source, char* dest,
+						int inputSize, int maxOutputSize);
+
 int LZ4_compress_limitedOutput(char* source, char* dest, int inputSize,
 						int maxOutputSize);
 

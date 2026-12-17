@@ -17,9 +17,11 @@ namespace Hammer2 {
 #define CHECK(call) do { status_t _error = (call); if (_error != B_OK) return _error; } while (0)
 
 struct Buffer {
-	explicit Buffer(size_t length = kBlock) : data((char*)calloc(1, length)) {}
-	~Buffer() { free(data); }
+	explicit Buffer(size_t length = kBlock, char* storage = NULL)
+		: data(storage ? storage : (char*)calloc(1, length)), owned(!storage) {}
+	~Buffer() { if (owned) free(data); }
 	char* data;
+	bool owned;
 };
 
 
@@ -392,6 +394,7 @@ Volume::Volume(int device, Key bytes)
 	fMark(1),
 	fUsed(NULL),
 	fBatch(NULL),
+	fScratch(NULL),
 	fRecent(NULL),
 	fReplace(0),
 	fBatchBase(0),
@@ -422,6 +425,7 @@ Volume::~Volume()
 	}
 	free(fUsed);
 	free(fBatch);
+	free(fScratch);
 	free(fRecent);
 	free(fLeaves);
 	free(fNext);
@@ -713,6 +717,7 @@ Volume::_Map(bool checkData)
 // immutable while mounted. Record their allocation units once, separately
 // from the working allocation map. Sub-unit sharing is conservative.
 static const size_t kBatchSize = 1024 * 1024;
+static const size_t kScratchSize = kBlock + kBlock / 2 + (1 << HAMMER2_LZ4_MEMORY_USAGE);
 
 
 status_t
@@ -722,7 +727,11 @@ Volume::TrackMount()
 		return B_OK;
 	fNext = (uint8_t*)malloc(size / kUnit);
 	fPinned = (uint8_t*)calloc(size / kUnit, 1);
-	fBatch = (uint8_t*)malloc(kBatchSize);
+	// Reserve a separate suffix for the one immutable write in flight.
+	fBatch = (uint8_t*)malloc(kBatchSize + kRootLimit);
+	// The volume lock serializes data transforms. A logical block and
+	// its compressed form coexist only until _Allocate copies the data.
+	fScratch = (char*)malloc(kScratchSize);
 	fRecent = (uint8_t*)malloc(16 * kBlock);
 	memset(fRecentRefs, 0, sizeof(fRecentRefs));
 	fLeaves = (Ref*)calloc(256, sizeof(Ref));
@@ -826,12 +835,12 @@ size_t
 Volume::CacheSize() const
 {
 	size_t bytes = sizeof(*this) + (fPinned ? 3 : 1) * (size / kUnit);
-	if (fWriting)
-		bytes += fWriting->length;
+	if (fScratch)
+		bytes += kScratchSize;
 	if (fRecent)
 		bytes += 16 * kBlock;
 	if (fBatch)
-		bytes += kBatchSize + 256 * sizeof(Ref);
+		bytes += kBatchSize + kRootLimit + 256 * sizeof(Ref);
 	for (const Node* node = &super; node; node = node == &super ? &root : node->next) {
 		if (node != &root && node != &super)
 			bytes += sizeof(Node);
@@ -1200,6 +1209,11 @@ Volume::CompleteWrite()
 status_t
 Volume::_SealRoot(Key parent, SealedWrite* batch)
 {
+	// Keep the final sector aligned on 4 KiB media. The containing
+	// 16 KiB allocation unit is already reserved for this transaction.
+	size_t aligned = (fBatchSize + 4095) & ~size_t(4095);
+	memset(fBatch + fBatchSize, 0, aligned - fBatchSize);
+	fBatchSize = aligned;
 	RootRecord& record = *(RootRecord*)fBatch;
 	record.magic = kRootMagic;
 	record.fsid = header.fsid;
@@ -1208,9 +1222,8 @@ Volume::_SealRoot(Key parent, SealedWrite* batch)
 	record.root = header.sroot_blockset.blockref[0];
 	record.parent = parent;
 	record.checksum = XXH64(fBatch + sizeof(Key), fBatchSize - sizeof(Key), kSeed);
-	if (batch)
-		batch->data = (uint8_t*)malloc(fBatchSize);
-	if (batch && batch->data) {
+	if (batch) {
+		batch->data = fBatch + kBatchSize;
 		memcpy(batch->data, fBatch, fBatchSize);
 		batch->length = fBatchSize;
 		batch->offset = fBatchBase;
@@ -1636,13 +1649,16 @@ Volume::_WriteData(Node& node, Key offset, char* bytes)
 	ref.type = HAMMER2_BREF_TYPE_DATA;
 	ref.key = offset;
 	ref.keybits = HAMMER2_PBUFRADIX;
-	Buffer packed(kBlock / 2);
+	Buffer packed(kBlock / 2, fScratch ? fScratch + kBlock : NULL);
 	unsigned method = node.inode.meta.comp_algo & 15;
 	unsigned radix = HAMMER2_PBUFRADIX;
 	size_t length = 0;
 	if (packed.data && method == HAMMER2_COMP_LZ4) {
-		uint32_t n = LZ4_compress_limitedOutput(bytes, packed.data + 4, kBlock,
-			kBlock / 2 - 8);
+		uint32_t n = fScratch
+			? LZ4_compress64k_heap_limitedOutput(packed.data + kBlock / 2,
+				bytes, packed.data + 4, kBlock, kBlock / 2 - 8)
+			: LZ4_compress_limitedOutput(bytes, packed.data + 4, kBlock,
+				kBlock / 2 - 8);
 		if (n) {
 			memcpy(packed.data, &n, 4);
 			length = n + 4;
@@ -1656,6 +1672,7 @@ Volume::_WriteData(Node& node, Key offset, char* bytes)
 		radix = 10;
 		while ((size_t(1) << radix) < length)
 			radix++;
+		memset(packed.data + length, 0, (size_t(1) << radix) - length);
 		ref.methods = method;
 		bytes = packed.data;
 	}
@@ -1696,7 +1713,12 @@ Volume::Read(Node& node, Key pos, void* buffer, size_t& length)
 		return B_OK;
 	if (wanted > node.inode.meta.size - pos)
 		wanted = node.inode.meta.size - pos;
-	Buffer block;
+	if (node.inode.meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA) {
+		memcpy(buffer, node.inode.u.data + pos, wanted);
+		length = wanted;
+		return B_OK;
+	}
+	Buffer block(kBlock, fScratch);
 	if (!block.data)
 		return B_NO_MEMORY;
 	while (length < wanted) {
@@ -1783,7 +1805,7 @@ Volume::Write(Node& node, Key pos, const void* buffer, size_t& length)
 		CHECK(Resize(node, pos + wanted));
 		m.size = oldSize;
 	}
-	Buffer block;
+	Buffer block(kBlock, fScratch);
 	if (!block.data)
 		return B_NO_MEMORY;
 	while (length < wanted) {
