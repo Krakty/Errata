@@ -58,6 +58,7 @@
 #include "Constants.h"
 #include "RefreshWindow.h"
 #include "MonitorView.h"
+#include "VesaSettings.h"
 #include "ScreenSettings.h"
 #include "Utility.h"
 
@@ -1506,20 +1507,10 @@ ScreenWindow::_WriteVesaModeFile(const screen_mode& mode) const
 		return status;
 
 	path.Append("vesa");
-	BFile file;
-	status = file.SetTo(path.Path(), B_CREATE_FILE | B_WRITE_ONLY | B_ERASE_FILE);
-	if (status < B_OK)
-		return status;
 
-	char buffer[256];
-	snprintf(buffer, sizeof(buffer), "mode %" B_PRId32 " %" B_PRId32 " %"
-		B_PRId32 "\n", mode.width, mode.height, mode.BitsPerPixel());
-
-	ssize_t bytesWritten = file.Write(buffer, strlen(buffer));
-	if (bytesWritten < B_OK)
-		return bytesWritten;
-
-	return B_OK;
+	// Only the mode line changes: the file can hold other settings.
+	return update_vesa_mode_settings(path.Path(), mode.width, mode.height,
+		mode.BitsPerPixel());
 }
 
 
