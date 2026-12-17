@@ -436,25 +436,13 @@ IMAPFolder::RegisterPendingBodies(IMAP::MessageUIDList& uids,
 {
 	BAutolock locker(fLock);
 
-	MessengerList messengers;
-	if (replyTo != NULL)
-		messengers.push_back(*replyTo);
-
 	IMAP::MessageUIDList::const_iterator iterator = uids.begin();
 	for (; iterator != uids.end(); iterator++) {
 		if (replyTo != NULL) {
 			fPendingBodies[*iterator].push_back(*replyTo);
 		} else {
-			// Note: GCC 13 or later warns about the unused result of the statement below.
-			//       This code should be reviewed as part of #18478.
-			#if __GNUC__ >= 13
-			#  pragma GCC diagnostic push
-			#  pragma GCC diagnostic warning "-Wunused-result"
-			#endif
-			fPendingBodies[*iterator].begin();
-			#if __GNUC__ >= 13
-			#  pragma GCC diagnostic pop
-			#endif
+			// Pending without anyone to notify: only creates the entry
+			fPendingBodies[*iterator];
 		}
 	}
 }
