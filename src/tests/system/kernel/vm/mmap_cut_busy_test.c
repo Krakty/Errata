@@ -22,7 +22,8 @@
  * usage: mmap_cut_busy_test [seconds [area-MB [hog-MB [touchers [pause-us]]]]]
  *   seconds defaults to 300, area-MB to 256, touchers to 4. hog-MB defaults
  *   to the amount of physical memory, which is enough to push most of the
- *   area out. The system needs swap space for area-MB + hog-MB - RAM.
+ *   area out; 0 skips the hog. The system needs swap space for
+ *   area-MB + hog-MB - RAM. A round stops cutting when the time is up.
  *   pause-us is the pause between two cuts, 100 by default; with 0, the
  *   cuts come much faster than a page is read back from swap, so a page
  *   being read in is cut away from under its fault several times.
@@ -166,17 +167,22 @@ main(int argc, char** argv)
 				words[i] = pattern(page, i);
 		}
 
-		// Push the area out to swap.
-		void* hogAddress = NULL;
-		area_id hog = create_area("mmap_cut_busy_test hog", &hogAddress,
-			B_ANY_ADDRESS, hogSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
-		if (hog < 0) {
-			report("mmap_cut_busy_test: hog create_area: %s\n", strerror(hog));
-			return 1;
+		// Push the area out to swap (unless hog-MB is 0).
+		bigtime_t hogStart = system_time();
+		if (hogSize > 0) {
+			void* hogAddress = NULL;
+			area_id hog = create_area("mmap_cut_busy_test hog", &hogAddress,
+				B_ANY_ADDRESS, hogSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+			if (hog < 0) {
+				report("mmap_cut_busy_test: hog create_area: %s\n",
+					strerror(hog));
+				return 1;
+			}
+			for (size_t offset = 0; offset < hogSize; offset += B_PAGE_SIZE)
+				((volatile uint8_t*)hogAddress)[offset] = 1;
+			delete_area(hog);
 		}
-		for (size_t offset = 0; offset < hogSize; offset += B_PAGE_SIZE)
-			((volatile uint8_t*)hogAddress)[offset] = 1;
-		delete_area(hog);
+		bigtime_t cutStart = system_time();
 
 		size_t resident = resident_pages(area);
 
@@ -189,8 +195,11 @@ main(int argc, char** argv)
 
 		// Cut in ascending order, so that each cut splits the piece that
 		// holds the upper half and moves all of its pages to a new cache.
+		// Each cut moves all the pages above it, so a round can take minutes:
+		// stop cutting when the time is up.
 		for (size_t cutPage = CUT_STEP_PAGES; cutPage < lowerPages
-				&& sTouchersDone < touchers; cutPage += CUT_STEP_PAGES) {
+				&& sTouchersDone < touchers && system_time() < end;
+				cutPage += CUT_STEP_PAGES) {
 			if (munmap(sArea + cutPage * B_PAGE_SIZE, B_PAGE_SIZE) == 0)
 				cuts++;
 			else
@@ -214,8 +223,10 @@ main(int argc, char** argv)
 		munmap(sArea, areaSize);
 		rounds++;
 		report("mmap_cut_busy_test: round %d: %zu of %zu pages were resident "
-			"before faulting in, %lld cuts\n", rounds, resident, sAreaPages,
-			(long long)cuts);
+			"before faulting in, %lld cuts; hog %lld ms, cuts and checks "
+			"%lld ms\n", rounds, resident, sAreaPages, (long long)cuts,
+			(long long)(cutStart - hogStart) / 1000,
+			(long long)(system_time() - cutStart) / 1000);
 	}
 
 	if (sBadPages != 0) {

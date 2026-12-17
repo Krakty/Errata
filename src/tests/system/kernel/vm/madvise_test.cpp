@@ -204,8 +204,10 @@ test_dontneed_private_anonymous()
 		== EINVAL);
 	CHECK(posix_madvise(address, B_PAGE_SIZE, 1000) == EINVAL);
 
-	// only the POSIX advice values are accepted: 6 is MADV_FREE
-	CHECK(posix_madvise(address, kSize, 6) == EINVAL);
+	// Like glibc, posix_madvise() passes the madvise() extensions on (V8
+	// asks for MADV_FREE, 6, that way). Only the first half, which reads
+	// back zeroes either way, is freed.
+	CHECK(posix_madvise(address, kSize / 2, 6) == 0);
 	CHECK(all_bytes(address, kSize / 2, 0));
 	CHECK(all_bytes((uint8*)address + kSize / 2, kSize / 2, 0xcd));
 

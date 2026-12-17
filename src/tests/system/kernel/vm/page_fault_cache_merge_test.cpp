@@ -11,10 +11,16 @@
 static const int kAreaPagesCount = 4 * 1024;	// 16 MB
 
 
+/*!	Reproduces bug #2471: a page fault in the parent while the child of a
+	fork() deletes its copy of the area, which merges the area's caches.
+	Usage: page_fault_cache_merge_test [rounds]
+	Runs 1000 rounds by default; 0 runs until killed, as the test used to.
+*/
 int
-main()
+main(int argc, char** argv)
 {
-	while (true) {
+	int rounds = argc > 1 ? atoi(argv[1]) : 1000;
+	for (int round = 0; rounds == 0 || round < rounds; round++) {
 		uint8* address;
 		area_id area = create_area("test area", (void**)&address, B_ANY_ADDRESS,
 			kAreaPagesCount * B_PAGE_SIZE, B_NO_LOCK,
@@ -56,5 +62,6 @@ main()
 		delete_area(area);
 	}
 
+	printf("PASS: %d rounds\n", rounds);
 	return 0;
 }
