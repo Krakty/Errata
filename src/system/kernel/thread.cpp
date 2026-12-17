@@ -2676,6 +2676,21 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 }
 
 
+/*!	Returns whether the thread is suspended, or about to suspend itself.
+*/
+static bool
+thread_is_suspended(thread_id id)
+{
+	Thread* thread = Thread::Get(id);
+	if (thread == NULL)
+		return false;
+	BReference<Thread> threadReference(thread, true);
+
+	InterruptsSpinLocker locker(thread->scheduler_lock);
+	return thread->state == B_THREAD_SUSPENDED || thread->going_to_suspend;
+}
+
+
 status_t
 wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode)
@@ -2742,8 +2757,13 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	// we need to wait for the death of the thread
 
-	resume_thread(id);
-		// make sure we don't wait forever on a suspended thread
+	// Make sure we don't wait forever on a suspended thread (one that was
+	// spawned, but never resumed, for one). Leave the others alone, though:
+	// resuming a thread interrupts what it waits for interruptibly, as a
+	// signal does, and waiting for a thread must not make its system call
+	// fail (pthread_join() made a joined thread's write() come back short).
+	if (thread_is_suspended(id))
+		resume_thread(id);
 
 	status_t status = acquire_sem_etc(exitSem, 1, flags, timeout);
 
