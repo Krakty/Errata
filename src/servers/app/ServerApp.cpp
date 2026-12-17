@@ -835,7 +835,17 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				if ((allocationFlags & kFramebuffer) != 0)
 					fLink.Attach<int32>(bitmap->BytesPerRow());
 			} else {
-				fLink.StartMessage(B_NO_MEMORY);
+				// An overlay bitmap fails because the graphics driver
+				// can't overlay it (most drivers have no overlay support):
+				// say so, instead of "out of memory".
+				status_t status = B_NO_MEMORY;
+				if ((flags & B_BITMAP_WILL_OVERLAY) != 0
+					&& !fDesktop->HWInterface()->CheckOverlayRestrictions(
+						frame.IntegerWidth() + 1, frame.IntegerHeight() + 1,
+						colorSpace)) {
+					status = B_NOT_SUPPORTED;
+				}
+				fLink.StartMessage(status);
 			}
 
 			fLink.Flush();
