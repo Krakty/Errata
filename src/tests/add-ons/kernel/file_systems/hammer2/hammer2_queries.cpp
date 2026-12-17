@@ -52,7 +52,12 @@ main(int argc, char** argv)
 	assert(stat(".", &st) == 0);
 	dev_t device = st.st_dev;
 	if (!strcmp(argv[1], "write")) {
-		assert(fs_create_index(device, "_trk/qrylastchange", B_INT32_TYPE, 0) == 0);
+		// Installer already creates this index on a boot volume.
+		const char* tracker = "_trk/qrylastchange";
+		index_info info;
+		if (fs_stat_index(device, tracker, &info) != 0)
+			assert(fs_create_index(device, tracker, B_INT32_TYPE, 0) == 0);
+		assert(fs_stat_index(device, tracker, &info) == 0 && info.type == B_INT32_TYPE);
 		assert(fs_create_index(device, "H2:score", B_INT32_TYPE, 0) == 0);
 		port_id port = create_port(16, "hammer2 live query");
 		assert(port >= 0);
