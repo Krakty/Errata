@@ -48,6 +48,11 @@ _IMPEXP_TRACKER
 #endif
 void InitIconPreloader();
 
+#ifdef _IMPEXP_TRACKER
+_IMPEXP_TRACKER
+#endif
+void ShutdownIconPreloader();
+
 // commands that may be issued to the tracker by other apps using messengers
 
 const uint32 kFindButton = 'Tfnd';

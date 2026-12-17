@@ -66,6 +66,7 @@ protected:
 	void Run();
 
 private:
+	static int32 PreloadThread(void* data);
 	void PreloadOne(const char* dirPath);
 	virtual void Preload();
 		// for now just preload apps and prefs
@@ -73,7 +74,8 @@ private:
 
 	BObjectList<Model, true> fModelList;
 	Benaphore fLock;
-	volatile bool fQuitRequested;
+	thread_id fThread;
+	int32 fQuitRequested;
 
 	typedef BHandler _inherited;
 };

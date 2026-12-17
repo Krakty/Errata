@@ -154,6 +154,7 @@ TBarApp::TBarApp()
 
 TBarApp::~TBarApp()
 {
+	ShutdownIconPreloader();
 	be_roster->StopWatching(this);
 
 	int32 teamCount = sBarTeamInfoList.CountItems();

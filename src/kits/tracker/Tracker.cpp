@@ -192,6 +192,14 @@ InitIconPreloader()
 	atomic_add(&lock, -1);
 }
 
+
+void
+ShutdownIconPreloader()
+{
+	delete gPreloader;
+	gPreloader = NULL;
+}
+
 }	// namespace BPrivate
 
 
@@ -445,7 +453,7 @@ TTracker::Quit()
 
 	WellKnowEntryList::Quit();
 
-	delete gPreloader;
+	ShutdownIconPreloader();
 	delete fTaskLoop;
 	delete IconCache::sIconCache;
 

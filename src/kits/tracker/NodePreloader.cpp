@@ -47,7 +47,6 @@ All rights reserved.
 #include "AutoLock.h"
 #include "IconCache.h"
 #include "NodePreloader.h"
-#include "Thread.h"
 #include "Tracker.h"
 
 
@@ -74,24 +73,37 @@ NodePreloader::NodePreloader(const char* name)
 	:
 	BHandler(name),
 	fModelList(20),
-	fQuitRequested(false)
+	fThread(-1),
+	fQuitRequested(0)
 {
 }
 
 
 NodePreloader::~NodePreloader()
 {
-	// block deletion while we are locked
-	fQuitRequested = true;
-	fLock.Lock();
+	atomic_set(&fQuitRequested, 1);
+	if (fThread >= 0) {
+		status_t result;
+		wait_for_thread(fThread, &result);
+	}
 }
 
 
 void
 NodePreloader::Run()
 {
-	fLock.Lock();
-	Thread::Launch(NewMemberFunctionObject(&NodePreloader::Preload, this));
+	fThread = spawn_thread(PreloadThread, "Icon preloader", B_LOW_PRIORITY,
+		this);
+	if (fThread >= 0)
+		resume_thread(fThread);
+}
+
+
+int32
+NodePreloader::PreloadThread(void* data)
+{
+	static_cast<NodePreloader*>(data)->Preload();
+	return B_OK;
 }
 
 
@@ -177,7 +189,7 @@ NodePreloader::PreloadOne(const char* dirPath)
 	TTracker::WatchNode(&nodeRef, B_WATCH_DIRECTORY, this);
 
 	dir.Rewind();
-	for (;;) {
+	while (atomic_get(&fQuitRequested) == 0) {
 		entry_ref ref;
 		if (dir.GetNextRef(&ref) != B_OK)
 			break;
@@ -208,10 +220,8 @@ NodePreloader::Preload()
 		// wait for a little bit before going ahead to reduce disk access
 		// contention
 		snooze(100000);
-		if (fQuitRequested) {
-			fLock.Unlock();
+		if (atomic_get(&fQuitRequested) != 0)
 			return;
-		}
 	}
 
 	BMessenger messenger(kTrackerSignature);
@@ -220,13 +230,11 @@ NodePreloader::Preload()
 		return;
 	}
 
-	ASSERT(fLock.IsLocked());
+	AutoLock<Benaphore> locker(fLock);
 	BPath path;
 	if (find_directory(B_BEOS_APPS_DIRECTORY, &path) == B_OK)
 		PreloadOne(path.Path());
 
 	if (find_directory(B_BEOS_PREFERENCES_DIRECTORY, &path) == B_OK)
 		PreloadOne(path.Path());
-
-	fLock.Unlock();
 }
