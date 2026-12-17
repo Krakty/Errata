@@ -92,7 +92,8 @@ pci_root_register_child_devices(void* cookie)
 {
 	domain_data* domainData = (domain_data*)cookie;
 
-	pci_root_traverse(domainData->root_node, domainData->bus);
+	for (PCIBus* root = domainData->bus; root != NULL; root = root->next_root)
+		pci_root_traverse(domainData->root_node, root);
 
 	// devices that come and go from now on are hot plugged
 	pci_hotplug_init();

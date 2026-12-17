@@ -37,8 +37,8 @@ void		pci_hotplug_wake_up();
 void		pci_hotplug_check_slot(PCIBus* bus, uint8 deviceNumber);
 void		pci_hotplug_remove_slot(PCIBus* bus, uint8 deviceNumber,
 				hotplug_slot* slot);
-bool		pci_hotplug_native_control(uint8 domain);
-bool		pci_hotplug_shpc_control(uint8 domain);
+bool		pci_hotplug_native_control(PCIBus* bus);
+bool		pci_hotplug_shpc_control(PCIBus* bus);
 
 // pcie_hotplug.cpp, for the hot plug thread only
 void		pcie_hotplug_init();

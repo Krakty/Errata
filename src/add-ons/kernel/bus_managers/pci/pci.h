@@ -47,6 +47,9 @@ struct PCIBus {
 
 	PCIResourceWindow	io_window;
 	PCIResourceWindow	memory_window;
+
+	PCIBus *			next_root;
+		// the next root bus of the domain; root busses only
 };
 
 
@@ -131,6 +134,8 @@ struct domain_data {
 	void *				controller_cookie;
 	device_node *		root_node;
 	PCIBus *			bus;
+		// the root bus of the controller, followed by those of other host
+		// bridges in the domain (next_root)
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
@@ -240,11 +245,16 @@ public:
 			PCIBus *		FindBus(uint8 domain, uint8 bus);
 			uint8			DomainCount() const { return fDomainCount; }
 
+	static	PCIBus *		RootBusOf(PCIBus *bus);
+
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL);
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
+
+			void			_AddHostBridgeWindows(uint8 domain);
+			void			_AddHostBridgeRootBusses(uint8 domain);
 
 			void			_DiscoverBus(PCIBus *bus);
 			void			_DiscoverDevice(PCIBus *bus, uint8 dev,

@@ -20,6 +20,7 @@
 #include "../../busses/pci/x86/PCI_x86.h"
 #endif
 
+#include "pci_acpi.h"
 #include "pci_fixup.h"
 #include "pci_info.h"
 #include "pci_private.h"
@@ -619,11 +620,11 @@ void
 PCI::InitBus(PCIBus *bus)
 {
 	if (fBusEnumeration) {
-		_EnumerateBus(bus->domain, 0);
+		_EnumerateBus(bus->domain, bus->bus);
 	}
 
 	if (1) {
-		_FixupDevices(bus->domain, 0);
+		_FixupDevices(bus->domain, bus->bus);
 	}
 
 	_DiscoverBus(bus);
@@ -633,6 +634,140 @@ PCI::InitBus(PCIBus *bus)
 	_ReserveBARs(bus);
 	_AssignBARs(bus);
 	_RefreshDeviceInfo(bus);
+}
+
+
+/*!	Gives the first root bus of \a domain the windows of the _CRS of its
+	ACPI host bridge, for a controller that provides none: the x86 one with
+	configuration mechanism 1 or 2 (no MCFG table, an i440fx say). Without
+	windows, the BARs the firmware assigned are kept as they are, but a hot
+	added device gets none. As the x86 controller does, the legacy memory
+	below 1 MB (VGA, BIOS) is left out, and so are the legacy ISA ports
+	below 0x1000: the _CRS of an i440fx starts its I/O at port 0, and a hot
+	added device, whose BARs read 0, would otherwise keep its I/O BAR there.
+*/
+void
+PCI::_AddHostBridgeWindows(uint8 domain)
+{
+	domain_data *data = _GetDomainData(domain);
+	if (data == NULL || domain != 0)
+		return;
+
+	pci_host_bridge *bridges
+		= new(std::nothrow) pci_host_bridge[PCI_ACPI_MAX_HOST_BRIDGES];
+	if (bridges == NULL)
+		return;
+	int32 count = pci_acpi_get_host_bridges(bridges,
+		PCI_ACPI_MAX_HOST_BRIDGES);
+
+	uint8 rootBus = data->bus->bus;
+	for (int32 i = 0; i < count; i++) {
+		const pci_host_bridge &bridge = bridges[i];
+		if (bridge.segment != 0 || bridge.base_bus != rootBus)
+			continue;
+
+		int32 added = 0;
+		for (int32 j = 0; j < bridge.range_count; j++) {
+			pci_resource_range range = bridge.ranges[j];
+			if (range.type == B_IO_MEMORY && range.pci_address < 0x100000)
+				continue;
+			if (range.type == B_IO_PORT && range.pci_address < 0x1000) {
+				uint64 end = range.pci_address + range.size;
+				if (end <= 0x1000)
+					continue;
+				range.host_address += 0x1000 - range.pci_address;
+				range.pci_address = 0x1000;
+				range.size = end - 0x1000;
+			}
+			data->ranges.Add(range);
+			added++;
+		}
+		dprintf("PCI: host bridge %s: the controller has no windows, using "
+			"the %" B_PRId32 " of its _CRS for bus %u\n", bridge.path, added,
+			rootBus);
+		break;
+	}
+
+	delete[] bridges;
+}
+
+
+/*!	Adds the root busses of the ACPI host bridges of \a domain that the
+	PCI controller does not know: it provides the configuration space of a
+	whole segment, but only the root bus of the first host bridge (a QEMU
+	pxb-pcie, or a second host bridge of a large machine, has another one).
+	Each gets the windows of its host bridge's _CRS, and is set up like the
+	first one. Host bridges whose bus numbers include a bus that is in the
+	tree already, the first one's among them, are left out. Only used on
+	x86, where the one controller covers segment 0 as domain 0.
+*/
+void
+PCI::_AddHostBridgeRootBusses(uint8 domain)
+{
+	domain_data *data = _GetDomainData(domain);
+	if (data == NULL || domain != 0)
+		return;
+
+	pci_host_bridge *bridges
+		= new(std::nothrow) pci_host_bridge[PCI_ACPI_MAX_HOST_BRIDGES];
+	if (bridges == NULL)
+		return;
+	int32 count = pci_acpi_get_host_bridges(bridges,
+		PCI_ACPI_MAX_HOST_BRIDGES);
+
+	PCIBus *last = data->bus;
+	for (int32 i = 0; i < count; i++) {
+		const pci_host_bridge &bridge = bridges[i];
+		if (bridge.segment != 0)
+			continue;
+
+		bool known = false;
+		for (PCIBus *root = data->bus; root != NULL; root = root->next_root) {
+			if (_FindBus(root, bridge.base_bus) != NULL
+				|| (root->bus >= bridge.busses.first
+					&& root->bus <= bridge.busses.last)) {
+				known = true;
+				break;
+			}
+		}
+		if (known)
+			continue;
+
+		PCIBus *root = new(std::nothrow) PCIBus {
+			.domain = domain,
+			.bus = bridge.base_bus,
+			.io_window = PCIResourceWindow(),
+			.memory_window = PCIResourceWindow(),
+		};
+		if (root == NULL)
+			break;
+
+		for (int32 j = 0; j < bridge.range_count; j++) {
+			const pci_resource_range &range = bridge.ranges[j];
+			// like the x86 controller: the legacy areas below 1 MB (VGA,
+			// BIOS) are not for BARs
+			if (range.type == B_IO_MEMORY && range.pci_address < 0x100000)
+				continue;
+			if (range.type == B_IO_PORT)
+				root->io_window.FreeResource(range);
+			else
+				root->memory_window.FreeResource(range);
+			data->ranges.Add(range);
+		}
+
+		dprintf("PCI: host bridge %s: root bus %u, busses %u-%u, %" B_PRId32
+			" windows\n", bridge.path, bridge.base_bus, bridge.busses.first,
+			bridge.busses.last, bridge.range_count);
+
+		{
+			WriteLocker locker(fTreeLock);
+			last->next_root = root;
+			last = root;
+		}
+		InitBus(root);
+	}
+
+	delete[] bridges;
 }
 
 
@@ -733,6 +868,10 @@ PCI::AddController(pci_controller_module_info *controller,
 	fDomainCount++;
 
 	InitDomainData(data);
+#if defined(__i386__) || defined(__x86_64__)
+	if (data.ranges.Count() == 0)
+		_AddHostBridgeWindows(domain);
+#endif
 
 	// Add resource ranges provided by the PCI controller
 	// to bus 0. These ranges will later be split up and given to
@@ -750,9 +889,13 @@ PCI::AddController(pci_controller_module_info *controller,
 	}
 
 	InitBus(data.bus);
+#if defined(__i386__) || defined(__x86_64__)
+	_AddHostBridgeRootBusses(domain);
+#endif
 	if (data.controller->finalize != NULL)
 		data.controller->finalize(data.controller_cookie);
-	_RefreshDeviceInfo(data.bus);
+	for (PCIBus *root = data.bus; root != NULL; root = root->next_root)
+		_RefreshDeviceInfo(root);
 
 	pci_print_info();
 
@@ -854,8 +997,11 @@ PCI::GetNthInfo(long index, pci_info *outInfo)
 
 	ReadLocker locker(fTreeLock);
 	for (uint32 domain = 0; domain < fDomainCount; domain++) {
-		if (_GetNthInfo(fDomainData[domain].bus, &currentIndex, index, outInfo) >= B_OK)
-			return B_OK;
+		for (PCIBus *root = fDomainData[domain].bus; root != NULL;
+				root = root->next_root) {
+			if (_GetNthInfo(root, &currentIndex, index, outInfo) >= B_OK)
+				return B_OK;
+		}
 	}
 
 	return B_ERROR;
@@ -1846,8 +1992,12 @@ PCI::_ReadHeaderInfo(PCIDev *dev)
 void
 PCI::RefreshDeviceInfo()
 {
-	for (uint32 domain = 0; domain < fDomainCount; domain++)
-		_RefreshDeviceInfo(fDomainData[domain].bus);
+	for (uint32 domain = 0; domain < fDomainCount; domain++) {
+		for (PCIBus *root = fDomainData[domain].bus; root != NULL;
+				root = root->next_root) {
+			_RefreshDeviceInfo(root);
+		}
+	}
 }
 
 
@@ -2145,7 +2295,13 @@ PCI::FindDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 		return NULL;
 
 	ReadLocker locker(fTreeLock);
-	return _FindDevice(fDomainData[domain].bus, domain, bus, device, function);
+	for (PCIBus *root = fDomainData[domain].bus; root != NULL;
+			root = root->next_root) {
+		PCIDev *found = _FindDevice(root, domain, bus, device, function);
+		if (found != NULL)
+			return found;
+	}
+	return NULL;
 }
 
 
@@ -2159,7 +2315,24 @@ PCI::FindBus(uint8 domain, uint8 bus)
 		return NULL;
 
 	ReadLocker locker(fTreeLock);
-	return _FindBus(fDomainData[domain].bus, bus);
+	for (PCIBus *root = fDomainData[domain].bus; root != NULL;
+			root = root->next_root) {
+		PCIBus *found = _FindBus(root, bus);
+		if (found != NULL)
+			return found;
+	}
+	return NULL;
+}
+
+
+/*!	Returns the root bus that \a bus is on or behind.
+*/
+PCIBus *
+PCI::RootBusOf(PCIBus *bus)
+{
+	while (bus->parent != NULL)
+		bus = bus->parent->parent;
+	return bus;
 }
 
 
@@ -3509,8 +3682,7 @@ PCI::HotplugRenumberBus(PCIBus *bus, const pci_bus_range *excluded,
 
 	WriteLocker locker(fTreeLock);
 
-	uint32 secondary = (uint32)_HighestBusNumber(fDomainData[bus->domain].bus)
-		+ 1;
+	uint32 secondary = (uint32)_HighestBusNumber(port->parent) + 1;
 	uint32 subordinate;
 	while (true) {
 		subordinate = min_c(secondary + 1 + fHotplugReserve.busses_max,

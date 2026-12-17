@@ -552,7 +552,7 @@ void
 shpc_hotplug_bridge_added(PCIDev* bridge)
 {
 	if (bridge->child == NULL || find_controller(bridge) != NULL
-		|| !pci_hotplug_shpc_control(bridge->domain)) {
+		|| !pci_hotplug_shpc_control(bridge->parent)) {
 		return;
 	}
 
