@@ -39,9 +39,16 @@ typedef hammer2_inode_data Inode;
 typedef hammer2_volume_data Header;
 typedef uint64_t Key;
 
-static_assert(sizeof(Ref) == 128 && sizeof(Inode) == 1024
-	&& sizeof(Header) == 65536 && sizeof(hammer2_bmap_data) == 128,
-	"HAMMER2 media layout");
+#define HAMMER2_MEDIA_LAYOUT_OK (sizeof(Ref) == 128 && sizeof(Inode) == 1024 \
+	&& sizeof(Header) == 65536 && sizeof(hammer2_bmap_data) == 128)
+#if __cplusplus >= 201103L
+static_assert(HAMMER2_MEDIA_LAYOUT_OK, "HAMMER2 media layout");
+#else
+	// gcc 2, which builds the x86_gcc2 command line tools, has no
+	// static_assert: an array of negative size fails the same way
+typedef char HammerMediaLayoutCheck[HAMMER2_MEDIA_LAYOUT_OK ? 1 : -1];
+#endif
+#undef HAMMER2_MEDIA_LAYOUT_OK
 
 const size_t kBlock = HAMMER2_PBUFSIZE;
 const size_t kUnit = HAMMER2_FREEMAP_BLOCK_SIZE;
