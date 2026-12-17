@@ -323,6 +323,20 @@ fssh_file_cache_set_size(void *_cacheRef, fssh_off_t size)
 
 
 fssh_status_t
+fssh_file_cache_set_size_unwritten(void *_cacheRef, fssh_off_t size)
+{
+	// The FS shell's file cache does not cache data, it reads through.
+	return fssh_file_cache_set_size(_cacheRef, size);
+}
+
+
+void
+fssh_file_cache_clear_unwritten(void *_cacheRef)
+{
+}
+
+
+fssh_status_t
 fssh_file_cache_sync(void *_cacheRef)
 {
 	file_cache_ref *ref = (file_cache_ref *)_cacheRef;

@@ -2120,7 +2120,7 @@ BMenu::_Track(int* action, long start)
 
 	bool releasedOnce = buttons == 0;
 	while (fState != MENU_STATE_CLOSED) {
-		if (_CustomTrackingWantsToQuit())
+		if (_CustomTrackingWantsToQuit() || _TrackingStopped())
 			break;
 
 		if (!LockLooper())
@@ -3001,7 +3001,7 @@ BMenu::_InvokeItem(BMenuItem* item, bool now)
 		parent = rootMenu->Supermenu();
 	} while (parent != NULL);
 
-	if (rootMenu->LockLooper()) {
+	if (_LockRootLooper(rootMenu)) {
 		item->Invoke();
 		rootMenu->UnlockLooper();
 	}
@@ -3681,7 +3681,7 @@ BMenu::_SetStickyMode(bool sticky)
 	} else {
 		// TODO: Ugly hack, but it needs to be done in this method
 		BMenuBar* menuBar = dynamic_cast<BMenuBar*>(this);
-		if (sticky && menuBar != NULL && menuBar->LockLooper()) {
+		if (sticky && menuBar != NULL && menuBar->_LockLooperForTracking()) {
 			// If we are switching to sticky mode,
 			// steal the focus from the current focus view
 			// (needed to handle keyboard navigation)
@@ -3972,6 +3972,34 @@ BMenu::_CustomTrackingWantsToQuit()
 	}
 
 	return false;
+}
+
+
+/*!	Whether the menu bar this menu belongs to is being deleted, so that its
+	tracking thread has to end.
+*/
+bool
+BMenu::_TrackingStopped()
+{
+	BMenu* root = this;
+	while (root->Supermenu() != NULL)
+		root = root->Supermenu();
+
+	BMenuBar* menuBar = dynamic_cast<BMenuBar*>(root);
+	return menuBar != NULL && atomic_get(&menuBar->fStopTracking) != 0;
+}
+
+
+/*!	Locks the looper of the root menu from a tracking thread. A menu bar's
+	window may be held by a thread that waits for the tracking to end.
+*/
+bool
+BMenu::_LockRootLooper(BMenu* root)
+{
+	BMenuBar* menuBar = dynamic_cast<BMenuBar*>(root);
+	if (menuBar != NULL)
+		return menuBar->_LockLooperForTracking();
+	return root->LockLooper();
 }
 
 

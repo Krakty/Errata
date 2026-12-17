@@ -34,6 +34,7 @@ using BPrivate::gDefaultTokens;
 
 struct menubar_data {
 	BMenuBar*	menuBar;
+	BWindow*	window;
 	int32		menuIndex;
 
 	bool		sticky;
@@ -54,6 +55,7 @@ BMenuBar::BMenuBar(BRect frame, const char* name, uint32 resizingMode,
 	fPrevFocusToken(-1),
 	fMenuSem(-1),
 	fLastBounds(NULL),
+	fStopTracking(0),
 	fTracking(false)
 {
 	_InitData(layout);
@@ -70,6 +72,7 @@ BMenuBar::BMenuBar(const char* name, menu_layout layout, uint32 flags)
 	fPrevFocusToken(-1),
 	fMenuSem(-1),
 	fLastBounds(NULL),
+	fStopTracking(0),
 	fTracking(false)
 {
 	_InitData(layout);
@@ -84,6 +87,7 @@ BMenuBar::BMenuBar(BMessage* archive)
 	fPrevFocusToken(-1),
 	fMenuSem(-1),
 	fLastBounds(NULL),
+	fStopTracking(0),
 	fTracking(false)
 {
 	int32 border;
@@ -101,6 +105,10 @@ BMenuBar::BMenuBar(BMessage* archive)
 BMenuBar::~BMenuBar()
 {
 	if (fTracking) {
+		// The tracking thread may be waiting for the lock of the window,
+		// which may be held by this thread: as when the message of a menu
+		// item deletes the menu bar (ticket #4846). Tell it to stop.
+		atomic_set(&fStopTracking, 1);
 		status_t dummy;
 		wait_for_thread(fTrackingPID, &dummy);
 	}
@@ -486,6 +494,7 @@ BMenuBar::StartMenuBar(int32 menuIndex, bool sticky, bool showMenu,
 
 	fPrevFocusToken = -1;
 	fTracking = true;
+	atomic_set(&fStopTracking, 0);
 
 	// We are called from the window's thread,
 	// so let's call MenusBeginning() directly
@@ -498,6 +507,7 @@ BMenuBar::StartMenuBar(int32 menuIndex, bool sticky, bool showMenu,
 	if (fTrackingPID >= 0) {
 		menubar_data data;
 		data.menuBar = this;
+		data.window = window;
 		data.menuIndex = menuIndex;
 		data.sticky = sticky;
 		data.showMenu = showMenu;
@@ -533,11 +543,15 @@ BMenuBar::_TrackTask(void* arg)
 	menuBar->fTracking = false;
 	menuBar->fExtraRect = NULL;
 
-	// We aren't the BWindow thread, so don't call MenusEnded() directly
-	BWindow* window = menuBar->Window();
-	window->PostMessage(_MENUS_DONE_);
-
-	_set_menu_sem_(window, B_BAD_SEM_ID);
+	// We aren't the BWindow thread, so don't call MenusEnded() directly.
+	// The menu bar may have been removed from the window meanwhile. If it is
+	// being deleted, the window is alive: its thread waits for us.
+	BWindow* window = data.window;
+	if (atomic_get(&menuBar->fStopTracking) != 0
+		|| menuBar->Window() == window) {
+		window->PostMessage(_MENUS_DONE_);
+		_set_menu_sem_(window, B_BAD_SEM_ID);
+	}
 	delete_sem(menuBar->fMenuSem);
 	menuBar->fMenuSem = B_BAD_SEM_ID;
 
@@ -556,7 +570,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 
 	BPoint where;
 	uint32 buttons;
-	if (LockLooper()) {
+	if (_LockLooperForTracking()) {
 		if (startIndex != -1)
 			_SelectItem(ItemAt(startIndex), true, false);
 
@@ -566,7 +580,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 
 	while (fState != MENU_STATE_CLOSED) {
 		bigtime_t snoozeAmount = 40000;
-		if (!LockLooper())
+		if (!_LockLooperForTracking())
 			break;
 
 		item = dynamic_cast<_BMCMenuBar_*>(this) != NULL ? ItemAt(0)
@@ -591,7 +605,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 			// where to store the current mouse position ?
 			// (Or just use the BView mouse hooks)
 			BPoint newWhere;
-			if (LockLooper()) {
+			if (_LockLooperForTracking()) {
 				GetMouse(&newWhere, &buttons);
 				UnlockLooper();
 			}
@@ -608,7 +622,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 				} else
 					fState = MENU_STATE_CLOSED;
 			}
-			if (!LockLooper())
+			if (!_LockLooperForTracking())
 				break;
 		} else if (item != NULL) {
 			if (item->Submenu() != NULL && item != fSelected) {
@@ -642,7 +656,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 				// here so that we don't interfere with keyboard menu
 				// navigation
 				snooze(snoozeAmount);
-				if (!LockLooper())
+				if (!_LockLooperForTracking())
 					break;
 
 				GetMouse(&newWhere, &newButtons);
@@ -673,7 +687,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 		}
 	}
 
-	if (LockLooper()) {
+	if (_LockLooperForTracking()) {
 		if (fSelected != NULL)
 			_SelectItem(NULL);
 
@@ -693,6 +707,24 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 		*action = fState;
 
 	return fChosenItem;
+}
+
+
+/*!	Locks the looper for the tracking thread. Unlike LockLooper() it gives up
+	when the menu bar is being deleted, possibly by the thread that holds the
+	lock, or when it is no longer attached.
+*/
+bool
+BMenuBar::_LockLooperForTracking()
+{
+	while (atomic_get(&fStopTracking) == 0) {
+		status_t status = LockLooperWithTimeout(20000);
+		if (status == B_OK)
+			return true;
+		if (status != B_TIMED_OUT)
+			return false;
+	}
+	return false;
 }
 
 

@@ -12,6 +12,52 @@
 #include <thread_defs.h>
 
 
+/*!	Loads with acquire and stores with release semantics, for what
+	get_tls_address() reads without the loader lock. gcc 2, which builds the
+	runtime loader of x86_gcc2, has no __atomic builtins; there it is x86
+	only, where plain aligned loads and stores already have these semantics,
+	and compiler barriers on both sides keep the compiler from moving other
+	accesses across them or reusing an earlier load.
+*/
+#if __GNUC__ < 4
+static inline void
+tls_compiler_barrier()
+{
+	// Not in the templates below: gcc 2 rejects asm in a template function.
+	__asm__ __volatile__("" : : : "memory");
+}
+#endif
+
+
+template<typename Type>
+static inline Type
+tls_load_acquire(const Type* pointer)
+{
+#if __GNUC__ >= 4
+	return __atomic_load_n(pointer, __ATOMIC_ACQUIRE);
+#else
+	tls_compiler_barrier();
+	Type value = *pointer;
+	tls_compiler_barrier();
+	return value;
+#endif
+}
+
+
+template<typename Type>
+static inline void
+tls_store_release(Type* pointer, Type value)
+{
+#if __GNUC__ >= 4
+	__atomic_store_n(pointer, value, __ATOMIC_RELEASE);
+#else
+	tls_compiler_barrier();
+	*pointer = value;
+	tls_compiler_barrier();
+#endif
+}
+
+
 class TLSBlock;
 
 class TLSBlockTemplate {
@@ -49,45 +95,6 @@ private:
 			size_t		fMemorySize;
 			size_t		fMemoryAlignment;
 };
-
-// TLSBlockTemplates is read without the loader lock. gcc 2 has no __atomic
-// built-ins; Haiku's atomic functions are acquire loads and release stores
-// built on them where they exist.
-static inline unsigned
-tls_load_acquire(const unsigned* value)
-{
-	return (unsigned)atomic_get((int32*)value);
-}
-
-
-static inline void
-tls_store_release(unsigned* value, unsigned newValue)
-{
-	atomic_set((int32*)value, (int32)newValue);
-}
-
-
-template<typename Type> static inline Type*
-tls_load_acquire(Type* const* pointer)
-{
-#ifdef B_HAIKU_64_BIT
-	return (Type*)atomic_get64((int64*)pointer);
-#else
-	return (Type*)atomic_get((int32*)pointer);
-#endif
-}
-
-
-template<typename Type> static inline void
-tls_store_release(Type** pointer, Type* newValue)
-{
-#ifdef B_HAIKU_64_BIT
-	atomic_set64((int64*)pointer, (int64)newValue);
-#else
-	atomic_set((int32*)pointer, (int32)newValue);
-#endif
-}
-
 
 class TLSBlockTemplates {
 public:

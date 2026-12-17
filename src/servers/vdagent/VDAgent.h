@@ -19,6 +19,25 @@
 #include <VDAgentSettings.h>
 
 
+/*!	The first element of \a vector, or NULL when it is empty: a stand-in for
+	std::vector::data(), which gcc 2's library does not have.
+*/
+template<typename Type>
+static inline Type*
+vector_data(std::vector<Type>& vector)
+{
+	return vector.empty() ? NULL : &vector[0];
+}
+
+
+template<typename Type>
+static inline const Type*
+vector_data(const std::vector<Type>& vector)
+{
+	return vector.empty() ? NULL : &vector[0];
+}
+
+
 // The SPICE agent protocol, as spice-protocol's vd_agent.h defines it. All
 // values are little endian.
 

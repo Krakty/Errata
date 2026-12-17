@@ -124,7 +124,7 @@ static int sQueueCount;
 static int sQueueHead;
 static long sProduced;
 static long sConsumed;
-static long sConsumedSum;
+static long long sConsumedSum;
 
 
 static void*
@@ -189,7 +189,7 @@ test_condition(void)
 	}
 
 	if (sConsumed != ITEMS
-		|| sConsumedSum != (long)ITEMS * (ITEMS + 1) / 2) {
+		|| sConsumedSum != (long long)ITEMS * (ITEMS + 1) / 2) {
 		fail("condition variable queue lost items");
 	}
 	printf("condition variable queue: ok\n");

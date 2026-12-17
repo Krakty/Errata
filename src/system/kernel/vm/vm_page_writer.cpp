@@ -567,6 +567,7 @@ ModifiedPageQueue::_PageWriter()
 	}
 
 	page_num_t pagesSinceLastSuccessfulWrite = 0;
+	bigtime_t idleBackoff = 0;
 
 	while (fWriterThread >= 0) {
 		if (queue.Count() < kNumPages && sUnderQuotaCondition.EntriesCount() == 0) {
@@ -620,10 +621,33 @@ ModifiedPageQueue::_PageWriter()
 
 		page_num_t maxPagesToSee = modifiedPages;
 
+		// Caches whose store we could not get a reference to in this run.
+		// That's a vnode on its way out, busy until its file system has
+		// deleted it: all its pages would fail the same way, and a big file
+		// has a lot of them. Comparing the cache ref doesn't need the cache
+		// locked; at worst, a page of a new cache with a reused ref waits for
+		// the next run.
+		static const int32 kMaxBusyStores = 4;
+		VMCacheRef* busyStores[kMaxBusyStores];
+		int32 busyStoreCount = 0;
+		page_num_t busyStorePages = 0;
+
 		while (numPages < kNumPages && maxPagesToSee > 0) {
 			vm_page *page = next_modified_page(queue, maxPagesToSee);
 			if (page == NULL)
 				break;
+
+			bool busyStore = false;
+			for (int32 i = 0; i < busyStoreCount; i++) {
+				if (page->CacheRef() == busyStores[i]) {
+					busyStore = true;
+					break;
+				}
+			}
+			if (busyStore) {
+				busyStorePages++;
+				continue;
+			}
 
 			PageCacheLocker cacheLocker(page, false);
 			if (!cacheLocker.IsLocked())
@@ -669,9 +693,11 @@ ModifiedPageQueue::_PageWriter()
 			// We need our own reference to the store, as it might currently be
 			// destroyed.
 			if (cache->AcquireUnreferencedStoreRef() != B_OK) {
+				if (busyStoreCount < kMaxBusyStores)
+					busyStores[busyStoreCount++] = page->CacheRef();
+				busyStorePages++;
 				DEBUG_PAGE_ACCESS_END(page);
 				cacheLocker.Unlock();
-				thread_yield();
 				continue;
 			}
 
@@ -710,8 +736,19 @@ ModifiedPageQueue::_PageWriter()
 #ifdef TRACE_VM_PAGE_WRITER
 		pageCollectionTime += system_time();
 #endif
-		if (numPages == 0)
+		if (numPages == 0) {
+			// Nothing we saw could be written: the pages are busy, or their
+			// stores are going away. Looking again right away only burns the
+			// CPU (and the cache locks the others need to make progress).
+			// Wait a bit longer each time, unless we're woken up.
+			if (busyStorePages > 0 || modifiedPages > 0) {
+				idleBackoff = idleBackoff == 0
+					? 1000 : min_c(idleBackoff * 2, (bigtime_t)100000);
+				fPageWriterCondition.Wait(idleBackoff, true);
+			}
 			continue;
+		}
+		idleBackoff = 0;
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();

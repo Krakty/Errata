@@ -78,6 +78,18 @@ VMVnodeCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 	status_t status = vfs_read_pages(fVnode, NULL, offset, vecs, count,
 		flags, _numBytes);
 
+	if (status == B_OK && fFileCacheRef != NULL) {
+		// The file system may not have filled what the file just grew by.
+		// The page we read for is busy in this cache, or, for a private
+		// mapping, in a cache on top of it. In the first case, the range
+		// cannot be filled and cleared before we're done; in the second,
+		// it can, if it is filled entirely while we read.
+		Lock();
+		file_cache_zero_unwritten(fFileCacheRef, offset, vecs, count,
+			(flags & B_PHYSICAL_IO_REQUEST) != 0);
+		Unlock();
+	}
+
 	generic_size_t bytesEnd = *_numBytes;
 
 	if (offset + (off_t)bytesEnd > virtual_end)

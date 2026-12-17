@@ -12,6 +12,10 @@
 
 
 struct file_cache_ref;
+struct generic_io_vec;
+
+void file_cache_zero_unwritten(file_cache_ref* ref, off_t offset,
+	const generic_io_vec* vecs, size_t count, bool physical);
 
 
 class VMVnodeCache final : public VMCache {

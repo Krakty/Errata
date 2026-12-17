@@ -124,7 +124,7 @@ VDAgentStreamParser::_Extract(std::vector<uint8>& buffer)
 {
 	while (buffer.size() >= sizeof(VDAgentMessageHeader)) {
 		VDAgentMessageHeader header;
-		memcpy(&header, buffer.data(), sizeof(header));
+		memcpy(&header, vector_data(buffer), sizeof(header));
 		uint32 size = B_LENDIAN_TO_HOST_INT32(header.size);
 		if (size > kMaxMessageSize) {
 			// not something we can follow anymore
@@ -427,7 +427,7 @@ VDAgent::_Reader()
 			while (parser.Next(parsed)) {
 				BMessage message(kMsgAgentMessage);
 				message.AddUInt32("type", parsed.type);
-				message.AddData("data", B_RAW_TYPE, parsed.data.data(),
+				message.AddData("data", B_RAW_TYPE, vector_data(parsed.data),
 					parsed.data.size(), false);
 				PostMessage(&message);
 			}
@@ -457,7 +457,7 @@ VDAgent::_Send(uint32 type, const void* data, size_t size)
 	if (fPortFD < 0)
 		return B_NOT_INITIALIZED;
 
-	const uint8* bytes = stream.data();
+	const uint8* bytes = vector_data(stream);
 	size_t left = stream.size();
 	while (left > 0) {
 		ssize_t written = write(fPortFD, bytes, left);
@@ -944,8 +944,8 @@ VDAgent::_HandleClipboardRequest(uint32 type)
 	}
 
 	uint32 littleType = B_HOST_TO_LENDIAN_INT32(replyType);
-	memcpy(data.data(), &littleType, 4);
-	_Send(VD_AGENT_CLIPBOARD, data.data(), data.size());
+	memcpy(vector_data(data), &littleType, 4);
+	_Send(VD_AGENT_CLIPBOARD, vector_data(data), data.size());
 }
 
 

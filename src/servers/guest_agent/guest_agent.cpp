@@ -67,20 +67,28 @@ static const char* kVersion = "1.0";
 struct JsonValue {
 	enum Type { kNull, kBool, kNumber, kString, kArray, kObject };
 
-	Type								type = kNull;
-	bool								boolean = false;
-	double								number = 0;
+	Type								type;
+	bool								boolean;
+	double								number;
 	std::string							string;
 	std::vector<JsonValue>				array;
 	std::vector<std::pair<std::string, JsonValue> > object;
+
+	JsonValue()
+		:
+		type(kNull),
+		boolean(false),
+		number(0)
+	{
+	}
 
 	const JsonValue* Get(const char* key) const
 	{
 		if (type != kObject)
 			return NULL;
-		for (const auto& member : object) {
-			if (member.first == key)
-				return &member.second;
+		for (size_t i = 0; i < object.size(); i++) {
+			if (object[i].first == key)
+				return &object[i].second;
 		}
 		return NULL;
 	}
@@ -326,7 +334,8 @@ static std::string
 json_string(const std::string& string)
 {
 	std::string result = "\"";
-	for (unsigned char c : string) {
+	for (size_t i = 0; i < string.size(); i++) {
+		unsigned char c = string[i];
 		switch (c) {
 			case '"': result += "\\\""; break;
 			case '\\': result += "\\\\"; break;
@@ -602,7 +611,7 @@ static std::string
 interface_short_name(const std::string& name)
 {
 	static const char kPrefix[] = "/dev/net/";
-	if (name.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0)
+	if (strncmp(name.c_str(), kPrefix, sizeof(kPrefix) - 1) != 0)
 		return name;
 
 	std::string rest = name.substr(sizeof(kPrefix) - 1);
@@ -612,9 +621,9 @@ interface_short_name(const std::string& name)
 
 	std::string driver = rest.substr(0, slash);
 	std::string unit = rest.substr(slash + 1);
-	for (char& c : driver) {
-		if (c == '/')
-			c = '_';
+	for (size_t i = 0; i < driver.size(); i++) {
+		if (driver[i] == '/')
+			driver[i] = '_';
 	}
 	if (isdigit((unsigned char)driver[driver.size() - 1]))
 		driver += '_';
@@ -629,6 +638,19 @@ struct InterfaceInfo {
 };
 
 
+static InterfaceInfo&
+find_interface(std::vector<InterfaceInfo>& interfaces, const char* name)
+{
+	for (size_t i = 0; i < interfaces.size(); i++) {
+		if (interfaces[i].name == name)
+			return interfaces[i];
+	}
+	interfaces.push_back(InterfaceInfo());
+	interfaces.back().name = name;
+	return interfaces.back();
+}
+
+
 static std::string
 command_network_get_interfaces(const JsonValue*, CommandError& error, bool&)
 {
@@ -640,21 +662,11 @@ command_network_get_interfaces(const JsonValue*, CommandError& error, bool&)
 	}
 
 	std::vector<InterfaceInfo> interfaces;
-	auto find = [&interfaces](const char* name) -> InterfaceInfo& {
-		for (auto& info : interfaces) {
-			if (info.name == name)
-				return info;
-		}
-		interfaces.push_back(InterfaceInfo());
-		interfaces.back().name = name;
-		return interfaces.back();
-	};
-
 	for (struct ifaddrs* entry = list; entry != NULL;
 			entry = entry->ifa_next) {
 		if (entry->ifa_name == NULL || entry->ifa_addr == NULL)
 			continue;
-		InterfaceInfo& info = find(entry->ifa_name);
+		InterfaceInfo& info = find_interface(interfaces, entry->ifa_name);
 		int family = entry->ifa_addr->sa_family;
 
 		if (family == AF_LINK) {
@@ -789,9 +801,9 @@ freezable_volumes()
 		if (volume.aliases.empty())
 			continue;
 		volume.mountPoint = volume.aliases[0];
-		for (const auto& alias : volume.aliases) {
-			if (alias == "/boot")
-				volume.mountPoint = alias;
+		for (size_t i = 0; i < volume.aliases.size(); i++) {
+			if (volume.aliases[i] == "/boot")
+				volume.mountPoint = volume.aliases[i];
 		}
 		volumes.push_back(volume);
 	}
@@ -823,8 +835,9 @@ volume_frozen(const std::string& mountPoint)
 static std::string
 command_fsfreeze_status(const JsonValue*, CommandError&, bool&)
 {
-	for (const auto& volume : freezable_volumes()) {
-		if (volume_frozen(volume.mountPoint))
+	std::vector<FreezableVolume> volumes = freezable_volumes();
+	for (size_t i = 0; i < volumes.size(); i++) {
+		if (volume_frozen(volumes[i].mountPoint))
 			return "\"frozen\"";
 	}
 	return "\"thawed\"";
@@ -835,7 +848,9 @@ static int
 thaw_volumes()
 {
 	int thawed = 0;
-	for (const auto& volume : freezable_volumes()) {
+	std::vector<FreezableVolume> volumes = freezable_volumes();
+	for (size_t i = 0; i < volumes.size(); i++) {
+		const FreezableVolume& volume = volumes[i];
 		if (volume_frozen(volume.mountPoint)
 			&& volume_control(volume.mountPoint, BFS_IOCTL_THAW) == B_OK) {
 			thawed++;
@@ -856,20 +871,22 @@ freeze_volumes(const JsonValue* mountPoints, CommandError& error)
 	std::vector<FreezableVolume> volumes = freezable_volumes();
 	if (mountPoints != NULL) {
 		std::vector<FreezableVolume> chosen;
-		for (const auto& mountPoint : mountPoints->array) {
+		for (size_t m = 0; m < mountPoints->array.size(); m++) {
+			const JsonValue& mountPoint = mountPoints->array[m];
 			bool found = false;
-			for (const auto& volume : volumes) {
-				for (const auto& alias : volume.aliases) {
+			for (size_t v = 0; v < volumes.size(); v++) {
+				const FreezableVolume& volume = volumes[v];
+				for (size_t a = 0; a < volume.aliases.size(); a++) {
 					if (mountPoint.type == JsonValue::kString
-						&& alias == mountPoint.string) {
+						&& volume.aliases[a] == mountPoint.string) {
 						found = true;
 						break;
 					}
 				}
 				if (found) {
 					bool listed = false;
-					for (const auto& other : chosen)
-						listed |= other.device == volume.device;
+					for (size_t c = 0; c < chosen.size(); c++)
+						listed |= chosen[c].device == volume.device;
 					if (!listed)
 						chosen.push_back(volume);
 					break;
@@ -886,8 +903,8 @@ freeze_volumes(const JsonValue* mountPoints, CommandError& error)
 		volumes = chosen;
 	}
 
-	for (const auto& volume : volumes) {
-		if (volume_frozen(volume.mountPoint)) {
+	for (size_t i = 0; i < volumes.size(); i++) {
+		if (volume_frozen(volumes[i].mountPoint)) {
 			error.errorClass = "GenericError";
 			error.description = "The file systems are frozen already";
 			return "";
@@ -899,7 +916,8 @@ freeze_volumes(const JsonValue* mountPoints, CommandError& error)
 	sync();
 
 	int frozen = 0;
-	for (const auto& volume : volumes) {
+	for (size_t i = 0; i < volumes.size(); i++) {
+		const FreezableVolume& volume = volumes[i];
 		bfs_freeze freeze = { kFreezeTimeout };
 		status_t status = volume_control(volume.mountPoint, BFS_IOCTL_FREEZE,
 			&freeze);
@@ -912,7 +930,7 @@ freeze_volumes(const JsonValue* mountPoints, CommandError& error)
 		}
 		frozen++;
 	}
-	return std::to_string(frozen);
+	return json_number(frozen);
 }
 
 
@@ -946,7 +964,7 @@ command_fsfreeze_thaw(const JsonValue*, CommandError&, bool&)
 	int thawed = thaw_volumes();
 	if (thawed > 0)
 		syslog(LOG_INFO, "guest_agent: thawed %d file systems", thawed);
-	return std::to_string(thawed);
+	return json_number(thawed);
 }
 
 
@@ -1012,7 +1030,8 @@ handle_request(const char* text, size_t length, bool& delimit)
 			"\"Expected 'execute' in the request\"}" + idSuffix + "}";
 	}
 
-	for (const Command& command : kCommands) {
+	for (size_t i = 0; i < sizeof(kCommands) / sizeof(kCommands[0]); i++) {
+		const Command& command = kCommands[i];
 		if (strcmp(command.name, name) != 0)
 			continue;
 
@@ -1061,6 +1080,14 @@ write_all(int fd, const void* data, size_t length)
 */
 class RequestSplitter {
 public:
+	RequestSplitter()
+		:
+		fDepth(0),
+		fInString(false),
+		fEscaped(false)
+	{
+	}
+
 	void Add(const uint8* data, size_t length)
 	{
 		for (size_t i = 0; i < length; i++)
@@ -1130,9 +1157,9 @@ private:
 
 private:
 	std::string					fCurrent;
-	int							fDepth = 0;
-	bool						fInString = false;
-	bool						fEscaped = false;
+	int							fDepth;
+	bool						fInString;
+	bool						fEscaped;
 	std::vector<std::string>	fComplete;
 };
 
@@ -1182,7 +1209,7 @@ static int
 run_tests()
 {
 	// Self test of the protocol handling, without a port.
-	struct {
+	struct Test {
 		const char* request;
 		const char* expected;
 	} tests[] = {
@@ -1204,7 +1231,8 @@ run_tests()
 	};
 
 	int failures = 0;
-	for (const auto& test : tests) {
+	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+		const struct Test& test = tests[i];
 		bool delimit;
 		std::string response = handle_request(test.request,
 			strlen(test.request), delimit);
@@ -1225,7 +1253,8 @@ run_tests()
 			{ "loop", "loop" },
 			{ "/dev/net/", "/dev/net/" },
 		};
-		for (const auto& pair : names) {
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			const char* const* pair = names[i];
 			if (interface_short_name(pair[0]) != pair[1]) {
 				printf("FAIL: %s -> %s\n", pair[0],
 					interface_short_name(pair[0]).c_str());
@@ -1259,7 +1288,8 @@ run_tests()
 	const char* commands[] = { "guest-info", "guest-get-osinfo",
 		"guest-get-host-name", "guest-get-time", "guest-get-timezone",
 		"guest-get-vcpus", "guest-network-get-interfaces" };
-	for (const char* command : commands) {
+	for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+		const char* command = commands[i];
 		std::string text = std::string("{\"execute\":\"") + command + "\"}";
 		bool delimit;
 		std::string response = handle_request(text.c_str(), text.size(),

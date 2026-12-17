@@ -4201,6 +4201,30 @@ forbid_page_faults()
 }
 
 
+/*!	Returns whether \a address lies in a shared file mapping, past the last
+	page of the file. POSIX wants SIGBUS for an access there, not SIGSEGV:
+	the mapping exists, but the object behind it ends before the address.
+*/
+static bool
+fault_beyond_end_of_file(VMAddressSpace* addressSpace, addr_t address)
+{
+	addressSpace->ReadLock();
+
+	bool beyond = false;
+	VMArea* area = addressSpace->LookupArea(address);
+	if (area != NULL) {
+		VMCache* cache = vm_area_get_locked_cache(area);
+		off_t offset = address - area->Base() + area->cache_offset;
+		beyond = cache->type == CACHE_TYPE_VNODE
+			&& offset >= PAGE_ALIGN(cache->virtual_end);
+		vm_area_put_locked_cache(cache);
+	}
+
+	addressSpace->ReadUnlock();
+	return beyond;
+}
+
+
 status_t
 vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 	bool isUser, addr_t* newIP)
@@ -4290,19 +4314,28 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 				addressSpace->ReadUnlock();
 #endif
 
-			// If the thread has a signal handler for SIGSEGV, we simply
+			// An access past the end of a mapped file raises SIGBUS, as
+			// POSIX requires; anything else SIGSEGV.
+			int signalNumber = SIGSEGV;
+			int signalCode = status == B_PERMISSION_DENIED
+				? SEGV_ACCERR : SEGV_MAPERR;
+			if (status == B_BAD_ADDRESS && addressSpace != NULL
+				&& fault_beyond_end_of_file(addressSpace, address)) {
+				signalNumber = SIGBUS;
+				signalCode = BUS_ADRERR;
+			}
+
+			// If the thread has a signal handler for the signal, we simply
 			// send it the signal. Otherwise we notify the user debugger
 			// first.
 			struct sigaction action;
-			if ((sigaction(SIGSEGV, NULL, &action) == 0
+			if ((sigaction(signalNumber, NULL, &action) == 0
 					&& action.sa_handler != SIG_DFL
 					&& action.sa_handler != SIG_IGN)
 				|| user_debug_exception_occurred(B_SEGMENT_VIOLATION,
-					SIGSEGV)) {
-				Signal signal(SIGSEGV,
-					status == B_PERMISSION_DENIED
-						? SEGV_ACCERR : SEGV_MAPERR,
-					EFAULT, thread->team->id);
+					signalNumber)) {
+				Signal signal(signalNumber, signalCode, EFAULT,
+					thread->team->id);
 				signal.SetAddress((void*)address);
 				send_signal_to_thread_forced(thread, signal);
 			}
