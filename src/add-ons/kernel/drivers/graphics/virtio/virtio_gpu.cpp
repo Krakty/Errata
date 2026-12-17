@@ -713,18 +713,24 @@ virtio_gpu_pages_read(virtio_gpu_driver_info* info)
 	shows all of them, or none yet. Returns once the device has done so, which
 	means it has read the pages, too. Called by the update thread.
 
+	With \a drawStarts, the copy is only shown if nobody drew on the page
+	while it was made: \a drawStarts is what info->drawStarts was before,
+	and nobody may have been drawing then. Returns \c false if somebody
+	did; the display is left as it was.
+
 	With \a mirror, the rectangles are copied to the display copy first and
 	go to the device from there, in a single transfer: the device may read
 	the framebuffer later than it is told to, when the client draws there
 	again, and a display may show the resource between two transfers.
 */
-static void
+static bool
 virtio_gpu_show_updates(virtio_gpu_driver_info* info,
-	const virtio_gpu_pending_update* updates, uint32 count, bool mirror)
+	const virtio_gpu_pending_update* updates, uint32 count, bool mirror,
+	const uint32* drawStarts = NULL)
 {
 	MutexLocker commandLocker(&info->commandLock);
 	if (info->displayResourceId == 0)
-		return;
+		return true;
 
 	const int32 width = info->displayWidth;
 	const int32 height = info->displayHeight;
@@ -736,6 +742,7 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	}
 	if (!mirror)
 		info->displayCopyValid = false;
+	const bool copyWasValid = info->displayCopyValid;
 
 	display_update_rect bounds = { width, height, -1, -1 };
 	for (uint32 i = 0; i < count; i++) {
@@ -784,16 +791,27 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	}
 	// The device reads the copy from here on: the client may draw on any
 	// page again while the display is busy with this update.
+	bool drawnOn = false;
+	if (mirror && drawStarts != NULL) {
+		InterruptsSpinLocker locker(info->updateLock);
+		drawnOn = info->pageDrawers > 0 || info->drawStarts != *drawStarts;
+	}
 	if (mirror)
 		virtio_gpu_pages_read(info);
+	if (drawnOn) {
+		// Some of the copy may be half drawn. The device hasn't got any of
+		// it: the next copy redoes it, all of it if it was the whole page.
+		info->displayCopyValid = copyWasValid;
+		return false;
+	}
 	if (mirror && bounds.left <= bounds.right
 		&& virtio_gpu_queue_transfer(info, info->displayResourceId, bounds,
 			info->framebufferSize + bounds.top * stride + bounds.left * 4)
 				!= B_OK) {
-		return;
+		return true;
 	}
 	if (bounds.left > bounds.right)
-		return;
+		return true;
 
 	// The flush's answer comes after the transfers'. Waiting for it with
 	// the lock held would keep everyone else off the device while a display
@@ -810,7 +828,7 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	uint64 seqno = ++timeline->submitted;
 	if (virtio_gpu_submit(info, &resourceFlush, sizeof(resourceFlush), NULL,
 			0, false, NULL, 0, timeline, seqno) != B_OK) {
-		return;
+		return true;
 	}
 	commandLocker.Unlock();
 
@@ -825,6 +843,43 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 			break;
 		}
 	}
+	return true;
+}
+
+
+/*!	Puts updates the update thread took back in the queue, for the page
+	shown now. Called with the update lock held.
+*/
+static void
+virtio_gpu_requeue_updates_locked(virtio_gpu_driver_info* info,
+	const virtio_gpu_pending_update* updates, uint32 count, bool flip)
+{
+	if (info->pendingCount == 0) {
+		info->firstPending = system_time();
+		info->pendingFlip = flip;
+	} else if (flip)
+		info->pendingFlip = true;
+
+	if (info->pendingCount + count > VIRTIO_GPU_MAX_PENDING_UPDATES) {
+		display_update_rect bounds = { INT32_MAX, INT32_MAX, INT32_MIN,
+			INT32_MIN };
+		for (uint32 i = 0; i < info->pendingCount + count; i++) {
+			const display_update_rect& rect = i < info->pendingCount
+				? info->pendingUpdates[i].rect
+				: updates[i - info->pendingCount].rect;
+			bounds.left = min_c(bounds.left, rect.left);
+			bounds.top = min_c(bounds.top, rect.top);
+			bounds.right = max_c(bounds.right, rect.right);
+			bounds.bottom = max_c(bounds.bottom, rect.bottom);
+		}
+		info->pendingUpdates[0].rect = bounds;
+		info->pendingCount = 1;
+	} else {
+		for (uint32 i = 0; i < count; i++)
+			info->pendingUpdates[info->pendingCount++].rect = updates[i].rect;
+	}
+	for (uint32 i = 0; i < info->pendingCount; i++)
+		info->pendingUpdates[i].page = info->shownPage;
 }
 
 
@@ -846,6 +901,7 @@ virtio_update_thread(void *arg)
 	bigtime_t lastUpdate = 0;
 	bigtime_t lastFlip = 0;
 	bigtime_t lastShown = 0;
+	int32 redone = 0;
 	while (info->updateThreadRunning) {
 		InterruptsSpinLocker locker(info->updateLock);
 		if (info->explicitOwner == NULL) {
@@ -899,7 +955,7 @@ virtio_update_thread(void *arg)
 					max_c(info->firstPending, lastShown)
 						+ info->frameInterval));
 		}
-		if (system_time() < due) {
+		if (redone == 0 && system_time() < due) {
 			locker.Unlock();
 			snooze_until(due, B_SYSTEM_TIMEBASE);
 			continue;
@@ -932,12 +988,27 @@ virtio_update_thread(void *arg)
 			updates[i].page = page;
 		info->pendingCount = 0;
 		info->readPage = page;
+		const uint32 drawStarts = info->drawStarts;
+		const bool drawnOn = info->pageDrawers > 0;
 		locker.Unlock();
 
-		lastUpdate = system_time();
+		// Drawing isn't held up while the page is copied. If it was drawn
+		// on meanwhile, the copy is made again once it isn't, a few times
+		// at most: then it goes as it is, and what was drawn follows with
+		// the next update.
+		const bigtime_t start = system_time();
+		if (!virtio_gpu_show_updates(info, updates, count, true,
+				drawnOn || redone >= 3 ? NULL : &drawStarts)) {
+			locker.Lock();
+			virtio_gpu_requeue_updates_locked(info, updates, count, flip);
+			locker.Unlock();
+			redone++;
+			continue;
+		}
+		redone = 0;
+		lastUpdate = start;
 		if (flip)
 			lastFlip = lastUpdate;
-		virtio_gpu_show_updates(info, updates, count, true);
 		lastShown = system_time();
 
 		virtio_gpu_pages_read(info);
@@ -1023,8 +1094,8 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 
 
 /*!	The client starts or stops drawing on the page that is shown. The
-	update thread doesn't copy from the framebuffer while it does, and it
-	doesn't start while the update thread copies.
+	update thread doesn't copy from the framebuffer while it does. The client
+	never waits: a copy it drew on meanwhile is made again.
 */
 static status_t
 virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
@@ -1042,18 +1113,8 @@ virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
 		return B_OK;
 	}
 
-	bigtime_t timeout = system_time() + 100000;
-	while (info->readPage >= 0 && info->explicitOwner == handle) {
-		ConditionVariableEntry entry;
-		info->readCondition.Add(&entry);
-		locker.Unlock();
-		status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT,
-			timeout);
-		locker.Lock();
-		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
-			break;
-	}
 	info->pageDrawers++;
+	info->drawStarts++;
 	return B_OK;
 }
 
