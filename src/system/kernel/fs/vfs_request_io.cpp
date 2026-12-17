@@ -57,6 +57,19 @@ struct iterative_io_cookie {
 	off_t							request_offset;
 	io_request_finished_callback	next_finished_callback;
 	void*							next_finished_cookie;
+	int32							iteration_state;
+};
+
+
+// iterative_io_cookie::iteration_state bits. While a thread schedules
+// subrequests, an iteration triggered by their completion is left to that
+// thread, instead of recursing into another iteration on the same stack.
+// Devices that complete synchronously would otherwise nest one iteration per
+// group of file vecs until the kernel stack overflows.
+enum {
+	ITERATION_RUNNING	= 0x1,
+	ITERATION_AGAIN		= 0x2,
+	ITERATION_FINISHED	= 0x4,
 };
 
 
@@ -140,10 +153,10 @@ private:
 
 
 static status_t
-do_iterative_fd_io_iterate(void* _cookie, io_request* request,
+do_iterative_fd_io_iterate_once(void* _cookie, io_request* request,
 	bool* _partialTransfer)
 {
-	TRACE_RIO("[%ld] do_iterative_fd_io_iterate(request: %p)\n",
+	TRACE_RIO("[%ld] do_iterative_fd_io_iterate_once(request: %p)\n",
 		find_thread(NULL), request);
 
 	static const size_t kMaxSubRequests = 8;
@@ -262,6 +275,70 @@ do_iterative_fd_io_iterate(void* _cookie, io_request* request,
 }
 
 
+/*!	Iteration callback of the request, and the first iteration.
+	If another call is currently scheduling subrequests of the same request
+	(typically further up the stack, when the subrequests completed
+	synchronously), the iteration is handed to it, so the depth of the stack
+	no longer grows with the number of file vecs.
+*/
+static status_t
+do_iterative_fd_io_iterate(void* _cookie, io_request* request,
+	bool* _partialTransfer)
+{
+	iterative_io_cookie* cookie = (iterative_io_cookie*)_cookie;
+
+	while (true) {
+		int32 state = atomic_get(&cookie->iteration_state);
+		if ((state & ITERATION_RUNNING) != 0) {
+			if (atomic_test_and_set(&cookie->iteration_state,
+					state | ITERATION_AGAIN, state) == state) {
+				TRACE_RIO("[%ld] do_iterative_fd_io_iterate(request: %p): "
+					"deferred\n", find_thread(NULL), request);
+				return B_OK;
+			}
+		} else if (atomic_test_and_set(&cookie->iteration_state,
+				state | ITERATION_RUNNING, state) == state) {
+			break;
+		}
+	}
+
+	while (true) {
+		status_t error = do_iterative_fd_io_iterate_once(cookie, request,
+			_partialTransfer);
+		if (error != B_OK || *_partialTransfer) {
+			// No subrequest has been scheduled, so nothing can have changed
+			// the state meanwhile. The caller finishes the request.
+			atomic_set(&cookie->iteration_state, 0);
+			return error;
+		}
+
+		// The subrequests may all have finished by now, including the request
+		// itself.
+		int32 state;
+		while (true) {
+			state = atomic_get(&cookie->iteration_state);
+			int32 newState = (state & ITERATION_AGAIN) != 0
+				? ITERATION_RUNNING : 0;
+			if (atomic_test_and_set(&cookie->iteration_state, newState, state)
+					== state) {
+				break;
+			}
+		}
+
+		if ((state & ITERATION_FINISHED) != 0) {
+			// do_iterative_fd_io_finish() left the cookie to us
+			delete cookie;
+			return B_OK;
+		}
+
+		if ((state & ITERATION_AGAIN) == 0)
+			return B_OK;
+
+		*_partialTransfer = false;
+	}
+}
+
+
 static void
 do_iterative_fd_io_finish(void* _cookie, io_request* request, status_t status,
 	bool partialTransfer, generic_size_t bytesTransferred)
@@ -278,6 +355,18 @@ do_iterative_fd_io_finish(void* _cookie, io_request* request, status_t status,
 	if (cookie->next_finished_callback != NULL) {
 		cookie->next_finished_callback(cookie->next_finished_cookie, request,
 			status, partialTransfer, bytesTransferred);
+	}
+
+	// If an iteration is still scheduling subrequests, it deletes the cookie
+	// when it is done.
+	while (true) {
+		int32 state = atomic_get(&cookie->iteration_state);
+		if ((state & ITERATION_RUNNING) == 0)
+			break;
+		if (atomic_test_and_set(&cookie->iteration_state,
+				state | ITERATION_FINISHED, state) == state) {
+			return;
+		}
 	}
 
 	delete cookie;
@@ -540,6 +629,7 @@ do_iterative_fd_io(int fd, io_request* request, iterative_io_get_vecs getVecs,
 	iterationCookie->finished = finished;
 	iterationCookie->cookie = cookie;
 	iterationCookie->request_offset = request->Offset();
+	iterationCookie->iteration_state = 0;
 	iterationCookie->next_finished_callback = request->FinishedCallback(
 		&iterationCookie->next_finished_cookie);
 
