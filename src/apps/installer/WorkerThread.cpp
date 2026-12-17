@@ -1066,7 +1066,8 @@ TargetVisitor::Visit(BPartition *partition, int32 level)
 	char menuLabel[255];
 	make_partition_label(partition, label, menuLabel, !isValidTarget, false);
 	PartitionMenuItem* item = new PartitionMenuItem(partition->ContentName(),
-		label, menuLabel, new BMessage(TARGET_PARTITION), partition->ID());
+		label, menuLabel, new BMessage(TARGET_PARTITION), partition->ID(),
+		partition->ContentType() != NULL && strcmp(partition->ContentType(), "HAMMER2") == 0);
 
 	item->SetIsValidTarget(isValidTarget);
 

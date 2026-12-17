@@ -10,13 +10,14 @@
 #include "PartitionMenuItem.h"
 
 PartitionMenuItem::PartitionMenuItem(const char* name, const char* label,
-		const char* menuLabel, BMessage* message, partition_id id)
+		const char* menuLabel, BMessage* message, partition_id id, bool requiresEFI)
 	:
 	BMenuItem(label, message),
 	fID(id),
 	fMenuLabel(strdup(menuLabel)),
 	fName(strdup(name)),
-	fIsValidTarget(true)
+	fIsValidTarget(true),
+	fRequiresEFI(requiresEFI)
 {
 }
 

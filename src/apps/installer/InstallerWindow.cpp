@@ -507,7 +507,12 @@ InstallerWindow::MessageReceived(BMessage *msg)
 				= (PartitionMenuItem*)fDestMenu->FindMarked();
 
 			BString status;
-			if (be_roster->IsRunning(kDeskbarSignature)) {
+			bool desktop = be_roster->IsRunning(kDeskbarSignature);
+			if (dstItem != NULL && dstItem->RequiresEFI()) {
+				fBeginButton->SetLabel(desktop ? B_TRANSLATE("Quit") : B_TRANSLATE("Restart"));
+				status = B_TRANSLATE("Installation complete. Boot HAMMER2 "
+					"from an EFI system partition.");
+			} else if (desktop) {
 				fBeginButton->SetLabel(B_TRANSLATE("Quit"));
 
 				BString text(B_TRANSLATE("Installation "
@@ -737,7 +742,8 @@ InstallerWindow::_DisableInterface(bool disable)
 {
 	fLaunchDriveSetupButton->SetEnabled(!disable);
 	fLaunchBootManagerItem->SetEnabled(!disable);
-	fMakeBootableItem->SetEnabled(!disable);
+	PartitionMenuItem* target = (PartitionMenuItem*)fDestMenu->FindMarked();
+	fMakeBootableItem->SetEnabled(!disable && target != NULL && !target->RequiresEFI());
 	fSrcMenuField->SetEnabled(!disable);
 	fDestMenuField->SetEnabled(!disable);
 }
@@ -872,7 +878,7 @@ InstallerWindow::_UpdateControls()
 		label = buffer;
 	} else
 		label = B_TRANSLATE("Write boot sector");
-	fMakeBootableItem->SetEnabled(dstItem != NULL);
+	fMakeBootableItem->SetEnabled(dstItem != NULL && !dstItem->RequiresEFI());
 	fMakeBootableItem->SetLabel(label.String());
 // TODO: Once bootman support writing to specific disks, enable this, since
 // we would pass it the disk which contains the target partition.
