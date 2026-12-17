@@ -9,10 +9,17 @@
 #include "PackageNode.h"
 
 
+/*!	\a modifiedTime is the time the node reported before the change. It is
+	not always the one of \a packageNode: a directory whose entries changed
+	while the volume was mounted reports the later time of that change (see
+	UnpackingDirectory::EntriesChanged()), and the indices have it under
+	that time.
+*/
 OldUnpackingNodeAttributes::OldUnpackingNodeAttributes(
-	PackageNode* packageNode)
+	PackageNode* packageNode, const timespec& modifiedTime)
 	:
-	fPackageNode(packageNode)
+	fPackageNode(packageNode),
+	fModifiedTime(modifiedTime)
 {
 }
 
@@ -20,11 +27,7 @@ OldUnpackingNodeAttributes::OldUnpackingNodeAttributes(
 timespec
 OldUnpackingNodeAttributes::ModifiedTime() const
 {
-	if (fPackageNode != NULL)
-		return fPackageNode->ModifiedTime();
-
-	timespec time = { 0, 0 };
-	return time;
+	return fModifiedTime;
 }
 
 

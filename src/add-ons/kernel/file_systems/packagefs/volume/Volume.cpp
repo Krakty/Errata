@@ -1286,6 +1286,9 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 		newNode = true;
 	}
 
+	// what the indices have the node under, before the head may change
+	timespec oldModifiedTime = node->ModifiedTime();
+
 	status_t error = unpackingNode->AddPackageNode(packageNode, ID());
 	if (error != B_OK) {
 		dprintf("packagefs: Failed to add node \"%s\" of package \"%s\": %s\n",
@@ -1314,7 +1317,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 		_NotifyNodeAdded(node);
 	} else if (packageNode == unpackingNode->GetPackageNode()) {
 		_NotifyNodeChanged(node, kAllStatFields,
-			OldUnpackingNodeAttributes(oldPackageNode));
+			OldUnpackingNodeAttributes(oldPackageNode, oldModifiedTime));
 	}
 
 	if (notify) {
@@ -1377,9 +1380,10 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 		// with a completely new one and let the old one die. This is necessary
 		// to avoid surprises for clients that have opened/mapped the node.
 		if (S_ISDIR(packageNode->Mode())) {
+			timespec oldModifiedTime = node->ModifiedTime();
 			unpackingNode->RemovePackageNode(packageNode, ID());
 			_NotifyNodeChanged(node, kAllStatFields,
-				OldUnpackingNodeAttributes(headPackageNode));
+				OldUnpackingNodeAttributes(headPackageNode, oldModifiedTime));
 		} else {
 			// create a new node and transfer the package nodes to it
 			UnpackingNode* newUnpackingNode;
