@@ -89,6 +89,11 @@ SimpleTest ControlLookTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest CMAP8AfterAppTest :
+	CMAP8AfterAppTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest DrawBitmapTest :
 	DrawBitmapTest.cpp
 	: be ;
