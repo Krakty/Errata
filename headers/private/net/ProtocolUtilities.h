@@ -125,6 +125,9 @@ public:
 
 			bool				IsEmpty() const { return fBuffers.IsEmpty(); }
 			ssize_t				AvailableData() const;
+			bool				HasMessage() const;
+									// a datagram is queued, maybe an empty
+									// one
 
 			void				WakeAll();
 									// the caller holds fLock
@@ -281,6 +284,13 @@ DECL_DATAGRAM_SOCKET(inline ssize_t)::AvailableData() const
 		return status;
 
 	return fCurrentBytes;
+}
+
+
+DECL_DATAGRAM_SOCKET(inline bool)::HasMessage() const
+{
+	AutoLocker _(fLock);
+	return !fBuffers.IsEmpty();
 }
 
 

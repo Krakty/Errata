@@ -104,6 +104,7 @@ public:
 			ssize_t				SendAvailable();
 
 			ssize_t				BytesAvailable();
+			bool				MessageAvailable();
 			status_t			FetchData(size_t numBytes, uint32 flags,
 									net_buffer** _buffer);
 
@@ -1215,6 +1216,13 @@ UdpEndpoint::BytesAvailable()
 }
 
 
+bool
+UdpEndpoint::MessageAvailable()
+{
+	return (fFlags & FLAG_NO_RECEIVE) == 0 && HasMessage();
+}
+
+
 status_t
 UdpEndpoint::FetchData(size_t numBytes, uint32 flags, net_buffer **_buffer)
 {
@@ -1439,6 +1447,13 @@ ssize_t
 udp_read_avail(net_protocol *protocol)
 {
 	return ((UdpEndpoint *)protocol)->BytesAvailable();
+}
+
+
+bool
+udp_has_message(net_protocol *protocol)
+{
+	return ((UdpEndpoint *)protocol)->MessageAvailable();
 }
 
 
@@ -1678,7 +1693,8 @@ net_protocol_module_info sUDPModule = {
 	NULL,		// process_ancillary_data()
 	udp_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	udp_has_message
 };
 
 module_dependency module_dependencies[] = {

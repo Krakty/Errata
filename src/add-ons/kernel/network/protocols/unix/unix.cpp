@@ -261,6 +261,13 @@ unix_read_avail(net_protocol *_protocol)
 }
 
 
+bool
+unix_has_message(net_protocol *_protocol)
+{
+	return ((UnixEndpoint*)_protocol)->HasMessage();
+}
+
+
 struct net_domain *
 unix_get_domain(net_protocol *protocol)
 {
@@ -592,7 +599,8 @@ net_protocol_module_info gUnixModule = {
 	unix_process_ancillary_data,
 	NULL,
 	unix_send_data_no_buffer,
-	unix_read_data_no_buffer
+	unix_read_data_no_buffer,
+	unix_has_message
 };
 
 module_dependency module_dependencies[] = {
