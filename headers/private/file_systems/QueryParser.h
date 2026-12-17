@@ -735,9 +735,11 @@ Equation<QueryPolicy>::Match(Entry* entry, Node* node,
 		size = strlen((const char*)buffer);
 	} else if (!strcmp(fAttribute, "size")) {
 		value.Int64 = QueryPolicy::NodeGetSize(node);
+		size = sizeof(value.Int64);
 		type = B_INT64_TYPE;
 	} else if (!strcmp(fAttribute, "last_modified")) {
 		value.Int64 = QueryPolicy::NodeGetLastModifiedTime(node);
+		size = sizeof(value.Int64);
 		type = B_INT64_TYPE;
 	} else {
 		// then for attributes
