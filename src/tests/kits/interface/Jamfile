@@ -157,6 +157,12 @@ SimpleTest MenuBeginningTest :
 	;
 
 
+SimpleTest MenuFieldDeleteTest :
+	MenuFieldDeleteTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+
 Application MenuTriggerTest :
 	MenuTriggerTest.cpp
 	: be [ TargetLibsupc++ ]
