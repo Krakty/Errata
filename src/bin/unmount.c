@@ -7,12 +7,18 @@
 
 
 #include <fs_volume.h>
+#include <OS.h>
 
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+
+/* how long to wait for a volume that is busy for a moment: 2 seconds */
+static const int kBusyRetries = 20;
+static const bigtime_t kBusyRetryDelay = 100000;
 
 
 static void
@@ -33,6 +39,7 @@ main(int argc, char **argv)
 	const char *path;
 	status_t status;
 	uint32 flags = 0;
+	int retries;
 
 	/* prettify the program name */
 
@@ -67,6 +74,13 @@ main(int argc, char **argv)
 	/* do the work */
 
 	status = fs_unmount_volume(path, flags);
+	for (retries = 0; status == B_BUSY && retries < kBusyRetries; retries++) {
+		/* Right after a volume is mounted, Tracker opens its root and trash
+		   directories for a moment; a script that unmounts at once failed
+		   about half the time. Give such short uses time to end. */
+		snooze(kBusyRetryDelay);
+		status = fs_unmount_volume(path, flags);
+	}
 	if (status != B_OK) {
 		fprintf(stderr, "%s: unmounting failed: %s\n", programName, strerror(status));
 		return 1;
