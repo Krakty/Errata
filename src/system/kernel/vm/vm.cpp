@@ -4371,18 +4371,28 @@ struct PageFaultContext {
 	off_t					cacheOffset;
 	vm_page_reservation		reservation;
 	bool					isWrite;
+	uint8					advice;		// the area's fault_advice
+	bool					pagedIn;	// this fault read a page in
 
 	// return values
 	vm_page*				page;
 	bool					restart;
 	bool					pageAllocated;
 
+	// read-ahead to start when the fault is done (fault_read_ahead_hit())
+	VMCache*				readAheadCache;		// referenced
+	off_t					readAheadOffset;
+	page_num_t				readAheadPages;
+
 
 	PageFaultContext(VMAddressSpace* addressSpace, bool isWrite)
 		:
 		addressSpaceLocker(addressSpace, true),
 		map(addressSpace->TranslationMap()),
-		isWrite(isWrite)
+		isWrite(isWrite),
+		advice(MADV_NORMAL),
+		pagedIn(false),
+		readAheadCache(NULL)
 	{
 	}
 
@@ -4390,6 +4400,23 @@ struct PageFaultContext {
 	{
 		UnlockAll();
 		vm_page_unreserve_pages(&reservation);
+		if (readAheadCache != NULL)
+			readAheadCache->ReleaseRef();
+	}
+
+	/*!	Starts the read-ahead fault_read_ahead_hit() asked for. Unlocks
+		everything.
+	*/
+	void StartReadAhead()
+	{
+		if (readAheadCache == NULL)
+			return;
+
+		UnlockAll();
+		file_cache_read_ahead(readAheadCache, readAheadOffset,
+			readAheadPages);
+		readAheadCache->ReleaseRef();
+		readAheadCache = NULL;
 	}
 
 	void Prepare(VMCache* topCache, off_t cacheOffset)
@@ -4410,6 +4437,177 @@ struct PageFaultContext {
 		cacheChainLocker.Unlock(exceptCache);
 	}
 };
+
+
+// Page faults on file pages read ahead, in the manner of Linux' readahead.
+// A fault that has to read a page from the file reads the pages around it, as
+// far as they are missing, in the same request ("read-around"). Faults that
+// follow each other through the file make the window grow, and they read
+// ahead asynchronously, so that the pages are there by the time they are
+// touched: when a fault finds the "marker" page of the last window, it starts
+// reading the next one. The state is kept per file (VMVnodeCache), like Linux
+// keeps it per open file. madvise() advice of the area changes the windows:
+// MADV_RANDOM reads only the faulting page, MADV_SEQUENTIAL reads ahead at
+// once, and with larger windows.
+static const page_num_t kFaultReadAroundPages = 16;
+	// read-around window: the aligned block of pages around the fault
+static const page_num_t kMaxFaultSyncPages = 16;
+	// most pages a fault reads synchronously (and keeps on its stack)
+static const uint32 kMaxFaultReadAroundMisses = 100;
+	// read-arounds without hits after which faults stop reading around
+static const page_num_t kFaultNoMarker = ~(page_num_t)0;
+
+
+static uint32
+fault_next_read_ahead_window(uint32 window, uint8 advice)
+{
+	const uint32 maxWindow = advice == MADV_SEQUENTIAL ? 256 : 64;
+	if (window == 0)
+		return advice == MADV_SEQUENTIAL ? 32 : 4;
+	if (window < maxWindow / 16)
+		return window * 4;
+	return min_c(window * 2, maxWindow);
+}
+
+
+static bool
+fault_read_ahead_allowed()
+{
+	return low_resource_state(B_KERNEL_RESOURCE_PAGES) == B_NO_LOW_RESOURCE;
+}
+
+
+/*!	Called for a fault on page \a faultPage, which \a cache, a vnode cache,
+	doesn't have, but its file has. Returns in \a _first and \a _end the
+	range of pages to read: the faulting page and the missing pages around it
+	that should be read along with it. Reserves the pages besides the faulting
+	one in \a reservation. Asks for asynchronous read-ahead in \a context, if
+	the access is sequential. The cache must be locked.
+*/
+static void
+fault_read_ahead_window(PageFaultContext& context, VMVnodeCache* cache,
+	page_num_t faultPage, page_num_t& _first, page_num_t& _end,
+	vm_page_reservation& reservation)
+{
+	_first = faultPage;
+	_end = faultPage + 1;
+
+	fault_read_ahead_state& state = cache->FaultReadAhead();
+	const page_num_t filePages = PAGE_ALIGN(cache->virtual_end) >> PAGE_SHIFT;
+	if (context.advice == MADV_RANDOM || faultPage >= filePages
+		|| !fault_read_ahead_allowed()) {
+		return;
+	}
+
+	const bool sequential = context.advice == MADV_SEQUENTIAL
+		|| (state.window != 0 && faultPage >= state.start
+			&& faultPage <= state.end);
+
+	page_num_t start;
+	page_num_t end;
+	uint32 window;
+	if (sequential) {
+		window = fault_next_read_ahead_window(state.window, context.advice);
+		start = faultPage;
+		end = faultPage + min_c(window, kMaxFaultSyncPages);
+	} else if (state.misses >= kMaxFaultReadAroundMisses) {
+		// Reading around doesn't pay off. Only note where we are, so that
+		// sequential access is still recognized.
+		state.start = faultPage;
+		state.end = faultPage + 1;
+		state.window = 1;
+		state.marker = kFaultNoMarker;
+		return;
+	} else {
+		state.misses++;
+		window = kFaultReadAroundPages;
+		start = ROUNDDOWN(faultPage, kFaultReadAroundPages);
+		end = start + kFaultReadAroundPages;
+	}
+	end = min_c(end, filePages);
+
+	// read only what's missing next to the faulting page
+	page_num_t first = faultPage;
+	page_num_t last = faultPage + 1;
+	while (first > start
+		&& cache->LookupPage((off_t)(first - 1) << PAGE_SHIFT) == NULL) {
+		first--;
+	}
+	while (last < end && cache->LookupPage((off_t)last << PAGE_SHIFT) == NULL)
+		last++;
+
+	// it's a hint: don't wait for pages
+	if (last - first > 1 && !vm_page_try_reserve_pages(&reservation,
+			last - first - 1, VM_PRIORITY_USER)) {
+		first = faultPage;
+		last = faultPage + 1;
+	}
+
+	_first = first;
+	_end = last;
+
+	state.window = window;
+	state.marker = kFaultNoMarker;
+	if (!sequential) {
+		state.start = start;
+		state.end = end;
+		return;
+	}
+
+	state.start = faultPage;
+	state.end = min_c(faultPage + window, filePages);
+	const page_num_t syncEnd = faultPage + min_c(window, kMaxFaultSyncPages);
+	if (state.end > syncEnd && context.readAheadCache == NULL) {
+		// read the rest of the window in the background, and the next window
+		// when the fault gets there
+		cache->AcquireRefLocked();
+		context.readAheadCache = cache;
+		context.readAheadOffset = (off_t)syncEnd << PAGE_SHIFT;
+		context.readAheadPages = state.end - syncEnd;
+		state.marker = syncEnd;
+	} else if (last - faultPage > 1) {
+		// start reading the next window halfway through this one
+		state.marker = faultPage + (last - faultPage) / 2;
+	}
+}
+
+
+/*!	Called for a fault that found \a page in \a cache, a vnode cache. Asks for
+	reading the next window ahead in \a context, if the page is the marker of
+	the last one. The cache must be locked.
+*/
+static void
+fault_read_ahead_hit(PageFaultContext& context, VMVnodeCache* cache,
+	vm_page* page)
+{
+	fault_read_ahead_state& state = cache->FaultReadAhead();
+	if (state.misses > 0 && !context.pagedIn)
+		state.misses--;
+
+	if (state.window == 0 || page->cache_offset != state.marker
+		|| context.advice == MADV_RANDOM)
+		return;
+
+	state.marker = kFaultNoMarker;
+
+	const page_num_t filePages = PAGE_ALIGN(cache->virtual_end) >> PAGE_SHIFT;
+	if (state.end >= filePages || context.readAheadCache != NULL
+		|| !fault_read_ahead_allowed()) {
+		return;
+	}
+
+	const uint32 window = fault_next_read_ahead_window(state.window,
+		context.advice);
+	state.start = state.end;
+	state.end = min_c(state.start + window, filePages);
+	state.window = window;
+	state.marker = state.start;
+
+	cache->AcquireRefLocked();
+	context.readAheadCache = cache;
+	context.readAheadOffset = (off_t)state.start << PAGE_SHIFT;
+	context.readAheadPages = state.end - state.start;
+}
 
 
 /*!	Gets the page that should be mapped into the area.
@@ -4448,8 +4646,11 @@ fault_get_page(PageFaultContext& context)
 			return B_OK;
 		}
 
-		if (page != NULL)
+		if (page != NULL) {
+			if (cache->type == CACHE_TYPE_VNODE)
+				fault_read_ahead_hit(context, (VMVnodeCache*)cache, page);
 			break;
+		}
 
 		// The current cache does not contain the page we're looking for.
 
@@ -4464,34 +4665,100 @@ fault_get_page(PageFaultContext& context)
 
 		// see if the backing store has it
 		if (cache->StoreHasPage(context.cacheOffset)) {
-			// insert a fresh page and mark it busy -- we're going to read it in
-			page = vm_page_allocate_page(&context.reservation,
-				PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_BUSY);
-			cache->InsertPage(page, context.cacheOffset);
+			// Insert fresh pages and mark them busy -- we're going to read
+			// them in: the faulting one, and in a vnode cache the ones that
+			// should be read ahead along with it.
+			const page_num_t faultPage = context.cacheOffset >> PAGE_SHIFT;
+			page_num_t firstPage = faultPage;
+			page_num_t endPage = faultPage + 1;
+			vm_page_reservation readAheadReservation;
+			readAheadReservation.count = 0;
 			if (cache->type == CACHE_TYPE_VNODE) {
-				// A truncation of the file must not wait for the read: the
-				// file system holds its node locked while it truncates the
-				// file, and reading the page may need that lock (BFS's
-				// bfs_io() does). Let the truncation remove the page from
-				// the cache instead; we free it and retry below.
-				page->busy_io = true;
+				fault_read_ahead_window(context, (VMVnodeCache*)cache,
+					faultPage, firstPage, endPage, readAheadReservation);
 			}
-			DEBUG_PAGE_ACCESS_END(page);
+
+			vm_page* pages[kMaxFaultSyncPages];
+			generic_io_vec vecs[kMaxFaultSyncPages];
+			const uint32 pageCount = endPage - firstPage;
+			uint32 vecCount = 0;
+			page = NULL;
+			for (uint32 i = 0; i < pageCount; i++) {
+				const bool isFaultPage = firstPage + i == faultPage;
+				vm_page* newPage = vm_page_allocate_page(
+					isFaultPage ? &context.reservation : &readAheadReservation,
+					(isFaultPage ? PAGE_STATE_ACTIVE : PAGE_STATE_CACHED)
+						| VM_PAGE_ALLOC_BUSY);
+				cache->InsertPage(newPage,
+					(off_t)(firstPage + i) << PAGE_SHIFT);
+				if (cache->type == CACHE_TYPE_VNODE) {
+					// A truncation of the file must not wait for the read:
+					// the file system holds its node locked while it
+					// truncates the file, and reading the page may need that
+					// lock (BFS's bfs_io() does). Let the truncation remove
+					// the page from the cache instead; we free it and retry
+					// below.
+					newPage->busy_io = true;
+				}
+				DEBUG_PAGE_ACCESS_END(newPage);
+
+				pages[i] = newPage;
+				if (isFaultPage)
+					page = newPage;
+
+				const phys_addr_t address
+					= (phys_addr_t)newPage->physical_page_number * B_PAGE_SIZE;
+				if (vecCount > 0 && vecs[vecCount - 1].base
+						+ vecs[vecCount - 1].length == address) {
+					vecs[vecCount - 1].length += B_PAGE_SIZE;
+				} else {
+					vecs[vecCount].base = address;
+					vecs[vecCount].length = B_PAGE_SIZE;
+					vecCount++;
+				}
+			}
 
 			// We need to unlock all caches and the address space while reading
-			// the page in. Keep a reference to the cache around.
+			// the pages in. Keep a reference to the cache around.
 			cache->AcquireRefLocked();
 			context.UnlockAll();
+			context.pagedIn = true;
 
-			// read the page in
-			generic_io_vec vec;
-			vec.base = (phys_addr_t)page->physical_page_number * B_PAGE_SIZE;
-			generic_size_t bytesRead = vec.length = B_PAGE_SIZE;
-
-			status_t status = cache->Read(context.cacheOffset, &vec, 1,
-				B_PHYSICAL_IO_REQUEST, &bytesRead);
+			// read the pages in, in one request
+			generic_size_t bytesRead = (generic_size_t)pageCount * B_PAGE_SIZE;
+			status_t status = cache->Read((off_t)firstPage << PAGE_SHIFT, vecs,
+				vecCount, B_PHYSICAL_IO_REQUEST, &bytesRead);
 
 			cache->Lock();
+
+			// First make the pages read ahead available, or free them, if
+			// they were removed meanwhile or the read failed.
+			for (uint32 i = 0; i < pageCount; i++) {
+				vm_page* readAheadPage = pages[i];
+				if (readAheadPage == page)
+					continue;
+
+				DEBUG_PAGE_ACCESS_START(readAheadPage);
+				if (readAheadPage->CacheRef() == NULL) {
+					readAheadPage->busy = false;
+					cache->FreeRemovedPage(readAheadPage,
+						&readAheadReservation);
+					continue;
+				}
+
+				readAheadPage->busy_io = false;
+				if (status < B_OK) {
+					cache->NotifyPageEvents(readAheadPage, PAGE_EVENT_NOT_BUSY);
+					cache->RemovePage(readAheadPage);
+					vm_page_free_etc(cache, readAheadPage,
+						&readAheadReservation);
+					continue;
+				}
+
+				cache->MarkPageUnbusy(readAheadPage);
+				DEBUG_PAGE_ACCESS_END(readAheadPage);
+			}
+
 			DEBUG_PAGE_ACCESS_START(page);
 
 			if (page->CacheRef() == NULL) {
@@ -4503,6 +4770,7 @@ fault_get_page(PageFaultContext& context)
 				page->busy = false;
 				cache->FreeRemovedPage(page, &context.reservation);
 				cache->ReleaseRefAndUnlock();
+				vm_page_unreserve_pages(&readAheadReservation);
 				context.restart = true;
 				return B_OK;
 			}
@@ -4518,6 +4786,7 @@ fault_get_page(PageFaultContext& context)
 				vm_page_free_etc(cache, page, &context.reservation);
 
 				cache->ReleaseRefAndUnlock();
+				vm_page_unreserve_pages(&readAheadReservation);
 				return status;
 			}
 
@@ -4531,6 +4800,7 @@ fault_get_page(PageFaultContext& context)
 			// situation might have changed. So we need to restart the whole
 			// process.
 			cache->ReleaseRefAndUnlock();
+			vm_page_unreserve_pages(&readAheadReservation);
 			context.restart = true;
 			return B_OK;
 		}
@@ -4710,6 +4980,7 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 
 		context.Prepare(vm_area_get_locked_cache(area),
 			address - area->Base() + area->cache_offset);
+		context.advice = area->fault_advice;
 
 		// A file of a frozen file system: a write waits until it thaws, other
 		// accesses map the page read-only.
@@ -4877,6 +5148,8 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		DEBUG_PAGE_ACCESS_END(context.page);
 		break;
 	}
+
+	context.StartReadAhead();
 
 	return status;
 }

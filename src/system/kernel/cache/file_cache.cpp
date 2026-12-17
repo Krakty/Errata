@@ -1462,6 +1462,61 @@ file_cache_control(const char* subsystem, uint32 function, void* buffer,
 //	#pragma mark - private kernel API
 
 
+void
+file_cache_read_ahead(VMCache* cache, off_t offset, page_num_t pageCount)
+{
+	if (cache->type != CACHE_TYPE_VNODE || pageCount == 0)
+		return;
+
+	cache->Lock();
+
+	file_cache_ref* ref = ((VMVnodeCache*)cache)->FileCacheRef();
+	const off_t end = min_c(offset + (off_t)pageCount * B_PAGE_SIZE,
+		PAGE_ALIGN(cache->virtual_end));
+	if (ref == NULL || offset >= end) {
+		cache->Unlock();
+		return;
+	}
+
+	// read up to the first page the cache already has
+	off_t readEnd = end;
+	VMCachePagesTree::Iterator it = cache->pages.GetIterator(
+		offset >> PAGE_SHIFT, true, true);
+	if (vm_page* page = it.Next()) {
+		if ((off_t)page->cache_offset << PAGE_SHIFT < readEnd)
+			readEnd = (off_t)page->cache_offset << PAGE_SHIFT;
+	}
+	if (readEnd <= offset) {
+		cache->Unlock();
+		return;
+	}
+	const generic_size_t size = readEnd - offset;
+
+	// it's a hint: don't wait for pages
+	vm_page_reservation reservation;
+	if (!vm_page_try_reserve_pages(&reservation, size / B_PAGE_SIZE,
+			VM_PRIORITY_USER)) {
+		cache->Unlock();
+		return;
+	}
+
+	PrecacheIO* io = new(std::nothrow) PrecacheIO(ref, offset, size);
+	if (io == NULL || io->Prepare(&reservation) != B_OK) {
+		// PrecacheIO::Prepare() fails before it inserts any page
+		cache->Unlock();
+		delete io;
+		vm_page_unreserve_pages(&reservation);
+		return;
+	}
+
+	// we must not have the cache locked during I/O
+	cache->Unlock();
+	vm_page_unreserve_pages(&reservation);
+
+	io->ReadAsync();
+}
+
+
 extern "C" void
 cache_prefetch_vnode(struct vnode* vnode, off_t offset, size_t size)
 {
