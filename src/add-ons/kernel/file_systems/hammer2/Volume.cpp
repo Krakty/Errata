@@ -63,6 +63,24 @@ RandomID(hammer2_uuid& id)
 #endif
 
 
+/*!	The index of the highest bit set in \a value, which must not be 0.
+	(gcc 2, which builds the x86_gcc2 command line tools, has no
+	__builtin_clzll().)
+*/
+static unsigned
+highest_bit(Key value)
+{
+#if __GNUC__ >= 4
+	return 63 - __builtin_clzll(value);
+#else
+	unsigned bit = 0;
+	while ((value >>= 1) != 0)
+		bit++;
+	return bit;
+#endif
+}
+
+
 static status_t
 ReadAt(int fd, Key offset, void* data, size_t bytes)
 {
@@ -1007,7 +1025,7 @@ Volume::_Pack(Node& node, Ref* target, const Ref* refs, size_t count, int depth)
 	Key different = refs[0].key ^ refs[count - 1].key;
 	if (different == 0)
 		return B_BAD_DATA;
-	unsigned bit = 63 - __builtin_clzll(different);
+	unsigned bit = highest_bit(different);
 	Key mask = ~Key(0) << bit;
 	size_t split = 1;
 	while (split < count && (refs[split].key & (Key(1) << bit)) == 0)
