@@ -912,6 +912,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
 
+	// A size change keeps writers out until the file's new part, if any, is
+	// filled with zeros: they would land in it before, and be overwritten
+	// (see Inode::WriteAt()). As there, the gap lock comes first.
+	WriteLocker gapLocker;
+	if ((mask & B_STAT_SIZE) != 0)
+		gapLocker.SetTo(inode->GapLock(), false);
+
 	Transaction transaction(volume, inode->BlockNumber());
 	inode->WriteLockInTransaction(transaction);
 
@@ -930,16 +937,19 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		off_t oldSize = inode->Size();
 
-		status_t status = inode->SetFileSize(transaction, stat->st_size);
+		const bool fill = (mask & B_STAT_SIZE_INSECURE) == 0;
+		status_t status = inode->SetFileSize(transaction, stat->st_size,
+			fill);
 		if (status != B_OK)
 			return status;
 
 		// fill the new blocks (if any) with zeros
-		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
+		if (fill) {
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
 			inode->FillGapWithZeros(oldSize, inode->Size());
+			file_cache_clear_unwritten(inode->FileCache());
 			rw_lock_write_lock(&inode->Lock());
 		}
 
