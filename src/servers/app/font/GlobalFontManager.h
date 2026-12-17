@@ -15,6 +15,12 @@
 #include <AutoDeleter.h>
 #include <Looper.h>
 #include <ObjectList.h>
+#include <String.h>
+
+#include <map>
+#include <vector>
+
+#include "FontStyle.h"
 
 
 class BEntry;
@@ -71,6 +77,22 @@ private:
 			struct font_directory;
 			struct font_mapping;
 
+			struct cached_font_file {
+				dev_t			device;
+				ino_t			node;
+				off_t			size;
+				bigtime_t		modified;
+				bool			used;
+				std::vector<font_style_info> styles;
+			};
+			typedef std::map<BString, cached_font_file> FontScanCache;
+
+			void				_LoadScanCache();
+			void				_SaveScanCache();
+			status_t			_AddCachedFont(font_directory& directory,
+									const cached_font_file& file,
+									node_ref& nodeRef, const char* path);
+
 			void				_AddDefaultMapping(const char* family,
 									const char* style, const char* path);
 			bool				_LoadRecentFontMappings();
@@ -119,6 +141,9 @@ private:
 								fDefaultFixedFont;
 
 			bool				fScanned;
+
+			FontScanCache		fScanCache;
+			bool				fScanCacheChanged;
 
 };
 

@@ -26,6 +26,11 @@
 #include <Path.h>
 #include <String.h>
 
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -108,10 +113,12 @@ GlobalFontManager::GlobalFontManager()
 	fDefaultBoldFont(NULL),
 	fDefaultFixedFont(NULL),
 
-	fScanned(false)
+	fScanned(false),
+	fScanCacheChanged(false)
 {
 	fInitStatus = FT_Init_FreeType(&gFreeTypeLibrary) == 0 ? B_OK : B_ERROR;
 	if (fInitStatus == B_OK) {
+		_LoadScanCache();
 		_AddSystemPaths();
 		_AddUserPaths();
 		_LoadRecentFontMappings();
@@ -295,6 +302,9 @@ GlobalFontManager::MessageReceived(BMessage* message)
 
 	// Scan fonts here if we need to, preventing other threads from having to do so.
 	_ScanFontsIfNecessary();
+
+	if (fScanned && fScanCacheChanged)
+		_SaveScanCache();
 }
 
 
@@ -716,6 +726,32 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 	if (status < B_OK)
 		return status;
 
+	// A font file that is still as it was scanned before needs not be opened
+	// again: opening all font files when the app_server starts reads them
+	// from the disk (and decompresses them from their packages).
+	struct stat stat;
+	status = entry.GetStat(&stat);
+	if (status < B_OK)
+		return status;
+
+	cached_font_file cached;
+	cached.device = stat.st_dev;
+	cached.node = stat.st_ino;
+	cached.size = stat.st_size;
+	cached.modified = (bigtime_t)stat.st_mtim.tv_sec * 1000000
+		+ stat.st_mtim.tv_nsec / 1000;
+	cached.used = true;
+
+	FontScanCache::iterator found = fScanCache.find(path.Path());
+	if (found != fScanCache.end()) {
+		cached_font_file& file = found->second;
+		if (file.device == cached.device && file.node == cached.node
+			&& file.size == cached.size && file.modified == cached.modified) {
+			file.used = true;
+			return _AddCachedFont(directory, file, nodeRef, path.Path());
+		}
+	}
+
 	FT_Face face;
 	FT_Error error = FT_New_Face(gFreeTypeLibrary, path.Path(), -1, &face);
 	if (error != 0)
@@ -737,8 +773,14 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 			if (error != 0)
 				return B_ERROR;
 
+			font_style_info info;
+			font_style_info::FromFace(face, info);
+			info.faceIndex = faceIndex;
+			cached.styles.push_back(info);
+
 			uint16 familyID, styleID;
-			status = FontManager::_AddFont(face, nodeRef, path.Path(), familyID, styleID);
+			status = FontManager::_AddFont(face, info, nodeRef, path.Path(),
+				familyID, styleID);
 			if (status == B_NAME_IN_USE) {
 				status = B_OK;
 				j++;
@@ -751,7 +793,183 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 		} while (j <= variableCount);
 	}
 
+	fScanCache[path.Path()] = cached;
+	fScanCacheChanged = true;
 	return B_OK;
+}
+
+
+//!	Adds the styles of a font file that is as the scan cache remembers it.
+status_t
+GlobalFontManager::_AddCachedFont(font_directory& directory,
+	const cached_font_file& file, node_ref& nodeRef, const char* path)
+{
+	for (size_t i = 0; i < file.styles.size(); i++) {
+		uint16 familyID, styleID;
+		status_t status = FontManager::_AddFont(NULL, file.styles[i], nodeRef,
+			path, familyID, styleID);
+		if (status == B_NAME_IN_USE)
+			continue;
+		if (status < B_OK)
+			return status;
+		directory.styles.AddItem(GetStyle(familyID, styleID));
+	}
+
+	return B_OK;
+}
+
+
+static const int32 kScanCacheVersion = 1;
+
+
+static status_t
+scan_cache_path(BPath& path)
+{
+	status_t status = find_directory(B_SYSTEM_CACHE_DIRECTORY, &path, true);
+	if (status != B_OK)
+		return status;
+	status = path.Append("app_server");
+	if (status != B_OK)
+		return status;
+	create_directory(path.Path(), 0755);
+	return path.Append("font_scan");
+}
+
+
+/*!	Loads what earlier scans found in the font files, see _AddFont(). It is
+	only used for font files that haven't changed since: same node, size and
+	modification time. FreeType's version is part of the key, too.
+*/
+void
+GlobalFontManager::_LoadScanCache()
+{
+	BPath path;
+	if (scan_cache_path(path) != B_OK)
+		return;
+
+	BFile file(path.Path(), B_READ_ONLY);
+	BMessage archive;
+	if (file.InitCheck() != B_OK || archive.Unflatten(&file) != B_OK)
+		return;
+
+	FT_Int major, minor, patch;
+	FT_Library_Version(gFreeTypeLibrary, &major, &minor, &patch);
+	if (archive.GetInt32("version", 0) != kScanCacheVersion
+		|| archive.GetInt32("freetype", 0)
+			!= major * 10000 + minor * 100 + patch) {
+		return;
+	}
+
+	BMessage fileArchive;
+	for (int32 i = 0; archive.FindMessage("file", i, &fileArchive) == B_OK;
+			i++) {
+		const char* filePath;
+		if (fileArchive.FindString("path", &filePath) != B_OK)
+			continue;
+
+		cached_font_file cached;
+		cached.device = fileArchive.GetInt32("device", -1);
+		cached.node = fileArchive.GetInt64("node", -1);
+		cached.size = fileArchive.GetInt64("size", -1);
+		cached.modified = fileArchive.GetInt64("modified", -1);
+		cached.used = false;
+
+		int32 count = 0;
+		fileArchive.GetInfo("face index", NULL, &count);
+		bool valid = true;
+		for (int32 j = 0; j < count; j++) {
+			font_style_info info;
+			const void* height;
+			ssize_t heightSize;
+			int64 faceIndex;
+			if (fileArchive.FindInt64("face index", j, &faceIndex) != B_OK
+				|| fileArchive.FindString("family", j, &info.familyName)
+					!= B_OK
+				|| fileArchive.FindString("style", j, &info.styleName)
+					!= B_OK
+				|| fileArchive.FindData("height", B_RAW_TYPE, j, &height,
+					&heightSize) != B_OK
+				|| heightSize != sizeof(font_height)) {
+				valid = false;
+				break;
+			}
+			info.faceIndex = faceIndex;
+			uint32 flags = fileArchive.GetUInt32("flags", j, 0);
+			info.fixedWidth = (flags & 1) != 0;
+			info.scalable = (flags & 2) != 0;
+			info.hasKerning = (flags & 4) != 0;
+			info.fullAndHalfFixed = (flags & 8) != 0;
+			info.tunedCount = fileArchive.GetInt32("tuned", j, 0);
+			info.glyphCount = fileArchive.GetInt32("glyphs", j, 0);
+			info.charMapCount = fileArchive.GetInt32("charmaps", j, 0);
+			memcpy(&info.height, height, sizeof(font_height));
+			cached.styles.push_back(info);
+		}
+
+		if (valid)
+			fScanCache[filePath] = cached;
+	}
+}
+
+
+//!	Stores what the scans found in the font files that are still there.
+void
+GlobalFontManager::_SaveScanCache()
+{
+	fScanCacheChanged = false;
+
+	BPath path;
+	if (scan_cache_path(path) != B_OK)
+		return;
+
+	FT_Int major, minor, patch;
+	FT_Library_Version(gFreeTypeLibrary, &major, &minor, &patch);
+
+	BMessage archive;
+	archive.AddInt32("version", kScanCacheVersion);
+	archive.AddInt32("freetype", major * 10000 + minor * 100 + patch);
+
+	for (FontScanCache::iterator iterator = fScanCache.begin();
+			iterator != fScanCache.end(); iterator++) {
+		const cached_font_file& cached = iterator->second;
+		if (!cached.used)
+			continue;
+
+		BMessage fileArchive;
+		fileArchive.AddString("path", iterator->first);
+		fileArchive.AddInt32("device", cached.device);
+		fileArchive.AddInt64("node", cached.node);
+		fileArchive.AddInt64("size", cached.size);
+		fileArchive.AddInt64("modified", cached.modified);
+
+		for (size_t i = 0; i < cached.styles.size(); i++) {
+			const font_style_info& info = cached.styles[i];
+			fileArchive.AddInt64("face index", info.faceIndex);
+			fileArchive.AddString("family", info.familyName);
+			fileArchive.AddString("style", info.styleName);
+			fileArchive.AddUInt32("flags", (info.fixedWidth ? 1 : 0)
+				| (info.scalable ? 2 : 0) | (info.hasKerning ? 4 : 0)
+				| (info.fullAndHalfFixed ? 8 : 0));
+			fileArchive.AddInt32("tuned", info.tunedCount);
+			fileArchive.AddInt32("glyphs", info.glyphCount);
+			fileArchive.AddInt32("charmaps", info.charMapCount);
+			fileArchive.AddData("height", B_RAW_TYPE, &info.height,
+				sizeof(font_height));
+		}
+
+		archive.AddMessage("file", &fileArchive);
+	}
+
+	// write it to a new file first, so that the cache is never half written
+	BString newPath(path.Path());
+	newPath << ".new";
+	BFile file(newPath.String(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	if (file.InitCheck() != B_OK || archive.Flatten(&file) != B_OK) {
+		unlink(newPath.String());
+		return;
+	}
+	file.Sync();
+	rename(newPath.String(), path.Path());
 }
 
 

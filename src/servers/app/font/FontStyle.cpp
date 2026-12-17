@@ -18,42 +18,37 @@
 
 #include <Entry.h>
 
+#include <Autolock.h>
+
 
 static BLocker sFontLock("font lock");
 
 
-/*!
-	\brief Constructor
-	\param filepath path to a font file
-	\param face FreeType handle for the font file after it is loaded - it will
-		   be kept open until the FontStyle is destroyed
+/*!	\brief Fills in \a info from what \a face tells, the way a style for it
+		would be set up.
 */
-FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
-	FontManager* fontManager)
-	:
-	fFreeTypeFace(face),
-	fName(face->style_name),
-	fPath(path),
-	fNodeRef(nodeRef),
-	fFamily(NULL),
-	fID(0),
-	fBounds(0, 0, 0, 0),
-	fFace(_TranslateStyleToFace(face->style_name)),
-	fFullAndHalfFixed(false),
-	fFontData(NULL),
-	fFontManager(fontManager)
+/*static*/ void
+font_style_info::FromFace(FT_Face face, font_style_info& info)
 {
-	fName.Truncate(B_FONT_STYLE_LENGTH);
-		// make sure this style can be found using the Be API
+	info.faceIndex = face->face_index;
+	info.familyName = face->family_name;
+	info.styleName = face->style_name;
+	info.fixedWidth = FT_IS_FIXED_WIDTH(face);
+	info.scalable = FT_IS_SCALABLE(face);
+	info.hasKerning = FT_HAS_KERNING(face);
+	info.fullAndHalfFixed = false;
+	info.tunedCount = face->num_fixed_sizes;
+	info.glyphCount = face->num_glyphs;
+	info.charMapCount = face->num_charmaps;
 
-	if (IsScalable()) {
-		fHeight.ascent = (double)face->ascender / face->units_per_EM;
-		fHeight.descent = (double)-face->descender / face->units_per_EM;
+	if (info.scalable) {
+		info.height.ascent = (double)face->ascender / face->units_per_EM;
+		info.height.descent = (double)-face->descender / face->units_per_EM;
 			// FT2's descent numbers are negative. Be's is positive
 
 		// FT2 doesn't provide a linegap, but according to the docs, we can
 		// calculate it because height = ascending + descending + leading
-		fHeight.leading = (double)(face->height - face->ascender
+		info.height.leading = (double)(face->height - face->ascender
 			+ face->descender) / face->units_per_EM;
 	} else {
 		// We don't have global metrics, get them from a bitmap
@@ -65,13 +60,13 @@ FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
 			// uses the integer unencoded value
 
 		FT_Size_Metrics metrics = face->size->metrics;
-		fHeight.ascent = (double)metrics.ascender / size;
-		fHeight.descent = (double)-metrics.descender / size;
-		fHeight.leading = (double)(metrics.height - metrics.ascender
+		info.height.ascent = (double)metrics.ascender / size;
+		info.height.descent = (double)-metrics.descender / size;
+		info.height.leading = (double)(metrics.height - metrics.ascender
 			+ metrics.descender) / size;
 	}
 
-	if (IsFixedWidth())
+	if (info.fixedWidth)
 		return;
 
 	// manually check if all applicable chars are the same width
@@ -89,7 +84,113 @@ FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
 			return;
 	}
 
-	fFullAndHalfFixed = true;
+	info.fullAndHalfFixed = true;
+}
+
+
+/*!
+	\brief Constructor
+	\param filepath path to a font file
+	\param face FreeType handle for the font file after it is loaded - it will
+		   be kept open until the FontStyle is destroyed
+*/
+FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
+	FontManager* fontManager)
+	:
+	fFreeTypeFace(face),
+	fLazyFace(false),
+	fPath(path),
+	fNodeRef(nodeRef),
+	fFamily(NULL),
+	fID(0),
+	fBounds(0, 0, 0, 0),
+	fFontData(NULL),
+	fFontDataSize(0),
+	fFontManager(fontManager)
+{
+	font_style_info::FromFace(face, fInfo);
+	_Init();
+}
+
+
+/*!	\brief Constructor for a style known from \a info.
+
+	The \a face, if given, is kept open until the FontStyle is destroyed.
+	Without one, the font file is opened when the face is needed first.
+*/
+FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
+	const font_style_info& info, FontManager* fontManager)
+	:
+	fFreeTypeFace(face),
+	fLazyFace(false),
+	fInfo(info),
+	fPath(path),
+	fNodeRef(nodeRef),
+	fFamily(NULL),
+	fID(0),
+	fBounds(0, 0, 0, 0),
+	fFontData(NULL),
+	fFontDataSize(0),
+	fFontManager(fontManager)
+{
+	_Init();
+}
+
+
+void
+FontStyle::_Init()
+{
+	fName = fInfo.styleName;
+	fName.Truncate(B_FONT_STYLE_LENGTH);
+		// make sure this style can be found using the Be API
+	fFace = _TranslateStyleToFace(fInfo.styleName.String());
+}
+
+
+/*!	Faces opened on demand use a FreeType library of their own: they are
+	opened from any thread that draws, and a library must not be used by
+	two threads at once.
+*/
+static BLocker sLazyFaceLock("lazy font faces");
+static FT_Library sLazyFaceLibrary = NULL;
+
+
+/*!	\brief Returns the FreeType face of this style, opening the font file
+		first if it isn't open yet.
+	\return The face, or \c NULL if the font file couldn't be opened.
+*/
+FT_Face
+FontStyle::FreeTypeFace() const
+{
+	if (fFreeTypeFace != NULL)
+		return fFreeTypeFace;
+
+	BAutolock locker(sLazyFaceLock);
+	if (fFreeTypeFace != NULL)
+		return fFreeTypeFace;
+
+	if (sLazyFaceLibrary == NULL && FT_Init_FreeType(&sLazyFaceLibrary) != 0) {
+		sLazyFaceLibrary = NULL;
+		return NULL;
+	}
+
+	FT_Face face;
+	if (FT_New_Face(sLazyFaceLibrary, fPath.Path(), fInfo.faceIndex, &face)
+			!= 0) {
+		return NULL;
+	}
+
+	if (!fInfo.scalable) {
+		// as the style was set up with (see font_style_info::FromFace())
+		FT_Pos size = face->available_sizes[0].size;
+		for (int i = 1; i < face->num_fixed_sizes; i++)
+			size = max_c(size, face->available_sizes[i].size);
+		FT_Set_Pixel_Sizes(face, 0, size / 64);
+	}
+
+	fLazyFace = true;
+	fFreeTypeFace = face;
+	return face;
 }
 
 
@@ -101,7 +202,11 @@ FontStyle::~FontStyle()
 		fFontManager->Unlock();
 	}
 
-	FT_Done_Face(fFreeTypeFace);
+	if (fLazyFace) {
+		BAutolock locker(sLazyFaceLock);
+		FT_Done_Face(fFreeTypeFace);
+	} else if (fFreeTypeFace != NULL)
+		FT_Done_Face(fFreeTypeFace);
 
 	if (fFontData != NULL)
 		free(fFontData);
@@ -125,9 +230,9 @@ FontStyle::Unlock()
 void
 FontStyle::GetHeight(float size, font_height& height) const
 {
-	height.ascent = fHeight.ascent * size;
-	height.descent = fHeight.descent * size;
-	height.leading = fHeight.leading * size;
+	height.ascent = fInfo.height.ascent * size;
+	height.descent = fInfo.height.descent * size;
+	height.leading = fInfo.height.leading * size;
 }
 
 
@@ -218,7 +323,12 @@ FontStyle::UpdateFace(FT_Face face)
 	if (name != fName)
 		return B_BAD_VALUE;
 
-	FT_Done_Face(fFreeTypeFace);
+	if (fLazyFace) {
+		BAutolock locker(sLazyFaceLock);
+		FT_Done_Face(fFreeTypeFace);
+	} else if (fFreeTypeFace != NULL)
+		FT_Done_Face(fFreeTypeFace);
+	fLazyFace = false;
 	fFreeTypeFace = face;
 	return B_OK;
 }
