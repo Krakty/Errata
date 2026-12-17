@@ -146,6 +146,14 @@ typedef struct {
 	area_id					framebufferArea;
 	addr_t					framebuffer;
 	size_t					framebufferSize;
+	// What the display resource holds, kept by the update thread, in the
+	// backing of the resource after the framebuffer: an update is copied
+	// here and goes to the device from here in one transfer. Not there if
+	// it couldn't be had.
+	area_id					displayCopyArea;
+	addr_t					displayCopy;
+	size_t					displayCopySize;
+	bool					displayCopyValid;
 	uint32					displayWidth;
 	uint32					displayHeight;
 	// pages of displayHeight rows in the framebuffer, and the one shown

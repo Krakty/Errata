@@ -523,6 +523,17 @@ virtio_gpu_attach_backing(virtio_gpu_driver_info* info, int resourceId)
 		ERROR("virtio_gpu_attach_backing get_memory_map failed: %s\n", strerror(status));
 		return status;
 	}
+	if (info->displayCopyArea >= 0) {
+		// the copy follows the framebuffer, at framebufferSize
+		int used = 0;
+		while (used < 16 && entries[used].size != 0)
+			used++;
+		if (used == 16 || get_memory_map((void*)info->displayCopy,
+				info->displayCopySize, entries + used, 16 - used) != B_OK) {
+			ERROR("virtio_gpu_attach_backing: no room for the display copy\n");
+			return B_ERROR;
+		}
+	}
 
 	backing.backing.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
 	backing.backing.resource_id = resourceId;
@@ -686,10 +697,15 @@ virtio_gpu_release_retrace(virtio_gpu_driver_info* info)
 	display resource and flushes them to the screen, in one go: the display
 	shows all of them, or none yet. Returns once the device has done so, which
 	means it has read the pages, too. Called by the update thread.
+
+	With \a mirror, the rectangles are copied to the display copy first and
+	go to the device from there, in a single transfer: the device may read
+	the framebuffer later than it is told to, when the client draws there
+	again, and a display may show the resource between two transfers.
 */
 static void
 virtio_gpu_show_updates(virtio_gpu_driver_info* info,
-	const virtio_gpu_pending_update* updates, uint32 count)
+	const virtio_gpu_pending_update* updates, uint32 count, bool mirror)
 {
 	MutexLocker commandLocker(&info->commandLock);
 	if (info->displayResourceId == 0)
@@ -698,6 +714,14 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	const int32 width = info->displayWidth;
 	const int32 height = info->displayHeight;
 	const uint64 stride = (uint64)width * 4;
+	const uint64 pageSize = stride * height;
+	if (mirror && (info->displayCopyArea < 0
+			|| pageSize > info->displayCopySize)) {
+		mirror = false;
+	}
+	if (!mirror)
+		info->displayCopyValid = false;
+
 	display_update_rect bounds = { width, height, -1, -1 };
 	for (uint32 i = 0; i < count; i++) {
 		display_update_rect rect = updates[i].rect;
@@ -710,16 +734,44 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 			continue;
 		}
 
-		uint64 offset = (uint64)updates[i].page * height * stride
+		uint64 offset = (uint64)updates[i].page * pageSize
 			+ rect.top * stride + rect.left * 4;
-		if (virtio_gpu_queue_transfer(info, info->displayResourceId, rect,
-				offset) != B_OK) {
+		if (mirror) {
+			if (!info->displayCopyValid) {
+				// The resource got whole pages until now: it starts over
+				// with this one, as it would have.
+				rect.left = rect.top = 0;
+				rect.right = width - 1;
+				rect.bottom = height - 1;
+				offset = (uint64)updates[i].page * pageSize;
+			}
+			// The framebuffer is mapped for app_server, too: with SMAP
+			// the kernel only reads it the way it reads user memory.
+			const uint8* source = (const uint8*)info->framebuffer + offset;
+			uint8* target = (uint8*)info->displayCopy
+				+ rect.top * stride + rect.left * 4;
+			const size_t bytes = (rect.right - rect.left + 1) * 4;
+			for (int32 y = rect.top; y <= rect.bottom; y++) {
+				if (user_memcpy(target, source, bytes) != B_OK)
+					break;
+				source += stride;
+				target += stride;
+			}
+			info->displayCopyValid = true;
+		} else if (virtio_gpu_queue_transfer(info, info->displayResourceId,
+				rect, offset) != B_OK) {
 			continue;
 		}
 		bounds.left = min_c(bounds.left, rect.left);
 		bounds.top = min_c(bounds.top, rect.top);
 		bounds.right = max_c(bounds.right, rect.right);
 		bounds.bottom = max_c(bounds.bottom, rect.bottom);
+	}
+	if (mirror && bounds.left <= bounds.right
+		&& virtio_gpu_queue_transfer(info, info->displayResourceId, bounds,
+			info->framebufferSize + bounds.top * stride + bounds.left * 4)
+				!= B_OK) {
+		return;
 	}
 	if (bounds.left > bounds.right)
 		return;
@@ -774,6 +826,7 @@ virtio_update_thread(void *arg)
 
 	bigtime_t lastUpdate = 0;
 	bigtime_t lastFlip = 0;
+	bigtime_t lastShown = 0;
 	while (info->updateThreadRunning) {
 		InterruptsSpinLocker locker(info->updateLock);
 		if (info->explicitOwner == NULL) {
@@ -787,7 +840,7 @@ virtio_update_thread(void *arg)
 			locker.Unlock();
 
 			bigtime_t start = system_time();
-			virtio_gpu_show_updates(info, &update, 1);
+			virtio_gpu_show_updates(info, &update, 1, false);
 			virtio_gpu_release_retrace(info);
 			bigtime_t delay = system_time() - start;
 			if (delay < 20000)
@@ -811,7 +864,9 @@ virtio_update_thread(void *arg)
 		// moving a window, takes a few of them, close together. They are
 		// gathered until none has come for a little while, but for no more
 		// than a refresh, so that the display doesn't show the change half
-		// done until the next update.
+		// done until the next update. That holds after a slow display has
+		// shown the last update, too: what came while it did may still be
+		// coming.
 		// A client that flips pages gives whole frames, at most one a
 		// refresh, which go at once: what it drew on the shown page in
 		// between, as the cursor, doesn't hold its next frame up.
@@ -822,7 +877,8 @@ virtio_update_thread(void *arg)
 		else {
 			due = max_c(lastUpdate + info->frameInterval,
 				min_c(info->lastPending + info->frameInterval / 4,
-					info->firstPending + info->frameInterval));
+					max_c(info->firstPending, lastShown)
+						+ info->frameInterval));
 		}
 		if (system_time() < due) {
 			locker.Unlock();
@@ -846,7 +902,8 @@ virtio_update_thread(void *arg)
 		lastUpdate = system_time();
 		if (flip)
 			lastFlip = lastUpdate;
-		virtio_gpu_show_updates(info, updates, count);
+		virtio_gpu_show_updates(info, updates, count, true);
+		lastShown = system_time();
 
 		locker.Lock();
 		info->readPage = -1;
@@ -1024,6 +1081,7 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 		info->displayResourceId = newResourceId;
 		info->displayWidth = width;
 		info->displayHeight = height;
+		info->displayCopyValid = false;
 		info->pageCount = mode->virtual_height / height;
 		info->shownPage = 0;
 		info->frameInterval = interval;
@@ -1357,6 +1415,11 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 	delete_area(info->framebufferArea);
 	info->framebufferArea = -1;
 	info->framebuffer = 0;
+	if (info->displayCopyArea >= 0)
+		delete_area(info->displayCopyArea);
+	info->displayCopyArea = -1;
+	info->displayCopy = 0;
+	info->displayCopySize = 0;
 	delete_area(info->sharedArea);
 	info->sharedArea = -1;
 	info->sharedInfo = NULL;
@@ -1426,6 +1489,18 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 			goto error;
 		}
 		info->sharedInfo->frame_buffer_size = info->framebufferSize;
+
+		info->displayCopySize = ROUND_TO_PAGE_SIZE(pageSize);
+		info->displayCopyArea = create_area("virtio_gpu display copy",
+			(void**)&info->displayCopy, B_ANY_KERNEL_ADDRESS,
+			info->displayCopySize, B_FULL_LOCK | B_CONTIGUOUS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (info->displayCopyArea < B_OK) {
+			// updates are then read from the framebuffer
+			info->displayCopyArea = -1;
+			info->displayCopy = 0;
+			info->displayCopySize = 0;
+		}
 
 		status = virtio_gpu_create_2d(info, 1, info->displayWidth,
 			info->displayHeight);
@@ -1722,6 +1797,7 @@ virtio_gpu_init_driver(device_node* node, void** cookie)
 	memset((void*)info, 0, sizeof(*info));
 
 	info->framebufferArea = -1;
+	info->displayCopyArea = -1;
 	info->sharedArea = -1;
 	info->requestArea = -1;
 	info->stagingArea = -1;
