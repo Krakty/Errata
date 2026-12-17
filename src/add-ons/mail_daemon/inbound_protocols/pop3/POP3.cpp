@@ -138,7 +138,19 @@ POP3Protocol::SyncMessages()
 		leaveOnServer = true;
 
 	// create directory if not exist
-	create_directory(fDestinationDir, 0777);
+	status_t error = create_directory(fDestinationDir, 0777);
+	if (error == B_OK) {
+		// An existing folder on a read-only volume: fetching would download
+		// the first message, fail to store it, and say nothing
+		BVolume volume;
+		if (BNode(fDestinationDir).GetVolume(&volume) == B_OK
+			&& volume.IsReadOnly())
+			error = B_READ_ONLY_DEVICE;
+	}
+	if (error != B_OK) {
+		_ShowDestinationError(fDestinationDir, error);
+		return error;
+	}
 
 	printf("POP3Protocol::SyncMessages()\n");
 	_ReadManifest();
@@ -146,7 +158,7 @@ POP3Protocol::SyncMessages()
 	SetTotalItems(2);
 	ReportProgress(1, 0, B_TRANSLATE("Connect to server" B_UTF8_ELLIPSIS));
 
-	status_t error = Connect();
+	error = Connect();
 	if (error != B_OK) {
 		printf("POP3 could not connect: %s\n", strerror(error));
 		ResetProgress();
@@ -200,6 +212,7 @@ POP3Protocol::SyncMessages()
 		error = file.InitCheck();
 		if (error != B_OK) {
 			printf("POP3: Can't create file %s\n ", path.Path());
+			_ShowDestinationError(fDestinationDir, error);
 			break;
 		}
 		BMailMessageIO mailIO(this, &file, toRetrieve);
@@ -247,6 +260,16 @@ POP3Protocol::SyncMessages()
 	CheckForDeletedMessages();
 	Disconnect();
 	return error;
+}
+
+
+void
+POP3Protocol::_ShowDestinationError(const char* directory, status_t error)
+{
+	BString message(B_TRANSLATE("Cannot store mail in %dir: %error"));
+	message.ReplaceFirst("%dir", directory);
+	message.ReplaceFirst("%error", strerror(error));
+	ShowError(message.String());
 }
 
 

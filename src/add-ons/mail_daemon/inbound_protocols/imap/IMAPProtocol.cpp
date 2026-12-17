@@ -7,6 +7,7 @@
 #include "IMAPProtocol.h"
 
 #include <Directory.h>
+#include <Volume.h>
 #include <Messenger.h>
 
 #include "IMAPConnectionWorker.h"
@@ -192,6 +193,20 @@ IMAPProtocol::SyncMessages()
 {
 	puts("IMAP: sync");
 
+	// Mail cannot be stored on a read-only volume; say so, instead of
+	// downloading headers that cannot be written
+	BPath destination = fSettings.Destination();
+	status_t status = create_directory(destination.Path(), 0755);
+	BVolume volume;
+	if (status == B_OK && BNode(destination.Path()).GetVolume(&volume) == B_OK
+		&& volume.IsReadOnly()) {
+		status = B_READ_ONLY_DEVICE;
+	}
+	if (status != B_OK) {
+		_ShowDestinationError(destination.Path(), status);
+		return status;
+	}
+
 	MutexLocker locker(fWorkerLock);
 	if (fWorkers.IsEmpty()) {
 		// Create main (and possibly initial) connection worker
@@ -295,6 +310,7 @@ IMAPProtocol::_CreateFolder(const BString& mailbox, const BString& separator)
 		if (status != B_OK) {
 			fprintf(stderr, "Could not create path %s: %s\n", path.Path(),
 				strerror(status));
+			_ShowDestinationError(path.Path(), status);
 			return NULL;
 		}
 		CopyMailFolderAttributes(path.Path());
@@ -319,6 +335,16 @@ IMAPProtocol::_CreateFolder(const BString& mailbox, const BString& separator)
 
 	fFolderNodeMap.insert(std::make_pair(folder->NodeID(), folder));
 	return folder;
+}
+
+
+void
+IMAPProtocol::_ShowDestinationError(const char* directory, status_t error)
+{
+	BString message("Cannot store mail in %dir: %error");
+	message.ReplaceFirst("%dir", directory);
+	message.ReplaceFirst("%error", strerror(error));
+	ShowError(message.String());
 }
 
 
