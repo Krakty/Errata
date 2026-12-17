@@ -70,6 +70,7 @@ SimpleTest setvbuf_wide_test : setvbuf_wide_test.c ;
 SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.c ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.c ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
+SimpleTest posix_spawn_file_actions_test : posix_spawn_file_actions_test.c ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;
