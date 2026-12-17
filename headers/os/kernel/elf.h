@@ -445,8 +445,18 @@ typedef struct {
 #define R_386_RELATIVE	8	/* add load address of shared object */
 #define R_386_GOTOFF	9	/* add GOT relative symbol address */
 #define R_386_GOTPC		10	/* add PC relative GOT table address */
+#define R_386_TLS_TPOFF	14	/* negative offset in the static TLS */
+#define R_386_TLS_IE		15
+#define R_386_TLS_GOTIE	16
+#define R_386_TLS_LE		17
+#define R_386_TLS_GD		18
+#define R_386_TLS_LDM	19
+#define R_386_TLS_LDO_32	32
+#define R_386_TLS_IE_32	33
+#define R_386_TLS_LE_32	34
 #define R_386_TLS_DTPMOD32	35
 #define R_386_TLS_DTPOFF32	36
+#define R_386_TLS_TPOFF32	37	/* positive offset in the static TLS */
 
 
 /* relocation table entry */

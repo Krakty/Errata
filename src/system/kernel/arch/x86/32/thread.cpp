@@ -245,7 +245,11 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	// prepare the user iframe
 	iframe frame = {};
 	frame.type = IFRAME_TYPE_SYSCALL;
-	frame.gs = USER_DATA_SELECTOR;
+	frame.gs = USER_TLS_SELECTOR;
+		// The initial-exec and local-exec TLS models address the static
+		// TLS through %gs. Its base is the thread pointer, set like that
+		// of %fs on every context switch; the selector is loaded again
+		// on every return to userland.
 	// frame.fs not used, we call x86_set_tls_context() on context switch
 	frame.es = USER_DATA_SELECTOR;
 	frame.ds = USER_DATA_SELECTOR;
