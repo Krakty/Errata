@@ -194,6 +194,7 @@ VideoView::SetBitmap(const BBitmap* bitmap)
 					Sync();
 					// use overlay from here on
 					_SetOverlayMode(true);
+					FramePresented();
 
 					// update restrictions
 					overlay_restrictions restrictions;
@@ -208,10 +209,12 @@ VideoView::SetBitmap(const BBitmap* bitmap)
 			} else {
 				// transfer overlay channel
 				rgb_color key;
-				SetViewOverlay(bitmap, bitmap->Bounds(), fVideoFrame,
-					&key, B_FOLLOW_ALL, B_OVERLAY_FILTER_HORIZONTAL
-						| B_OVERLAY_FILTER_VERTICAL
-						| B_OVERLAY_TRANSFER_CHANNEL);
+				if (SetViewOverlay(bitmap, bitmap->Bounds(), fVideoFrame,
+						&key, B_FOLLOW_ALL, B_OVERLAY_FILTER_HORIZONTAL
+							| B_OVERLAY_FILTER_VERTICAL
+							| B_OVERLAY_TRANSFER_CHANNEL) == B_OK) {
+					FramePresented();
+				}
 			}
 		} else if (fOverlayMode
 			&& (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) == 0) {
@@ -228,6 +231,9 @@ VideoView::SetBitmap(const BBitmap* bitmap)
 				Invalidate(fVideoFrame);
 			} else
 				_DrawBitmap(bitmap);
+			// an invalidation draws the newest bitmap, which is this one
+			// unless the next frame comes first: counted as shown either way
+			FramePresented();
 		}
 
 		UnlockBitmap();

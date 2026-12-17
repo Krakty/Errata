@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -75,11 +76,22 @@ VideoConsumer::VideoConsumer(const char* name, BMediaAddOn* addon,
 	}
 	
 	SetPriority(B_DISPLAY_PRIORITY);
+
+	fReportFrameStatistics = getenv("MEDIAPLAYER_FRAME_STATS") != NULL;
+	fDeliveredFrames = 0;
+	fPresentedFrames = 0;
+	fLateFrames = 0;
+	fStatisticsStart = 0;
+	fLastReport = 0;
+	fLastReportDelivered = 0;
+	fLastReportLate = 0;
+	fLastReportPresented = 0;
 }
 
 
 VideoConsumer::~VideoConsumer()
 {
+	_ReportFrameStatistics(true);
 	Quit();
 	DeleteBuffers();
 }
@@ -590,7 +602,9 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 
 		fTargetLock.Lock();
 		if (fTarget) {
+			fDeliveredFrames++;
 			fTarget->SetBitmap(fBitmap[index]);
+			fPresentedFrames = fTarget->PresentedFrames();
 			if (fOurBuffers) {
 				// recycle the previous but not the current buffer
 				if (fLastBufferIndex >= 0)
@@ -602,6 +616,7 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 		fTargetLock.Unlock();
 	} else {
 		// Drop the buffer if it's too late.
+		fLateFrames++;
 		if (fManager->LockWithTimeout(10000) == B_OK) {
 			fManager->FrameDropped();
 			fManager->Unlock();
@@ -613,6 +628,51 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 	}
 	if (recycle)
 		buffer->Recycle();
+
+	_ReportFrameStatistics(false);
+}
+
+
+/*!	With MEDIAPLAYER_FRAME_STATS set, prints once a second (and when the
+	node goes away) how many frames arrived in time and were handed to the
+	target ("delivered"), how many of those the target really showed
+	("presented"), and how many came too late and were dropped here
+	("late").  The producer reports its own drops ("VideoProducer: dropped
+	frame").
+*/
+void
+VideoConsumer::_ReportFrameStatistics(bool final)
+{
+	if (!fReportFrameStatistics)
+		return;
+
+	bigtime_t now = system_time();
+	if (fStatisticsStart == 0) {
+		fStatisticsStart = now;
+		fLastReport = now;
+	}
+	if (!final && now - fLastReport < 1000000)
+		return;
+
+	// the target's count as of the last frame handed to it (the target may
+	// be gone when the node quits)
+	int64 presented = fPresentedFrames;
+
+	double interval = (now - fLastReport) / M1;
+	double total = (now - fStatisticsStart) / M1;
+	printf("VideoConsumer: frame stats%s: %.1f s: delivered %" B_PRId64
+		" presented %" B_PRId64 " late %" B_PRId64 " | last %.1f s: "
+		"presented %" B_PRId64 " (%.1f fps) late %" B_PRId64 "\n",
+		final ? " (final)" : "", total, fDeliveredFrames, presented,
+		fLateFrames, interval, presented - fLastReportPresented,
+		interval > 0 ? (presented - fLastReportPresented) / interval : 0.0,
+		fLateFrames - fLastReportLate);
+	fflush(stdout);
+
+	fLastReport = now;
+	fLastReportDelivered = fDeliveredFrames;
+	fLastReportLate = fLateFrames;
+	fLastReportPresented = presented;
 }
 
 
