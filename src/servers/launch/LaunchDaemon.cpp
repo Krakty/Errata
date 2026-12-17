@@ -519,6 +519,13 @@ LaunchDaemon::ReadyToRun()
 		BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kUserLaunchDirectory,
 			B_FIND_PATHS_SYSTEM_ONLY, paths);
 		_ReadPaths(paths);
+
+		// The same, from packages installed in the home hierarchy: a
+		// package puts its file into $dataDir/user_launch, wherever it is
+		// installed.
+		BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kUserLaunchDirectory,
+			B_FIND_PATHS_USER_ONLY, paths);
+		_ReadPaths(paths);
 	}
 
 	BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kLaunchDirectory,
