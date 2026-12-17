@@ -33,6 +33,10 @@
 	and the Power Indicator goes on. Removing it: its functions are removed
 	(see pci_hotplug.cpp), and once they are all gone the slot is powered
 	off and the Power Indicator goes off.
+
+	The ports present at boot are looked for when the hot plug thread
+	starts. The Downstream Ports of a hot added switch are set up once the
+	switch is added, and are let go of before it is deleted.
 */
 
 
@@ -121,7 +125,7 @@ enum slot_state {
 };
 
 
-struct pcie_slot {
+struct pcie_slot : hotplug_slot {
 	pcie_slot*	next;
 	PCIDev*		port;
 	uint8		capability;
@@ -319,6 +323,19 @@ remove_card(pcie_slot* slot)
 }
 
 
+/*!	All functions of the card in the slot are gone.
+*/
+static void
+slot_emptied(hotplug_slot* _slot)
+{
+	pcie_slot* slot = static_cast<pcie_slot*>(_slot);
+	if (slot->state != SLOT_REMOVING)
+		return;
+
+	power_off(slot);
+}
+
+
 static int32
 slot_interrupt(void* data)
 {
@@ -399,6 +416,23 @@ setup_interrupt(pcie_slot* slot)
 
 
 static void
+free_interrupt(pcie_slot* slot)
+{
+	if (slot->vector < 0)
+		return;
+
+	remove_io_interrupt_handler(slot->vector, &slot_interrupt, slot);
+
+	PCIDev* port = slot->port;
+	if (port->msix.configured_count != 0 || port->msi.configured_count != 0) {
+		gPCI->DisableMSI(port);
+		gPCI->UnconfigureMSI(port);
+	}
+	slot->vector = -1;
+}
+
+
+static void
 init_slot(PCIDev* port, uint8 capability)
 {
 	pcie_slot* slot = new(std::nothrow) pcie_slot;
@@ -406,6 +440,7 @@ init_slot(PCIDev* port, uint8 capability)
 		return;
 
 	memset(slot, 0, sizeof(*slot));
+	slot->emptied = &slot_emptied;
 	slot->port = port;
 	slot->capability = capability;
 	slot->capabilities = gPCI->ReadConfig(port,
@@ -486,6 +521,36 @@ init_slot(PCIDev* port, uint8 capability)
 }
 
 
+/*!	Sets up the slot of \a port, if it is a Root Port or a Downstream Port
+	with a hot plug capable slot.
+*/
+static void
+check_port(PCIDev* port)
+{
+	if (port->child == NULL)
+		return;
+
+	for (pcie_slot* slot = sSlots; slot != NULL; slot = slot->next) {
+		if (slot->port == port)
+			return;
+	}
+
+	uint8 capability;
+	if (gPCI->FindCapability(port, PCI_cap_id_pcie, &capability) != B_OK)
+		return;
+
+	uint16 flags = gPCI->ReadConfig(port, capability + PCIE_CAPABILITIES, 2);
+	uint16 type = flags & PCIE_CAP_TYPE_MASK;
+	uint32 slotCapabilities = gPCI->ReadConfig(port,
+		capability + PCIE_SLOT_CAPABILITIES, 4);
+	if ((type == PCIE_CAP_TYPE_ROOT_PORT || type == PCIE_CAP_TYPE_DOWNSTREAM)
+		&& (flags & PCIE_CAP_SLOT_IMPLEMENTED) != 0
+		&& (slotCapabilities & PCIE_SLOTCAP_HPC) != 0) {
+		init_slot(port, capability);
+	}
+}
+
+
 static void
 find_slots(PCIBus* bus)
 {
@@ -493,21 +558,7 @@ find_slots(PCIBus* bus)
 		if (dev->child == NULL)
 			continue;
 
-		uint8 capability;
-		if (gPCI->FindCapability(dev, PCI_cap_id_pcie, &capability) == B_OK) {
-			uint16 flags = gPCI->ReadConfig(dev,
-				capability + PCIE_CAPABILITIES, 2);
-			uint16 type = flags & PCIE_CAP_TYPE_MASK;
-			uint32 slotCapabilities = gPCI->ReadConfig(dev,
-				capability + PCIE_SLOT_CAPABILITIES, 4);
-			if ((type == PCIE_CAP_TYPE_ROOT_PORT
-					|| type == PCIE_CAP_TYPE_DOWNSTREAM)
-				&& (flags & PCIE_CAP_SLOT_IMPLEMENTED) != 0
-				&& (slotCapabilities & PCIE_SLOTCAP_HPC) != 0) {
-				init_slot(dev, capability);
-			}
-		}
-
+		check_port(dev);
 		find_slots(dev->child);
 	}
 }
@@ -638,13 +689,42 @@ pcie_hotplug_handle_events()
 }
 
 
-/*!	All functions of the card in \a slot are gone.
+/*!	Sets up the ports with hot plug slots among the hot added bridge
+	\a bridge, and the bridges behind it: the Downstream Ports of a switch.
 */
 void
-pcie_hotplug_slot_emptied(pcie_slot* slot)
+pcie_hotplug_bridge_added(PCIDev* bridge)
 {
-	if (slot->state != SLOT_REMOVING)
+	if (!pci_hotplug_native_control(bridge->domain))
 		return;
 
-	power_off(slot);
+	check_port(bridge);
+	if (bridge->child != NULL)
+		find_slots(bridge->child);
+}
+
+
+/*!	Lets go of the slot of \a bridge, which is about to be deleted.
+*/
+void
+pcie_hotplug_bridge_removed(PCIDev* bridge)
+{
+	for (pcie_slot** link = &sSlots; *link != NULL; link = &(*link)->next) {
+		pcie_slot* slot = *link;
+		if (slot->port != bridge)
+			continue;
+
+		// no more events
+		if (slot_read16(slot, PCIE_SLOT_CONTROL) != 0xffff) {
+			slot_command(slot, 0, PCIE_SLOTCTL_HPIE | PCIE_SLOTCTL_CCIE
+				| PCIE_SLOTCTL_ABPE | PCIE_SLOTCTL_PFDE | PCIE_SLOTCTL_MRLSCE
+				| PCIE_SLOTCTL_PDCE | PCIE_SLOTCTL_DLLSCE);
+		}
+		free_interrupt(slot);
+
+		HP_INFO("%s: port removed\n", slot_name(slot));
+		*link = slot->next;
+		delete slot;
+		return;
+	}
 }
