@@ -14,6 +14,7 @@ AttrChanged(fs_volume* fs, Node& owner, const char* name, int cause)
 	owner.inode.meta.ctime = Now();
 	owner.dirty = true;
 	((Mount*)fs->private_volume)->dirty = true;
+	LiveChange(fs, owner, name, cause);
 	notify_attribute_changed(fs->id, owner.inode.meta.iparent,
 		owner.inode.meta.inum, name, cause);
 	notify_stat_changed(fs->id, owner.inode.meta.iparent,

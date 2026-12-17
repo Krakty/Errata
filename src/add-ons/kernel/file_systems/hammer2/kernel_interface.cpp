@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include "Volume.h"
 
 #ifndef FS_SHELL
@@ -12,6 +13,7 @@
 #	include <NodeMonitor.h>
 #	include <sys/stat.h>
 #endif
+#include <file_systems/QueryParser.h>
 
 
 using namespace Hammer2;
@@ -25,8 +27,13 @@ extern fs_volume_ops sVolumeOps;
 extern fs_vnode_ops sNodeOps;
 
 
+struct QueryCookie;
+static void LiveChange(fs_volume*, Node&, const char*, int);
+static void LiveEntry(fs_volume*, Node&, Key, const char*, Key = 0, const char* = NULL);
+
+
 struct Mount : Volume {
-	Mount(int device, Key bytes) : Volume(device, bytes)
+	Mount(int device, Key bytes) : Volume(device, bytes), indices(NULL), queries(NULL)
 	{
 		recursive_lock_init(&lock, "hammer2 volume");
 		recursive_lock_init(&ioLock, "hammer2 cache I/O");
@@ -39,6 +46,8 @@ struct Mount : Volume {
 		close(fd);
 	}
 
+	Node* indices;
+	QueryCookie* queries;
 	recursive_lock lock;
 	recursive_lock ioLock;
 };
@@ -286,6 +295,7 @@ WriteStat(fs_volume* fs, fs_vnode* vnode, const struct stat* st, uint32 mask)
 		m.btime = Usecs(st->st_crtim);
 	m.ctime = Now();
 	node.dirty = guard.volume.dirty = true;
+	LiveChange(fs, node, NULL, 0);
 	notify_stat_changed(fs->id, m.iparent, m.inum, mask);
 	return B_OK;
 }
@@ -363,6 +373,7 @@ CreateEntry(fs_volume* fs, fs_vnode* vnode, const char* name, int type,
 		m.nlinks = 0;
 		return status;
 	}
+	LiveEntry(fs, *node, dir.inode.meta.inum, name);
 	notify_entry_created(fs->id, dir.inode.meta.inum, name, m.inum);
 	return B_OK;
 }
@@ -521,6 +532,7 @@ Write(fs_volume* fs, fs_vnode* vnode, void* cookie, off_t pos, const void* data,
 		Locked guard(fs);
 		node.Changed();
 		guard.volume.dirty = true;
+		LiveChange(fs, node, NULL, 0);
 		notify_stat_changed(fs->id, node.inode.meta.iparent, node.inode.meta.inum,
 			B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
 	}
@@ -597,6 +609,8 @@ ReadDir(fs_volume* fs, fs_vnode* dir, void* cookie, struct dirent* entry,
 
 
 #include "Attributes.inc"
+#include "Indices.inc"
+#include "Queries.inc"
 
 
 static status_t
@@ -610,6 +624,8 @@ Link(fs_volume* fs, fs_vnode* parent, const char* name, fs_vnode* target)
 	status_t status = Access(fs, parent, W_OK | X_OK);
 	if (status == B_OK)
 		status = guard.volume.Link(dir, name, node);
+	if (status == B_OK)
+		LiveEntry(fs, node, dir.inode.meta.inum, name);
 	if (status == B_OK)
 		notify_entry_created(fs->id, dir.inode.meta.inum, name, node.inode.meta.inum);
 	return status;
@@ -649,6 +665,7 @@ Remove(fs_volume* fs, fs_vnode* vnode, const char* name, bool directory)
 	node->dirty = guard.volume.dirty = true;
 	if (--node->inode.meta.nlinks == 0)
 		remove_vnode(fs, id);
+	LiveEntry(fs, *node, 0, NULL, dir.inode.meta.inum, name);
 	notify_entry_removed(fs->id, dir.inode.meta.inum, name, id);
 	return B_OK;
 }
@@ -746,9 +763,11 @@ Rename(fs_volume* fs, fs_vnode* from, const char* name, fs_vnode* to,
 		replaced->dirty = true;
 		if (--replaced->inode.meta.nlinks == 0)
 			remove_vnode(fs, replaced->inode.meta.inum);
+		LiveEntry(fs, *replaced, 0, NULL, target.inode.meta.inum, newName);
 		notify_entry_removed(fs->id, target.inode.meta.inum, newName,
 			replaced->inode.meta.inum);
 	}
+	LiveEntry(fs, *node, target.inode.meta.inum, newName, source.inode.meta.inum, name);
 	notify_entry_moved(fs->id, source.inode.meta.inum, name,
 		target.inode.meta.inum, newName, id);
 	return B_OK;
@@ -759,7 +778,8 @@ static status_t
 Sync(fs_volume* fs)
 {
 	Locked guard(fs);
-	return guard.volume.Sync();
+	status_t status = UpdateIndices(guard.volume);
+	return status == B_OK ? guard.volume.Sync() : status;
 }
 
 
@@ -793,6 +813,7 @@ Info(fs_volume* fs, struct fs_info* info)
 	Volume& volume = guard.volume;
 	info->flags = B_FS_IS_PERSISTENT | B_FS_HAS_ATTR | B_FS_HAS_MIME
 		| B_FS_SUPPORTS_NODE_MONITORING
+		| (guard.volume.indices ? B_FS_HAS_QUERY : 0)
 		| (volume.readOnly ? B_FS_IS_READONLY : 0);
 	info->block_size = kUnit;
 	info->io_size = kBlock;
@@ -833,6 +854,8 @@ MountVolume(fs_volume* fs, const char* path, uint32 flags, const char* args,
 	}
 	const char* label = args && !strncmp(args, "pfs=", 4) ? args + 4 : NULL;
 	status_t status = volume->Volume::Mount(label, ro);
+	if (status == B_OK)
+		status = InitIndices(*volume);
 	if (status == B_OK) {
 		fs->private_volume = volume;
 		fs->ops = &sVolumeOps;
@@ -908,7 +931,10 @@ StandardOps(int32 op, ...)
 
 
 fs_volume_ops sVolumeOps = {
-	Unmount, Info, NULL, Sync, GetNode
+	Unmount, Info, NULL, Sync, GetNode,
+	OpenIndexDir, CloseIndexDir, FreeIndexDir, ReadIndexDir, RewindIndexDir,
+	CreateIndex, RemoveIndex, IndexStat,
+	OpenQuery, CloseIndexDir, FreeQuery, ReadQuery, RewindQuery
 };
 
 
