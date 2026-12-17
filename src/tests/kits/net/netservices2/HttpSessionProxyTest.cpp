@@ -83,6 +83,35 @@ printable(const std::string& bytes)
 // #pragma mark - fake proxy
 
 
+/*!	read() and write() that go on after an interruption. */
+static ssize_t
+read_retry(int fd, void* buffer, size_t size)
+{
+	ssize_t result;
+	do {
+		result = read(fd, buffer, size);
+	} while (result < 0 && errno == EINTR);
+	return result;
+}
+
+
+static bool
+write_all(int fd, const void* data, size_t size)
+{
+	const char* bytes = static_cast<const char*>(data);
+	while (size > 0) {
+		ssize_t written = write(fd, bytes, size);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			return false;
+		bytes += written;
+		size -= written;
+	}
+	return true;
+}
+
+
 class FakeProxy {
 public:
 	enum Mode { Reply, Tunnel };
@@ -126,13 +155,16 @@ private:
 
 	void _Serve()
 	{
-		int client = accept(fListener, NULL, NULL);
+		int client;
+		do {
+			client = accept(fListener, NULL, NULL);
+		} while (client < 0 && errno == EINTR);
 		if (client < 0)
 			return;
 
 		std::string header;
 		char c;
-		while (header.size() < 65536 && read(client, &c, 1) == 1) {
+		while (header.size() < 65536 && read_retry(client, &c, 1) == 1) {
 			header += c;
 			if (header.size() >= 4 && header.compare(header.size() - 4, 4, "\r\n\r\n") == 0)
 				break;
@@ -140,7 +172,7 @@ private:
 		fReceived = header;
 
 		if (fMode == Reply) {
-			write(client, fReply.data(), fReply.size());
+			write_all(client, fReply.data(), fReply.size());
 			close(client);
 			return;
 		}
@@ -155,23 +187,28 @@ private:
 		if (address.InitCheck() != B_OK
 			|| connect(server, &address.SockAddr(), address.Length()) != 0) {
 			const char* failed = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
-			write(client, failed, strlen(failed));
+			write_all(client, failed, strlen(failed));
 			close(client);
 			close(server);
 			return;
 		}
 		const char* established = "HTTP/1.1 200 Connection established\r\n\r\n";
-		write(client, established, strlen(established));
+		write_all(client, established, strlen(established));
 
 		pollfd fds[2] = {{client, POLLIN, 0}, {server, POLLIN, 0}};
 		char buffer[16384];
-		while (poll(fds, 2, 10000) > 0) {
+		while (true) {
+			int ready = poll(fds, 2, 10000);
+			if (ready < 0 && errno == EINTR)
+				continue;
+			if (ready <= 0)
+				break;
 			bool done = false;
 			for (int i = 0; i < 2; i++) {
 				if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
 					continue;
-				ssize_t bytes = read(fds[i].fd, buffer, sizeof(buffer));
-				if (bytes <= 0 || write(fds[1 - i].fd, buffer, bytes) != bytes)
+				ssize_t bytes = read_retry(fds[i].fd, buffer, sizeof(buffer));
+				if (bytes <= 0 || !write_all(fds[1 - i].fd, buffer, bytes))
 					done = true;
 			}
 			if (done)
