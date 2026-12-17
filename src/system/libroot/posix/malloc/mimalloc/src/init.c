@@ -151,7 +151,9 @@ mi_threadid_t _mi_thread_id(void) mi_attr_noexcept {
 }
 
 // the thread-local default heap for allocation
+#if !defined(MI_LIBROOT)  // RenkuOS: libroot keeps it in a TLS slot (MI_TLS_SLOT) and has no thread-local variables
 mi_decl_thread mi_heap_t* _mi_heap_default = (mi_heap_t*)&_mi_heap_empty;
+#endif
 
 extern mi_decl_hidden mi_heap_t _mi_heap_main;
 

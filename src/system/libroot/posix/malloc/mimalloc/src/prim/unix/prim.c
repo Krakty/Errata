@@ -199,8 +199,17 @@ static int unix_madvise(void* addr, size_t size, int advice) {
   #endif
 }
 
+#if defined(MI_LIBROOT)
+// RenkuOS: libroot's mmap() names each area after the caller's symbol, which takes a symbol lookup
+void* __libroot_malloc_mmap(void* addr, size_t size, int protect_flags, int flags, int fd);
+#endif
+
 static void* unix_mmap_prim(void* addr, size_t size, int protect_flags, int flags, int fd) {
+  #if defined(MI_LIBROOT)
+  void* p = __libroot_malloc_mmap(addr, size, protect_flags, flags, fd);
+  #else
   void* p = mmap(addr, size, protect_flags, flags, fd, 0 /* offset */);
+  #endif
   #if defined(__linux__) && defined(PR_SET_VMA)
   if (p!=MAP_FAILED && p!=NULL) {
     prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, size, "mimalloc");
@@ -772,7 +781,13 @@ static char** mi_get_environ(void) {
   return (*_NSGetEnviron());
 }
 #else
+#if defined(MI_LIBROOT)
+// RenkuOS: libroot builds mimalloc with hidden visibility; a hidden reference
+// would hide libroot's own environ
+extern char** environ __attribute__((visibility("default")));
+#else
 extern char** environ;
+#endif
 static char** mi_get_environ(void) {
   return environ;
 }
@@ -862,6 +877,19 @@ bool _mi_prim_random_buf(void* buf, size_t buf_len) {
   return true;
 }
 
+#elif defined(__HAIKU__) && defined(MI_LIBROOT)
+
+// RenkuOS: one system call instead of opening /dev/urandom in every process
+bool _mi_prim_random_buf(void* buf, size_t buf_len) {
+  while (buf_len > 0) {
+    const size_t len = (buf_len > 256 ? 256 : buf_len);  // GETENTROPY_MAX
+    if (getentropy(buf, len) != 0) return false;
+    buf = (uint8_t*)buf + len;
+    buf_len -= len;
+  }
+  return true;
+}
+
 #elif defined(__APPLE__) || defined(__linux__) || defined(__HAIKU__)   // also for old apple versions < 10.7 (issue #829)
 
 #include <sys/types.h>
@@ -921,7 +949,7 @@ bool _mi_prim_random_buf(void* buf, size_t buf_len) {
 // Thread init/done
 //----------------------------------------------------------------
 
-#if MI_USE_PTHREADS
+#if MI_USE_PTHREADS && !defined(MI_LIBROOT)  // RenkuOS: libroot calls mi_thread_done() from its thread exit path
 
 // use pthread local storage keys to detect thread ending
 // (and used with MI_TLS_PTHREADS for the default heap)

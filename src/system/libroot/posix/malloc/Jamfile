@@ -1,4 +1,9 @@
 SubDir HAIKU_TOP src system libroot posix malloc ;
 
+# libroot's allocator (posix_malloc.o): mimalloc on x86_64, OpenBSD's malloc
+# on the other architectures, where mimalloc has not been tested yet (and
+# which gcc 2 cannot compile).
+
 HaikuSubInclude debug ;
+HaikuSubInclude mimalloc ;
 HaikuSubInclude openbsd ;

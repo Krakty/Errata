@@ -413,7 +413,14 @@ void* _mi_arena_alloc_aligned(size_t size, size_t alignment, size_t align_offset
 
   // try to allocate in an arena if the alignment is small enough and the object is not too small (as for heap meta data)
   if (!mi_option_is_enabled(mi_option_disallow_arena_alloc)) {  // is arena allocation allowed?
+    #if defined(MI_LIBROOT)
+    // RenkuOS: only regular segments come from arenas. Huge objects get
+    // their own mapping, which goes back to the system as soon as they are
+    // freed instead of waiting for an arena purge.
+    if (size == MI_SEGMENT_SIZE && alignment <= MI_SEGMENT_ALIGN && align_offset == 0)
+    #else
     if (size >= MI_ARENA_MIN_OBJ_SIZE && alignment <= MI_SEGMENT_ALIGN && align_offset == 0)
+    #endif
     {
       void* p = mi_arena_try_alloc(numa_node, size, alignment, commit, allow_large, req_arena_id, memid);
       if (p != NULL) return p;

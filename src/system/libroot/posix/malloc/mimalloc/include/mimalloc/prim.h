@@ -151,6 +151,7 @@ void _mi_prim_thread_associate_default_heap(mi_heap_t* heap);
         || (defined(__BIONIC__)  && (defined(__x86_64__) || defined(__i386__) || (defined(__arm__) && __ARM_ARCH >= 7) || defined(__aarch64__))) \
         || (defined(__FreeBSD__) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__))) \
         || (defined(__OpenBSD__) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__))) \
+        || (defined(__HAIKU__)   && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))) /* RenkuOS: the thread pointer points to the TLS slots */ \
       )
 
 #define MI_HAS_TLS_SLOT    1

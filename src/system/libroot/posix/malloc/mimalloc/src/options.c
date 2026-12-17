@@ -429,7 +429,11 @@ static _Atomic(size_t) warning_count; // = 0;  // when >= max_warning_count stop
 // variables on demand. This is why we use a _mi_preloading test on such
 // platforms. However, C code generator may move the initial thread local address
 // load before the `if` and we therefore split it out in a separate function.
+#if defined(MI_LIBROOT)
+static bool recurse = false;  // RenkuOS: no thread-local variables in libroot; only guards message output
+#else
 static mi_decl_thread bool recurse = false;
+#endif
 
 static mi_decl_noinline bool mi_recurse_enter_prim(void) {
   if (recurse) return false;
@@ -575,9 +579,13 @@ static void mi_error_default(int err) {
       abort();
     }
   #endif
+  #if defined(MI_LIBROOT)
+  errno = (err==EINVAL ? EINVAL : ENOMEM);  // RenkuOS: malloc() must set ENOMEM (POSIX)
+  #else
   if (errno==0) {
     errno = (err==EINVAL ? EINVAL : ENOMEM /* compatibility */ );
   }
+  #endif
 }
 
 void mi_register_error(mi_error_fun* fun, void* arg) {

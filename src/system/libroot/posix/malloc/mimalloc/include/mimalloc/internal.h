@@ -505,6 +505,8 @@ static inline bool mi_count_size_overflow(size_t count, size_t size, size_t* tot
   else if mi_unlikely(mi_mul_overflow(count, size, total)) {
     #if MI_DEBUG > 0
     _mi_error_message(EOVERFLOW, "allocation request is too large (%zu * %zu bytes)\n", count, size);
+    #elif defined(MI_LIBROOT)
+    errno = ENOMEM;  // RenkuOS: calloc() must set ENOMEM (POSIX)
     #endif
     *total = SIZE_MAX;
     return true;
