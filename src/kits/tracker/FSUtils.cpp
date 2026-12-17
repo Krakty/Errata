@@ -2994,7 +2994,9 @@ FSInTrashDir(const entry_ref* ref)
 void
 FSEmptyTrash()
 {
-	if (find_thread("_tracker_empty_trash_") != B_OK) {
+	// find_thread() returns the ID of a running thread, B_NAME_NOT_FOUND
+	// if there is none: empty the Trash only once at a time
+	if (find_thread("_tracker_empty_trash_") < 0) {
 		resume_thread(spawn_thread(empty_trash, "_tracker_empty_trash_",
 			B_NORMAL_PRIORITY, NULL));
 	}
