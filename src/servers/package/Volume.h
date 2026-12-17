@@ -168,6 +168,10 @@ private:
 			status_t			_InitLatestState();
 			status_t			_InitLatestStateFromActivatedPackages();
 			status_t			_GetActivePackages(int fd);
+			bool				_DeactivatePackagesRemovedBeforeWatching(
+									int fd,
+									const PackageFSGetPackageInfosRequest*
+										request);
 			void				_HandlePackagesAddedBeforeWatching(
 									const PackageFSGetPackageInfosRequest*
 										request);
