@@ -15,6 +15,7 @@
 
 #include <net_device.h>
 
+#include <condition_variable.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 
@@ -37,6 +38,7 @@
 
 
 static mutex sLock;
+static ConditionVariable sHandlerCallsCondition;
 static DeviceInterfaceList sInterfaces;
 static uint32 sDeviceIndex;
 
@@ -124,21 +126,45 @@ device_consumer_thread(void* _interface)
 
 			buffer->index = interface->device->index;
 
-			// Find handler for this packet
+			// Find handler for this packet. The handlers are called without
+			// receive_lock: they lock the interface, and the interface's
+			// lock is held while a handler is registered (when a domain's
+			// datalink protocols are set up, as for IPv6 once SLAAC asks
+			// for the link-local address), so holding it here inverted the
+			// lock order. A handler in a call stays in the list, and is
+			// not deleted, until the call is over.
 
 			RecursiveLocker locker(interface->receive_lock);
 
-			DeviceHandlerList::Iterator iterator
-				= interface->receive_funcs.GetIterator();
-			while (buffer != NULL && iterator.HasNext()) {
-				net_device_handler* handler = iterator.Next();
+			net_device_handler* handler = interface->receive_funcs.First();
+			while (buffer != NULL && handler != NULL) {
+				if (handler->type != genericType
+					&& handler->type != specificType) {
+					handler = interface->receive_funcs.GetNext(handler);
+					continue;
+				}
+
+				handler->calls++;
+				locker.Unlock();
 
 				// If the handler returns B_OK, it consumed the buffer - first
 				// handler wins.
-				if ((handler->type == genericType
-						|| handler->type == specificType)
-					&& handler->func(handler->cookie, device, buffer) == B_OK)
+				if (handler->func(handler->cookie, device, buffer) == B_OK)
 					buffer = NULL;
+
+				locker.Lock();
+				handler->calls--;
+				if (handler->removed) {
+					// Unregistered meanwhile, so no longer in the list. It is
+					// deleted by whoever is waiting for the call to end, or
+					// here, if it unregistered itself.
+					if (handler->awaited)
+						sHandlerCallsCondition.NotifyAll();
+					else if (handler->calls == 0)
+						delete handler;
+					break;
+				}
+				handler = interface->receive_funcs.GetNext(handler);
 			}
 		}
 
@@ -687,6 +713,9 @@ register_device_handler(struct net_device* device, int32 type,
 	handler->func = receiveFunc;
 	handler->type = type;
 	handler->cookie = cookie;
+	handler->calls = 0;
+	handler->removed = false;
+	handler->awaited = false;
 	interface->receive_funcs.Add(handler);
 	return B_OK;
 }
@@ -703,7 +732,7 @@ unregister_device_handler(struct net_device* device, int32 type)
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	RecursiveLocker _(interface->receive_lock);
+	RecursiveLocker receiveLocker(interface->receive_lock);
 
 	// search for the handler
 
@@ -713,6 +742,26 @@ unregister_device_handler(struct net_device* device, int32 type)
 		if (handler->type == type) {
 			// found it
 			iterator.Remove();
+			if (handler->calls == 0) {
+				delete handler;
+				return B_OK;
+			}
+
+			// The consumer is calling it. Its cookie has to stay valid until
+			// the call is over, so wait for that -- unless this is the
+			// consumer itself, unregistering from within the call.
+			handler->removed = true;
+			if (find_thread(NULL) == interface->consumer_thread)
+				return B_OK;
+
+			handler->awaited = true;
+			while (handler->calls > 0) {
+				ConditionVariableEntry entry;
+				sHandlerCallsCondition.Add(&entry);
+				receiveLocker.Unlock();
+				entry.Wait();
+				receiveLocker.Lock();
+			}
 			delete handler;
 			return B_OK;
 		}
@@ -853,6 +902,7 @@ status_t
 init_device_interfaces()
 {
 	mutex_init(&sLock, "net device interfaces");
+	sHandlerCallsCondition.Init(NULL, "net device handler calls");
 
 	new (&sInterfaces) DeviceInterfaceList;
 		// static C++ objects are not initialized in the module startup
