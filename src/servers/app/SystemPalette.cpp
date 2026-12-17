@@ -12,6 +12,8 @@
 
 #include "SystemPalette.h"
 
+#include <pthread.h>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -115,12 +117,26 @@ FillColorMap(const rgb_color *palette, color_map *map)
 }
 
 
+static void
+_FillSystemColorMap()
+{
+	FillColorMap(kSystemPalette, &sColorMap);
+}
+
+
 /*!	\brief Initializes the system color_map.
 */
 void
 InitializeColorMap()
 {
-	FillColorMap(kSystemPalette, &sColorMap);
+	// The palette never changes, so the map only needs computing once.
+	// Every Desktop::Init() calls this, and without a display, where no
+	// desktop can be created, that happens on every client connection
+	// (about three a second while the launch_daemon keeps relaunching
+	// Tracker and Deskbar); computing the 32768 entry inverse map each
+	// time kept the app_server busy.
+	static pthread_once_t sInitOnce = PTHREAD_ONCE_INIT;
+	pthread_once(&sInitOnce, &_FillSystemColorMap);
 }
 
 
