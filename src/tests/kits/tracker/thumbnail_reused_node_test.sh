@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
 #
