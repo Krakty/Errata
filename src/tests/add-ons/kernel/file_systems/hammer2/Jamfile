@@ -4,3 +4,4 @@ SubDir HAIKU_TOP src tests add-ons kernel file_systems hammer2 ;
 SimpleTest hammer2_stress : hammer2_stress.c ;
 SimpleTest hammer2_attributes : hammer2_attributes.cpp ;
 SimpleTest hammer2_queries : hammer2_queries.cpp : be ;
+SimpleTest hammer2_query_bench : hammer2_query_bench.cpp ;
