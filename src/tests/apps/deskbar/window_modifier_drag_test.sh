@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Ticket #8863: dragging the Deskbar with Control+Command (Ctrl+Alt on a PC
 # keyboard) held did not move it.
 #
