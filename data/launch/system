@@ -59,6 +59,8 @@ service x-vnd.RenkuOS-guest_agent {
 	# answers QEMU's guest agent on the virtio-serial port
 	# org.qemu.guest_agent.0, whenever the VM has one
 	launch /system/servers/guest_agent
+	# not built with gcc 2
+	if file_exists /system/servers/guest_agent
 	no_safemode
 	legacy
 }
