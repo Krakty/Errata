@@ -10,6 +10,7 @@ SimpleTest concurrent_mount_test : concurrent_mount_test.cpp ;
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest unreaped_children_test : unreaped_children_test.c ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
+SimpleTest system_profiler_stop_test : system_profiler_stop_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest cpu_disable_stress_test : cpu_disable_stress_test.cpp ;
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
