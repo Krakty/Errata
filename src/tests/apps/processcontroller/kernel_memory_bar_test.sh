@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Ticket #7311: the "System resources & caches" bar of ProcessController's
 # "Memory usage" menu left stray vertical lines behind, and its two values
 # stopped updating while the menu was open.
