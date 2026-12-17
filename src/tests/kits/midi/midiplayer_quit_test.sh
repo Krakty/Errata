@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #14931: MidiPlayer crashed when it was quit while playing.
 # The test starts MidiPlayer with a busy MIDI file, lets it play for 0.3 to

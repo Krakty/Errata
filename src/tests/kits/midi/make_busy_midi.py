@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """Writes a standard MIDI file that keeps the soft synth busy: ten channels
 with different programs and a dense run of notes for about a minute.
 
