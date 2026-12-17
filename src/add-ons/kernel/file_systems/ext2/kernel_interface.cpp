@@ -406,6 +406,12 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		off_t blockOffset = block << volume->BlockShift();
 		uint32 blockLength = volume->BlockSize() * count;
 
+		// The offset may be inside a block: the file cache asks from where
+		// its map of the file ends.
+		uint32 inBlock = offset & (volume->BlockSize() - 1);
+		blockOffset += inBlock;
+		blockLength -= inBlock;
+
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length
 				|| (vecs[index - 1].offset == -1 && block == 0))) {
