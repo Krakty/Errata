@@ -14,3 +14,10 @@ SimpleTest SymlinkNameTest :
 
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest AttributeEditNarrowColumnTest :
+	AttributeEditNarrowColumnTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
