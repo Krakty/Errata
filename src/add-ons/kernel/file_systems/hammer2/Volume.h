@@ -123,6 +123,7 @@ private:
 	status_t _Allocate(Ref& ref, const void* data, unsigned radix);
 	status_t _Mark(const Ref& ref, int depth, bool checkData);
 	status_t _Map(bool checkData);
+	status_t _CheckMap(const Ref& ref, int depth);
 	status_t _WriteMap();
 	status_t _Commit();
 	status_t _ReadData(Node& node, Key offset, char* bytes);
