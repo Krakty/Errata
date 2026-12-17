@@ -22,6 +22,8 @@
 #include <util/AutoLock.h>
 #include <util/OpenHashTable.h>
 #include <virtio.h>
+#include <AutoDeleterDrivers.h>
+#include <virtio_memory_map.h>
 
 #include "dma_resources.h"
 #include "IORequest.h"
@@ -89,6 +91,13 @@ struct virtio_block_driver_info;
 struct request_queue;
 
 
+// Small requests from virtual memory go through buffers of the driver:
+// copying a few KB costs less than locking the caller's memory, which
+// serializes all threads of a team on its address space.
+static const size_t kSmallRequestSize = 16 * 1024;
+static const uint16 kSmallBufferCount = 32;
+
+
 /*!	Tracks the virtio requests one I/O operation was split into. It lives on
 	the stack of the thread that waits for it.
 */
@@ -135,6 +144,13 @@ struct request_queue {
 
 	area_id				slotArea;
 	request_slot*		slots;
+
+	// buffers for small requests (kSmallRequestSize), protected by lock
+	area_id				smallArea;
+	uint8*				smallBuffers;
+	phys_addr_t			smallPhysical;
+	uint16				smallFree[kSmallBufferCount];
+	uint16				smallFreeCount;
 	uint16*				freeSlots;
 	uint16				freeCount;
 	uint16				slotCount;
@@ -193,7 +209,8 @@ struct virtio_block_driver_info {
 		// blocks
 
 	RequestOwnerHashTable*	request_owners;
-	mutex					request_owners_lock;
+	spinlock				request_owners_lock;
+		// the table does not grow: short, allocation-free sections
 
 	mutex					trim_lock;
 	area_id					trim_area;
@@ -476,7 +493,15 @@ do_physical_io(virtio_block_driver_info* info, bool write, off_t offset,
 	request_queue* queue = get_queue(info);
 	block_request request;
 
-	BStackOrHeapArray<physical_entry, 16> chunk(info->max_segments);
+	// A chunk has at most a segment per vec, plus one per split of a vec
+	// larger than the segment size. Sized to that, small requests do not
+	// allocate.
+	phys_size_t totalLength = 0;
+	for (uint32 i = 0; i < vecCount; i++)
+		totalLength += vecs[i].size;
+	const size_t chunkSize = std::min((phys_size_t)info->max_segments,
+		vecCount + totalLength / info->max_segment_size + 1);
+	BStackOrHeapArray<physical_entry, 16> chunk(chunkSize);
 	if (!chunk.IsValid())
 		return B_NO_MEMORY;
 
@@ -493,7 +518,7 @@ do_physical_io(virtio_block_driver_info* info, bool write, off_t offset,
 		phys_size_t length = 0;
 
 		// fill a chunk
-		while (vecIndex < vecCount && count < info->max_segments
+		while (vecIndex < vecCount && count < chunkSize
 			&& length < info->max_transfer_size) {
 			phys_size_t size = vecs[vecIndex].size - vecOffset;
 			size = std::min(size, (phys_size_t)info->max_segment_size);
@@ -633,6 +658,55 @@ do_bounced_io(virtio_block_driver_info* info, io_request* request)
 }
 
 
+/*!	Runs a small block-aligned request through a buffer of the driver.
+	Returns B_BUSY without doing anything if none is free.
+*/
+static status_t
+do_small_io(virtio_block_driver_info* info, io_request* request)
+{
+	request_queue* queue = get_queue(info);
+	uint16 index;
+	{
+		InterruptsSpinLocker locker(queue->lock);
+		if (queue->smallFreeCount == 0)
+			return B_BUSY;
+		index = queue->smallFree[--queue->smallFreeCount];
+	}
+
+	uint8* data = queue->smallBuffers + index * kSmallRequestSize;
+	physical_entry entry;
+	entry.address = queue->smallPhysical + index * kSmallRequestSize;
+	entry.size = request->Length();
+
+	status_t status = B_OK;
+	if (request->IsWrite())
+		status = request->CopyData(request->Offset(), data, entry.size);
+
+	if (status == B_OK) {
+		ReadLocker readLocker;
+		if (request->IsWrite())
+			readLocker.SetTo(info->rounded_write_lock, false);
+
+		status = do_physical_io(info, request->IsWrite(), request->Offset(),
+			&entry, 1);
+	}
+
+	if (status == B_OK && !request->IsWrite())
+		status = request->CopyData(data, request->Offset(), entry.size);
+
+	{
+		InterruptsSpinLocker locker(queue->lock);
+		queue->smallFree[queue->smallFreeCount++] = index;
+	}
+
+	request->SetTransferredBytes(status != B_OK,
+		status == B_OK ? request->Length() : 0);
+	request->SetStatusAndNotify(status);
+	// B_BUSY would mean nothing was done
+	return status == B_BUSY ? B_ERROR : status;
+}
+
+
 static status_t
 do_io(virtio_block_driver_info* info, io_request* request)
 {
@@ -646,6 +720,16 @@ do_io(virtio_block_driver_info* info, io_request* request)
 		return B_READ_ONLY_DEVICE;
 
 	IOBuffer* buffer = request->Buffer();
+	const uint32 blockSize = info->block_size;
+	if (!buffer->IsPhysical() && request->Length() <= kSmallRequestSize
+		&& (request->Offset() % blockSize) == 0
+		&& (request->Length() % blockSize) == 0) {
+		status_t status = do_small_io(info, request);
+		if (status != B_BUSY)
+			return status;
+		// no buffer free: lock the memory instead
+	}
+
 	if (!buffer->IsPhysical()) {
 		// The DMA resource needs it locked, too.
 		status_t status = buffer->LockMemory(request->TeamID(),
@@ -657,7 +741,6 @@ do_io(virtio_block_driver_info* info, io_request* request)
 		// SetStatusAndNotify() takes care of unlocking memory.
 	}
 
-	const uint32 blockSize = info->block_size;
 	if ((request->Offset() % blockSize) != 0
 		|| (request->Length() % blockSize) != 0) {
 		// partial blocks: read, modify, write whole blocks
@@ -666,26 +749,36 @@ do_io(virtio_block_driver_info* info, io_request* request)
 
 	physical_entry* vecs = NULL;
 	uint32 vecCount = 0;
-	MemoryDeleter vecsDeleter;
+	const uint32 maxVecs = buffer->IsPhysical() ? 0
+		: request->Length() / B_PAGE_SIZE + 2 * buffer->VecCount();
+	BStackOrHeapArray<physical_entry, 34> virtualVecs(maxVecs);
 
 	if (buffer->IsPhysical()) {
 		vecs = (physical_entry*)buffer->Vecs();
 		vecCount = buffer->VecCount();
 	} else {
-		const uint32 maxVecs = request->Length() / B_PAGE_SIZE + 2
-			* buffer->VecCount();
-		vecs = (physical_entry*)malloc(sizeof(physical_entry) * maxVecs);
-		if (vecs == NULL) {
+		if (!virtualVecs.IsValid()) {
 			request->SetStatusAndNotify(B_NO_MEMORY);
 			return B_NO_MEMORY;
 		}
-		vecsDeleter.SetTo(vecs);
+		vecs = virtualVecs;
+
+		// The memory is locked: look it up without the translation map lock,
+		// on which many threads doing I/O would queue up otherwise.
+		VMAddressSpace* addressSpace = buffer->IsUser()
+			? VMAddressSpace::Get(request->TeamID())
+			: VMAddressSpace::GetKernel();
+		if (addressSpace == NULL) {
+			request->SetStatusAndNotify(B_BAD_TEAM_ID);
+			return B_BAD_TEAM_ID;
+		}
+		VMAddressSpacePutter addressSpacePutter(addressSpace);
 
 		for (size_t i = 0; i < buffer->VecCount(); i++) {
 			generic_io_vec virt = buffer->VecAt(i);
 			uint32 entries = maxVecs - vecCount;
-			status_t status = get_memory_map_etc(request->TeamID(), (void*)virt.base,
-				virt.length, vecs + vecCount, &entries);
+			status_t status = virtio_get_wired_memory_map(addressSpace,
+				(void*)virt.base, virt.length, vecs + vecCount, &entries);
 			if (status != B_OK) {
 				ERROR("get_memory_map failed: %s\n", strerror(status));
 				request->SetStatusAndNotify(status);
@@ -863,6 +956,22 @@ init_queue(virtio_block_driver_info* info, request_queue* queue, uint16 index)
 	}
 	queue->freeCount = queue->slotCount;
 
+	// Optional: without them, small requests lock memory like large ones.
+	queue->smallFreeCount = 0;
+	queue->smallArea = create_area("virtio block small requests",
+		(void**)&queue->smallBuffers, B_ANY_KERNEL_ADDRESS,
+		kSmallBufferCount * kSmallRequestSize, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (queue->smallArea >= 0) {
+		physical_entry entry;
+		if (get_memory_map(queue->smallBuffers, B_PAGE_SIZE, &entry, 1)
+				== B_OK) {
+			queue->smallPhysical = entry.address;
+			for (uint16 i = 0; i < kSmallBufferCount; i++)
+				queue->smallFree[queue->smallFreeCount++] = i;
+		}
+	}
+
 	return info->virtio->queue_setup_interrupt(queue->queue,
 		virtio_block_callback, queue);
 }
@@ -878,6 +987,8 @@ free_queues(virtio_block_driver_info* info)
 		request_queue& queue = info->queues[i];
 		if (queue.slotArea >= 0)
 			delete_area(queue.slotArea);
+		if (queue.smallArea >= 0)
+			delete_area(queue.smallArea);
 		delete[] queue.slots;
 		delete[] queue.freeSlots;
 	}
@@ -958,6 +1069,7 @@ virtio_block_init_device(void* _info, void** _cookie)
 	for (uint32 i = 0; i < queueCount; i++) {
 		info->queues[i].queue = virtioQueues[i];
 		info->queues[i].slotArea = -1;
+		info->queues[i].smallArea = -1;
 		info->queues[i].slots = NULL;
 		info->queues[i].freeSlots = NULL;
 	}
@@ -1084,13 +1196,16 @@ virtio_block_io(void *cookie, io_request *request)
 	virtio_block_handle* handle = (virtio_block_handle*)cookie;
 	virtio_block_driver_info* info = handle->info;
 
-	MutexLocker ownersLocker(info->request_owners_lock);
+	// (looked up before the spinlock: it locks the thread)
+	const thread_id thread = thread_get_current_thread_id();
+	const int32 priority = thread_get_io_priority(thread);
+
+	InterruptsSpinLocker ownersLocker(info->request_owners_lock);
 
 	// Requests may be queued from the notify callbacks of other requests
 	// running in this thread; process those after the current one instead
 	// of recursing.
-	BlockRequestOwner* existingOwner = info->request_owners->Lookup(
-		thread_get_current_thread_id());
+	BlockRequestOwner* existingOwner = info->request_owners->Lookup(thread);
 	if (existingOwner != NULL) {
 		existingOwner->requests_queue.Add(request);
 		return B_OK;
@@ -1098,8 +1213,8 @@ virtio_block_io(void *cookie, io_request *request)
 
 	BlockRequestOwner owner;
 	owner.team = thread_get_current_thread()->team->id;
-	owner.thread = thread_get_current_thread_id();
-	owner.priority = thread_get_io_priority(owner.thread);
+	owner.thread = thread;
+	owner.priority = priority;
 	info->request_owners->InsertUnchecked(&owner);
 	ownersLocker.Unlock();
 
@@ -1360,7 +1475,7 @@ virtio_block_init_driver(device_node *node, void **cookie)
 	}
 
 	rw_lock_init(&info->rounded_write_lock, "virtio block rounded writes");
-	mutex_init(&info->request_owners_lock, "virtio block request owners");
+	B_INITIALIZE_SPINLOCK(&info->request_owners_lock);
 	mutex_init(&info->trim_lock, "virtio block trim");
 
 	info->node = node;
@@ -1386,7 +1501,6 @@ virtio_block_uninit_driver(void *_cookie)
 	CALLED();
 	virtio_block_driver_info* info = (virtio_block_driver_info*)_cookie;
 	rw_lock_destroy(&info->rounded_write_lock);
-	mutex_destroy(&info->request_owners_lock);
 	mutex_destroy(&info->trim_lock);
 	delete_area(info->trim_area);
 	delete_sem(info->dma_buffers_sem);
