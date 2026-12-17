@@ -99,6 +99,9 @@ UnitTestLib haikudepottest.so :
 Application TextDocumentTest :
 	TextDocumentTest.cpp
 
+	# util
+	StringUtils.cpp
+
 	# edits_generic
 	CompoundEdit.cpp
 	EditContext.cpp

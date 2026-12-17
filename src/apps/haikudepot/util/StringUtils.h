@@ -17,6 +17,8 @@ public:
 
 	static	int				NullSafeCompare(const char* s1, const char* s2);
 
+	static	void			InSituNormalizeLineBreaks(BString& value);
+
 private:
 	static	bool			_IsSpaceOrControl(char ch);
 };

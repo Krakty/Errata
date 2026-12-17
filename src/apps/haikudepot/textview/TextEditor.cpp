@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <stdio.h>
 
+#include "StringUtils.h"
+
 
 TextEditor::TextEditor()
 	:
@@ -254,10 +256,13 @@ TextEditor::Insert(int32 offset, const BString& string)
 	if (!fEditingEnabled || !fDocument.IsSet())
 		return B_ERROR;
 
-	status_t ret = fDocument->Insert(offset, string, fStyleAtCaret);
+	BString text(string);
+	StringUtils::InSituNormalizeLineBreaks(text);
+
+	status_t ret = fDocument->Insert(offset, text, fStyleAtCaret);
 
 	if (ret == B_OK) {
-		_SetCaretOffset(offset + string.CountChars(), true, false, true);
+		_SetCaretOffset(offset + text.CountChars(), true, false, true);
 	}
 
 	return ret;
@@ -286,10 +291,13 @@ TextEditor::Replace(int32 offset, int32 length, const BString& string)
 	if (!fEditingEnabled || !fDocument.IsSet())
 		return B_ERROR;
 
-	status_t ret = fDocument->Replace(offset, length, string);
+	BString text(string);
+	StringUtils::InSituNormalizeLineBreaks(text);
+
+	status_t ret = fDocument->Replace(offset, length, text);
 
 	if (ret == B_OK) {
-		_SetCaretOffset(offset + string.CountChars(), true, false, true);
+		_SetCaretOffset(offset + text.CountChars(), true, false, true);
 	}
 
 	return ret;

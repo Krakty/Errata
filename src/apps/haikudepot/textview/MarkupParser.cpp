@@ -12,6 +12,8 @@
 
 #include <utf8_functions.h>
 
+#include "StringUtils.h"
+
 
 MarkupParser::MarkupParser()
 	:
@@ -88,7 +90,9 @@ MarkupParser::AppendMarkup(const TextDocumentRef& document, const BString& text)
 	fCurrentParagraph = Paragraph(*fCurrentParagraphStyle);
 	fSpanStartOffset = 0;
 
-	_ParseText(text);
+	BString normalizedText(text);
+	StringUtils::InSituNormalizeLineBreaks(normalizedText);
+	_ParseText(normalizedText);
 
 	fTextDocument.Unset();
 }
