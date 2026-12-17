@@ -731,9 +731,10 @@ static void virtio_gpu_take_damage_locked(virtio_gpu_driver_info* info);
 
 /*!	Copies a rectangle of \a page of the framebuffer to the display copy,
 	and adds it to \a bounds. Until the display copy is valid, the whole
-	page goes. Called with the command lock held.
+	page goes. Returns \c false, and leaves the display copy invalid, if
+	the framebuffer couldn't be read. Called with the command lock held.
 */
-static void
+static bool
 virtio_gpu_copy_to_display_copy(virtio_gpu_driver_info* info, uint32 page,
 	display_update_rect rect, display_update_rect& bounds)
 {
@@ -747,7 +748,7 @@ virtio_gpu_copy_to_display_copy(virtio_gpu_driver_info* info, uint32 page,
 	rect.bottom = min_c(rect.bottom, height - 1);
 	if (rect.left > rect.right || rect.top > rect.bottom
 		|| page >= info->pageCount) {
-		return;
+		return true;
 	}
 	if (!info->displayCopyValid) {
 		// The resource got whole pages until now: it starts over with
@@ -765,8 +766,10 @@ virtio_gpu_copy_to_display_copy(virtio_gpu_driver_info* info, uint32 page,
 		+ rect.left * 4;
 	const size_t bytes = (rect.right - rect.left + 1) * 4;
 	for (int32 y = rect.top; y <= rect.bottom; y++) {
-		if (user_memcpy(target, source, bytes) != B_OK)
-			break;
+		if (user_memcpy(target, source, bytes) != B_OK) {
+			info->displayCopyValid = false;
+			return false;
+		}
 		source += stride;
 		target += stride;
 	}
@@ -776,6 +779,7 @@ virtio_gpu_copy_to_display_copy(virtio_gpu_driver_info* info, uint32 page,
 	bounds.top = min_c(bounds.top, rect.top);
 	bounds.right = max_c(bounds.right, rect.right);
 	bounds.bottom = max_c(bounds.bottom, rect.bottom);
+	return true;
 }
 
 
@@ -862,8 +866,10 @@ virtio_gpu_copy_drawn(virtio_gpu_driver_info* info, uint32 page,
 	locker.Unlock();
 
 	for (uint32 i = 0; i < drawn; i++) {
-		virtio_gpu_copy_to_display_copy(info, page, info->drawnUpdates[i].rect,
-			bounds);
+		if (!virtio_gpu_copy_to_display_copy(info, page,
+				info->drawnUpdates[i].rect, bounds)) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -908,8 +914,12 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	display_update_rect bounds = { width, height, -1, -1 };
 	for (uint32 i = 0; i < count; i++) {
 		if (mirror) {
-			virtio_gpu_copy_to_display_copy(info, updates[i].page,
-				updates[i].rect, bounds);
+			if (!virtio_gpu_copy_to_display_copy(info, updates[i].page,
+					updates[i].rect, bounds)) {
+				// Never transfer a partially staged frame.
+				virtio_gpu_pages_read(info);
+				return true;
+			}
 			continue;
 		}
 
@@ -945,9 +955,10 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 			copyWasValid ? updates : &wholePage, copyWasValid ? count : 1,
 			bounds)) {
 		// Some of the copy may be half drawn. The device hasn't got any of
-		// it: the next copy redoes it, all of it if it was the whole page.
+		// it: the next copy redoes it, all of it if it was the whole page,
+		// or if the framebuffer couldn't be read.
 		virtio_gpu_pages_read(info);
-		info->displayCopyValid = copyWasValid;
+		info->displayCopyValid = copyWasValid && info->displayCopyValid;
 		return false;
 	}
 	// The device reads the copy from here on: the client may draw on any
