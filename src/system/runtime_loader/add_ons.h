@@ -53,6 +53,7 @@ struct RuntimeLoaderSymbolPatcher {
 
 void		init_add_ons();
 status_t	add_add_on(image_t* image, runtime_loader_add_on* addOnStruct);
+bool		have_add_ons();
 void		image_event(image_t* image, uint32 event);
 
 

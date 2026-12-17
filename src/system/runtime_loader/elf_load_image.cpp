@@ -24,6 +24,9 @@
 #ifndef DT_FLAGS_1
 #	define DT_FLAGS_1	0x6ffffffb
 #endif
+#ifndef DF_1_NOW
+#	define DF_1_NOW		0x00000001
+#endif
 #ifndef DF_1_PIE
 #	define DF_1_PIE		0x08000000
 #endif
@@ -353,6 +356,13 @@ parse_dynamic_segment(image_t* image)
 			case DT_SYMBOLIC:
 				image->flags |= RFLAG_SYMBOLIC;
 				break;
+			case DT_PLTGOT:
+				image->plt_got = (addr_t*)
+					(d[i].d_un.d_ptr + image->regions[0].delta);
+				break;
+			case DT_BIND_NOW:
+				image->flags |= RFLAG_BIND_NOW;
+				break;
 			case DT_FLAGS:
 			{
 				uint32 flags = d[i].d_un.d_val;
@@ -360,6 +370,8 @@ parse_dynamic_segment(image_t* image)
 					image->flags |= RFLAG_SYMBOLIC;
 				if ((flags & DF_STATIC_TLS) != 0)
 					image->flags |= RFLAG_STATIC_TLS;
+				if ((flags & DF_BIND_NOW) != 0)
+					image->flags |= RFLAG_BIND_NOW;
 				break;
 			}
 			case DT_FLAGS_1:
@@ -368,6 +380,8 @@ parse_dynamic_segment(image_t* image)
 				// model for its own TLS.
 				if ((d[i].d_un.d_val & DF_1_PIE) != 0)
 					image->flags |= RFLAG_STATIC_TLS;
+				if ((d[i].d_un.d_val & DF_1_NOW) != 0)
+					image->flags |= RFLAG_BIND_NOW;
 				break;
 			}
 			case DT_INIT_ARRAY:
@@ -405,7 +419,6 @@ parse_dynamic_segment(image_t* image)
 			// DT_RELAENT: The size of a DT_RELA entry.
 			// DT_SYMENT: The size of a symbol table entry.
 			// DT_PLTREL: The type of the PLT relocation entries (DT_JMPREL).
-			// DT_BIND_NOW/DF_BIND_NOW: No lazy binding allowed.
 			// DT_TEXTREL/DF_TEXTREL: Indicates whether text relocations are
 			//		required (for optimization purposes only).
 		}

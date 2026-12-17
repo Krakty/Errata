@@ -162,6 +162,10 @@ elf_sym*	find_undefined_symbol_global(image_t* rootImage, image_t* image,
 				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
 elf_sym*	find_undefined_symbol_add_on(image_t* rootImage, image_t* image,
 				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
+elf_sym*	find_undefined_symbol_lazy(image_t* rootImage, image_t* image,
+				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
+
+addr_t		resolve_lazy_symbol(image_t* image, uint32 symbolIndex);
 
 
 #endif	// ELF_SYMBOL_LOOKUP_H

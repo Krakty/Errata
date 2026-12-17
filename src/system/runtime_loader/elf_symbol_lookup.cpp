@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <syscalls.h>
+
 #include "add_ons.h"
 #include "errors.h"
 #include "images.h"
@@ -555,17 +557,157 @@ find_undefined_symbol_add_on(image_t* rootImage, image_t* image,
 }
 
 
+/*!	Symbol lookup for a PLT entry bound on its first call (lazy binding),
+	called with the bind lock read-locked. The scope is the one glibc uses:
+	the global scope (the program, its dependencies and the RTLD_GLOBAL
+	libraries, in load order), then the local scope of the image that was
+	loaded together with \a image (\a rootImage), breadth first.
+	RFLAG_USE_FOR_RESOLVING is ignored: it belongs to a dlopen() in progress
+	in another thread; that load's images join the global scope only after
+	they are relocated.
+	Unlike the other lookups, this one does not touch the images' flags.
+*/
+elf_sym*
+find_undefined_symbol_lazy(image_t* rootImage, image_t* image,
+	const SymbolLookupInfo& lookupInfo, image_t** _foundInImage)
+{
+	if (rootImage->find_undefined_symbol
+			== find_undefined_symbol_dependencies_only) {
+		return find_undefined_symbol_dependencies_only(rootImage, image,
+			lookupInfo, _foundInImage);
+	}
+
+	image_t* candidateImage = NULL;
+	elf_sym* candidateSymbol = NULL;
+
+	// If the requesting image is linked symbolically, look up the symbol there
+	// first.
+	bool symbolic = (image->flags & RFLAG_SYMBOLIC) != 0;
+	if (symbolic) {
+		candidateSymbol = find_symbol(image, lookupInfo);
+		if (candidateSymbol != NULL) {
+			if (candidateSymbol->Bind() != STB_WEAK) {
+				*_foundInImage = image;
+				return candidateSymbol;
+			}
+
+			candidateImage = image;
+		}
+	}
+
+	for (image_t* otherImage = get_loaded_images().head; otherImage != NULL;
+			otherImage = otherImage->next) {
+		if (otherImage == rootImage
+				? !symbolic
+				: (otherImage->type != B_ADD_ON_IMAGE
+					&& (otherImage->flags & RTLD_GLOBAL) != 0)) {
+			if (elf_sym* symbol = find_symbol(otherImage, lookupInfo)) {
+				*_foundInImage = otherImage;
+				return symbol;
+			}
+		}
+	}
+
+	if ((rootImage->flags & RTLD_GLOBAL) == 0) {
+		// The local scope. Keep the visited images in our own queue: other
+		// threads may look up symbols at the same time.
+		uint32 maxCount = count_loaded_images() + 1;
+		image_t* queue[maxCount];
+		uint32 count = 0;
+		queue[count++] = rootImage;
+
+		for (uint32 index = 0; index < count; index++) {
+			image_t* otherImage = queue[index];
+			if (otherImage != rootImage
+				&& otherImage->type != B_ADD_ON_IMAGE
+				&& (otherImage->flags & RTLD_GLOBAL) == 0) {
+				// the root and the global images were searched already
+				if (elf_sym* symbol = find_symbol(otherImage, lookupInfo)) {
+					*_foundInImage = otherImage;
+					return symbol;
+				}
+			}
+
+			for (uint32 i = 0; i < otherImage->num_needed; i++) {
+				image_t* needed = otherImage->needed[i];
+				bool queued = false;
+				for (uint32 k = 0; k < count; k++) {
+					if (queue[k] == needed) {
+						queued = true;
+						break;
+					}
+				}
+				if (!queued && count < maxCount)
+					queue[count++] = needed;
+			}
+		}
+	}
+
+	if (candidateSymbol != NULL)
+		*_foundInImage = candidateImage;
+
+	return candidateSymbol;
+}
+
+
+/*!	Resolves the symbol \a symbolIndex of a PLT relocation of \a image on
+	the entry's first call: looks it up in the scope the image was relocated
+	in and returns its address. Called by the architecture's lazy binding entry
+	point, possibly in several threads at once and from signal handlers; it
+	does not take the runtime loader lock. Terminates the team if the symbol
+	cannot be found, as there is nothing the caller could do.
+*/
+addr_t
+resolve_lazy_symbol(image_t* image, uint32 symbolIndex)
+{
+	bind_lock_read_lock();
+
+	image_t* rootImage = image->lazy_root != NULL ? image->lazy_root : image;
+	elf_sym* sym = SYMBOL(image, symbolIndex);
+	addr_t address;
+	image_t* symbolImage = NULL;
+	int status = resolve_symbol(rootImage, image, sym, NULL, &address,
+		&symbolImage, find_undefined_symbol_lazy);
+
+	if (status == B_OK && symbolImage != NULL && symbolImage != image
+		&& symbolImage->load_sequence > image->lazy_epoch
+		&& atomic_test_and_set(&symbolImage->lazy_pinned, 1, 0) == 0) {
+		// A library loaded after this image was relocated, which an eager
+		// binding could not have used. Keep it loaded for as long as this
+		// image may call it, that is for good (as glibc does, roughly).
+		atomic_add(&symbolImage->ref_count, 1);
+	}
+
+	bind_lock_read_unlock();
+
+	if (status != B_OK) {
+		const char* name = SYMNAME(image, sym);
+		dprintf(RLD_PREFIX "%s: symbol lookup error: undefined symbol: %s\n",
+			image->path, name);
+		printf("%s: symbol lookup error: undefined symbol: %s\n",
+			image->path, name);
+		_kern_exit_team(B_MISSING_SYMBOL);
+	}
+
+	return address;
+}
+
+
 int
 resolve_symbol(image_t* rootImage, image_t* image, elf_sym* sym,
-	SymbolLookupCache* cache, addr_t* symAddress, image_t** symbolImage)
+	SymbolLookupCache* cache, addr_t* symAddress, image_t** symbolImage,
+	find_undefined_symbol_func* findSymbol)
 {
 	uint32 index = sym - image->syms;
 
 	// check the cache first
-	if (cache->IsSymbolValueCached(index)) {
+	if (cache != NULL && cache->IsSymbolValueCached(index)) {
 		*symAddress = cache->SymbolValueAt(index, symbolImage);
 		return B_OK;
 	}
+
+	if (findSymbol == NULL)
+		findSymbol = rootImage->find_undefined_symbol;
 
 	elf_sym* sharedSym;
 	image_t* sharedImage;
@@ -590,7 +732,7 @@ resolve_symbol(image_t* rootImage, image_t* image, elf_sym* sym,
 		}
 
 		// search the symbol
-		sharedSym = rootImage->find_undefined_symbol(rootImage, image,
+		sharedSym = findSymbol(rootImage, image,
 			SymbolLookupInfo(symName, type, versionInfo, 0, sym), &sharedImage);
 	}
 
@@ -641,6 +783,11 @@ resolve_symbol(image_t* rootImage, image_t* image, elf_sym* sym,
 	}
 
 	if (type == 0 || (location == NULL && sym->Bind() != STB_WEAK && lookupError != SUCCESS)) {
+		if (cache == NULL) {
+			// lazy binding: the caller reports the error
+			return B_MISSING_SYMBOL;
+		}
+
 		switch (lookupError) {
 			case ERROR_NO_SYMBOL:
 				FATAL("%s: Could not resolve symbol '%s'\n",
@@ -666,7 +813,8 @@ resolve_symbol(image_t* rootImage, image_t* image, elf_sym* sym,
 		return B_MISSING_SYMBOL;
 	}
 
-	cache->SetSymbolValueAt(index, (addr_t)location, sharedImage);
+	if (cache != NULL)
+		cache->SetSymbolValueAt(index, (addr_t)location, sharedImage);
 
 	if (symbolImage)
 		*symbolImage = sharedImage;

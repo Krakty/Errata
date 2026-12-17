@@ -1,0 +1,8 @@
+LAZY_1 {
+	global: lazy_versioned;
+	local: *;
+};
+
+LAZY_2 {
+	global: lazy_versioned;
+} LAZY_1;

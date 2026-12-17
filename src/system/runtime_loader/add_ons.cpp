@@ -113,6 +113,16 @@ init_add_ons()
 }
 
 
+/*!	Whether runtime loader add-ons (such as ltrace's) are loaded. They may
+	patch symbols as they are resolved, so their images are bound eagerly.
+*/
+bool
+have_add_ons()
+{
+	return !sAddOns.IsEmpty();
+}
+
+
 status_t
 add_add_on(image_t* image, runtime_loader_add_on* addOnStruct)
 {
