@@ -120,6 +120,7 @@ private:
 
 	bool _AddDevice(KDiskDevice *device);
 	bool _RemoveDevice(KDiskDevice *device);
+	bool _IsFileDeviceInUse(KDiskDevice *device);
 
 	status_t _Scan(const char *path);
 	status_t _ScanPartition(KPartition *partition, bool async,

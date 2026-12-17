@@ -235,13 +235,13 @@ main(int argc, const char* const* argv)
 			print_usage_and_exit(true);
 
 		const char* fileName = argv[optind++];
-		register_file_disk_device(fileName);
+		error = register_file_disk_device(fileName);
 	} else if (strcmp(command, "unregister") == 0) {
 		if (optind + 1 != argc)
 			print_usage_and_exit(true);
 
 		const char* fileName = argv[optind++];
-		unregister_file_disk_device(fileName);
+		error = unregister_file_disk_device(fileName);
 	} else
 		print_usage_and_exit(true);
 
