@@ -980,7 +980,18 @@ BPopUpNavMenu::_TrackThread(void* _menu)
 	menu->Show();
 
 	BMenuItem* result = menu->Track();
-	if (result != NULL)
+
+	// The tracking hook ends tracking as soon as the mouse leaves the menus,
+	// with the last item still selected. Only a released button is a drop:
+	// while the drag goes on, nothing must be invoked.
+	uint32 buttons = 0;
+	if (result != NULL && menu->LockLooper()) {
+		BPoint location;
+		menu->GetMouse(&location, &buttons, false);
+		menu->UnlockLooper();
+	}
+
+	if (result != NULL && buttons == 0)
 		static_cast<BInvoker*>(result)->Invoke();
 
 	menu->Hide();
