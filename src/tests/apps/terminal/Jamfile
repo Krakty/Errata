@@ -13,3 +13,16 @@ SimpleTest TerminalBufferWithoutHistoryTest :
 	TerminalCharClassifier.cpp
 	: be [ TargetLibsupc++ ] [ TargetLibstdc++ ]
 ;
+
+SimpleTest TerminalTitleWhileDetachedTest :
+	TitleWhileDetachedTest.cpp
+
+	BasicTerminalBuffer.cpp
+	HistoryBuffer.cpp
+	HyperLink.cpp
+	TermConst.cpp
+	TerminalBuffer.cpp
+	TerminalCharClassifier.cpp
+	: be localestub shared [ TargetLibsupc++ ] [ TargetLibstdc++ ]
+;
+
