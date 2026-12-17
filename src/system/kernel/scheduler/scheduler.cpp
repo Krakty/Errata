@@ -226,8 +226,12 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 			ASSERT(thread->cpu != NULL);
 			CPUEntry* cpu = &gCPUEntries[thread->cpu->cpu_num];
 
-			CoreCPUHeapLocker _(threadData->Core());
-			cpu->UpdatePriority(priority);
+			// A disabled CPU (which may still run a thread pinned to it) is
+			// no longer in its core's CPU heap.
+			if (!gCPU[cpu->ID()].disabled) {
+				CoreCPUHeapLocker _(threadData->Core());
+				cpu->UpdatePriority(priority);
+			}
 		}
 
 		return oldPriority;
@@ -454,19 +458,43 @@ reschedule(int32 nextState)
 	// select thread with the biggest priority and enqueue back the old thread
 	ThreadData* nextThreadData;
 	if (gCPU[thisCPU].disabled) {
+		// A disabled CPU still runs the threads pinned to it, until none is
+		// left: they can't move to another CPU (one may hold this CPU's
+		// translation map locked, for instance). Left in its run queue, they
+		// waited until the CPU was enabled again, and forever when the
+		// thread that would have enabled it waited for them (#18430). All
+		// other threads leave the CPU.
+		ThreadData* oldPinnedThread = NULL;
 		if (!oldThreadData->IsIdle()) {
 			if (oldThread->pinned_to_cpu == 0) {
 				putOldThreadAtBack = true;
 				oldThreadData->UnassignCore(true);
 			} else {
 				putOldThreadAtBack = false;
+				if (enqueueOldThread)
+					oldPinnedThread = oldThreadData;
 			}
+		}
 
-			CPURunQueueLocker cpuLocker(cpu);
-			nextThreadData = cpu->PeekIdleThread();
-			cpu->Remove(nextThreadData);
-		} else
-			nextThreadData = oldThreadData;
+		CPURunQueueLocker cpuLocker(cpu);
+		// only pinned threads and the idle thread are in the CPU's run queue
+		ThreadData* queuedThread = cpu->PeekThread();
+		if (oldThreadData->IsIdle()) {
+			if (queuedThread != NULL && !queuedThread->IsIdle()) {
+				cpu->Remove(queuedThread);
+				nextThreadData = queuedThread;
+			} else
+				nextThreadData = oldThreadData;
+		} else if (oldPinnedThread != NULL
+			&& (queuedThread == NULL || queuedThread->IsIdle()
+				|| oldPinnedThread->GetEffectivePriority()
+					>= queuedThread->GetEffectivePriority())) {
+			nextThreadData = oldPinnedThread;
+		} else {
+			ASSERT(queuedThread != NULL);
+			cpu->Remove(queuedThread);
+			nextThreadData = queuedThread;
+		}
 	} else {
 		// A thread that runs outside its CPU mask moves to a CPU of the mask,
 		// if it stays ready. One that is going to wait (or die) must not be
@@ -497,7 +525,8 @@ reschedule(int32 nextState)
 	}
 
 	Thread* nextThread = nextThreadData->GetThread();
-	ASSERT(!gCPU[thisCPU].disabled || nextThreadData->IsIdle());
+	ASSERT(!gCPU[thisCPU].disabled || nextThreadData->IsIdle()
+		|| nextThread->pinned_to_cpu > 0);
 
 	if (nextThread != oldThread) {
 		if (enqueueOldThread) {
@@ -735,7 +764,9 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 		gCPU[cpuID].disabled = !enabled;
 		scheduler_reschedule(B_THREAD_READY);
 
-		ASSERT(thread_is_idle_thread(gCPU[cpuID].running_thread));
+		// The CPU may still run threads that were pinned to it: they leave
+		// it when they unpin and reschedule (and checking its running thread
+		// from here would race with that).
 		thread->cpumask = oldMask;
 	}
 
