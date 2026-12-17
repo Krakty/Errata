@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests apps autoraise ;
+
+SimpleTest AutoRaiseRemoveTest :
+	AutoRaiseRemoveTest.cpp
+	: be game [ TargetLibsupc++ ]
+	;

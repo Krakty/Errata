@@ -10,6 +10,7 @@
 #include "common.h"
 #include "settings.h"
 #include <Roster.h>
+#include <vector>
 
 //exported instantiator function
 extern "C" _EXPORT BView* instantiate_deskbar_item(float maxWidth, float maxHeight);
@@ -46,6 +47,8 @@ class TrayView:public BView{
 		volatile int32 current_window; // id
 		bigtime_t raise_delay;
 		volatile thread_id last_raiser_thread;
+		std::vector<thread_id> fRaiserThreads;
+			// fronter threads that may still run, owned by the poller
 		team_id fDeskbarTeam;
 
 		bigtime_t polling_delay;
