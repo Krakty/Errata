@@ -100,6 +100,12 @@ struct hotplug_reserve {
 /*!	QEMU's resource reserve capability (a vendor specific capability of
 	Red Hat bridges); fields that are not set are 0.
 */
+// a range of bus numbers, as from the _CRS of a host bridge
+struct pci_bus_range {
+	uint8	first;
+	uint8	last;
+};
+
 struct bridge_resource_reserve {
 	uint32	busses;
 	uint64	io;
@@ -223,8 +229,10 @@ public:
 			status_t		HotplugConfigureBridge(PCIDev *bridge,
 								uint8 secondaryBus, uint8 lastBus,
 								uint8 *_subordinateBus);
-			status_t		HotplugRenumberBus(PCIBus *bus, uint8 *_first,
-								uint8 *_last);
+			status_t		HotplugRenumberBus(PCIBus *bus,
+								const pci_bus_range *excluded,
+								int32 excludedCount, uint8 limit,
+								uint8 *_first, uint8 *_last);
 			void			HotplugDeleteDevice(PCIDev *device);
 			void			HotplugLinkDevice(PCIDev *device);
 			void			HotplugUnlinkDevice(PCIDev *device);

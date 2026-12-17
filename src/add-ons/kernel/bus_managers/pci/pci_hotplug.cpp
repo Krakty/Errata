@@ -49,6 +49,7 @@
 #include <string.h>
 
 #include <ACPI.h>
+#include <acpi.h>
 #include <KernelExport.h>
 #include <driver_settings.h>
 #include <condition_variable.h>
@@ -117,6 +118,15 @@ static uint32 sRemovalCount;
 
 // what _OSC granted the OS, per domain; set before the thread starts
 static uint32 sOSCControl[MAX_DOMAINS];
+
+// The bus numbers of the host bridges, from their _CRS, also set before
+// the thread starts: the last one of each domain's, and those of the host
+// bridges whose busses are not in the PCI tree (a QEMU pxb-pcie, say), per
+// domain. Renumbering must stay within the former and out of the latter.
+#define MAX_FOREIGN_BUS_RANGES		16
+static uint8 sDomainLastBus[MAX_DOMAINS];
+static pci_bus_range sForeignBusRanges[MAX_DOMAINS][MAX_FOREIGN_BUS_RANGES];
+static int32 sForeignBusRangeCount[MAX_DOMAINS];
 
 
 static const char*
@@ -262,6 +272,114 @@ eject_slot(acpi_handle handle)
 	if (sACPI->ns_handle_to_pathname(handle, &buffer) != B_OK)
 		strlcpy(path, "?", sizeof(path));
 	HP_INFO("%s._EJ0: %s\n", path, strerror(status));
+}
+
+
+static acpi_status
+bus_range_callback(acpi_resource* resource, void* context)
+{
+	pci_bus_range* range = (pci_bus_range*)context;
+	uint64 minimum, maximum, length;
+	switch (resource->type) {
+		case ACPI_RESOURCE_TYPE_ADDRESS16:
+			minimum = resource->data.address16.address.minimum;
+			maximum = resource->data.address16.address.maximum;
+			length = resource->data.address16.address.address_length;
+			break;
+		case ACPI_RESOURCE_TYPE_ADDRESS32:
+			minimum = resource->data.address32.address.minimum;
+			maximum = resource->data.address32.address.maximum;
+			length = resource->data.address32.address.address_length;
+			break;
+		case ACPI_RESOURCE_TYPE_ADDRESS64:
+			minimum = resource->data.address64.address.minimum;
+			maximum = resource->data.address64.address.maximum;
+			length = resource->data.address64.address.address_length;
+			break;
+		default:
+			return B_OK;
+	}
+	if (resource->data.address.resource_type != 2) {
+		// not a bus number range
+		return B_OK;
+	}
+
+	if (length != 0 && (maximum < minimum
+			|| !resource->data.address.maxAddress_fixed)) {
+		maximum = minimum + length - 1;
+	}
+	if (minimum > 255 || maximum < minimum)
+		return B_OK;
+	range->first = minimum;
+	range->last = min_c(maximum, 255);
+	return B_OK;
+}
+
+
+/*!	Finds the bus numbers of each host bridge: from the bus number range in
+	its _CRS, or else from its _BBN up to 255. Host bridges whose busses
+	the PCI tree knows give the last bus number of their domain; the others
+	give ranges that renumbering must stay out of.
+*/
+static void
+read_host_bridge_bus_ranges()
+{
+	for (uint8 domain = 0; domain < MAX_DOMAINS; domain++)
+		sDomainLastBus[domain] = 255;
+
+	struct host_bridge {
+		uint64			segment;
+		pci_bus_range	range;
+		bool			known;
+		uint8			domain;
+	} bridges[MAX_FOREIGN_BUS_RANGES];
+	int32 count = 0;
+
+	char path[256];
+	for (uint32 index = 0; count < MAX_FOREIGN_BUS_RANGES
+			&& sACPI->get_device("PNP0A03", index, path, sizeof(path)) == B_OK;
+			index++) {
+		acpi_handle handle;
+		if (sACPI->get_handle(NULL, path, &handle) != B_OK)
+			continue;
+
+		host_bridge& bridge = bridges[count++];
+		bridge.segment = 0;
+		evaluate_integer(handle, "_SEG", &bridge.segment);
+		uint64 busNumber = 0;
+		evaluate_integer(handle, "_BBN", &busNumber);
+		bridge.range.first = min_c(busNumber, 255);
+		bridge.range.last = 255;
+		sACPI->walk_resources(handle, (char*)"_CRS", &bus_range_callback,
+			&bridge.range);
+
+		uint8 domain, bus;
+		bridge.known = host_bridge_bus(handle, &domain, &bus) == B_OK
+			&& domain < MAX_DOMAINS;
+		bridge.domain = bridge.known ? domain : 0;
+		if (bridge.known)
+			sDomainLastBus[domain] = bridge.range.last;
+
+		HP_INFO("%s: segment %" B_PRIu64 ", busses %u-%u%s\n", path,
+			bridge.segment, bridge.range.first, bridge.range.last,
+			bridge.known ? "" : ", not in the PCI tree");
+	}
+
+	// The busses of a host bridge the tree does not know are excluded in
+	// the domains of the host bridges with the same segment.
+	for (int32 i = 0; i < count; i++) {
+		if (bridges[i].known)
+			continue;
+		for (int32 j = 0; j < count; j++) {
+			if (!bridges[j].known || bridges[j].segment != bridges[i].segment)
+				continue;
+			uint8 domain = bridges[j].domain;
+			if (sForeignBusRangeCount[domain] < MAX_FOREIGN_BUS_RANGES) {
+				sForeignBusRanges[domain][sForeignBusRangeCount[domain]++]
+					= bridges[i].range;
+			}
+		}
+	}
 }
 
 
@@ -534,7 +652,10 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 			// The firmware left the port the bridge was plugged into no
 			// spare bus numbers; as nothing else is behind it, it can be
 			// given new ones.
-			status = gPCI->HotplugRenumberBus(bus, &firstBus, &lastBus);
+			uint8 domain = min_c(bus->domain, MAX_DOMAINS - 1);
+			status = gPCI->HotplugRenumberBus(bus, sForeignBusRanges[domain],
+				sForeignBusRangeCount[domain], sDomainLastBus[domain],
+				&firstBus, &lastBus);
 		}
 		if (status != B_OK) {
 			PCIDev* above = bus->parent;
@@ -1031,10 +1152,15 @@ pci_hotplug_init()
 
 	read_settings();
 
+	for (uint8 domain = 0; domain < MAX_DOMAINS; domain++)
+		sDomainLastBus[domain] = 255;
+
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sACPI) != B_OK)
 		sACPI = NULL;
-	else
+	else {
+		read_host_bridge_bus_ranges();
 		negotiate_hotplug_control();
+	}
 
 	thread_id thread = spawn_kernel_thread(&hotplug_thread, "pci hotplug",
 		B_NORMAL_PRIORITY, NULL);
