@@ -608,20 +608,37 @@ find_undefined_symbol_lazy(image_t* rootImage, image_t* image,
 		}
 	}
 
-	if ((rootImage->flags & RTLD_GLOBAL) == 0) {
+	// Images that are being unloaded (by a terminator that binds a function
+	// during dlclose()) have left the loaded image list, so the loop above
+	// did not search them, even if they were global or the root itself.
+	bool rootUnloading = rootImage->ref_count <= 0;
+
+	if ((rootImage->flags & RTLD_GLOBAL) == 0 || rootUnloading) {
 		// The local scope. Keep the visited images in our own queue: other
-		// threads may look up symbols at the same time.
+		// threads may look up symbols at the same time. The images being
+		// unloaded are no longer counted; they are only visited when the
+		// root is one of them, by the thread unloading them.
 		uint32 maxCount = count_loaded_images() + 1;
+		if (rootUnloading) {
+			for (image_t* otherImage = get_disposable_images().head;
+					otherImage != NULL; otherImage = otherImage->next) {
+				maxCount++;
+			}
+		}
 		image_t* queue[maxCount];
 		uint32 count = 0;
 		queue[count++] = rootImage;
 
 		for (uint32 index = 0; index < count; index++) {
 			image_t* otherImage = queue[index];
-			if (otherImage != rootImage
-				&& otherImage->type != B_ADD_ON_IMAGE
-				&& (otherImage->flags & RTLD_GLOBAL) == 0) {
-				// the root and the global images were searched already
+			bool unloading = otherImage->ref_count <= 0;
+			if (otherImage == rootImage
+					? unloading && !(symbolic && image == rootImage)
+					: (otherImage->type != B_ADD_ON_IMAGE
+						&& (unloading
+							|| (otherImage->flags & RTLD_GLOBAL) == 0))) {
+				// the root and the global images that are still loaded were
+				// searched already
 				if (elf_sym* symbol = find_symbol(otherImage, lookupInfo)) {
 					*_foundInImage = otherImage;
 					return symbol;
