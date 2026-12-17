@@ -26,6 +26,9 @@
 #include <Region.h>
 #include <Referenceable.h>
 #include <String.h>
+#include <ServerProtocolStructs.h>
+
+#include <vector>
 
 class BList;
 class BMessage;
@@ -197,7 +200,8 @@ public:
 			bool			IsDesktopBackground() const
 								{ return fIsDesktopBackground; }
 
-			void			AddTokensForViewsInRegion(BPrivate::PortLink& link,
+			void			AddTokensForViewsInRegion(
+								std::vector<ViewUpdateInfo>& infos,
 								BRegion& region,
 								BRegion* windowContentClipping);
 

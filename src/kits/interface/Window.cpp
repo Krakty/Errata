@@ -44,6 +44,7 @@
 #include <RosterPrivate.h>
 #include <Screen.h>
 #include <ServerProtocol.h>
+#include <ServerProtocolStructs.h>
 #include <String.h>
 #include <TextView.h>
 #include <TokenSpace.h>
@@ -1248,33 +1249,22 @@ FrameMoved(origin);
 				fLink->Read<float>(&width);
 				fLink->Read<float>(&height);
 
-				// read tokens for views that need to be drawn
-				// NOTE: we need to read the tokens completely
-				// first, we cannot draw views in between reading
-				// the tokens, since other communication would likely
-				// mess up the data in the link.
-				struct ViewUpdateInfo {
-					int32 token;
-					BRect updateRect;
-				};
-				BList infos(20);
-				while (true) {
-					// read next token and create/add ViewUpdateInfo
-					int32 token;
-					status_t error = fLink->Read<int32>(&token);
-					if (error < B_OK || token == B_NULL_TOKEN)
-						break;
-					ViewUpdateInfo* info = new(std::nothrow) ViewUpdateInfo;
-					if (info == NULL || !infos.AddItem(info)) {
-						delete info;
-						break;
+				// read the views that need to be drawn, all of them
+				// before drawing, since drawing talks over the same link
+				int32 count = 0;
+				ViewUpdateInfo* infos = NULL;
+				if (fLink->Read<int32>(&count) == B_OK && count > 0) {
+					int32 transferCount
+						= view_update_info_transfer_count(count);
+					infos = new(std::nothrow) ViewUpdateInfo[transferCount];
+					if (infos == NULL
+						|| fLink->Read(infos,
+							transferCount * sizeof(ViewUpdateInfo)) != B_OK) {
+						count = 0;
 					}
-					info->token = token;
-					// read culmulated update rect (is in screen coords)
-					error = fLink->Read<BRect>(&(info->updateRect));
-					if (error < B_OK)
-						break;
-				}
+				} else
+					count = 0;
+
 				// Hooks should be called after finishing reading reply because
 				// they can access fLink.
 				if (origin != fFrame.LeftTop()) {
@@ -1296,11 +1286,9 @@ FrameMoved(origin);
 				}
 
 				// draw
-				int32 count = infos.CountItems();
 				for (int32 i = 0; i < count; i++) {
 //bigtime_t drawStart = system_time();
-					ViewUpdateInfo* info
-						= (ViewUpdateInfo*)infos.ItemAtFast(i);
+					ViewUpdateInfo* info = &infos[i];
 					if (BView* view = _FindView(info->token))
 						view->_Draw(info->updateRect);
 					else {
@@ -1313,12 +1301,11 @@ FrameMoved(origin);
 				// so traversing the list in revers and calling
 				// child->_DrawAfterChildren() actually works like intended.
 				for (int32 i = count - 1; i >= 0; i--) {
-					ViewUpdateInfo* info
-						= (ViewUpdateInfo*)infos.ItemAtFast(i);
+					ViewUpdateInfo* info = &infos[i];
 					if (BView* view = _FindView(info->token))
 						view->_DrawAfterChildren(info->updateRect);
-					delete info;
 				}
+				delete[] infos;
 
 //printf("  %ld views drawn, total Draw() time: %lld\n", count, drawTime);
 			}
