@@ -203,9 +203,11 @@ typedef struct {
 													// is being given
 	ConditionVariable		readCondition;
 	int32					pageDrawers;			// drawing on the page
-													// shown, which isn't
-													// read meanwhile
+													// shown: a copy made
+													// meanwhile is redone
 	ConditionVariable		drawersCondition;
+	uint32					drawStarts;				// times drawing on it
+													// began
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 
