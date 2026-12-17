@@ -289,8 +289,13 @@ DHCPv6Client::_OpenSocket(uint32& ifIndex)
 	ipv6_link_local(Device(), local.sin6_addr);
 
 	if (bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0) {
-		syslog(LOG_ERR, "dhcpv6 %s: bind: %s\n", Device(), strerror(errno));
+		status_t error = errno;
+		if (error != EADDRINUSE) {
+			syslog(LOG_ERR, "dhcpv6 %s: bind: %s\n", Device(),
+				strerror(error));
+		}
 		close(socket);
+		errno = error;
 		return -1;
 	}
 
@@ -698,10 +703,24 @@ DHCPv6Client::_Run()
 		return B_TIMED_OUT;
 	}
 
+	// When the interface is configured anew, the client of the previous
+	// configuration may still be closing its socket: wait for the port.
 	uint32 ifIndex = 0;
-	int socket = _OpenSocket(ifIndex);
-	if (socket < 0)
-		return errno;
+	int socket = -1;
+	for (int32 i = 0; i < 50 && !_Stopped(); i++) {
+		socket = _OpenSocket(ifIndex);
+		if (socket >= 0 || errno != EADDRINUSE)
+			break;
+		snooze(100000);
+	}
+	if (socket < 0) {
+		status_t error = _Stopped() ? B_CANCELED : errno;
+		if (error == EADDRINUSE) {
+			syslog(LOG_ERR, "dhcpv6 %s: bind: %s\n", Device(),
+				strerror(error));
+		}
+		return error;
+	}
 	fSocket = socket;
 
 	// One exchange at a time. A retransmission keeps the transaction id and

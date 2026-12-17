@@ -38,6 +38,7 @@
 #include <Entry.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
+#include <NetworkRoute.h>
 #include <NetworkRoster.h>
 #include <NetworkSettings.h>
 #include <Path.h>
@@ -113,6 +114,8 @@ private:
 			status_t			_DisableInterface(const char* name);
 			bool				_TestForInterface(const char* name);
 			status_t			_ConfigureInterface(BMessage& interface);
+	static	bool				_HasDefaultRoute(BNetworkInterface& interface,
+									const BNetworkAddress& gateway);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
 			status_t			_WriteResolverConfiguration();
@@ -639,7 +642,8 @@ NetServer::_ConfigureInterface(BMessage& message)
 
 		// set gateway
 
-		if (!addressSettings.Gateway().IsEmpty()) {
+		if (!addressSettings.Gateway().IsEmpty()
+			&& !_HasDefaultRoute(interface, addressSettings.Gateway())) {
 			// add gateway route, if we're asked for it
 			interface.RemoveDefaultRoute(addressSettings.Family());
 				// Try to remove a previous default route, doesn't matter
@@ -729,6 +733,23 @@ NetServer::_ConfigureInterface(BMessage& message)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Whether \a interface already has a default route through \a gateway.
+	A DHCP renewal sends the configuration again; the route then stays, so
+	that there is no moment without it.
+*/
+/*static*/ bool
+NetServer::_HasDefaultRoute(BNetworkInterface& interface,
+	const BNetworkAddress& gateway)
+{
+	BNetworkRoute route;
+	if (interface.GetDefaultRoute(gateway.Family(), route) != B_OK
+		|| route.Gateway() == NULL)
+		return false;
+
+	return BNetworkAddress(*route.Gateway()) == gateway;
 }
 
 
