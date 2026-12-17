@@ -199,14 +199,22 @@ if [ IsPackageAvailable mesa_devel ] {
 
 
 # FFmpeg
-if [ IsPackageAvailable ffmpeg6_devel ] {
+# FFmpeg 8 where the repositories have it: its Vulkan hwaccel decodes VP9 and
+# AV1 as well as H.264 and H.265 (the ffmpeg plugin's Vulkan Video path).
+local ffmpegPackage ;
+if [ IsPackageAvailable ffmpeg8_devel ] {
+	ffmpegPackage = ffmpeg8 ;
+} else if [ IsPackageAvailable ffmpeg6_devel ] {
+	ffmpegPackage = ffmpeg6 ;
+}
+if $(ffmpegPackage) {
 	local ffmpegLibs = libavformat.so libavcodec.so libavfilter.so libswscale.so
 		libavutil.so libswresample.so ;
 
 	ExtractBuildFeatureArchives ffmpeg :
-		file: base ffmpeg6
+		file: base $(ffmpegPackage)
 			runtime: lib
-		file: devel ffmpeg6_devel
+		file: devel $(ffmpegPackage)_devel
 			depends: base
 			libraries: $(developLibDir)/$(ffmpegLibs)
 			headers: $(developHeadersDir)
