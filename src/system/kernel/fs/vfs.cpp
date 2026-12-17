@@ -1185,6 +1185,17 @@ get_vnode(dev_t mountID, ino_t vnodeID, struct vnode** _vnode, bool canWait,
 restart:
 	struct vnode* vnode = lookup_vnode(mountID, vnodeID);
 
+	if (vnode != NULL && vnode->mount->unmounting && !reenter) {
+		// fs_unmount() has checked that the vnodes of the mount are unused
+		// and is tearing them down. Only its root is not busy meanwhile,
+		// and it must not get a new reference, which fs_unmount() could not
+		// drop anymore: someone with an entry_ref (like the package daemon
+		// for a packagefs it saw mounted) would make it outlive its mount.
+		// The file system itself may still get it while it unmounts.
+		rw_lock_read_unlock(&sVnodeLock);
+		return B_BUSY;
+	}
+
 	if (vnode != NULL && !vnode->IsBusy()) {
 		// Try to increment the vnode's reference count without locking.
 		// (We can't use atomic_add here, as if the vnode is unused,

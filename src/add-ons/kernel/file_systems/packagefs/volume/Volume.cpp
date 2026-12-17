@@ -1922,21 +1922,38 @@ Volume::_PublishShineThroughDirectories()
 		directory->AcquireReference();
 		error = PublishVNode(directory);
 		if (error != B_OK) {
+			// As below, the mount must not fail after the root is published.
+			dprintf("packagefs: Failed to publish shine-through directory "
+				"\"%s\": %s\n", directoryName, strerror(error));
 			directory->ReleaseReference();
 			_RemoveNode(directory);
-			RETURN_ERROR(error);
+			continue;
 		}
 
 		// bind the directory
+		ino_t directoryID = directory->ID();
 		error = vfs_bind_mount_directory(st.st_dev, st.st_ino, fFSVolume->id,
-			directory->ID());
+			directoryID);
+		if (error != B_OK) {
+			// The mount point directory is bound already, which happens when
+			// this volume is mounted on top of another packagefs on the same
+			// mount point (like two haikuporter runs setting up the same
+			// chroot did, before a second system volume was refused).
+			// Do without the directory: failing the mount here would leave
+			// the VFS with vnodes of a volume that no longer exists (our
+			// published root and this directory), which fs_mount() can't
+			// clean up. Make the VFS discard this directory's vnode now.
+			dprintf("packagefs: Failed to bind shine-through directory "
+				"\"%s\": %s\n", directoryName, strerror(error));
+			_RemoveNode(directory);
+			RemoveVNode(directoryID);
+			PutVNode(directoryID);
+			continue;
+		}
 
-		PutVNode(directory->ID());
-			// release our reference again -- on success
-			// vfs_bind_mount_directory() got one
-
-		if (error != B_OK)
-			RETURN_ERROR(error);
+		PutVNode(directoryID);
+			// release our reference again -- vfs_bind_mount_directory() got
+			// one
 	}
 
 	return B_OK;
