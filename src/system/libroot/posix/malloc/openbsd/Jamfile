@@ -8,12 +8,15 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
-		UsePrivateSystemHeaders ;
+		# x86_64 uses mimalloc
+		if $(TARGET_ARCH) != x86_64 {
+			UsePrivateSystemHeaders ;
 
-		MergeObject <$(architecture)>posix_malloc.o :
-			PagesAllocator.cpp
-			malloc.c
-			r5_compatibility.c
-			;
+			MergeObject <$(architecture)>posix_malloc.o :
+				PagesAllocator.cpp
+				malloc.c
+				r5_compatibility.c
+				;
+		}
 	}
 }
