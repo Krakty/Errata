@@ -66,6 +66,7 @@ struct free_data {
 
 struct data_header {
 	int32			ref_count;
+	int32			cpu;
 	object_cache*	cache;
 	free_data*		first_free;
 	uint8*			data_end;
@@ -812,6 +813,10 @@ allocate_data_header(object_cache* cache)
 
 	atomic_add(&sEverAllocatedDataHeaderCount, 1);
 #endif
+	// The last reference often belongs to a different CPU (for example,
+	// the reader processing a TCP ACK). Refill the allocating CPU's
+	// magazine so a unidirectional flow can reuse its own storage.
+	header->cpu = cpu;
 	return header;
 }
 
@@ -842,7 +847,7 @@ free_data_header(data_header* header)
 		atomic_add(&sAllocatedDataHeaderCount, -1);
 #endif
 	object_cache* cache = header->cache;
-	int cpu = smp_get_current_cpu();
+	int cpu = header->cpu;
 	bool stored = cache == sDataNodeCache
 		? sHeaders[cpu].small.Put(header) : sHeaders[cpu].large.Put(header);
 	if (!stored)
