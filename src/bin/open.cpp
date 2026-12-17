@@ -95,8 +95,11 @@ main(int argc, char** argv)
 			else
 				result = B_OK;
 		} else if (strchr(*argv, ':')) {
-			// try to open it as an URI
-			BUrl url(*argv, true);
+			// try to open it as an URI; a URL can't contain spaces, but
+			// programs pass them unencoded (e.g. in OAuth "scope" lists)
+			BString urlString(*argv);
+			urlString.ReplaceAll(" ", "%20");
+			BUrl url(urlString.String(), true);
 			result = url.OpenWithPreferredApplication();
 			if (result == B_OK || result == B_ALREADY_RUNNING)
 				continue;
