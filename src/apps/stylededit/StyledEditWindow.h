@@ -99,6 +99,7 @@ private:
 			friend class		_NodeMonitorSuspender;
 
 			void				_HandleNodeMonitorEvent(BMessage *message);
+			void				_RecoverFile();
 			void				_ShowNodeChangeAlert(const char* name,
 									bool removed);
 			void				_SwitchNodeMonitor(bool on,
@@ -170,6 +171,8 @@ private:
 			node_ref			fNodeRef;
 			node_ref			fFolderNodeRef;
 			bool				fNagOnNodeChange;
+			mode_t				fFilePermissions;
+				// of the document's file, to recover them with it
 
 			BWindow*			fFindWindow;
 			BWindow*			fReplaceWindow;

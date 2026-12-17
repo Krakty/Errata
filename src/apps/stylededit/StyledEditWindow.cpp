@@ -862,6 +862,8 @@ StyledEditWindow::Save(BMessage* message)
 			}
 
 			status = fTextView->WriteStyledEditFile(&file);
+			if (status == B_OK)
+				fFilePermissions = st.st_mode & S_IUMSK;
 		}
 	}
 
@@ -1163,6 +1165,7 @@ StyledEditWindow::_InitWindow(uint32 encoding)
 	fBackSearch = false;
 
 	fNagOnNodeChange = true;
+	fFilePermissions = 0;
 
 
 	// add textview and scrollview
@@ -1568,6 +1571,7 @@ StyledEditWindow::_LoadFile(entry_ref* ref, const char* forceEncoding)
 		BVolume volume(ref->device);
 		editable = editable && !volume.IsReadOnly();
 		_SetReadOnly(!editable);
+		fFilePermissions = st.st_mode & S_IUMSK;
 	}
 
 	// update alignment
@@ -2108,11 +2112,35 @@ StyledEditWindow::_ShowNodeChangeAlert(const char* name, bool removed)
 			BMessage msg(MENU_RELOAD);
 			_ReloadDocument(&msg);
 		} else
-			Save();
+			_RecoverFile();
 	} else
 		fNagOnNodeChange = false;
 
 	fSaveItem->SetEnabled(!fClean);
+}
+
+
+void
+StyledEditWindow::_RecoverFile()
+{
+	// Saving creates the file anew, with the default permissions: give it
+	// those of the removed file (e.g. the executable bit of a script).
+	mode_t permissions = fFilePermissions;
+	if (Save() != B_OK || permissions == 0 || fSaveMessage == NULL)
+		return;
+
+	entry_ref dirRef;
+	const char* name;
+	if (fSaveMessage->FindRef("directory", &dirRef) != B_OK
+		|| fSaveMessage->FindString("name", &name) != B_OK)
+		return;
+
+	_NodeMonitorSuspender nodeMonitorSuspender(this);
+
+	BDirectory dir(&dirRef);
+	BFile file(&dir, name, B_READ_WRITE);
+	if (file.InitCheck() == B_OK && file.SetPermissions(permissions) == B_OK)
+		fFilePermissions = permissions;
 }
 
 
