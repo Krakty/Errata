@@ -264,6 +264,17 @@ public:
 			SATWindow*			ActiveWindow() const;
 			void				SetActiveWindow(SATWindow* window);
 
+			/*! A minimized group is being restored through \a window: the
+				other \a pending windows follow, and \a window has to end
+				up in front. */
+			void				StartRestore(SATWindow* window,
+									int32 pending);
+			SATWindow*			RestoringWindow() const
+									{ return fRestoringWindow; }
+			/*! One of the other windows was restored. \return whether
+				it was the last one. */
+			bool				WindowRestored();
+
 			const WindowAreaList&	GetAreaList() { return fWindowAreaList; }
 
 			/*! \return a sorted tab list. */
@@ -332,6 +343,8 @@ private:
 			bool				fVerticalTabsSorted;
 
 			SATWindow*			fActiveWindow;
+			SATWindow*			fRestoringWindow;
+			int32				fPendingRestores;
 };
 
 

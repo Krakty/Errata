@@ -793,7 +793,9 @@ SATGroup::SATGroup()
 	fLinearSpec(new(std::nothrow) LinearSpec()),
 	fHorizontalTabsSorted(false),
 	fVerticalTabsSorted(false),
-	fActiveWindow(NULL)
+	fActiveWindow(NULL),
+	fRestoringWindow(NULL),
+	fPendingRestores(0)
 {
 }
 
@@ -912,6 +914,11 @@ SATGroup::RemoveWindow(SATWindow* window, bool stayBelowMouse)
 	if (!fSATWindowList.RemoveItem(window))
 		return false;
 
+	if (fActiveWindow == window)
+		fActiveWindow = NULL;
+	if (fRestoringWindow == window)
+		StartRestore(NULL, 0);
+
 	// We need the area a little bit longer because the area could hold the
 	// last reference to the group.
 	BReference<WindowArea> area = window->GetWindowArea();
@@ -952,6 +959,26 @@ void
 SATGroup::SetActiveWindow(SATWindow* window)
 {
 	fActiveWindow = window;
+}
+
+
+void
+SATGroup::StartRestore(SATWindow* window, int32 pending)
+{
+	fRestoringWindow = pending > 0 ? window : NULL;
+	fPendingRestores = pending > 0 ? pending : 0;
+}
+
+
+bool
+SATGroup::WindowRestored()
+{
+	if (fRestoringWindow == NULL)
+		return false;
+	if (--fPendingRestores > 0)
+		return false;
+	fRestoringWindow = NULL;
+	return true;
 }
 
 
