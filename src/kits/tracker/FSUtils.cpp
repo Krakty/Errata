@@ -1895,8 +1895,13 @@ MoveItem(BEntry* entry, BDirectory* destDir, BPoint* loc, uint32 moveMode,
 			// for "Move" the size for status is always 1 - since file
 			// size is irrelevant when simply moving to a new folder
 			loopControl->UpdateStatus(ref.name, ref, 1);
-			if (entry->IsDirectory())
+			// RecursiveMove() merges a folder into one of the same name in
+			// the destination; a caller that gave a new name to avoid that
+			// (moving to the Trash) wants the folder moved under that name.
+			if (entry->IsDirectory()
+				&& (newName == NULL || strcmp(newName, ref.name) == 0)) {
 				return RecursiveMove(entry, destDir, loopControl);
+			}
 
 			MoveError::FailOnError(entry->MoveTo(destDir, newName));
 		} else {
