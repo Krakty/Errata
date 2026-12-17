@@ -10,12 +10,16 @@
 	it is not allowed to use it any longer. Therefore the bitmap variable
 	is protected by a lock. Anytime it is going to be accessed, the object
 	must be locked.
+
+	A target counts the frames it really showed (drew, or handed to the
+	overlay) with FramePresented(); the consumer reports the count.
 */
 #ifndef VIDEO_TARGET_H
 #define VIDEO_TARGET_H
 
 
 #include <Locker.h>
+#include <SupportDefs.h>
 
 
 class BBitmap;
@@ -32,9 +36,16 @@ class VideoTarget {
 	virtual	void				SetBitmap(const BBitmap* bitmap);
 			const BBitmap*		GetBitmap() const;
 
+			int64				PresentedFrames() const;
+
  protected:
+			void				FramePresented();
+
 			BLocker				fBitmapLock;
 			const BBitmap* volatile	fBitmap;
+
+ private:
+			int64				fPresentedFrames;
 };
 
 #endif	// VIDEO_TARGET_H
