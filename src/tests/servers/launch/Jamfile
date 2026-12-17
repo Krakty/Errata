@@ -27,6 +27,13 @@ UnitTestLib liblaunch_daemontest.so :
 	: be network bnetapi shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+SubDirHdrs $(HAIKU_TOP) src servers launch ;
+
+SimpleTest RestartBackoffTest :
+	RestartBackoffTest.cpp
+	: [ TargetLibsupc++ ]
+;
+
 SimpleTest service_restart_backoff_test :
 	service_restart_backoff_test.cpp
 	: be [ TargetLibsupc++ ]
