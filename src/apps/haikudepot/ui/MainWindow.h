@@ -115,6 +115,9 @@ private:
 
 			void				_StartBulkLoad(bool force = false);
 			void				_BulkLoadCompleteReceived(status_t errorStatus);
+			void				_StartWatchingRepositories();
+			void				_ScheduleRepositoriesChanged();
+			void				_HandleRepositoriesChanged();
 
 			void				_NotifyWorkStatusClear();
 			void				_HandleWorkStatusClear();
@@ -216,6 +219,8 @@ private:
 								fPackageInfoListener;
 
 			BMessageRunner*		fIncrementViewCounterDelayedRunner;
+			BMessageRunner*		fRepositoriesChangedRunner;
+			bool				fWatchingRepositories;
 };
 
 
