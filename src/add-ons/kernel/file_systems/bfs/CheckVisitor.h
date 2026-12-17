@@ -14,6 +14,9 @@
 #include "FileSystemVisitor.h"
 
 
+class Vnode;
+
+
 class BlockAllocator;
 class BPlusTree;
 struct check_index;
@@ -39,6 +42,7 @@ public:
 
 	virtual status_t			VisitDirectoryEntry(Inode* inode,
 									Inode* parent, const char* treeName);
+	virtual bool				ShouldVisitAttributes(Inode* inode);
 	virtual status_t			VisitInode(Inode* inode, const char* treeName);
 
 	virtual status_t			OpenInodeFailed(status_t reason, ino_t id,
@@ -53,6 +57,9 @@ private:
 									BPlusTree* tree, Inode* inode,
 									const char* name);
 
+			bool				_IsStaleEntry(Inode* inode,
+									const char* localName);
+
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
 			void				_SetCheckBitmapAt(off_t block);
@@ -62,6 +69,18 @@ private:
 									const char* type);
 
 			size_t				_BitmapSize() const;
+
+			status_t			_FindOrphans(ino_t** _orphans, int32* _count);
+			status_t			_RecoverOrphans();
+			status_t			_RestoreOrphan(ino_t id, ino_t directoryID);
+			status_t			_OpenOrphan(ino_t id, Vnode& vnode,
+									Inode** _inode);
+			status_t			_ResetTree(ino_t id);
+			status_t			_WriteEmptyTree(Inode* raw, int32 nodeSize);
+			status_t			_LinkOrphan(Inode* directory, Inode* inode,
+									const char* name, bool rename);
+			status_t			_GetLostAndFound(Vnode& vnode,
+									Inode** _directory);
 
 			status_t			_PrepareIndices();
 			void				_FreeIndices();
@@ -73,6 +92,8 @@ private:
 
 			uint32*				fCheckBitmap;
 			uint32*				fChangedBitmap;
+			ino_t				fSkipInode;
+			int32				fRecoveredOrphans;
 };
 
 
