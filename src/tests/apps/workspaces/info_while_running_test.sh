@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #20147: "Workspaces -i" printed nothing (and still exited with 0)
 # when Workspaces was already running.
 #

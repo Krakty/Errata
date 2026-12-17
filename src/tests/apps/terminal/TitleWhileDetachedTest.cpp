@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	Ticket #3753: a title set by the shell (OSC 2) while its Terminal tab is

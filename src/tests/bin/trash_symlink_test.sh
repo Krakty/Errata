@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #19042: "trash" could not trash a symbolic link that points to a file
 # on another volume (e.g. /boot/system/bin/shutdown on packagefs): it looked
 # for the trash on the volume of the link's target, and failed with "No such

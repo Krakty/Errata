@@ -2,6 +2,7 @@
 #
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Tickets #18208 and #16906: with many people files, opening a Mail window
 # took many seconds to minutes. Every address pop-up menu rebuilt itself

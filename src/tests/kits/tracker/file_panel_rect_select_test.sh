@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19567: selecting files with a rubber band in an open panel
 # did not enable its Open button.

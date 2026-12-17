@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #17026: choosing "Empty Trash" again while the Trash was
 # being emptied started another "Preparing to empty Trash" operation each

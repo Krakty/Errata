@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	getaddrinfo() must order its results by RFC 6724 destination address

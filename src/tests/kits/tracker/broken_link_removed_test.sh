@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #17837: Tracker listed a broken symbolic link once more in
 # its broken link list every time an entry was created in the folder.

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # When debug_server killed a crashed team (action "kill", after a core file
 # or a report it wrote itself), the kernel's B_DEBUGGER_MESSAGE_TEAM_DELETED

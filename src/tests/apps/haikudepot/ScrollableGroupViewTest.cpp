@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, RenkuOS contributors.
  * All rights reserved. Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	The ratings of a package are RatingItemViews (a name, a context line

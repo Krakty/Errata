@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #20536: HaikuDepot's Repositories menu lists only the repositories
 # that HaikuDepotServer knows about; repositories added locally vanish from
 # it once the server's repository data has been processed.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #20363: a folder created from the Desktop context menu near
 # the bottom of the screen was placed where the menu window was moved to,

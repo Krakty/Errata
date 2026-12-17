@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Checks ParseDateWithTimeZone(), which the mail daemon uses to set the
  * "When" attribute of a received mail from its Date header (ticket #20440:

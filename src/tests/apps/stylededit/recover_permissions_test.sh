@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #19884: when the file of an open document was removed and the
 # user chose "Recover", StyledEdit wrote the file anew with the default
 # permissions, e.g. without the executable bit of a script.

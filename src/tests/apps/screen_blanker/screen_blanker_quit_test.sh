@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # screen_blanker crashed when it quit while running the Flurry screen saver:
 # it quit its window (deleting the saver's BGLView) before it stopped the

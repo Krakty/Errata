@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #9539: FileTypes did not let the user remove the recognition
 # rule of a type. Clearing the "Rule" text field and pressing Enter showed

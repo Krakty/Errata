@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * BMimeType::SetTo(Type()) (setmime does this) freed its type string
  * before copying it, so the type became garbage: "setmime -dump text/plain"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19822: the Desktop window pulsed every 20 ms forever after a
 # rubber band selection (or every 100 ms after a drag) on the Desktop, so a

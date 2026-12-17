@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Checks that the IMAP commands quote their string arguments as RFC 3501
  * (4.3) wants: a backslash or a double quote in a mailbox name, user name

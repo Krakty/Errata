@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #14917: while emptying the Trash, the status window showed
 # its item counts as sizes ("9.66 KiB of 19.53 KiB, 4.74 KiB/s" for 20000

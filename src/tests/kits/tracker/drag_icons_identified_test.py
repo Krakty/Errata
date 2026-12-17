@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #8542: dragging files that had no file type yet showed the
 # generic file icon in the drag image, although Tracker identifies the

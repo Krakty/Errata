@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19774: "Paste" in the context menu of a folder pasted into
 # the folder of the window, not into the folder that was clicked.

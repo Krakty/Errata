@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """A small POP3 server for testing the mail_daemon POP3 add-on and filters.
 
 It serves a fixed set of messages to any user name and password and logs

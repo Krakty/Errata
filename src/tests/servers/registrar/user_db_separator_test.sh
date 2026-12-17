@@ -2,6 +2,7 @@
 #
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Ticket #16611: the registrar wrote users and groups to /etc/passwd,
 # /etc/shadow and /etc/group without checking their fields. A ':' in a name,

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # HaikuPorts issue #12890: a global writable file (settings/...) that has no
 # SYS:PACKAGE attribute was never updated by package_daemon again, and every

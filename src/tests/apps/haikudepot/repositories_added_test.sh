@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #17417: a repository added while HaikuDepot runs (pkgman add-repo,
 # the Repositories preferences) only appeared in its Repositories menu, with
 # its packages, after a restart of HaikuDepot.

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19501: PoorMan read a request with a single recv() into a
 # 500 byte buffer and closed the connection without an answer when the

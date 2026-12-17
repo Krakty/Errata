@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #20462: Terminal ran "CSI > Ps m" (XTMODKEYS) and other sequences
 # with a "<", "=" or ">" prefix as if the prefix were not there, e.g.
 # "CSI > 4 ; 1 m" turned on underline and bold (SGR 4;1).

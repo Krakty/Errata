@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #20114: after the folder of an open document was renamed,
 # StyledEdit failed to save the document with "General system error": it
 # still used the folder's old name.

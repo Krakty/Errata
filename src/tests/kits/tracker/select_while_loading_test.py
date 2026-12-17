@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #16643: "Open Target Folder" (and anything else that opens a
 # folder and sends Tracker a 'Tsel' message) did not show the file asked for

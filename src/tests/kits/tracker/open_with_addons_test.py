@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #12859: the "Mark as Read" and "Mark as…" Tracker add-ons
 # (and "Label as…") were offered as applications in "Open with…" for an

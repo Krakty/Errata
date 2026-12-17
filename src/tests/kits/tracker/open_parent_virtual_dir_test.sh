@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #10003: with single window navigation, "Open parent" in one of
 # Deskbar's automatic folders (Applications, Preferences, ...) did nothing.

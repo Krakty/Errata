@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #11031: Tracker crashed in BPoseView::SelectPoses() when
 # files of the folder were removed while a rubber band selection was in

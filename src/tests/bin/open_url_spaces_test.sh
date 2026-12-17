@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #16405: "open" failed on a URL with spaces, as programs pass them
 # (e.g. an OAuth "scope=a b" parameter): BUrl rejected it, and open then
 # tried it as a file.

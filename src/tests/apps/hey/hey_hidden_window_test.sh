@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #15364: hey waited forever for a window that never answers (a
 # window that was created but never shown does not run its message loop).
 #

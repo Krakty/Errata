@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku tickets #7374 and #18491: the "Match header" incoming mail filter did
 # nothing. It only went on if the new mail file had an attribute called

@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Binaries built before get_cpu_info() became a macro around
  * _get_cpu_info_etc() call the exported get_cpu_info() symbol with an array

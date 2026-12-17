@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Checks that the default settings files that build_haiku_image put into a
 # built image carry the SYS:PACKAGE attribute (<name>-<version> of the package
 # they came from), which the package daemon needs to update them later

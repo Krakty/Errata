@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Regression test for #16681: closing the "Package problems" window while
 # package_daemon (or SoftwareUpdater) waits for an answer crashed the waiting
 # thread in ProblemWindow::Go(): QuitRequested() let the window quit and Go()

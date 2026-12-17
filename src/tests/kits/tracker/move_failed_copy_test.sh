@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #4860: runs MoveFailedCopyTest (from the current directory)
 # with a FAT volume as the destination. The FAT volume lives in a disk image

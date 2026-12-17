@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Regression test for #20067, #19766 and the panic of #19767: when packagefs
 # fails to add a node of a package that is being activated, it rolls the
 # package back. The rollback removed the nodes that were completely added,

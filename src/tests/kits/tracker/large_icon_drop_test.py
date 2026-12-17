@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19698: a file dragged from a folder shown with large icons
 # to the Desktop (32 x 32 icons) was not placed under the mouse: the offset

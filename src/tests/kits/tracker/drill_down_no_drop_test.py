@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #8934: when a dragged file was held over a folder until its
 # drill-down menu opened, moving the mouse over a menu item and then out of

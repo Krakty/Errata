@@ -2,6 +2,7 @@
 #
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Ticket #20518: a notification with a big icon (PowerStatus sends the bitmap
 # its translator gives it) was shown with the icon at its full size, making

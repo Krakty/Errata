@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, Haiku, Inc. All rights reserved.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #16339: when an application crashed while the shutdown asked
 # it to quit and the user chose "Save report" in the debug_server alert, the

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #19901: df printed its headings with ANSI bold sequences even when
 # its output was not a terminal, which garbled e.g. "watch df".
 #

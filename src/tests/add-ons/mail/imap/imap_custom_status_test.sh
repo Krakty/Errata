@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #16423: checking mail overwrote a custom MAIL:status ("Later")
 # of an IMAP message with "Read", and a message marked unread locally went

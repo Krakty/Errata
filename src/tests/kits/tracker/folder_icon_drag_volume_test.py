@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #6818: dragging the folder icon of a Tracker window (the
 # draggable icon at the right of its menu bar) to another volume moved the

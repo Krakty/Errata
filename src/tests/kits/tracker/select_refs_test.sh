@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #14912: Tracker's SelectRefs() ('Tsel' message) turned the
 # file name into a regular expression without escaping it, so asking for

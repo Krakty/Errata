@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Haiku ticket #10104: a package file that is moved out of the packages
  * directory while package_daemon is not running (stopped, or crashed) stays

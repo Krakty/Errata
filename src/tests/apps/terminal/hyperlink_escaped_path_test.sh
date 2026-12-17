@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 # Ticket #18820: with Command held, Terminal underlines paths under the
 # pointer as links, but not paths with shell escapes as "ls" prints them,
 # such as "/dir/foo-\[bar\]/baz".

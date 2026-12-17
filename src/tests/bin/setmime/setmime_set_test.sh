@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # setmime -set/-add/-force/-dump must work on the type given on the command
 # line. setmime passed BMimeType::Type() back to BMimeType::SetTo(), which

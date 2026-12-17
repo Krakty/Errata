@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #19314: applying a mode in the Screen preferences rewrote
 # ~/config/settings/kernel/drivers/vesa with only the "mode" line, dropping

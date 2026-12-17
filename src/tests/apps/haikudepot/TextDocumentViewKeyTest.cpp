@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, RenkuOS contributors.
  * All rights reserved. Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	Sends B_KEY_DOWN messages, as the input_server produces them, to a
