@@ -280,6 +280,15 @@ DHCPv6Client::_OpenSocket(uint32& ifIndex)
 		return -1;
 	}
 
+	// Each interface binds its own link-local address on UDP port 546.
+	int reuse = 1;
+	if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+		syslog(LOG_ERR, "dhcpv6 %s: SO_REUSEADDR: %s\n", Device(),
+			strerror(errno));
+		close(socket);
+		return -1;
+	}
+
 	sockaddr_in6 local;
 	memset(&local, 0, sizeof(local));
 	local.sin6_len = sizeof(local);
