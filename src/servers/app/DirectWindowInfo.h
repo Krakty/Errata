@@ -12,7 +12,7 @@
 
 #include <DirectWindowPrivate.h>
 
-class RenderingBuffer;
+#include "WindowBuffer.h"
 
 
 class DirectWindowInfo {
@@ -36,6 +36,7 @@ public:
 									area_id bitsArea = -1);
 
 			status_t			SetDrawingEnabled(bool enabled);
+			WindowBuffer&		DrawingBuffer() { return fDrawingBuffer; }
 
 			void				EnableFullScreen(const BRect& frame,
 									window_feel feel);
@@ -53,6 +54,7 @@ private:
 			sem_id				fAcknowledgeSem;
 			area_id				fBufferArea;
 			status_t			fSyncStatus;
+			WindowBuffer		fDrawingBuffer;
 
 			BRect				fOriginalFrame;
 			window_feel			fOriginalFeel;

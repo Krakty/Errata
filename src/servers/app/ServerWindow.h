@@ -107,6 +107,9 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			bool				NeedsDirectSampling() const
+									{ return fIsDirectlyAccessing
+										&& !fDirectFramesComplete; }
 			status_t			SetDirectDrawingEnabled(bool enabled);
 			void				PresentDirectFrame();
 
@@ -141,6 +144,7 @@ private:
 			void				_ResizeToFullScreen();
 			void				_SetDirectlyAccessesScreen(bool accesses);
 			void				_SetDirectPresented(bool presented);
+			status_t			_CompleteDirectFrame();
 			void				_PresentDirectFrame(bool stop);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);

@@ -58,8 +58,8 @@ static const int32 kMaxWobbleCells = 48;
 
 
 // Drawing engines use parallel access to the window buffer. Take exclusive
-// access while the helpers or texture uploads consume it. A direct client
-// writes outside the engine, so first wait for its STOP acknowledgement.
+// access during software composition or texture upload. For legacy direct
+// writers, first wait for the STOP acknowledgement.
 // Neither kind of writer needs to wait for the GPU presentation fence.
 class WindowBufferReader {
 public:
@@ -70,7 +70,7 @@ public:
 			fWindows.pop_back();
 			window->BufferInterface()->UnlockExclusiveAccess();
 			ServerWindow* server = window->ServerWindow();
-			if (server->IsDirectlyAccessing())
+			if (server->NeedsDirectSampling())
 				server->SetDirectDrawingEnabled(true);
 		}
 	}
@@ -78,7 +78,7 @@ public:
 	bool Acquire(Window* window)
 	{
 		ServerWindow* server = window->ServerWindow();
-		bool direct = server->IsDirectlyAccessing();
+		bool direct = server->NeedsDirectSampling();
 		if (direct && server->SetDirectDrawingEnabled(false) != B_OK)
 			return false;
 		if (!window->BufferInterface()->LockExclusiveAccess()) {
@@ -563,15 +563,14 @@ Compositor::_CompositeDamage(BRegion* present)
 		}
 	}
 
-	// A window with direct access draws to its buffer on its own, and doesn't
-	// say when: while it may, its contents are put on the screen every frame.
+	// Only poll direct writers that do not signal completed frames.
 	BRegion direct;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.FirstWindow(); window != NULL;
 			window = window->NextWindow(workspace)) {
 		if (!window->IsHidden()
-			&& window->ServerWindow()->IsDirectlyAccessing()) {
+			&& window->ServerWindow()->NeedsDirectSampling()) {
 			// We only hold the window lock for reading: use the region
 			// SetClipping() stored, not the lazily rebuilt one.
 			direct.Include(&window->CompositeContentRegion());

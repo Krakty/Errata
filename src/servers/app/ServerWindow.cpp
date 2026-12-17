@@ -1134,11 +1134,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		}
 		case AS_DIRECT_WINDOW_FRAME_COMPLETE:
 		{
-			// The window waits for the reply, and doesn't draw meanwhile:
-			// what it drew is shown whole, and from now on only then.
-			fDirectFramesComplete = true;
-			_PresentDirectFrame(false);
-			fLink.StartMessage(B_OK);
+			fLink.StartMessage(_CompleteDirectFrame());
 			fLink.Flush();
 			break;
 		}
@@ -4647,6 +4643,25 @@ ServerWindow::MakeWindow(BRect frame, const char* name,
 }
 
 
+// Both buffers have the same screen layout. Copy only the client's clip,
+// leaving the window decoration and any holes untouched.
+static void
+copy_direct_frame(const WindowBuffer& source, WindowBuffer& target,
+	const BRegion& clip)
+{
+	uint32 stride = source.BytesPerRow();
+	for (int32 i = 0; i < clip.CountRects(); i++) {
+		clipping_rect rect = clip.RectAtInt(i);
+		size_t bytes = (rect.right - rect.left + 1) * 4;
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			size_t offset = (size_t)y * stride + rect.left * 4;
+			memcpy((uint8*)target.Bits() + offset,
+				(const uint8*)source.Bits() + offset, bytes);
+		}
+	}
+}
+
+
 void
 ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 {
@@ -4676,9 +4691,22 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 			buffer->ScreenHeight() - 1));
 		clip.IntersectWith(&screen);
 
-		status = fDirectWindowInfo->SetState(
-			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			buffer, fWindow->Frame(), clip, buffer->Area());
+		if (fDirectFramesComplete) {
+			WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
+			drawing.SetScreenLayout(buffer->ScreenWidth(),
+				buffer->ScreenHeight());
+			if (drawing.SetFrame(fWindow->Frame()))
+				copy_direct_frame(*buffer, drawing, clip);
+			buffer = &drawing;
+		}
+
+		status = buffer->InitCheck();
+		if (status == B_OK) {
+			status = fDirectWindowInfo->SetState(
+				(direct_buffer_state)bufferState,
+				(direct_driver_state)driverState, buffer, fWindow->Frame(),
+				clip, buffer->Area());
+		}
 	} else if (buffer != NULL
 		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
 		// There is nothing to draw to yet: the buffer gets its layout when
@@ -4731,6 +4759,50 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		_SetDirectlyAccessesScreen(false);
 		_SetDirectPresented(false);
 	}
+}
+
+
+status_t
+ServerWindow::_CompleteDirectFrame()
+{
+	if (!fDirectWindowInfo.IsSet())
+		return B_BAD_TYPE;
+
+	const bool first = !fDirectFramesComplete;
+	if (first)
+		fDirectFramesComplete = true;
+	WindowBufferHWInterface* interface = fWindow->BufferInterface();
+	if (interface == NULL) {
+		_PresentDirectFrame(false);
+		return B_OK;
+	}
+	if (!fIsDirectlyAccessing)
+		return B_OK;
+
+	// The first frame is already in the window buffer. Remap the client
+	// once, while it waits for the reply. Even an unrelated repaint can
+	// then only sample completed pixels from the window buffer.
+	if (first) {
+		HandleDirectConnection(B_DIRECT_MODIFY | B_BUFFER_RESET);
+		if (!fDirectWindowInfo.IsSet())
+			return B_ERROR;
+	}
+
+	BRegion clip(fWindow->CompositeContentRegion());
+	BRegion bounds(interface->Buffer().Frame());
+	clip.IntersectWith(&bounds);
+	if (clip.CountRects() == 0)
+		return B_OK;
+
+	if (!interface->LockExclusiveAccess())
+		return B_ERROR;
+	if (!first) {
+		copy_direct_frame(fDirectWindowInfo->DrawingBuffer(),
+			*static_cast<WindowBuffer*>(interface->FrontBuffer()), clip);
+	}
+	interface->InvalidateRegion(clip);
+	interface->UnlockExclusiveAccess();
+	return B_OK;
 }
 
 
@@ -4905,6 +4977,9 @@ bool
 ServerWindow::_MessageNeedsAllWindowsLocked(uint32 code) const
 {
 	switch (code) {
+		case AS_DIRECT_WINDOW_FRAME_COMPLETE:
+			// Serialize the switch away from STOP/START with all readers.
+			return !fDirectFramesComplete;
 		case AS_SET_WINDOW_TITLE:
 		case AS_ADD_TO_SUBSET:
 		case AS_REMOVE_FROM_SUBSET:

@@ -438,12 +438,10 @@ BDirectWindow::IsFullScreen() const
 }
 
 
-/*!	Tells app_server that the window holds a whole new frame. Where
-	app_server shows what a direct window draws, rather than the window
-	drawing to the screen, it shows this frame before it returns: until a
-	window calls this the first time, app_server shows it once a refresh,
-	whatever it holds. Don't call it while holding what DirectConnected()
-	waits for: app_server may have to wait for that while showing it.
+/*!	Publishes a complete frame. On a composited desktop the server takes a
+	snapshot before replying. The first call can remap the drawing buffer
+	through DirectConnected(). Subsequent drawing is not published until the
+	next call. Never hold a lock needed by DirectConnected() while waiting.
 */
 status_t
 BDirectWindow::FrameComplete()
