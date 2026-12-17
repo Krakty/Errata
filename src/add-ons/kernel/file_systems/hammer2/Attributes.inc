@@ -105,6 +105,7 @@ GetAttr(fs_volume* fs, fs_vnode* vnode, const char* name, uint32 type,
 		delete handle;
 		return status;
 	}
+	value->pins++;
 	handle->node = value;
 	handle->flags = flags;
 	*cookie = handle;
@@ -128,8 +129,12 @@ OpenAttr(fs_volume* fs, fs_vnode* vnode, const char* name, int flags, void** coo
 
 
 static status_t
-FreeAttr(fs_volume*, fs_vnode*, void* cookie)
+FreeAttr(fs_volume* fs, fs_vnode*, void* cookie)
 {
+	Locked guard(fs);
+	Node& value = *((AttrCookie*)cookie)->node;
+	if (--value.pins == 0 && !value.inode.meta.nlinks)
+		guard.volume.dirty = true;
 	delete (AttrCookie*)cookie;
 	return B_OK;
 }

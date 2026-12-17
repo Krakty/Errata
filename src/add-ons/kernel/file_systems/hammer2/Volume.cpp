@@ -100,10 +100,40 @@ Barrier(int fd)
 #endif
 
 
+#if defined(__x86_64__) && !defined(HAMMER2_BOOT)
+static uint32_t
+HardwareCRC(const uint8_t* p, size_t size)
+{
+	Key crc = ~0U;
+	while (size >= 8) {
+		Key word;
+		memcpy(&word, p, 8);
+		asm("crc32q %1,%0" : "+r"(crc) : "r"(word));
+		p += 8;
+		size -= 8;
+	}
+	uint32_t tail = crc;
+	while (size--) {
+		asm("crc32b %1,%0" : "+r"(tail) : "rm"(*p));
+		p++;
+	}
+	return ~tail;
+}
+#endif
+
+
 static uint32_t
 CRC(const void* data, size_t size)
 {
 	const uint8_t* bytes = (const uint8_t*)data;
+#if defined(__x86_64__) && !defined(HAMMER2_BOOT)
+	if (size >= 128) {
+		uint32_t eax = 1, ebx, ecx, edx;
+		asm("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+		if (ecx & (1U << 20))
+			return HardwareCRC(bytes, size);
+	}
+#endif
 	uint32_t crc = ~0U;
 	while (size-- != 0) {
 		crc ^= *bytes++;
@@ -194,7 +224,10 @@ Volume::ReadBlock(const Ref& ref, void* buffer, size_t capacity)
 	if (bytes == 0 || bytes > capacity || offset > size - bytes
 		|| (offset & (bytes - 1)) != 0)
 		return B_BAD_DATA;
-	CHECK(ReadAt(fd, offset, buffer, bytes));
+	if (offset >= fBatchBase && offset + bytes <= fBatchBase + fBatchSize)
+		memcpy(buffer, fBatch + (offset - fBatchBase), bytes);
+	else
+		CHECK(ReadAt(fd, offset, buffer, bytes));
 	switch (HAMMER2_DEC_CHECK(ref.methods)) {
 		case HAMMER2_CHECK_NONE:
 		case HAMMER2_CHECK_DISABLED:
@@ -257,9 +290,25 @@ Refs::Remove(size_t index)
 }
 
 
+void
+Refs::Trim()
+{
+	if (capacity <= 16 || count > capacity / 4)
+		return;
+	size_t next = count > 8 ? 2 * count : 16;
+	Ref* smaller = (Ref*)realloc(items, next * sizeof(Ref));
+	if (smaller) {
+		items = smaller;
+		capacity = next;
+	}
+}
+
+
 Node::Node()
 	:
 	next(NULL),
+	hashNext(NULL),
+	pins(0),
 	cache(NULL),
 	dirty(false)
 {
@@ -303,13 +352,24 @@ Volume::Volume(int device, Key bytes)
 	:
 	fd(device),
 	size(bytes),
+	cursors(NULL),
 	readOnly(true),
 	dirty(false),
 	fSlot(0),
+	fMark(1),
 	fUsed(NULL),
+	fBatch(NULL),
+	fBatchBase(0),
+	fBatchSize(0),
+	fNext(NULL),
+	fLeaves(NULL),
+	fPinned(NULL),
 	fCursor(0),
 	fVisits(0)
 {
+	memset(&stats, 0, sizeof(stats));
+	memset(fChanged, 1, sizeof(fChanged));
+	memset(fNodes, 0, sizeof(fNodes));
 	memset(&header, 0, sizeof(header));
 	memset(fDedup, 0, sizeof(fDedup));
 }
@@ -323,11 +383,15 @@ Volume::~Volume()
 		delete node;
 	}
 	free(fUsed);
+	free(fBatch);
+	free(fLeaves);
+	free(fNext);
+	free(fPinned);
 }
 
 
 status_t
-Volume::_Collect(Refs& refs, const Ref* array, size_t count, int depth)
+Volume::_Collect(Node& node, const Ref* array, size_t count, int depth)
 {
 	if (depth > 16 || count > size / sizeof(Ref) - fVisits)
 		return B_BAD_DATA;
@@ -344,13 +408,16 @@ Volume::_Collect(Refs& refs, const Ref* array, size_t count, int depth)
 			if (!block.data)
 				return B_NO_MEMORY;
 			CHECK(ReadBlock(ref, block.data, bytes));
-			CHECK(_Collect(refs, (Ref*)block.data, bytes / sizeof(Ref), depth + 1));
+			Ref chain = ref;
+			chain.key = ref.data_off;
+			CHECK(node.chains.Insert(chain));
+			CHECK(_Collect(node, (Ref*)block.data, bytes / sizeof(Ref), depth + 1));
 		} else {
 			if (ref.type != HAMMER2_BREF_TYPE_INODE
 				&& ref.type != HAMMER2_BREF_TYPE_DATA
 				&& ref.type != HAMMER2_BREF_TYPE_DIRENT)
 				return B_BAD_DATA;
-			CHECK(refs.Insert(ref));
+			CHECK(node.refs.Insert(ref));
 		}
 	}
 	return B_OK;
@@ -371,7 +438,7 @@ Volume::Load(const Ref& ref, Node& node)
 		return m.size <= HAMMER2_EMBEDDED_BYTES && m.type != HAMMER2_OBJTYPE_DIRECTORY
 			? B_OK : B_BAD_DATA;
 	fVisits = 0;
-	return _Collect(node.refs, node.inode.u.blockset.blockref, HAMMER2_SET_COUNT, 0);
+	return _Collect(node, node.inode.u.blockset.blockref, HAMMER2_SET_COUNT, 0);
 }
 
 
@@ -448,7 +515,7 @@ Volume::_Mark(const Ref& ref, int depth, bool checkData)
 		|| (offset % kGiB) < HAMMER2_ZONE_SEG || offset < header.aux_end)
 		return B_BAD_DATA;
 	for (size_t i = 0; i < bytes; i += kUnit)
-		fUsed[(offset + i) / kUnit] = 1;
+		fUsed[(offset + i) / kUnit] |= fMark;
 	if (ref.type == HAMMER2_BREF_TYPE_DATA || ref.type == HAMMER2_BREF_TYPE_DIRENT) {
 		if (!checkData)
 			return B_OK;
@@ -490,6 +557,7 @@ Volume::_Map(bool checkData)
 		return B_NO_MEMORY;
 	}
 	fVisits = 0;
+	fMark = 1 << fSlot;
 	for (Key i = 0; i < size; i += kUnit) {
 		if (i < header.allocator_beg || i % kGiB < HAMMER2_ZONE_SEG)
 			fUsed[i / kUnit] = 1;
@@ -503,9 +571,156 @@ Volume::_Map(bool checkData)
 		}
 	}
 	free(previous);
+	// Native fsck walks every surviving volume header. Retain each slot's
+	// reachable blocks until that slot has been safely replaced. A damaged
+	// older copy must not prevent mounting a verified newer root.
+	if (!readOnly) {
+		Buffer block;
+		if (!block.data)
+			return B_NO_MEMORY;
+		for (unsigned i = 0; i < HAMMER2_NUM_VOLHDRS; i++) {
+			Key offset = i * HAMMER2_ZONE_BYTES64;
+			Header& old = *(Header*)block.data;
+			if (i == fSlot || offset + kBlock > size
+				|| ReadAt(fd, offset, &old, sizeof(old)) != B_OK
+				|| old.magic != header.magic || old.volu_size != size
+				|| memcmp(&old.fsid, &header.fsid, sizeof(old.fsid))
+				|| CRC(&old, kBlock - 4) != old.icrc_volheader)
+				continue;
+			fMark = 1 << i;
+			fVisits = 0;
+			for (unsigned j = 0; j < HAMMER2_SET_COUNT; j++) {
+				status_t status = _Mark(old.sroot_blockset.blockref[j], 0, false);
+				if (status != B_OK && status != B_BAD_DATA)
+					return status;
+			}
+		}
+	}
+	fMark = 1;
 	memset(fDedup, 0, sizeof(fDedup));
 	fCursor = 0;
 	return B_OK;
+}
+
+
+// The mounted PFS is mutable. All other roots (including snapshots) are
+// immutable while mounted. Record their allocation units once, separately
+// from the working allocation map. Sub-unit sharing is conservative.
+static const size_t kBatchSize = 1024 * 1024;
+
+
+status_t
+Volume::TrackMount()
+{
+	if (readOnly)
+		return B_OK;
+	fNext = (uint8_t*)malloc(size / kUnit);
+	fPinned = (uint8_t*)calloc(size / kUnit, 1);
+	fBatch = (uint8_t*)malloc(kBatchSize);
+	fLeaves = (Ref*)calloc(256, sizeof(Ref));
+	if (!fNext || !fPinned || !fBatch || !fLeaves)
+		return B_NO_MEMORY;
+	for (Key pos = 0; pos < size; pos += kUnit) {
+		if (pos < header.allocator_beg || pos % kGiB < HAMMER2_ZONE_SEG)
+			fPinned[pos / kUnit] = 1;
+	}
+	uint8_t* saved = fUsed;
+	fUsed = fPinned;
+	fVisits = 0;
+	status_t result = B_OK;
+	for (size_t i = 0; i < super.refs.count; i++) {
+		if (super.refs.items[i].key == root.inode.meta.name_key)
+			continue;
+		result = _Mark(super.refs.items[i], 0, false);
+		if (result != B_OK)
+			break;
+	}
+	fUsed = saved;
+	return result;
+}
+
+
+void
+Volume::_Trace(const Ref& ref)
+{
+	if (!ref.data_off)
+		return;
+	Key pos = ref.data_off & HAMMER2_OFF_MASK;
+	size_t bytes = PhysicalSize(ref);
+	for (size_t i = 0; i < bytes; i += kUnit)
+		fNext[(pos + i) / kUnit] = 1;
+}
+
+
+// LoadNodes has materialized the active PFS before saving the indexes.
+// Mark the newly packed chains, file data, external names and open orphans.
+// The allocator may not reuse any retired unit until both barriers succeed.
+void
+Volume::_TraceTree()
+{
+	memcpy(fNext, fPinned, size / kUnit);
+	_Trace(header.sroot_blockset.blockref[0]);
+	for (Node* cursor = cursors; cursor; cursor = cursor->next) {
+		for (size_t i = 0; i < cursor->refs.count; i++)
+			_Trace(cursor->refs.items[i]);
+	}
+	for (Node* node = &super; node; node = node == &super ? &root : node->next) {
+		if (!node->inode.meta.nlinks && !node->pins)
+			continue;
+		for (size_t i = 0; i < node->chains.count; i++)
+			_Trace(node->chains.items[i]);
+		for (size_t i = 0; i < node->refs.count; i++)
+			_Trace(node->refs.items[i]);
+	}
+	// Bit 7 is a provisional allocation, bits 0..3 identify header slots.
+	// The current transaction has one byte (0 or 1) per allocation unit.
+	Key slot = Key(1) << _NextSlot();
+	Key mask = (15 ^ slot) * 0x0101010101010101ULL;
+	for (size_t i = 0; i < size / kUnit; i += sizeof(Key)) {
+		Key live, prior;
+		memcpy(&live, fNext + i, sizeof(Key));
+		memcpy(&prior, fUsed + i, sizeof(Key));
+		live = live * slot | (prior & mask);
+		memcpy(fNext + i, &live, sizeof(Key));
+	}
+}
+
+
+void
+Volume::Prune()
+{
+	root.refs.Trim();
+	Node** link = &root.next;
+	while (*link) {
+		Node* node = *link;
+		if (node->pins || node->inode.meta.nlinks || node->dirty) {
+			node->refs.Trim();
+			node->chains.Trim();
+			link = &node->next;
+			continue;
+		}
+		*link = node->next;
+		Node** hash = &fNodes[node->inode.meta.inum % 1024];
+		while (*hash != node)
+			hash = &(*hash)->hashNext;
+		*hash = node->hashNext;
+		delete node;
+	}
+}
+
+
+size_t
+Volume::CacheSize() const
+{
+	size_t bytes = sizeof(*this) + (fPinned ? 3 : 1) * (size / kUnit);
+	if (fBatch)
+		bytes += kBatchSize + 256 * sizeof(Ref);
+	for (const Node* node = &super; node; node = node == &super ? &root : node->next) {
+		if (node != &root && node != &super)
+			bytes += sizeof(Node);
+		bytes += (node->refs.capacity + node->chains.capacity) * sizeof(Ref);
+	}
+	return bytes;
 }
 
 
@@ -540,7 +755,7 @@ Volume::_CheckMap(const Ref& ref, int depth)
 			if (pos < header.allocator_beg || pos % kGiB < HAMMER2_ZONE_SEG)
 				continue;
 			Key pair = maps[j / 256].bitmapq[j / 32 % 8] >> (2 * (j % 32));
-			if (fUsed[pos / kUnit] && !(pair & 3))
+			if ((fUsed[pos / kUnit] & (1 << fSlot)) && !(pair & 3))
 				return B_BAD_DATA;
 		}
 	}
@@ -565,42 +780,79 @@ Volume::Check(bool reclaim)
 
 
 status_t
+Volume::_Drain()
+{
+	if (fBatchSize == 0)
+		return B_OK;
+	Key start = Now();
+	CHECK(WriteAt(fd, fBatchBase, fBatch, fBatchSize));
+	stats.writeTime += Now() - start;
+	stats.writes++;
+	fBatchSize = 0;
+	return B_OK;
+}
+
+
+status_t
 Volume::_Allocate(Ref& ref, const void* data, unsigned radix)
 {
 	if (readOnly)
 		return B_READ_ONLY_DEVICE;
 	size_t bytes = size_t(1) << radix;
-	size_t units = (bytes + kUnit - 1) / kUnit;
 	size_t limit = size / kUnit;
-	for (size_t scanned = 0; scanned < limit; scanned += units) {
-		fCursor = ((fCursor + units - 1) & ~(units - 1)) % limit;
-		size_t index = fCursor;
-		fCursor += units;
-		size_t i = 0;
-		while (i < units && fUsed[index + i] == 0)
-			i++;
-		if (i != units)
-			continue;
-		Key pos = Key(index) * kUnit;
-		CHECK(WriteAt(fd, pos, data, bytes));
-		memset(fUsed + index, 1, units);
-		ref.data_off = pos | radix;
-		ref.vradix = radix;
-		ref.copyid = HAMMER2_COPYID_LOCAL;
-		ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_XXHASH64)
-			| HAMMER2_DEC_COMP(ref.methods);
-		ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
-		ref.check.xxhash64.value = XXH64(data, bytes, kSeed);
-		return B_OK;
+	// Suballocate the remainder of the last reserved allocation unit.
+	// Never append to a unit after it has been written to the device.
+	Key end = fBatchBase + fBatchSize;
+	Key pos = (end + bytes - 1) & ~(Key(bytes) - 1);
+	bool tail = fBatchSize && pos + bytes <= fCursor * kUnit
+		&& pos + bytes <= fBatchBase + kBatchSize;
+	if (!tail) {
+		size_t units = (bytes + kUnit - 1) / kUnit;
+		size_t scanned = 0;
+		for (; scanned < limit; scanned += units) {
+			fCursor = ((fCursor + units - 1) & ~(units - 1)) % limit;
+			size_t index = fCursor;
+			fCursor += units;
+			size_t i = 0;
+			while (i < units && fUsed[index + i] == 0)
+				i++;
+			if (i != units)
+				continue;
+			pos = Key(index) * kUnit;
+			if (fBatchSize && (pos != ((end + kUnit - 1) & ~Key(kUnit - 1))
+				|| pos + bytes > fBatchBase + kBatchSize))
+				CHECK(_Drain());
+			memset(fUsed + index, 0x80, units);
+			fChanged[pos / kGiB] = true;
+			break;
+		}
+		if (scanned >= limit)
+			return B_DEVICE_FULL;
 	}
-	return B_DEVICE_FULL;
+	if (fBatch) {
+		if (!fBatchSize)
+			fBatchBase = pos;
+		size_t offset = pos - fBatchBase;
+		memset(fBatch + fBatchSize, 0, offset - fBatchSize);
+		memcpy(fBatch + offset, data, bytes);
+		fBatchSize = offset + bytes;
+	} else
+		CHECK(WriteAt(fd, pos, data, bytes));
+	ref.data_off = pos | radix;
+	ref.vradix = radix;
+	ref.copyid = HAMMER2_COPYID_LOCAL;
+	ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_XXHASH64)
+		| HAMMER2_DEC_COMP(ref.methods);
+	ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
+	ref.check.xxhash64.value = XXH64(data, bytes, kSeed);
+	return B_OK;
 }
 
 
 // Split a sorted range on the highest differing bit. Each indirect block
 // describes a disjoint aligned interval of keys, including sparse holes.
 status_t
-Volume::_Pack(Ref* target, const Ref* refs, size_t count, int depth)
+Volume::_Pack(Node& node, Ref* target, const Ref* refs, size_t count, int depth)
 {
 	if (depth > 16)
 		return B_BAD_DATA;
@@ -627,13 +879,16 @@ Volume::_Pack(Ref* target, const Ref* refs, size_t count, int depth)
 		Buffer block(HAMMER2_IND_BYTES_NOM);
 		if (!block.data)
 			return B_NO_MEMORY;
-		CHECK(_Pack((Ref*)block.data, begin, length, depth + 1));
+		CHECK(_Pack(node, (Ref*)block.data, begin, length, depth + 1));
 		Ref& ref = target[side];
 		ref.type = HAMMER2_BREF_TYPE_INDIRECT;
 		ref.key = begin->key & mask;
 		ref.keybits = bit;
 		ref.leaf_count = length > 65535 ? 65535 : length;
 		CHECK(_Allocate(ref, block.data, HAMMER2_IND_RADIX_NOM));
+		Ref chain = ref;
+		chain.key = ref.data_off;
+		CHECK(node.chains.Insert(chain));
 	}
 	return B_OK;
 }
@@ -642,9 +897,10 @@ Volume::_Pack(Ref* target, const Ref* refs, size_t count, int depth)
 status_t
 Volume::_Save(Node& node, Key key, Ref& ref)
 {
+	node.chains.count = 0;
 	if (!(node.inode.meta.op_flags & HAMMER2_OPFLAG_DIRECTDATA)) {
 		memset(&node.inode.u, 0, sizeof(node.inode.u));
-		CHECK(_Pack(node.inode.u.blockset.blockref, node.refs.items,
+		CHECK(_Pack(node, node.inode.u.blockset.blockref, node.refs.items,
 			node.refs.count, 0));
 	}
 	Ref result = {};
@@ -674,10 +930,18 @@ Volume::_WriteMap()
 		memset(leaves.data, 0, mapBytes);
 		hammer2_bmap_data* maps = (hammer2_bmap_data*)leaves.data;
 		Ref& ref = array[zone / kGiB];
+		size_t start = zone / kUnit;
+		size_t count = (size - zone < kGiB ? size - zone : kGiB) / kUnit;
+		if (fLeaves && !fChanged[zone / kGiB]
+			&& !memcmp(fUsed + start, fNext + start, count)) {
+			ref = fLeaves[zone / kGiB];
+			available += ref.check.freemap.avail;
+			continue;
+		}
 		for (size_t j = 0; j < kGiB / kUnit; j++) {
 			Key pos = zone + j * kUnit;
 			hammer2_bmap_data& map = maps[j / 256];
-			if (pos >= size || fUsed[pos / kUnit])
+			if (pos >= size || (fNext ? fNext : fUsed)[pos / kUnit])
 				map.bitmapq[j / 32 % 8] |= Key(3) << (2 * (j % 32));
 			else {
 				map.avail += kUnit;
@@ -691,11 +955,20 @@ Volume::_WriteMap()
 		ref.methods = HAMMER2_ENC_CHECK(HAMMER2_CHECK_FREEMAP);
 		ref.copyid = HAMMER2_COPYID_LOCAL;
 		ref.vradix = 15;
-		ref.data_off = (zone + base) | 15;
+		// An unchanged leaf can survive many header rotations.
+		Key location = zone + base;
+		if (fLeaves && fLeaves[zone / kGiB].data_off) {
+			Key last = (fLeaves[zone / kGiB].data_off & HAMMER2_OFF_MASK) - zone;
+			unsigned next = (last / kBlock / HAMMER2_ZONE_FREEMAP_INC + 1)
+				% HAMMER2_NFREEMAPS;
+			location = zone + (HAMMER2_ZONE_FREEMAP_00
+				+ next * HAMMER2_ZONE_FREEMAP_INC) * kBlock;
+		}
+		ref.data_off = location | 15;
 		ref.modify_tid = ref.mirror_tid = header.modify_tid + 1;
 		ref.check.freemap.bigmask = ~0U;
 		ref.check.freemap.icrc32 = CRC(leaves.data, mapBytes);
-		CHECK(WriteAt(fd, zone + base, leaves.data, mapBytes));
+		CHECK(WriteAt(fd, location, leaves.data, mapBytes));
 	}
 	hammer2_blockset_t set = {};
 	if (size <= 4 * kGiB)
@@ -714,27 +987,48 @@ Volume::_WriteMap()
 		ref.check.freemap.icrc32 = CRC(nodes.data, mapBytes);
 		CHECK(WriteAt(fd, base + kBlock, nodes.data, mapBytes));
 	}
+	if (fLeaves)
+		memcpy(fLeaves, array, mapBytes);
 	header.freemap_blockset = set;
 	header.allocator_free = available;
 	return B_OK;
 }
 
 
+unsigned
+Volume::_NextSlot() const
+{
+	unsigned slots = (size + HAMMER2_ZONE_BYTES64 - 1) / HAMMER2_ZONE_BYTES64;
+	if (slots > HAMMER2_NUM_VOLHDRS)
+		slots = HAMMER2_NUM_VOLHDRS;
+	return (fSlot + 1) % slots;
+}
+
+
 status_t
 Volume::_Commit()
 {
+	CHECK(_Drain());
+	Key start = Now();
 	CHECK(_WriteMap());
+	stats.mapTime += Now() - start;
+	start = Now();
 	CHECK(Barrier(fd));
+	stats.barrierTime += Now() - start;
+	start = Now();
 	header.freemap_tid = ++header.modify_tid;
 	header.icrc_sects[6] = CRC(&header.sroot_blockset, 512);
 	header.icrc_sects[7] = CRC(&header, 508);
 	header.icrc_volheader = CRC(&header, kBlock - 4);
-	unsigned slots = (size + HAMMER2_ZONE_BYTES64 - 1) / HAMMER2_ZONE_BYTES64;
-	if (slots > HAMMER2_NUM_VOLHDRS)
-		slots = HAMMER2_NUM_VOLHDRS;
-	fSlot = (fSlot + 1) % slots;
+	fSlot = _NextSlot();
 	CHECK(WriteAt(fd, fSlot * HAMMER2_ZONE_BYTES64, &header, sizeof(header)));
-	return Barrier(fd);
+	stats.headerTime += Now() - start;
+	start = Now();
+	CHECK(Barrier(fd));
+	stats.barrierTime += Now() - start;
+	memset(fChanged, 0, sizeof(fChanged));
+	stats.commits++;
+	return B_OK;
 }
 
 
@@ -770,9 +1064,19 @@ Volume::Sync()
 	else
 		CHECK(super.refs.Insert(ref));
 	CHECK(_Save(super, 0, header.sroot_blockset.blockref[0]));
+	if (fNext)
+		_TraceTree();
 	CHECK(_Commit());
+	if (fNext) {
+		uint8_t* old = fUsed;
+		fUsed = fNext;
+		fNext = old;
+		memset(fDedup, 0, sizeof(fDedup));
+	}
 	for (Node* node = &root; node; node = node->next)
 		node->dirty = false;
+	if (fNext)
+		Prune();
 	dirty = false;
 	return B_OK;
 }
@@ -824,12 +1128,27 @@ Volume::Format(const char* label)
 #endif
 
 
+void
+Volume::_Cache(Node* node)
+{
+	size_t bucket = node->inode.meta.inum % 1024;
+	node->hashNext = fNodes[bucket];
+	fNodes[bucket] = node;
+	node->next = root.next;
+	root.next = node;
+}
+
+
 status_t
 Volume::GetNode(Key id, Node*& node)
 {
 	if (!id || id >= HAMMER2_DIRHASH_VISIBLE)
 		return B_ENTRY_NOT_FOUND;
-	for (node = &root; node; node = node->next) {
+	if (id == root.inode.meta.inum) {
+		node = &root;
+		return B_OK;
+	}
+	for (node = fNodes[id % 1024]; node; node = node->hashNext) {
 		if (node->inode.meta.inum == id)
 			return B_OK;
 	}
@@ -845,8 +1164,7 @@ Volume::GetNode(Key id, Node*& node)
 		node = NULL;
 		return result == B_OK ? B_BAD_DATA : result;
 	}
-	node->next = root.next;
-	root.next = node;
+	_Cache(node);
 	return B_OK;
 }
 
@@ -885,8 +1203,7 @@ Volume::Directory(Node& owner, bool indices, bool create, Node*& dir)
 	dir->Init(id, m.inum, indices ? "indices" : "attributes",
 		HAMMER2_OBJTYPE_DIRECTORY, 0700);
 	dir->inode.meta.reservedD8 = tag;
-	dir->next = root.next;
-	root.next = dir;
+	_Cache(dir);
 	root.inode.meta.pfs_inum++;
 	m.reservedD8 = kOwner;
 	m.reservedE8[word] = id;
@@ -938,7 +1255,7 @@ Volume::DropAttributes(Node& owner)
 
 
 status_t
-Volume::EntryName(const Ref& ref, char* buffer)
+Volume::EntryName(const Ref& ref, char* buffer, bool metadata)
 {
 	size_t length = ref.embed.dirent.namlen;
 	if (ref.type != HAMMER2_BREF_TYPE_DIRENT || !length || length > 255)
@@ -953,7 +1270,8 @@ Volume::EntryName(const Ref& ref, char* buffer)
 		memcpy(buffer, name.data, length);
 	}
 	buffer[length] = 0;
-	return strlen(buffer) == length && !strchr(buffer, '/') ? B_OK : B_BAD_DATA;
+	return strlen(buffer) == length && (metadata || !strchr(buffer, '/'))
+		? B_OK : B_BAD_DATA;
 }
 
 
@@ -965,7 +1283,7 @@ Volume::Lookup(Node& dir, const char* name, size_t& index)
 	while (index < dir.refs.count
 		&& (dir.refs.items[index].key & ~HAMMER2_DIRHASH_LOMASK) == key) {
 		char found[256];
-		CHECK(EntryName(dir.refs.items[index], found));
+		CHECK(EntryName(dir.refs.items[index], found, dir.IsMetadataDir()));
 		if (strcmp(found, name) == 0)
 			return B_OK;
 		index++;
@@ -981,7 +1299,9 @@ Volume::Link(Node& dir, const char* name, Node& node)
 	if (readOnly)
 		return B_READ_ONLY_DEVICE;
 	size_t length = strlen(name);
-	if (length == 0 || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+	// Tracker uses names such as "_trk/qrylastchange" for private metadata.
+	if (length == 0 || (!dir.IsMetadataDir() && strchr(name, '/'))
+		|| !strcmp(name, ".") || !strcmp(name, ".."))
 		return B_BAD_VALUE;
 	if (length > 255)
 		return B_NAME_TOO_LONG;
@@ -1046,8 +1366,7 @@ Volume::Create(Node& dir, const char* name, int type, int mode, Node*& node)
 		return result;
 	}
 	root.inode.meta.pfs_inum++;
-	node->next = root.next;
-	root.next = node;
+	_Cache(node);
 	return B_OK;
 }
 #endif

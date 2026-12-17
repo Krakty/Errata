@@ -30,7 +30,7 @@ main(int argc, char** argv)
 			mime, sizeof(mime)) == sizeof(mime));
 		assert(fs_write_attr(fd, "data", B_RAW_TYPE, 0, sPattern,
 			sizeof(sPattern)) == sizeof(sPattern));
-		int attr = fs_fopen_attr(fd, "number", B_INT32_TYPE, O_CREAT | O_RDWR);
+		int attr = fs_fopen_attr(fd, "_trk/qrylastchange", B_INT32_TYPE, O_CREAT | O_RDWR);
 		int32 number = 159;
 		assert(attr >= 0 && write(attr, &number, sizeof(number)) == sizeof(number));
 		assert(fs_close_attr(attr) == 0);
@@ -47,7 +47,7 @@ main(int argc, char** argv)
 	assert(fs_read_attr(fd, "data", B_RAW_TYPE, 0, sCopy, sizeof(sCopy))
 		== sizeof(sCopy) && memcmp(sPattern, sCopy, sizeof(sCopy)) == 0);
 	int32 number = 0;
-	assert(fs_read_attr(fd, "number", B_INT32_TYPE, 0, &number, sizeof(number))
+	assert(fs_read_attr(fd, "_trk/qrylastchange", B_INT32_TYPE, 0, &number, sizeof(number))
 		== sizeof(number) && number == 159);
 	DIR* dir = fs_fopen_attr_dir(fd);
 	assert(dir);
@@ -60,8 +60,8 @@ main(int argc, char** argv)
 	}
 	assert(fs_close_attr_dir(dir) == 0);
 	if (!create) {
-		assert(fs_remove_attr(fd, "number") == 0);
-		assert(fs_stat_attr(fd, "number", &info) != 0);
+		assert(fs_remove_attr(fd, "_trk/qrylastchange") == 0);
+		assert(fs_stat_attr(fd, "_trk/qrylastchange", &info) != 0);
 	}
 	close(fd);
 	printf("%s verified MIME, int32, 150001 bytes, hard link and attribute iteration\n",
