@@ -64,6 +64,9 @@ protected:
 	virtual	void				Cleanup(status_t jobResult);
 
 private:
+			status_t			_CheckFreeSpace(off_t bytesNeeded);
+
+private:
 			BString				fFileURL;
 			BEntry				fTargetEntry;
 			BFile				fTargetFile;
@@ -75,6 +78,7 @@ private:
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 			BUrlRequest*			fUrlRequest;
 			off_t				fResumeOffset;
+			bool				fNoSpace;
 #endif
 };
 
