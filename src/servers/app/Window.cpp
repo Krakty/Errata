@@ -2272,11 +2272,25 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	link.Attach<BPoint>(fFrame.LeftTop());
 	link.Attach<float>(fFrame.Width());
 	link.Attach<float>(fFrame.Height());
-	// find and attach all views that intersect with
-	// the dirty region
-	fTopView->AddTokensForViewsInRegion(link, *dirty, &fContentRegion);
-	// mark the end of the token "list"
-	link.Attach<int32>(B_NULL_TOKEN);
+	// find and attach all views that intersect with the dirty region, as
+	// a count and one block: attached one by one, thousands of views
+	// overflowed the link buffer and the client never got its reply
+	std::vector<ViewUpdateInfo> infos;
+	try {
+		fTopView->AddTokensForViewsInRegion(infos, *dirty, &fContentRegion);
+	} catch (std::bad_alloc&) {
+		infos.clear();
+	}
+	int32 count = (int32)infos.size();
+	int32 transferCount = view_update_info_transfer_count(count);
+	try {
+		infos.resize(transferCount);
+	} catch (std::bad_alloc&) {
+		count = transferCount = 0;
+	}
+	link.Attach<int32>(count);
+	if (count > 0)
+		link.Attach(infos.data(), transferCount * sizeof(ViewUpdateInfo));
 	link.Flush();
 
 	// suppress back to front buffer copies in the drawing engine
