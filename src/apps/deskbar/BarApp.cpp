@@ -740,17 +740,39 @@ TBarApp::MessageReceived(BMessage* message)
 }
 
 
+/*static*/ status_t
+TBarApp::_LaunchThread(void* data)
+{
+	BMessage* refs = (BMessage*)data;
+	TrackerLaunch(refs, false);
+	delete refs;
+	return B_OK;
+}
+
+
 void
 TBarApp::RefsReceived(BMessage* refs)
 {
 	entry_ref ref;
 	for (int32 i = 0; refs->FindRef("refs", i, &ref) == B_OK; i++) {
-		BMessage refsReceived(B_REFS_RECEIVED);
-		refsReceived.AddRef("refs", &ref);
-
 		BEntry entry(&ref);
-		if (!entry.IsDirectory())
-			TrackerLaunch(&refsReceived, false);
+		if (entry.IsDirectory())
+			continue;
+
+		BMessage* refsReceived = new(std::nothrow) BMessage(B_REFS_RECEIVED);
+		if (refsReceived == NULL)
+			continue;
+		refsReceived->AddRef("refs", &ref);
+
+		// Launch on a thread of its own: if the launch fails, TrackerLaunch()
+		// shows an alert and waits for it, and the Deskbar must keep running
+		// meanwhile (it would launch nothing else until the alert is closed).
+		thread_id thread = spawn_thread(&_LaunchThread, "launch",
+			B_NORMAL_PRIORITY, refsReceived);
+		if (thread >= 0)
+			resume_thread(thread);
+		else
+			_LaunchThread(refsReceived);
 	}
 }
 

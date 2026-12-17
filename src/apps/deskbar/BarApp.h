@@ -161,6 +161,7 @@ public:
 										bool minimized = false);
 
 private:
+	static	status_t				_LaunchThread(void* data);
 			void					AddTeam(team_id team, uint32 flags,
 										const char* sig, entry_ref*);
 			void					RemoveTeam(team_id);
