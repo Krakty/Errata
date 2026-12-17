@@ -66,7 +66,7 @@ private:
 };
 
 
-extern BTokenSpace& gDefaultTokens;
+extern BTokenSpace gDefaultTokens;
 
 
 }	// namespace BPrivate

@@ -14,24 +14,10 @@
 #include <PthreadMutexLocker.h>
 
 
-#include <new>
-
-
 namespace BPrivate {
 
-// The default token space - all handlers will go into that one. Like the
-// looper list (see LooperList.cpp) it must stay usable while a team exits:
-// loopers in other threads and fini functions still look up their handlers
-// after exit() ran the static destructors. So it lives in static storage and
-// is never destroyed.
-// A union instead of alignas(), which gcc2 (x86_gcc2) does not know.
-static union {
-	char		data[sizeof(BTokenSpace)];
-	double		alignDouble;
-	int64		alignInt64;
-	void*		alignPointer;
-} sDefaultTokensStorage;
-BTokenSpace& gDefaultTokens = *new(sDefaultTokensStorage.data) BTokenSpace;
+BTokenSpace gDefaultTokens;
+	// the default token space - all handlers will go into that one
 
 
 static int32
