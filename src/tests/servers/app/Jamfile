@@ -7,6 +7,11 @@ SimpleTest app_server_debug :
 	: be
 ;
 
+SimpleTest port_exhaustion_window_test :
+	port_exhaustion_window_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test
