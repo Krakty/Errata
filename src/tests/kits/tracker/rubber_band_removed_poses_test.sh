@@ -7,23 +7,17 @@
 # files of the folder were removed while a rubber band selection was in
 # progress (the selection kept pose indices that were no longer valid).
 #
-# This test runs on the host of a QEMU guest: it drives the guest's mouse
-# through the QEMU monitor (a PS/2 mouse with Haiku's default speed and
-# acceleration, 1280x800 screen) and the guest through ssh.
+# This test runs on the host of a QEMU guest: it drives the guest's keyboard
+# and USB tablet through QMP (qmp_input.py, absolute positions on a 1280x800
+# screen) and the guest through ssh. The guest needs a usb-tablet and a QMP
+# socket.
 #
-# Usage: rubber_band_removed_poses_test.sh <QEMU monitor socket> <ssh command...>
-#   e.g. rubber_band_removed_poses_test.sh guest/monitor ssh -p 2222 user@host
-monitor=$1
+# Usage: rubber_band_removed_poses_test.sh <QMP socket> <ssh command...>
+#   e.g. rubber_band_removed_poses_test.sh guest/qmp ssh -p 2222 user@host
+qmp=$1
 shift
 ssh=("$@")
-
-mon() { echo "$1" | socat - UNIX-CONNECT:"$monitor" > /dev/null; }
-steps() {
-	for ((i = 0; i < $1; i++)); do
-		mon "mouse_move $2 $3"
-		sleep 0.02
-	done
-}
+input() { python3 "$(dirname "$0")/qmp_input.py" "$qmp" "$@"; }
 
 dir=/boot/home/rubber_band_test
 "${ssh[@]}" "rm -rf $dir; mkdir $dir; cd $dir;
@@ -36,34 +30,27 @@ tracker_team() {
 team=$(tracker_team)
 sleep 1
 
-# Switch to list view and move the mouse to the top left corner.
-mon "sendkey alt-3"
-sleep 1
-steps 20 -100 -100
-
-# Start a rubber band at the right of the rows near the bottom of the window
-# and drag it up and left over the rows f05 to f30.
-steps 83 4 4
-steps 16 0 4
-mon "mouse_button 1"
-sleep 0.2
-steps 75 0 -4
-steps 42 -4 0
+# Switch to list view: 20 pixel rows, f01 at y 147, f30 at y 727 (window
+# frame 100,100 - 700,780). Start a rubber band right of the columns on
+# row f30 and drag it up and left over the rows f05 to f30.
+input key alt-3 , sleep 1 , move 640 735 , sleep 0.3 , down , \
+	path 640 735 640 225 40 , path 640 225 330 225 20
 sleep 0.5
 
 # Remove most of the files while the rubber band is active, then move on.
 "${ssh[@]}" "cd $dir && rm f0[4-9] f[1-4]*"
 sleep 1
-steps 10 0 4
-steps 10 0 -4
-sleep 1
-mon "mouse_button 0"
+input path 330 225 330 265 10 , path 330 265 330 225 10 , sleep 1 , up
 sleep 3
 
+# A crashed window thread leaves the team alive under the debug_server alert:
+# also ask the window itself.
 now=$(tracker_team)
+answer=$("${ssh[@]}" "timeout 5 hey Tracker get Title of Window rubber_band_test" \
+	| grep -o '"rubber_band_test"')
 "${ssh[@]}" "rm -rf $dir"
-echo "Tracker team before: $team, after: ${now:-none}"
-if [ -n "$team" ] && [ "$team" = "$now" ]; then
+echo "Tracker team before: $team, after: ${now:-none}; window answers: ${answer:-no}"
+if [ -n "$team" ] && [ "$team" = "$now" ] && [ -n "$answer" ]; then
 	echo "PASS: Tracker survived"
 	exit 0
 fi
