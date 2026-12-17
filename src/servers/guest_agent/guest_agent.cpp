@@ -14,9 +14,9 @@
  * guest-get-time, guest-get-timezone, guest-get-vcpus,
  * guest-network-get-interfaces, guest-fsfreeze-status,
  * guest-fsfreeze-freeze and guest-fsfreeze-thaw. RenkuOS cannot freeze its
- * file systems: the freeze commands sync them and then fail with
- * "Unsupported", so that a quiesced snapshot fails instead of being taken
- * without a freeze.
+ * file systems: freeze syncs them and then fails with "Unsupported", so that
+ * a quiesced snapshot fails instead of being taken without a freeze; thaw
+ * has nothing to thaw.
  */
 
 
@@ -721,11 +721,11 @@ command_fsfreeze_freeze(const JsonValue*, CommandError& error, bool&)
 
 
 static std::string
-command_fsfreeze_thaw(const JsonValue*, CommandError& error, bool&)
+command_fsfreeze_thaw(const JsonValue*, CommandError&, bool&)
 {
-	error.errorClass = "Unsupported";
-	error.description = "RenkuOS cannot freeze its file systems";
-	return "";
+	// Nothing is ever frozen: no file system was thawed. Callers thaw after
+	// a failed freeze too, and that has to work.
+	return "0";
 }
 
 
@@ -976,6 +976,7 @@ run_tests()
 			"\"CommandNotFound\",\"desc\":\"The command guest-nonsense has not "
 			"been found\"}}" },
 		{ "{\"execute\":\"guest-fsfreeze-status\"}", "{\"return\":\"thawed\"}" },
+		{ "{\"execute\":\"guest-fsfreeze-thaw\"}", "{\"return\":0}" },
 		{ "{\"execute\":", "{\"error\":{\"class\":\"GenericError\","
 			"\"desc\":\"Invalid JSON syntax\"}}" },
 	};
