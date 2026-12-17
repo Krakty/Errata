@@ -30,6 +30,9 @@ namespace BitmapPainterPrivate {
 struct FilterInfo {
 	uint16 index;	// pixel index into source bitmap row/column
 	uint16 weight;	// weight of the pixel at index [0..255]
+		// The next pixel gets 256 - weight, so that the two add up to 256
+		// and the shifts by 8 and 16 divide exactly (white stays white).
+		// The MMX path (BilinearSimd) still uses 255 - weight.
 };
 
 
@@ -291,7 +294,7 @@ struct BilinearDefault :
 		for (; y1 <= yMax; y1++) {
 			// cache the weight of the top and bottom row
 			const uint16 wTop = this->fWeightsY[y1].weight;
-			const uint16 wBottom = 255 - this->fWeightsY[y1].weight;
+			const uint16 wBottom = 256 - this->fWeightsY[y1].weight;
 
 			// buffer offset into source (top row)
 			const uint8* src = this->fSource->row_ptr(
@@ -307,7 +310,7 @@ struct BilinearDefault :
 				// calculate the weighted sum of all four
 				// interpolated pixels
 				const uint16 wLeft = this->fWeightsX[x].weight;
-				const uint16 wRight = 255 - wLeft;
+				const uint16 wRight = 256 - wLeft;
 
 				uint32 t[4];
 
@@ -345,7 +348,7 @@ struct BilinearDefault :
 			for (int32 x = xIndexL; x <= xIndexMax; x++) {
 				const uint8* s = src + (size_t)this->fWeightsX[x].index * 4;
 				const uint16 wLeft = this->fWeightsX[x].weight;
-				const uint16 wRight = 255 - wLeft;
+				const uint16 wRight = 256 - wLeft;
 				uint32 t[4];
 				ColorType::InterpolateLastRow(&t[0], s, wLeft, wRight);
 				DrawMode::Blend(d, &t[0]);
@@ -375,7 +378,7 @@ struct BilinearLowFilterRatio :
 		for (; y1 <= y2; y1++) {
 			// cache the weight of the top and bottom row
 			const uint16 wTop = fWeightsY[y1].weight;
-			const uint16 wBottom = 255 - fWeightsY[y1].weight;
+			const uint16 wBottom = 256 - fWeightsY[y1].weight;
 
 			// buffer offset into source (top row)
 			const uint8* src = fSource->row_ptr(fWeightsY[y1].index);
@@ -399,7 +402,7 @@ struct BilinearLowFilterRatio :
 						// interpolated, since the top row has 100%
 						// weight.
 						const uint16 wLeft = fWeightsX[x].weight;
-						const uint16 wRight = 255 - wLeft;
+						const uint16 wRight = 256 - wLeft;
 						d[0] = (s[0] * wLeft + s[4] * wRight) >> 8;
 						d[1] = (s[1] * wLeft + s[5] * wRight) >> 8;
 						d[2] = (s[2] * wLeft + s[6] * wRight) >> 8;
@@ -423,7 +426,7 @@ struct BilinearLowFilterRatio :
 						// calculate the weighted sum of all four
 						// interpolated pixels
 						const uint16 wLeft = fWeightsX[x].weight;
-						const uint16 wRight = 255 - wLeft;
+						const uint16 wRight = 256 - wLeft;
 						// left and right of top row
 						uint32 t0 = (s[0] * wLeft + s[4] * wRight)
 							* wTop;
