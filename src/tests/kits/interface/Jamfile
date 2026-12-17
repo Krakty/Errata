@@ -573,3 +573,105 @@ Application MenuTriggerTest :
 	MenuTriggerTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest ChannelSliderTest :
+	ChannelSliderTest.cpp
+	ChannelSlider.cpp
+	ChannelControl.cpp
+	: be [ TargetLibstdc++ TargetLibsupc++ ]
+	;
+
+SimpleTest CheckBoxTest :
+	CheckBoxTest.cpp
+	CheckBox.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ControlLookTest :
+	ControlLookTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest DrawBitmapTest :
+	DrawBitmapTest.cpp
+	: be ;
+
+SimpleTest ListViewTest :
+	ListViewTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ZoomLimitsTest :
+	ZoomLimitsTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ScreenTest :
+	ScreenTest.cpp
+	: be
+	;
+
+SimpleTest ScrollViewTest_r5 :
+	ScrollViewTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ScrollViewTest :
+	ScrollViewTest.cpp
+	ScrollView.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest StatusBarTest :
+	StatusBarTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ToolTipTest :
+	ToolTipTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest GetMouseTest :
+	GetMouseTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest PulseTest :
+	PulseTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest SliderTest_r5 :
+	SliderTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest SliderTest :
+	SliderTest.cpp
+	Slider.cpp
+	Control.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest TruncateString :
+	TruncateString.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest MenuBeginningTest :
+	MenuBeginningTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+
+SimpleTest MenuFieldDeleteTest :
+	MenuFieldDeleteTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+
+Application MenuTriggerTest :
+	MenuTriggerTest.cpp
+	: be [ TargetLibsupc++ ]
+;
