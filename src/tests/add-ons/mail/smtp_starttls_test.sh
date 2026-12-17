@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #18579: the SMTP add-on had no STARTTLS (RFC 3207), so it
 # could not send through servers that only offer the submission port 587

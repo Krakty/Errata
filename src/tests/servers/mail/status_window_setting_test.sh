@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #7254: changing "Show status window" in the E-mail preferences
 # did not reach accounts the mail_daemon already runs; only a restart of the
