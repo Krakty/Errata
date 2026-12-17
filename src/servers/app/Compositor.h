@@ -17,6 +17,7 @@
 #include "GlassBlur.h"
 
 
+struct GPUSurface;
 class Desktop;
 class RenderingBuffer;
 class Window;
@@ -101,6 +102,11 @@ public:
 			// borders, 2 for whole windows; and how opaque, in percent, what
 			// is turned to glass is laid over the blur.
 			void				SetGlass(uint8 glass, uint8 opacity);
+
+#ifdef HAVE_GPU_COMPOSITOR
+			status_t			CommitGPU(Window* window, BRect rect,
+									team_id team, const GPUSurface& surface);
+#endif
 
 private:
 #ifdef HAVE_GPU_COMPOSITOR

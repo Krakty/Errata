@@ -118,6 +118,9 @@ static const int32 kBlurReach = GlassBlur::kReach;
 
 Compositor::Compositor(Desktop* desktop)
 	:
+#ifdef HAVE_GPU_COMPOSITOR
+	fGPU(NULL),
+#endif
 	fDesktop(desktop),
 	fLock("compositor"),
 	fDamageLock("compositor damage"),
@@ -310,7 +313,10 @@ void
 Compositor::_Run()
 {
 #ifdef HAVE_GPU_COMPOSITOR
-	_InitGPU();
+	{
+		BAutolock locker(fLock);
+		_InitGPU();
+	}
 #endif
 	while (!fQuit) {
 		status_t status = acquire_sem(fWakeSem);
@@ -369,6 +375,7 @@ Compositor::_Run()
 			_ScheduleFrame();
 	}
 #ifdef HAVE_GPU_COMPOSITOR
+	BAutolock locker(fLock);
 	_ShutdownGPU();
 #endif
 }
@@ -724,8 +731,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// what is in between, like the desktop or a shadow.
 	bool cursorLocked = interface->LockFloatingOverlays();
 #ifdef HAVE_GPU_COMPOSITOR
-	// Flush() can run on a different thread, without the EGL context.
-	if (find_thread(NULL) != fThread || !_DrawGPU(screenDamage))
+	if (!_DrawGPU(screenDamage))
 #endif
 		_DrawBands(screenDamage);
 

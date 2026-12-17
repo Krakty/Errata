@@ -10,6 +10,7 @@
 #include <syslog.h>
 
 #include <Accelerant.h>
+#include <Autolock.h>
 #include <OS.h>
 #include <Region.h>
 #include <vm_defs.h>
@@ -335,7 +336,8 @@ WindowBufferHWInterface::WindowBufferHWInterface(Compositor* compositor)
 	HWInterface(),
 	fCompositor(compositor),
 	fWindow(NULL),
-	fRevision(0)
+	fRevision(0),
+	fImportLock("window imports")
 {
 }
 
@@ -519,9 +521,39 @@ WindowBufferHWInterface::Invalidate(const BRect& frame)
 }
 
 
+// Imports have native color channels. Keep their window-local coverage
+// until CPU drawing overwrites those pixels, including in direct windows.
+void
+WindowBufferHWInterface::Import(const BRect& local)
+{
+	BAutolock locker(fImportLock);
+	if (local.IsValid())
+		fImported.Include(local);
+	else
+		fImported.MakeEmpty();
+}
+
+
+void
+WindowBufferHWInterface::GetImported(BRegion& local)
+{
+	BAutolock locker(fImportLock);
+	local = fImported;
+}
+
+
 void
 WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
-	atomic_add(&fRevision, 1);
+	{
+		BAutolock locker(fImportLock);
+		if (fImported.CountRects() > 0) {
+			BPoint origin = fBuffer.Frame().LeftTop();
+			BRegion local(region);
+			local.OffsetBy(-origin.x, -origin.y);
+			fImported.Exclude(&local);
+		}
+		atomic_add(&fRevision, 1);
+	}
 	fCompositor->Composite(region);
 }

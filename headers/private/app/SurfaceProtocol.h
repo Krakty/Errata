@@ -15,6 +15,15 @@ enum {
 	AS_SURFACE_FRAME = 'RSfr'
 };
 
+struct GPUSurface {
+	port_id	port;
+	uint32	handle;
+	uint32	stride;
+	uint32	width;
+	uint32	height;
+};
+
+
 struct SurfaceCommit {
 	int32			bitmapToken;
 	clipping_rect	damage;

@@ -422,7 +422,8 @@ enum {
 };
 
 enum {
-	AS_VIEW_COMMIT_SURFACE		= 'RScs'
+	AS_VIEW_COMMIT_SURFACE		= 'RScs',
+	AS_VIEW_COMMIT_GPU			= 'RScg'
 };
 
 // bitmap allocation flags

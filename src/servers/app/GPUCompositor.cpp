@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <Autolock.h>
+#include <SurfaceProtocol.h>
+
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 
@@ -27,7 +30,7 @@
 	F(glGetString) F(glGetError) F(glCreateProgram) F(glCreateShader) \
 	F(glShaderSource) F(glCompileShader) F(glAttachShader) F(glDeleteShader) \
 	F(glLinkProgram) F(glGetProgramiv) F(glUseProgram) F(glGetUniformLocation) \
-	F(glDeleteTextures) F(glUniform2f) F(glUniform4f) F(glGenTextures) F(glBindTexture) \
+	F(glDeleteTextures) F(glUniform1i) F(glUniform2f) F(glUniform4f) F(glGenTextures) F(glBindTexture) \
 	F(glTexParameteri) F(glTexImage2D) F(glTexSubImage2D) F(glPixelStorei) \
 	F(glViewport) F(glEnable) F(glDisable) F(glBlendFuncSeparate) \
 	F(glScissor) F(glClearColor) F(glClear) F(glDrawArrays) F(glReadPixels)
@@ -46,16 +49,21 @@ struct Compositor::GPU {
 		int32 height;
 		int32 revision;
 		BRegion valid;
+		BRegion imported;
 	};
 
 	typedef std::map<area_id, Texture> TextureMap;
 
 	void Prune(Desktop* desktop);
-	Texture* Bind(WindowBufferHWInterface* source);
+	Texture* Bind(WindowBufferHWInterface* source, bool importing = false);
 	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 		WindowBufferHWInterface* source = NULL);
 	void Read(RenderingBuffer* target, const BRegion& damage);
 
+	typedef bool (*Import)(unsigned, int, unsigned, unsigned, unsigned,
+		unsigned, unsigned, unsigned);
+	void* vendor;
+	Import import;
 	void* library;
 	EGLDisplay display;
 	EGLConfig config;
@@ -68,6 +76,7 @@ struct Compositor::GPU {
 	GLint originLocation;
 	GLint rectLocation;
 	GLint alphaLocation;
+	GLint nativeLocation;
 	MallocBuffer* mask;
 	bool reported;
 
@@ -80,6 +89,8 @@ struct Compositor::GPU {
 
 Compositor::GPU::GPU()
 	:
+	vendor(NULL),
+	import(NULL),
 	library(NULL),
 	display(EGL_NO_DISPLAY),
 	context(EGL_NO_CONTEXT),
@@ -102,6 +113,8 @@ Compositor::GPU::~GPU()
 			eglDestroyContext(display, context);
 		eglTerminate(display);
 	}
+	if (vendor != NULL)
+		dlclose(vendor);
 	if (library != NULL)
 		dlclose(library);
 }
@@ -185,10 +198,11 @@ Compositor::GPU::Init()
 		"uniform highp sampler2D pixels;\n"
 		"uniform vec2 origin;\n"
 		"uniform vec2 alpha;\n"
+		"uniform bool nativeColor;\n"
 		"out vec4 color;\n"
 		"void main() {\n"
 		"  vec4 c = texelFetch(pixels, ivec2(gl_FragCoord.xy - origin), 0);\n"
-		"  color = vec4(c.rgb, alpha.x + alpha.y * c.a);\n"
+		"  color = vec4(nativeColor ? c.bgr : c.rgb, alpha.x + alpha.y * c.a);\n"
 		"}\n");
 	glLinkProgram(program);
 	GLint linked = 0;
@@ -199,10 +213,16 @@ Compositor::GPU::Init()
 	originLocation = glGetUniformLocation(program, "origin");
 	rectLocation = glGetUniformLocation(program, "rect");
 	alphaLocation = glGetUniformLocation(program, "alpha");
+	nativeLocation = glGetUniformLocation(program, "nativeColor");
 	glDisable(GL_DITHER);
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
 		GL_ONE_MINUS_SRC_ALPHA);
-	debug_printf("app_server: GLES compositor renderer %s\n", renderer);
+	vendor = dlopen("/boot/system/add-ons/opengl/egl_vendor.d/libEGL_mesa.so.0",
+		RTLD_NOW | RTLD_LOCAL);
+	if (vendor != NULL)
+		import = (Import)dlsym(vendor, "renkuImportSurface");
+	debug_printf("app_server: GLES compositor renderer %s%s\n", renderer,
+		import != NULL ? " with GPU import" : "");
 	return glGetError() == GL_NO_ERROR;
 }
 
@@ -248,7 +268,7 @@ Compositor::GPU::Resize(uint32 width, uint32 height)
 }
 
 
-// Only the compositor thread owns GL names. A hidden, closed or reallocated
+// The compositor lock protects GL names. A hidden, closed or reallocated
 // window no longer needs its texture, even if its former area is still mapped.
 void
 Compositor::GPU::Prune(Desktop* desktop)
@@ -277,11 +297,11 @@ Compositor::GPU::Prune(Desktop* desktop)
 
 
 Compositor::GPU::Texture*
-Compositor::GPU::Bind(WindowBufferHWInterface* source)
+Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 {
-	// Direct writers don't invalidate the pixels they change. Use the
-	// uncached, screen-sized texture for those and for coverage masks.
-	if (source == NULL || source->Buffer().HasScreenLayout())
+	// Direct windows only cache explicitly committed GPU pixels.
+	// Coverage masks always use the screen-sized scratch texture.
+	if (source == NULL)
 		return NULL;
 
 	const WindowBuffer& buffer = source->Buffer();
@@ -302,9 +322,12 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source)
 		it = windows.end();
 	}
 	if (it == windows.end()) {
+		if (buffer.HasScreenLayout() && !importing)
+			return NULL;
 		if ((uint32)width * height > kMaxPixels - cachedPixels)
 			return NULL;
 
+		source->Import(BRect());
 		Texture& entry = windows[buffer.Area()];
 		entry.width = width;
 		entry.height = height;
@@ -324,7 +347,8 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source)
 	int32 revision = source->Revision();
 	if (entry.revision != revision) {
 		entry.revision = revision;
-		entry.valid.MakeEmpty();
+		source->GetImported(entry.imported);
+		entry.valid = entry.imported;
 	}
 	return &entry;
 }
@@ -350,7 +374,8 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 	if (cached != NULL) {
 		upload.OffsetBy(-origin.x, -origin.y);
 		upload.Exclude(&cached->valid);
-		cached->valid.Include(&upload);
+		if (!source->Buffer().HasScreenLayout())
+			cached->valid.Include(&upload);
 	}
 	uint32 stride = source != NULL ? source->Buffer().BytesPerRow()
 		: mask->BytesPerRow();
@@ -374,13 +399,27 @@ Compositor::GPU::Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 
 	const float sx = 2.0f / mask->Width();
 	const float sy = 2.0f / mask->Height();
-	for (int32 i = 0; i < region.CountRects(); i++) {
-		clipping_rect r = region.RectAtInt(i);
-		int32 width = r.right - r.left + 1;
-		int32 height = r.bottom - r.top + 1;
-		glUniform4f(rectLocation, sx * r.left - 1, sy * r.top - 1,
-			sx * width, sy * height);
-		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	BRegion native;
+	BRegion uploaded(region);
+	if (cached != NULL && cached->imported.CountRects() > 0) {
+		native = cached->imported;
+		native.OffsetBy(origin.x, origin.y);
+		native.IntersectWith(&region);
+		uploaded.Exclude(&native);
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		const BRegion& part = pass == 0 ? uploaded : native;
+		if (part.CountRects() == 0)
+			continue;
+		glUniform1i(nativeLocation, pass);
+		for (int32 i = 0; i < part.CountRects(); i++) {
+			clipping_rect r = part.RectAtInt(i);
+			int32 width = r.right - r.left + 1;
+			int32 height = r.bottom - r.top + 1;
+			glUniform4f(rectLocation, sx * r.left - 1, sy * r.top - 1,
+				sx * width, sy * height);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		}
 	}
 }
 
@@ -413,6 +452,10 @@ Compositor::_InitGPU()
 	}
 	if (fGPU == NULL)
 		debug_printf("app_server: using CPU compositor\n");
+	else if (fGPU->import != NULL) {
+		fGPU->eglMakeCurrent(fGPU->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+			EGL_NO_CONTEXT);
+	}
 }
 
 
@@ -421,6 +464,40 @@ Compositor::_ShutdownGPU()
 {
 	delete fGPU;
 	fGPU = NULL;
+}
+
+
+// The compositor lock serializes access to the shared EGL context. A
+// successful import has fenced the GPU copy before returning to the client.
+status_t
+Compositor::CommitGPU(Window* window, BRect rect, team_id team,
+	const GPUSurface& surface)
+{
+	BAutolock locker(fLock);
+	WindowBufferHWInterface* source = window->BufferInterface();
+	if (fGPU == NULL || fGPU->import == NULL || fGlass != 0
+		|| !source->Buffer().Frame().Contains(rect)) {
+		return B_NOT_SUPPORTED;
+	}
+
+	GPU& gpu = *fGPU;
+	if (!gpu.eglMakeCurrent(gpu.display, gpu.surface, gpu.surface, gpu.context))
+		return B_NO_INIT;
+	GPU::Texture* texture = gpu.Bind(source, true);
+	BRect local = rect.OffsetByCopy(-source->Buffer().Frame().LeftTop());
+	bool copied = texture != NULL && gpu.import(texture->name, team,
+		surface.handle, surface.stride, surface.width, surface.height,
+		(uint32)local.left, (uint32)local.top);
+	gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	if (texture == NULL)
+		return B_NO_MEMORY;
+	if (!copied)
+		return B_ERROR;
+	source->Import(local);
+	texture->imported.Include(local);
+	texture->valid.Include(local);
+	RequestFrame(surface.port, surface.handle, BRegion(rect));
+	return B_OK;
 }
 
 
@@ -441,6 +518,11 @@ Compositor::_DrawGPU(const BRegion& damage)
 	}
 
 	GPU& gpu = *fGPU;
+	if (gpu.import == NULL && find_thread(NULL) != fThread)
+		return false;
+	if (gpu.import != NULL
+		&& !gpu.eglMakeCurrent(gpu.display, gpu.surface, gpu.surface, gpu.context))
+		return false;
 	if (!gpu.Resize(fBandTarget->Width(), fBandTarget->Height())) {
 		debug_printf("app_server: GLES surface failed, using CPU compositor\n");
 		_ShutdownGPU();
@@ -473,8 +555,12 @@ Compositor::_DrawGPU(const BRegion& damage)
 			const std::vector<WindowShape::Corner>& corners
 				= window->Shape().Corners();
 			for (size_t c = 0; c < corners.size(); c++) {
-				if (WindowShape::CoverageFor(corners[c].radius) == NULL)
+				if (WindowShape::CoverageFor(corners[c].radius) == NULL) {
+					if (gpu.import != NULL)
+						gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE,
+							EGL_NO_SURFACE, EGL_NO_CONTEXT);
 					return false;
+				}
 			}
 			_BlendEdges(gpu.mask, window, layer->edge, layer->alpha, true);
 			gpu.Draw(layer->edge, 255, true);
@@ -487,6 +573,8 @@ Compositor::_DrawGPU(const BRegion& damage)
 		_ShutdownGPU();
 		return false;
 	}
+	if (gpu.import != NULL)
+		gpu.eglMakeCurrent(gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	if (!gpu.reported) {
 		debug_printf("app_server: first GLES frame completed\n");
 		gpu.reported = true;

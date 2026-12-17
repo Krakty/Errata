@@ -68,6 +68,8 @@ public:
 									{ return fView->fShowLevel; }
 
 			// defined in View.cpp
+			status_t			CommitGPU(port_id port, int fd, uint32 handle,
+									uint32 stride, uint32 width, uint32 height);
 			status_t			CommitSurface(const BBitmap* bitmap,
 									clipping_rect damage, port_id port,
 									uint32 serial);

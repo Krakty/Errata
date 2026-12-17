@@ -2120,6 +2120,35 @@ fDesktop->LockSingleWindow();
 
 			break;
 		}
+		case AS_VIEW_COMMIT_GPU:
+		{
+			status_t status = B_NOT_SUPPORTED;
+#ifdef HAVE_GPU_COMPOSITOR
+			GPUSurface surface;
+			port_info info;
+			Compositor* compositor = fDesktop->GetCompositor();
+			if (link.Read<GPUSurface>(&surface) == B_OK && compositor != NULL
+				&& get_port_info(surface.port, &info) == B_OK
+				&& info.team == fServerApp->ClientTeam()
+				&& fWindow->IsVisible() && fCurrentView->IsVisible()
+				&& fWindow->BufferInterface() != NULL) {
+				BRect rect = fCurrentView->Bounds();
+				fCurrentView->PenToScreenTransform().Apply(&rect);
+				_UpdateCurrentDrawingRegion();
+				BRegion clip(rect);
+				clip.IntersectWith(&fCurrentDrawingRegion);
+				if (clip.CountRects() == 1 && clip.Frame() == rect
+					&& (uint32)rect.IntegerWidth() + 1 == surface.width
+					&& (uint32)rect.IntegerHeight() + 1 == surface.height) {
+					status = compositor->CommitGPU(fWindow.Get(), rect,
+						fServerApp->ClientTeam(), surface);
+				}
+			}
+#endif
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
 		case AS_VIEW_COMMIT_SURFACE:
 		{
 			SurfaceCommit commit;
