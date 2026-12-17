@@ -9,7 +9,10 @@ UsePrivateHeaders shared storage fs_shell ;
 UseHeaders [ FDirName $(HAIKU_TOP) headers private ] : true ;
 
 BuildPlatformMergeObject <build>hammer2.o :
-	kernel_interface.cpp Volume.cpp xxhash.c hammer2_lz4.c ;
+	kernel_interface.cpp Volume.cpp QueryParserUtils.cpp xxhash.c hammer2_lz4.c ;
 BuildPlatformMain <build>hammer2_shell : :
 	<build>hammer2.o <build>fs_shell.a $(HOST_LIBSUPC++) $(HOST_LIBSTDC++)
 	$(HOST_LIBROOT) $(HOST_NETWORK_LIBS) z ;
+
+SEARCH on [ FGristFiles QueryParserUtils.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;

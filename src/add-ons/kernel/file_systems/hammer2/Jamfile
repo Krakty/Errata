@@ -7,5 +7,8 @@ UseBuildFeatureHeaders zlib ;
 Includes [ FGristFiles Volume.cpp ] : [ BuildFeatureAttribute zlib : headers ] ;
 
 KernelAddon hammer2 :
-	kernel_interface.cpp Volume.cpp xxhash.c hammer2_lz4.c
+	kernel_interface.cpp Volume.cpp QueryParserUtils.cpp xxhash.c hammer2_lz4.c
 	: kernel_libz.a ;
+
+SEARCH on [ FGristFiles QueryParserUtils.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;
