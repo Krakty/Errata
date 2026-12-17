@@ -17,6 +17,10 @@ SimpleTest poll_hangup_test : poll_hangup_test.c : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_data_after_close_test : tcp_data_after_close_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
 	: $(TARGET_NETWORK_LIBS) ;
