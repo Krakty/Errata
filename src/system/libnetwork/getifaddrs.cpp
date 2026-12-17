@@ -87,6 +87,21 @@ _getifaddrs(int domain, char* buffer, size_t len, struct ifaddrs** previous)
 		ifreq request;
 		strlcpy(request.ifr_name, interfaces[0].ifr_name, IF_NAMESIZE);
 
+		if (current->ifa_addr != NULL
+			&& current->ifa_addr->sa_family == AF_INET6) {
+			// A link-local (or other link scoped) address means nothing
+			// without its link: give it the interface as scope, as the BSDs
+			// and Linux do. The stack does not store a scope with it.
+			sockaddr_in6* address = (sockaddr_in6*)current->ifa_addr;
+			if ((IN6_IS_ADDR_LINKLOCAL(&address->sin6_addr)
+					|| IN6_IS_ADDR_MC_LINKLOCAL(&address->sin6_addr))
+				&& address->sin6_scope_id == 0
+				&& ioctl(socket.Get(), SIOCGIFINDEX, &request,
+					sizeof(struct ifreq)) == 0) {
+				address->sin6_scope_id = request.ifr_index;
+			}
+		}
+
 		if (ioctl(socket.Get(), SIOCGIFFLAGS, &request, sizeof(struct ifreq))
 				== 0)
 			current->ifa_flags = request.ifr_flags;
