@@ -108,6 +108,7 @@ BInfoWindow::BInfoWindow(Model* model, int32 group_index,
 		// we use pulse to check freebytes on volume
 
 	TTracker::WatchNode(model->NodeRef(), B_WATCH_ALL | B_WATCH_MOUNT, this);
+	_WatchLinkTargetDirectory();
 
 	// window list is Locked by Tracker around this constructor
 	if (list != NULL)
@@ -376,6 +377,7 @@ BInfoWindow::MessageReceived(BMessage* message)
 				// Start watching this again
 				TTracker::WatchNode(TargetModel()->NodeRef(),
 					B_WATCH_ALL | B_WATCH_MOUNT, this);
+				_WatchLinkTargetDirectory();
 
 				// Tell the attribute view about this new model
 				fGeneralInfoView->ReLinkTargetModel(TargetModel());
@@ -418,18 +420,57 @@ BInfoWindow::MessageReceived(BMessage* message)
 
 		case B_NODE_MONITOR:
 			switch (message->GetInt32("opcode", 0)) {
+				case B_ENTRY_CREATED:
+				{
+					// the target of our symlink may have been created
+					node_ref dirNode;
+					message->FindInt32("device", &dirNode.device);
+					message->FindInt64("directory", &dirNode.node);
+					if (dirNode == fLinkTargetDirectory)
+						_LinkTargetChanged();
+					break;
+				}
+
 				case B_ENTRY_REMOVED:
 				{
 					node_ref itemNode;
 					message->FindInt32("device", &itemNode.device);
 					message->FindInt64("node", &itemNode.node);
 					// our window itself may be deleted
-					if (*TargetModel()->NodeRef() == itemNode)
+					if (*TargetModel()->NodeRef() == itemNode) {
 						Close();
+						break;
+					}
+
+					node_ref dirNode;
+					dirNode.device = itemNode.device;
+					message->FindInt64("directory", &dirNode.node);
+					if (dirNode == fLinkTargetDirectory)
+						_LinkTargetChanged();
 					break;
 				}
 
 				case B_ENTRY_MOVED:
+				{
+					node_ref itemNode;
+					message->FindInt32("device", &itemNode.device);
+					message->FindInt64("node", &itemNode.node);
+					if (*TargetModel()->NodeRef() != itemNode) {
+						// an entry moved into or out of our symlink
+						// target's folder
+						node_ref fromNode;
+						node_ref toNode;
+						fromNode.device = toNode.device = itemNode.device;
+						message->FindInt64("from directory", &fromNode.node);
+						message->FindInt64("to directory", &toNode.node);
+						if (fromNode == fLinkTargetDirectory
+							|| toNode == fLinkTargetDirectory) {
+							_LinkTargetChanged();
+						}
+						break;
+					}
+				}
+				// fall through
 				case B_STAT_CHANGED:
 				case B_ATTR_CHANGED:
 					fGeneralInfoView->ModelChanged(TargetModel(), message);
@@ -473,6 +514,58 @@ BInfoWindow::MessageReceived(BMessage* message)
 	}
 }
 
+
+
+void
+BInfoWindow::_WatchLinkTargetDirectory()
+{
+	// Watch the folder the target of a symlink is in, or would be in if
+	// the link is broken, so that the window follows the target appearing
+	// and disappearing.
+	fLinkTargetDirectory = node_ref();
+	if (!fModel->IsSymLink())
+		return;
+
+	BSymLink link(fModel->EntryRef());
+	char linkTo[B_PATH_NAME_LENGTH];
+	if (link.ReadLink(linkTo, sizeof(linkTo)) < 0)
+		return;
+
+	BPath targetPath;
+	if (linkTo[0] == '/')
+		targetPath.SetTo(linkTo);
+	else {
+		BEntry linkEntry(fModel->EntryRef());
+		BPath linkPath;
+		if (linkEntry.GetPath(&linkPath) != B_OK
+			|| linkPath.GetParent(&targetPath) != B_OK
+			|| targetPath.Append(linkTo, true) != B_OK) {
+			return;
+		}
+	}
+
+	BPath parentPath;
+	BDirectory parent;
+	if (targetPath.GetParent(&parentPath) != B_OK
+		|| parent.SetTo(parentPath.Path()) != B_OK
+		|| parent.GetNodeRef(&fLinkTargetDirectory) != B_OK) {
+		fLinkTargetDirectory = node_ref();
+		return;
+	}
+
+	if (TTracker::WatchNode(&fLinkTargetDirectory, B_WATCH_DIRECTORY, this)
+			!= B_OK) {
+		fLinkTargetDirectory = node_ref();
+	}
+}
+
+
+void
+BInfoWindow::_LinkTargetChanged()
+{
+	fGeneralInfoView->ReLinkTargetModel(TargetModel());
+	fHeaderView->ReLinkTargetModel(TargetModel());
+}
 
 void
 BInfoWindow::GetSizeString(BString& result, off_t size, int32 fileCount)
