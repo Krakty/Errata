@@ -135,7 +135,7 @@ TLSBlockTemplates::Register(const TLSBlockTemplate& block)
 			return unsigned(-1);
 		dso = fCount;
 		fTemplates[dso] = newTemplate;
-		__atomic_store_n(&fCount, fCount + 1, __ATOMIC_RELEASE);
+		tls_store_release(&fCount, fCount + 1);
 	}
 
 	return dso;
@@ -154,7 +154,7 @@ TLSBlockTemplates::Unregister(unsigned dso)
 	// dynamic TLS, before it can see the new image.
 	unsigned generation = fGeneration + 1;
 	fTemplates[dso].SetGeneration(generation);
-	__atomic_store_n(&fGeneration, generation, __ATOMIC_RELEASE);
+	tls_store_release(&fGeneration, generation);
 
 	fFreeDSOs.push_back(dso);
 }
@@ -172,7 +172,7 @@ unsigned
 TLSBlockTemplates::GetGeneration(unsigned dso) const
 {
 	if (dso == unsigned(-1))
-		return __atomic_load_n(&fGeneration, __ATOMIC_ACQUIRE);
+		return tls_load_acquire(&fGeneration);
 	return _At(dso).Generation();
 }
 
@@ -357,7 +357,7 @@ TLSBlockTemplates::_Grow()
 	if (fCount > 0)
 		memcpy((void*)templates, fTemplates, fCount * sizeof(TLSBlockTemplate));
 
-	__atomic_store_n(&fTemplates, templates, __ATOMIC_RELEASE);
+	tls_store_release(&fTemplates, templates);
 	fCapacity = capacity;
 	return true;
 }

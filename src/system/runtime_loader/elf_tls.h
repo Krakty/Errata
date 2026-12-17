@@ -10,6 +10,39 @@
 #include "utility.h"
 
 
+/*!	Loads with acquire and stores with release semantics, for what
+	get_tls_address() reads without the loader lock. gcc 2, which builds the
+	runtime loader of x86_gcc2, has no __atomic builtins; there it is x86
+	only, where plain aligned loads and stores already have these semantics,
+	and only the compiler must not move other accesses across them.
+*/
+template<typename Type>
+static inline Type
+tls_load_acquire(const Type* pointer)
+{
+#if __GNUC__ >= 4
+	return __atomic_load_n(pointer, __ATOMIC_ACQUIRE);
+#else
+	Type value = *(const volatile Type*)pointer;
+	__asm__ __volatile__("" : : : "memory");
+	return value;
+#endif
+}
+
+
+template<typename Type>
+static inline void
+tls_store_release(Type* pointer, Type value)
+{
+#if __GNUC__ >= 4
+	__atomic_store_n(pointer, value, __ATOMIC_RELEASE);
+#else
+	__asm__ __volatile__("" : : : "memory");
+	*(volatile Type*)pointer = value;
+#endif
+}
+
+
 class TLSBlock;
 
 class TLSBlockTemplate {
@@ -70,11 +103,9 @@ private:
 	inline				TLSBlockTemplates();
 
 			TLSBlockTemplate& _At(unsigned dso) const
-								{ return __atomic_load_n(&fTemplates,
-									__ATOMIC_ACQUIRE)[dso]; }
+								{ return tls_load_acquire(&fTemplates)[dso]; }
 			unsigned	_Count() const
-								{ return __atomic_load_n(&fCount,
-									__ATOMIC_ACQUIRE); }
+								{ return tls_load_acquire(&fCount); }
 			bool		_Grow();
 
 	static	TLSBlockTemplates*	fInstance;
