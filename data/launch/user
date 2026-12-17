@@ -11,11 +11,18 @@ service x-vnd.RenkuOS-vdagent {
 	launch /system/servers/vdagent
 	# only if the image has it
 	if file_exists /system/servers/vdagent
+	# only once the app_server has a desktop (there is a display)
+	on desktop_available
 	no_safemode
 }
 
 target desktop {
 	env /system/boot/SetupEnvironment
+
+	# The app_server notifies this once it has set up a desktop. Without a
+	# display there is none, and Tracker, Deskbar and the rest of the
+	# session can't run: don't start them.
+	on desktop_available
 
 	service x-vnd.Be-TRAK {
 		launch /system/Tracker
@@ -74,10 +81,12 @@ target desktop {
 }
 
 target first_boot {
+	on desktop_available
 	job x-vnd.Haiku-FirstBootPrompt
 }
 
 target installer {
+	on desktop_available
 	job x-vnd.Haiku-Installer
 }
 

@@ -26,12 +26,19 @@ public:
 									{ return fLaunched; }
 			void				SetLaunched(bool launched);
 
+			bool				IsRequested() const
+									{ return fRequested; }
+			void				SetRequested(bool requested);
+
 protected:
 	virtual	status_t			Execute();
 
 private:
 			BMessage			fData;
 			bool				fLaunched;
+			bool				fRequested;
+				// a run block or a launch request asked for the target;
+				// only then may its event launch it
 };
 
 
