@@ -134,6 +134,7 @@ private:
 	virtual void				_GetLooperName(char* name, size_t size);
 
 			void				_ResizeToFullScreen();
+			void				_SetDirectlyAccessesScreen(bool accesses);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 
@@ -174,6 +175,8 @@ private:
 			ObjectDeleter<DirectWindowInfo>
 								fDirectWindowInfo;
 			bool				fIsDirectlyAccessing;
+			bool				fDirectlyAccessesScreen;
+				// the direct access goes to the frame buffer itself
 };
 
 #endif	// SERVER_WINDOW_H

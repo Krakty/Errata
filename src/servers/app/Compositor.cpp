@@ -304,7 +304,21 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
-		_WaitForFrame();
+		// A frame that changes nothing on the screen doesn't wait: a
+		// display that only has a retrace when it is updated may not have
+		// one for it.
+		if (present.CountRects() > 0 || wobbling) {
+			_WaitForFrame();
+
+			// A screen that only shows updates doesn't tear while one is
+			// drawn: what changed while waiting goes with this frame, rather
+			// than with the next one, a whole update later.
+			if (fDesktop->HWInterface()->ShowsUpdatesOnly()
+				&& fDesktop->LockSingleWindow()) {
+				_CompositeDamage(&present);
+				fDesktop->UnlockSingleWindow();
+			}
+		}
 		_Present(present);
 
 		if (wobbling)

@@ -87,9 +87,14 @@ public:
 	virtual	RenderingBuffer*	BackBuffer() const;
 	virtual	bool				IsDoubleBuffered() const;
 
+	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
+
+	virtual	void				AddUnmanagedScreenWriter();
+	virtual	void				RemoveUnmanagedScreenWriter();
+	virtual	bool				ShowsUpdatesOnly();
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -115,6 +120,9 @@ private:
 									display_mode& modeFound,
 									int32 *_diff = NULL) const;
 			status_t			_SetFallbackMode(display_mode& mode) const;
+			void				_SetDisplayUpdates();
+			status_t			_UpdateDisplay(int32 page,
+									const BRegion& region);
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
 
@@ -144,6 +152,8 @@ private:
 			move_cursor				fAccMoveCursor;
 			show_cursor				fAccShowCursor;
 			move_display_area		fAccMoveDisplay;
+			update_display			fAccUpdateDisplay;
+			set_display_updates		fAccSetDisplayUpdates;
 
 			// dpms hooks
 			dpms_capabilities	fAccDPMSCapabilities;
@@ -190,6 +200,12 @@ private:
 			BRegion				fPageBehind;
 				// what the hidden page misses of the shown one
 			uint32				fKDLDepth;
+
+			// A display that shows a copy of the frame buffer is told what
+			// to copy, when it is complete, unless someone draws to the
+			// frame buffer behind app_server's back.
+			bool				fExplicitUpdates;
+			int32				fUnmanagedScreenWriters;
 
 			sem_id				fRetraceSemaphore;
 

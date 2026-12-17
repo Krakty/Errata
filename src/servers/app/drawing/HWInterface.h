@@ -196,6 +196,19 @@ public:
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
 
+	// Someone draws to the frame buffer directly, not through app_server:
+	// an application that has taken the screen, or a direct window without
+	// a compositor. While there is one, the screen must show the frame
+	// buffer as it is, not only what app_server says it has drawn.
+	virtual	void				AddUnmanagedScreenWriter() {}
+	virtual	void				RemoveUnmanagedScreenWriter() {}
+
+	// The screen shows a copy of the frame buffer, which is only updated
+	// when it is told to. Its retrace says that the last update is shown,
+	// not that a scanout has begun: a frame may be drawn after waiting for
+	// it, and then is no older than it has to be.
+	virtual	bool				ShowsUpdatesOnly() { return false; }
+
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 	// Adds where the cursor was and is now, while a frame was pending, to

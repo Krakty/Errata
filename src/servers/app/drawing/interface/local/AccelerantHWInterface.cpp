@@ -124,6 +124,8 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccMoveCursor(NULL),
 	fAccShowCursor(NULL),
 	fAccMoveDisplay(NULL),
+	fAccUpdateDisplay(NULL),
+	fAccSetDisplayUpdates(NULL),
 
 	// dpms hooks
 	fAccDPMSCapabilities(NULL),
@@ -160,6 +162,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fShownPage(0),
 	fWritePage(0),
 	fKDLDepth(32),
+
+	fExplicitUpdates(false),
+	fUnmanagedScreenWriters(0),
 
 	fRetraceSemaphore(-1),
 
@@ -414,6 +419,13 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	fAccMoveCursor = (move_cursor)fAccelerantHook(B_MOVE_CURSOR, NULL);
 	fAccShowCursor = (show_cursor)fAccelerantHook(B_SHOW_CURSOR, NULL);
 	fAccMoveDisplay = (move_display_area)fAccelerantHook(B_MOVE_DISPLAY, NULL);
+	fAccUpdateDisplay = (update_display)fAccelerantHook(B_UPDATE_DISPLAY, NULL);
+	fAccSetDisplayUpdates
+		= (set_display_updates)fAccelerantHook(B_SET_DISPLAY_UPDATES, NULL);
+	if (fAccUpdateDisplay == NULL || fAccSetDisplayUpdates == NULL) {
+		fAccUpdateDisplay = NULL;
+		fAccSetDisplayUpdates = NULL;
+	}
 
 	// dpms
 	fAccDPMSCapabilities
@@ -594,7 +606,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	// Room for a second page below the first, to flip to. One row more
 	// than two pages, so that no driver takes it for two screens on top of
 	// each other.
-	bool secondPage = fPageFlippingWanted && fAccMoveDisplay != NULL
+	bool secondPage = fPageFlippingWanted
+		&& (fAccMoveDisplay != NULL || fAccUpdateDisplay != NULL)
 		&& mode.virtual_height == mode.timing.v_display;
 	if (secondPage)
 		newMode.virtual_height = mode.timing.v_display * 2 + 1;
@@ -700,6 +713,9 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	fShownPage = 0;
 	fWritePage = 0;
 	fPageBehind.Set(_DrawingBounds());
+
+	// The new mode starts out with the display copying it by itself.
+	_SetDisplayUpdates();
 
 	// notify all listeners about the mode change
 	_NotifyFrameBufferChanged();
@@ -1103,6 +1119,10 @@ AccelerantHWInterface::GetMonitorInfo(monitor_info* info)
 sem_id
 AccelerantHWInterface::RetraceSemaphore()
 {
+	// It doesn't change once known, and the compositor asks every frame.
+	if (fRetraceSemaphore != -1)
+		return fRetraceSemaphore;
+
 	AutoWriteLocker _(this);
 
 	if (fRetraceSemaphore != -1)
@@ -1513,15 +1533,49 @@ AccelerantHWInterface::FrontBuffer() const
 status_t
 AccelerantHWInterface::CopyBackToFront(const BRect& frame)
 {
-	if (!fFlipping)
-		return HWInterface::CopyBackToFront(frame);
+	if (!fFlipping) {
+		status_t status = HWInterface::CopyBackToFront(frame);
+		if (status == B_OK)
+			_UpdateDisplay(0, BRegion(frame));
+		return status;
+	}
 
 	// The cursor code holds the overlays lock when it gets here.
 	BAutolock overlays(fFloatingOverlaysLock);
 	BAutolock _(fFlipLock);
 	fWritePage = fShownPage;
 	fPageBehind.Include(frame);
-	return HWInterface::CopyBackToFront(frame);
+	status_t status = HWInterface::CopyBackToFront(frame);
+	if (status == B_OK)
+		_UpdateDisplay(fShownPage, BRegion(frame));
+	return status;
+}
+
+
+// What a thread copies to the screen in InvalidateRegion(), to be shown in
+// one update: InvalidateRegion() runs in parallel in the drawing threads.
+static __thread BRegion* sCollectedUpdates = NULL;
+static __thread int32 sCollectedPage = -1;
+
+
+/*!	Copies the region to the screen like Invalidate() does for each of its
+	rectangles, but has the display show all of them at once.
+*/
+status_t
+AccelerantHWInterface::InvalidateRegion(const BRegion& region)
+{
+	if (!fExplicitUpdates || sCollectedUpdates != NULL)
+		return HWInterface::InvalidateRegion(region);
+
+	BRegion collected;
+	sCollectedUpdates = &collected;
+	sCollectedPage = -1;
+	status_t status = HWInterface::InvalidateRegion(region);
+	sCollectedUpdates = NULL;
+
+	if (collected.CountRects() > 0)
+		_UpdateDisplay(sCollectedPage, collected);
+	return status;
 }
 
 
@@ -1549,7 +1603,13 @@ AccelerantHWInterface::PresentRegion(const BRegion& region)
 	for (int32 i = 0; i < update.CountRects(); i++)
 		HWInterface::CopyBackToFront(update.RectAt(i));
 
-	status_t status = fAccMoveDisplay(0, page * fDisplayMode.virtual_height);
+	status_t status;
+	if (fAccUpdateDisplay != NULL) {
+		// The display shows the copy it has until it has all of the new
+		// page.
+		status = fExplicitUpdates ? _UpdateDisplay(page, update) : B_ERROR;
+	} else
+		status = fAccMoveDisplay(0, page * fDisplayMode.virtual_height);
 	if (status != B_OK) {
 		// Back to copying to the page that is shown.
 		fFlipping = false;
@@ -1589,7 +1649,10 @@ AccelerantHWInterface::SetPageFlipping(bool enable)
 				if (fShownPage != 0) {
 					fWritePage = 0;
 					HWInterface::CopyBackToFront(_DrawingBounds());
-					fAccMoveDisplay(0, 0);
+					if (fAccUpdateDisplay != NULL)
+						_UpdateDisplay(0, BRegion(_DrawingBounds()));
+					else
+						fAccMoveDisplay(0, 0);
 					fShownPage = 0;
 					_kern_frame_buffer_update(
 						(addr_t)fFrontBuffer->Bits(), fFrontBuffer->Width(),
@@ -1620,6 +1683,128 @@ AccelerantHWInterface::SetPageFlipping(bool enable)
 	// The same mode again, with room for the second page.
 	if (needsMode)
 		SetMode(mode);
+}
+
+
+/*!	Explicit display updates, if the driver has them and nobody draws to
+	the frame buffer behind app_server's back. The object must be locked.
+*/
+void
+AccelerantHWInterface::_SetDisplayUpdates()
+{
+	if (fAccSetDisplayUpdates == NULL)
+		return;
+
+	bool explicitUpdates = fUnmanagedScreenWriters == 0;
+	if (explicitUpdates == fExplicitUpdates)
+		return;
+
+	if (!explicitUpdates)
+		fExplicitUpdates = false;
+	status_t status = fAccSetDisplayUpdates(explicitUpdates
+		? B_DISPLAY_UPDATES_EXPLICIT : B_DISPLAY_UPDATES_AUTOMATIC);
+	if (explicitUpdates && status == B_OK) {
+		fExplicitUpdates = true;
+		// What the driver copied by itself may be behind the frame buffer.
+		RenderingBuffer* front = FrontBuffer();
+		if (front != NULL) {
+			_UpdateDisplay(fFlipping ? fShownPage : 0,
+				BRegion(BRect(0, 0, front->Width() - 1,
+					front->Height() - 1)));
+		}
+	} else if (explicitUpdates) {
+		syslog(LOG_WARNING, "app_server: no explicit display updates: %s",
+			strerror(status));
+	}
+}
+
+
+/*!	Has the display show \a region of frame buffer page \a page, in screen
+	coordinates. Within InvalidateRegion() it is shown with the rest.
+*/
+status_t
+AccelerantHWInterface::_UpdateDisplay(int32 page, const BRegion& region)
+{
+	if (!fExplicitUpdates || region.CountRects() == 0)
+		return B_OK;
+
+	if (sCollectedUpdates != NULL) {
+		if (sCollectedPage < 0 || sCollectedPage == page) {
+			sCollectedPage = page;
+			sCollectedUpdates->Include(&region);
+			return B_OK;
+		}
+		// another page: what was collected goes first
+		BRegion collected(*sCollectedUpdates);
+		int32 collectedPage = sCollectedPage;
+		sCollectedUpdates->MakeEmpty();
+		sCollectedPage = page;
+		sCollectedUpdates->Include(&region);
+		return _UpdateDisplay(collectedPage, collected);
+	}
+
+	RenderingBuffer* front = fFrontBuffer.Get();
+	if (front == NULL)
+		return B_NO_INIT;
+	clipping_rect screen = { 0, 0, (int32)front->Width() - 1,
+		(int32)front->Height() - 1 };
+
+	// The drawing buffer of a turned screen is turned on its way to the
+	// frame buffer: all of the page is sent, rarely as it happens.
+	BRegion update(region);
+	BRegion screenRegion;
+	screenRegion.Set(screen);
+	if (fRotation != 0)
+		update = screenRegion;
+	else
+		update.IntersectWith(&screenRegion);
+
+	const int32 kMaxRects = 64;
+	display_update_rect rects[kMaxRects];
+	int32 count = update.CountRects();
+	if (count == 0)
+		return B_OK;
+	if (count > kMaxRects) {
+		clipping_rect bounds = update.FrameInt();
+		rects[0] = { bounds.left, bounds.top, bounds.right, bounds.bottom };
+		count = 1;
+	} else {
+		for (int32 i = 0; i < count; i++) {
+			clipping_rect rect = update.RectAtInt(i);
+			rects[i] = { rect.left, rect.top, rect.right, rect.bottom };
+		}
+	}
+	return fAccUpdateDisplay(page, rects, count);
+}
+
+
+void
+AccelerantHWInterface::AddUnmanagedScreenWriter()
+{
+	if (!WriteLock())
+		return;
+	fUnmanagedScreenWriters++;
+	_SetDisplayUpdates();
+	WriteUnlock();
+}
+
+
+void
+AccelerantHWInterface::RemoveUnmanagedScreenWriter()
+{
+	if (!WriteLock())
+		return;
+	if (fUnmanagedScreenWriters > 0)
+		fUnmanagedScreenWriters--;
+	_SetDisplayUpdates();
+	WriteUnlock();
+}
+
+
+bool
+AccelerantHWInterface::ShowsUpdatesOnly()
+{
+	return fExplicitUpdates;
 }
 
 

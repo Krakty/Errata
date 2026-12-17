@@ -190,7 +190,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fCurrentDrawingRegion(),
 	fCurrentDrawingRegionValid(false),
 
-	fIsDirectlyAccessing(false)
+	fIsDirectlyAccessing(false),
+	fDirectlyAccessesScreen(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -239,6 +240,7 @@ ServerWindow::~ServerWindow()
 	delete_port(fMessagePort);
 
 	fDirectWindowInfo.Unset(); // TODO: is it really needed?
+	_SetDirectlyAccessesScreen(false);
 	STRACE(("ServerWindow(%p) will exit NOW\n", this));
 
 	delete_sem(fDeathSemaphore);
@@ -4583,10 +4585,31 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
 		fDirectWindowInfo.Unset();
-	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+		_SetDirectlyAccessesScreen(false);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-	else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP)
+		_SetDirectlyAccessesScreen(buffer == NULL);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
+		_SetDirectlyAccessesScreen(false);
+	}
+}
+
+
+/*!	A direct window without a compositor draws to the frame buffer: the
+	screen must show it as it is while it does.
+*/
+void
+ServerWindow::_SetDirectlyAccessesScreen(bool accesses)
+{
+	if (accesses == fDirectlyAccessesScreen)
+		return;
+
+	fDirectlyAccessesScreen = accesses;
+	if (accesses)
+		fDesktop->HWInterface()->AddUnmanagedScreenWriter();
+	else
+		fDesktop->HWInterface()->RemoveUnmanagedScreenWriter();
 }
 
 

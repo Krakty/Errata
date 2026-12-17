@@ -1152,6 +1152,8 @@ Desktop::LockDirectScreen(team_id team)
 		fDirectScreenTeam = team;
 		if (fCompositor.IsSet())
 			fCompositor->ScreenTaken();
+		// The application draws to the frame buffer by itself.
+		HWInterface()->AddUnmanagedScreenWriter();
 	}
 
 	return status;
@@ -1164,6 +1166,7 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		HWInterface()->RemoveUnmanagedScreenWriter();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenReleased();
 		return B_OK;
