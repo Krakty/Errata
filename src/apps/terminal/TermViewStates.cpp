@@ -737,16 +737,20 @@ TermView::SelectState::_AutoScrollUpdate()
 // "/foo-\[bar\]/baz": they belong to a path, too.
 static const char* const kPathEscapeCharacters = "\\[]";
 
+// Characters that are common in file names but are not word characters,
+// e.g. "c++".
+static const char* const kPathAdditionalCharacters = "+";
+
 
 TermView::HyperLinkState::HyperLinkState(TermView* view)
 	:
 	State(view),
 	fURLCharClassifier(kURLAdditionalWordCharacters),
 	fPathCharClassifier(BString(kDefaultAdditionalWordCharacters)
-		<< kPathEscapeCharacters),
+		<< kPathEscapeCharacters << kPathAdditionalCharacters),
 	fPathComponentCharClassifier(
 		BString(kDefaultAdditionalWordCharacters).RemoveFirst("/")
-			<< kPathEscapeCharacters),
+			<< kPathEscapeCharacters << kPathAdditionalCharacters),
 	fCurrentDirectory(),
 	fHighlight(),
 	fHighlightActive(false)
