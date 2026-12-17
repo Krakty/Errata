@@ -527,13 +527,17 @@ BMenu::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_MOUSE_WHEEL_CHANGED:
 		{
+			BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
+			if (window == NULL) {
+				// A menu bar (of a BMenuField, say) in an ordinary window:
+				// let the views it sits in scroll.
+				BView::MessageReceived(message);
+				return;
+			}
+
 			float deltaY = 0;
 			message->FindFloat("be:wheel_delta_y", &deltaY);
 			if (deltaY == 0)
-				return;
-
-			BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
-			if (window == NULL)
 				return;
 
 			float largeStep;
