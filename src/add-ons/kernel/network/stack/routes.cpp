@@ -518,8 +518,8 @@ add_route(struct net_domain* _domain, const struct net_route* newRoute)
 			break;
 
 		// A local host route must also precede a connected /128.
-		if (domain->family == AF_INET6 && (route->flags & RTF_LOCAL) != 0
-			&& before->mask != NULL)
+		if (domain->family == AF_INET6 && route->mask == NULL
+			&& (route->flags & RTF_LOCAL) != 0 && before->mask != NULL)
 			break;
 
 		// SLAAC can install an on-link route before the address passes
