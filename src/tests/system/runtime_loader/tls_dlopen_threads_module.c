@@ -11,7 +11,7 @@
 */
 
 
-#define GUARD_VALUE	0x6a09e667f3bcc908UL
+#define GUARD_VALUE	((unsigned long)0x6a09e667f3bcc908ULL)
 #define INITIAL_VALUE	0x5eedUL
 
 
