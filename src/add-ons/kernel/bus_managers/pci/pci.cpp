@@ -3455,6 +3455,94 @@ PCI::HotplugConfigureBridge(PCIDev *bridge, uint8 secondaryBus,
 }
 
 
+/*!	Returns the highest bus number used at or behind \a current: by a bus,
+	or within the range of a bridge.
+*/
+uint8
+PCI::_HighestBusNumber(PCIBus *current)
+{
+	uint8 highest = current->bus;
+	for (PCIDev *child = current->child; child != NULL; child = child->next) {
+		if (child->child == NULL)
+			continue;
+
+		// a bridge that is gone reads as all ones
+		if (ReadConfig(child, PCI_vendor_id, 2) != 0xffff) {
+			highest = max_c(highest,
+				(uint8)ReadConfig(child, PCI_subordinate_bus, 1));
+		}
+		highest = max_c(highest, _HighestBusNumber(child->child));
+	}
+	return highest;
+}
+
+
+/*!	Gives the empty secondary bus \a bus of a bridge with a hot plug slot on
+	a root bus (a PCIe Root Port) new bus numbers, when the firmware left it none spare for a bridge plugged
+	into the slot. The firmware numbers the busses one after the other, so
+	the numbers right after it belong to the next port; the new ones are
+	above all that are in use in the domain, as many as a hot added bridge
+	can be given (fHotplugReserve.busses_max, and one for itself).
+
+	This is refused, and B_NOT_ALLOWED returned, if there are devices on the
+	bus or the bridge is not on a root bus, and B_BUSY if there are no numbers left, or a device answers on
+	one of the new busses (a root bus the PCI tree does not know about, say).
+	Busses beyond those the MCFG table covers have no extended configuration
+	space; on QEMU q35 it covers all 256.
+
+	\a _first and \a _last are set to the numbers a bridge on \a bus can use.
+*/
+status_t
+PCI::HotplugRenumberBus(PCIBus *bus, uint8 *_first, uint8 *_last)
+{
+	PCIDev *port = bus->parent;
+	if (port == NULL || bus->child != NULL || !_IsHotplugBridge(port))
+		return B_NOT_ALLOWED;
+	if (port->parent->parent != NULL) {
+		// the new numbers would be outside the range of the bridge above
+		return B_NOT_ALLOWED;
+	}
+
+	WriteLocker locker(fTreeLock);
+
+	uint32 secondary = (uint32)_HighestBusNumber(fDomainData[bus->domain].bus)
+		+ 1;
+	uint32 subordinate = min_c(secondary + 1 + fHotplugReserve.busses_max,
+		255);
+	if (secondary + 1 > subordinate)
+		return B_BUSY;
+
+	int maxBusDevices = fDomainData[bus->domain].max_bus_devices;
+	for (uint32 number = secondary; number <= subordinate; number++) {
+		for (int device = 0; device < maxBusDevices; device++) {
+			if (ReadConfig(bus->domain, number, device, 0, PCI_vendor_id, 2)
+					!= 0xffff) {
+				dprintf("PCI: hotplug: %02x:%02x.%u: bus %u, which is not in "
+					"the PCI tree, has devices; not renumbering\n", port->bus,
+					port->device, port->function, number);
+				return B_BUSY;
+			}
+		}
+	}
+
+	uint8 oldBus = bus->bus;
+	WriteConfig(port, PCI_subordinate_bus, 1, subordinate);
+	WriteConfig(port, PCI_secondary_bus, 1, secondary);
+	port->info.u.h1.secondary_bus = secondary;
+	port->info.u.h1.subordinate_bus = subordinate;
+	bus->bus = secondary;
+
+	dprintf("PCI: hotplug: %02x:%02x.%u: no spare bus numbers for a bridge; "
+		"renumbered its bus from %u to %" B_PRIu32 "-%" B_PRIu32 "\n",
+		port->bus, port->device, port->function, oldBus, secondary,
+		subordinate);
+
+	*_first = secondary + 1;
+	*_last = subordinate;
+	return B_OK;
+}
+
+
 /*!	Deletes a device that is no longer in the tree, after turning it off,
 	and returns its address space to the bus. The secondary bus of a bridge
 	must have no devices left.

@@ -530,9 +530,22 @@ add_device(PCIBus* bus, uint8 deviceNumber, uint8 function)
 	uint8 firstBus = 0, lastBus = 0;
 	if (headerType == PCI_header_type_PCI_to_PCI_bridge) {
 		status_t status = find_bus_numbers(bus, &firstBus, &lastBus);
+		if (status == B_BUSY && bus->child == NULL) {
+			// The firmware left the port the bridge was plugged into no
+			// spare bus numbers; as nothing else is behind it, it can be
+			// given new ones.
+			status = gPCI->HotplugRenumberBus(bus, &firstBus, &lastBus);
+		}
 		if (status != B_OK) {
-			HP_INFO("%02x:%02x.%u: no bus numbers for a bridge: %s\n",
-				bus->bus, deviceNumber, function, strerror(status));
+			PCIDev* above = bus->parent;
+			HP_INFO("%02x:%02x.%u: no bus numbers for a bridge: %s. The "
+				"bridge above it, %02x:%02x.%u, needs spare bus numbers from "
+				"the firmware, or from the bridge above it; on QEMU, set its "
+				"bus-reserve property (for example -device "
+				"pcie-root-port,bus-reserve=3)\n", bus->bus, deviceNumber,
+				function, strerror(status), above != NULL ? above->bus : 0,
+				above != NULL ? above->device : 0,
+				above != NULL ? above->function : 0);
 			return;
 		}
 	}

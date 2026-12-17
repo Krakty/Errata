@@ -223,6 +223,8 @@ public:
 			status_t		HotplugConfigureBridge(PCIDev *bridge,
 								uint8 secondaryBus, uint8 lastBus,
 								uint8 *_subordinateBus);
+			status_t		HotplugRenumberBus(PCIBus *bus, uint8 *_first,
+								uint8 *_last);
 			void			HotplugDeleteDevice(PCIDev *device);
 			void			HotplugLinkDevice(PCIDev *device);
 			void			HotplugUnlinkDevice(PCIDev *device);
@@ -299,6 +301,7 @@ private:
 			PCIDev *		_FindDevice(PCIBus *current, uint8 domain,
 								uint8 bus, uint8 device, uint8 function);
 			PCIBus *		_FindBus(PCIBus *current, uint8 bus);
+			uint8			_HighestBusNumber(PCIBus *current);
 
 			void			_HtMSIMap(PCIDev *device, uint64 address);
 			void			_ReadMSIInfo(PCIDev *device);
