@@ -50,6 +50,12 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		}
 
 		UseBuildFeatureHeaders webkit ;
+		if [ FIsBuildFeatureEnabled openssl ] {
+			SubDirC++Flags -DOPENSSL_ENABLED ;
+			UseBuildFeatureHeaders openssl ;
+			Includes [ FGristFiles BrowserApp.cpp ]
+				: [ BuildFeatureAttribute openssl : headers ] ;
+		}
 
 		local sourceDir ;
 		for sourceDir in $(sourceDirs) {
@@ -72,6 +78,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			:
 			bnetapi [ MultiArchDefaultGristFiles libnetservices.a libcolumnlistview.a ]
 			[ BuildFeatureAttribute webkit : libraries ]
+			[ BuildFeatureAttribute openssl : libraries ]
 			[ TargetLibstdc++ ] localestub shared
 			be network tracker translation
 			:
