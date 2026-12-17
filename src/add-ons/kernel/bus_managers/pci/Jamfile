@@ -13,6 +13,8 @@ KernelAddon pci :
 	pci_root.cpp
 	pci_device.cpp
 	pci_hotplug.cpp
+	pcie_hotplug.cpp
+	shpc_hotplug.cpp
 	:
 	;
 

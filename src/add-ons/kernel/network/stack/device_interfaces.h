@@ -19,6 +19,12 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	net_receive_func	func;
 	int32				type;
 	void*				cookie;
+	int32				calls;
+		// calls in progress; the consumer makes them without receive_lock
+	bool				removed;
+		// unregistered during a call: no longer in the list
+	bool				awaited;
+		// and the unregistering thread waits to delete it
 };
 
 typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;

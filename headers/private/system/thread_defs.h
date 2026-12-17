@@ -22,7 +22,7 @@
  * slots, between them and the stack. The main thread always has room for
  * the maximum, as it exists before the runtime loader knows how much is
  * needed; later threads get what the team asked for. */
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #	define USER_STATIC_TLS_MAX_SIZE	(16 * B_PAGE_SIZE)		// 64 kB
 #else
 #	define USER_STATIC_TLS_MAX_SIZE	0

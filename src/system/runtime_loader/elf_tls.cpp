@@ -265,10 +265,13 @@ status_t
 TLSBlockTemplates::InstallStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
-	size_t size = (fStaticSize + 15) & ~(size_t)15;
-	// The kernel puts the thread pointer of later threads the reserve above a
-	// page boundary: a multiple of the page size keeps it aligned for every
-	// block (AssignStaticBlock() refuses alignments above a page).
+	// The size is not rounded up: a block assigned later must lie entirely
+	// below what is installed, as UpdateStaticBlocks() only installs what
+	// was added below. The reserve, which is where the stack ends, is: the
+	// kernel puts the thread pointer of later threads the reserve above a
+	// page boundary, and a multiple of the page size keeps it aligned for
+	// every block (AssignStaticBlock() refuses alignments above a page).
+	size_t size = fStaticSize;
 	size_t reserve = std::min(
 		(size + USER_STATIC_TLS_SURPLUS + B_PAGE_SIZE - 1)
 			/ B_PAGE_SIZE * B_PAGE_SIZE,
@@ -288,9 +291,6 @@ TLSBlockTemplates::InstallStaticBlocks()
 	}
 
 	fInstalledStaticSize = size;
-	// Blocks assigned later must lie entirely in the part added then, which
-	// is all that the existing threads get.
-	fStaticSize = size;
 	fStaticReserve = reserve;
 
 	if (size != 0) {
@@ -311,7 +311,7 @@ status_t
 TLSBlockTemplates::UpdateStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
-	size_t size = (fStaticSize + 15) & ~(size_t)15;
+	size_t size = fStaticSize;
 	if (fStaticReserve == 0 || size == fInstalledStaticSize)
 		return B_OK;
 
@@ -328,9 +328,6 @@ TLSBlockTemplates::UpdateStaticBlocks()
 	// The previous image stays allocated: a thread being created right now
 	// may still be copying it.
 	fInstalledStaticSize = size;
-	// Blocks assigned later must lie entirely in the part added then, which
-	// is all that the existing threads get.
-	fStaticSize = size;
 #endif
 	return B_OK;
 }

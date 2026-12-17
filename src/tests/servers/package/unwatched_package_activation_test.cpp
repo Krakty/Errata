@@ -25,7 +25,15 @@
  *   so packagefs does not activate it. No node monitoring event will tell
  *   package_daemon about it either. This case is deterministic.
  *
- * Usage: unwatched_package_activation_test [rounds]
+ * stale-file: the activation file (left by a killed haikuporter run) names a
+ *   package file that is gone and does not name another one that is there,
+ *   so packagefs ignores it and activates all packages. package_daemon has to
+ *   follow, or its state does not match what is active, and it then only
+ *   writes a package moved in later into the activation file, for the next
+ *   mount, without activating it. Checks the package that was not listed and
+ *   one moved in right after the mount. Deterministic.
+ *
+ * Usage: unwatched_package_activation_test [rounds [case]]
  * Must be run as root (it mounts file systems).
  */
 
@@ -45,6 +53,17 @@ static const char* kPackageName = "pkgd_unwatched_test";
 static const char* kPackageFileName = "pkgd_unwatched_test-1-1-any.hpkg";
 static const char* kBasePackageName = "pkgd_unwatched_base";
 static const char* kBasePackageFileName = "pkgd_unwatched_base-1-1-any.hpkg";
+static const char* kExtraPackageName = "pkgd_unwatched_extra";
+static const char* kExtraPackageFileName
+	= "pkgd_unwatched_extra-1-1-any.hpkg";
+static const char* kGonePackageFileName = "pkgd_unwatched_gone-1-1-any.hpkg";
+
+enum {
+	CASE_AFTER_MOUNT,
+	CASE_NOT_LISTED,
+	CASE_STALE_FILE,
+	CASE_COUNT
+};
 static const bigtime_t kTimeout = 10000000;
 
 
@@ -106,8 +125,9 @@ build_package(const char* sourceDir, const char* packagePath,
 // until the package was active, or -1 if it was not.
 static bigtime_t
 run_round(const char* baseDir, const char* builtPackage,
-	const char* basePackage, bool notListed)
+	const char* basePackage, const char* extraPackage, int testCase)
 {
+	bool notListed = testCase == CASE_NOT_LISTED;
 	char root[B_PATH_NAME_LENGTH];
 	char mountPoint[B_PATH_NAME_LENGTH];
 	char packages[B_PATH_NAME_LENGTH];
@@ -119,6 +139,9 @@ run_round(const char* baseDir, const char* builtPackage,
 	snprintf(package, sizeof(package), "%s/%s", packages, kPackageFileName);
 	snprintf(marker, sizeof(marker), "%s/data/%s/marker", mountPoint,
 		kPackageName);
+	char extraMarker[B_PATH_NAME_LENGTH];
+	snprintf(extraMarker, sizeof(extraMarker), "%s/data/%s/marker",
+		mountPoint, kExtraPackageName);
 
 	if (!run("rm -rf '%s' && mkdir -p '%s/administrative'", root, packages)) {
 		fprintf(stderr, "FAIL: could not create %s\n", packages);
@@ -137,6 +160,21 @@ run_round(const char* baseDir, const char* builtPackage,
 			|| fclose(file) != 0
 			|| !run("cp '%s' '%s/' && cp '%s' '%s'", basePackage, packages,
 				builtPackage, package)) {
+			fprintf(stderr, "FAIL: could not set up %s\n", packages);
+			return -1;
+		}
+	} else if (testCase == CASE_STALE_FILE) {
+		// Names a package that is gone and the base package, not the extra
+		// one, which is there as well.
+		char activationFile[B_PATH_NAME_LENGTH];
+		snprintf(activationFile, sizeof(activationFile),
+			"%s/administrative/activated-packages", packages);
+		FILE* file = fopen(activationFile, "w");
+		if (file == NULL || fprintf(file, "%s\n%s\n", kGonePackageFileName,
+				kBasePackageFileName) < 0
+			|| fclose(file) != 0
+			|| !run("cp '%s' '%s' '%s/'", basePackage, extraPackage,
+				packages)) {
 			fprintf(stderr, "FAIL: could not set up %s\n", packages);
 			return -1;
 		}
@@ -163,6 +201,11 @@ run_round(const char* baseDir, const char* builtPackage,
 	}
 
 	bigtime_t activated = wait_for(marker, true);
+	if (testCase == CASE_STALE_FILE && !exists(extraMarker)) {
+		fprintf(stderr, "FAIL: the package the activation file did not "
+			"list is not active\n");
+		activated = -1;
+	}
 
 	// clean up: deactivate, unmount (packagefs must be unmounted before
 	// package_daemon can let go of it, so retry for a while)
@@ -201,6 +244,7 @@ main(int argc, char** argv)
 	char sourceDir[B_PATH_NAME_LENGTH];
 	char builtPackage[B_PATH_NAME_LENGTH];
 	char basePackage[B_PATH_NAME_LENGTH];
+	char extraPackage[B_PATH_NAME_LENGTH];
 	snprintf(baseDir, sizeof(baseDir), "/boot/home/%s.%d", kPackageName,
 		(int)getpid());
 	snprintf(sourceDir, sizeof(sourceDir), "%s/source", baseDir);
@@ -208,20 +252,31 @@ main(int argc, char** argv)
 		kPackageFileName);
 	snprintf(basePackage, sizeof(basePackage), "%s/%s", baseDir,
 		kBasePackageFileName);
+	snprintf(extraPackage, sizeof(extraPackage), "%s/%s", baseDir,
+		kExtraPackageFileName);
 
 	if (!run("mkdir -p '%s'", baseDir)
 		|| !build_package(sourceDir, builtPackage, kPackageName)
-		|| !build_package(sourceDir, basePackage, kBasePackageName)) {
+		|| !build_package(sourceDir, basePackage, kBasePackageName)
+		|| !build_package(sourceDir, extraPackage, kExtraPackageName)) {
 		fprintf(stderr, "FAIL: could not build the test package\n");
 		return 1;
 	}
 
 	int failures = 0;
-	const char* cases[] = { "after-mount", "not-listed" };
-	for (int i = 0; i < 2; i++) {
+	const char* cases[] = { "after-mount", "not-listed", "stale-file" };
+	int first = 0;
+	int last = CASE_COUNT - 1;
+	if (argc > 2) {
+		for (int i = 0; i < CASE_COUNT; i++) {
+			if (strcmp(argv[2], cases[i]) == 0)
+				first = last = i;
+		}
+	}
+	for (int i = first; i <= last; i++) {
 		for (int round = 1; round <= rounds; round++) {
 			bigtime_t activated = run_round(baseDir, builtPackage,
-				basePackage, i == 1);
+				basePackage, extraPackage, i);
 			if (activated < 0) {
 				printf("%s round %d: FAIL: not activated after %d s\n",
 					cases[i], round, (int)(kTimeout / 1000000));

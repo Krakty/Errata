@@ -192,6 +192,7 @@ static pthread_once_t sThreadedMallocInitOnce = PTHREAD_ONCE_INIT;
 static int32 sNextMallocThreadID = 1;
 
 static u_int mopts_nmutexes();
+static int mopts_threaded();
 static void _malloc_init(int from_rthreads);
 
 
@@ -289,6 +290,15 @@ __heap_after_fork_child()
 	u_int nmutexes = mopts_nmutexes();
 	for (i = 0; i < nmutexes; i++)
 		mutex_init(&sMallocMutexes[i].lock, "heap mutex");
+
+	// A thread that started just before the fork may have been running
+	// init_threaded_malloc() through pthread_once(). It does not exist here
+	// to complete the pthread_once(), so the first thread this team starts
+	// would wait for it forever. The heap is switched to threaded mode with
+	// mutex 0 held, which __heap_before_fork() holds as well, so it is
+	// either fully done or not at all. Values as in pthread_once.cpp.
+	sThreadedMallocInitOnce.state = mopts_threaded()
+		? -4 /* STATE_INITIALIZED */ : -1 /* STATE_UNINITIALIZED */;
 
 	__pages_allocator_after_fork(0);
 }

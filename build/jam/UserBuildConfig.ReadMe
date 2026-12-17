@@ -51,8 +51,13 @@ DEBUG on <src!bin!gdb!gdb!>haiku-nat.o = 1 ;
 
 # Enables the SSL build feature. Several targets will be compiled with SSL
 # support. Adding the OpenSSL optional package will automatically enable this
-# feature.
+# feature, and so does a regular build without a build profile (for example
+# "jam haiku.hpkg"). The build stops if SSL is wanted but openssl3_devel is
+# not available.
 HAIKU_BUILD_FEATURE_SSL = 1 ;
+
+# Builds without SSL (libbnetapi without https), even where it would be on.
+HAIKU_NO_SSL = 1 ;
 
 
 # Haiku Image Related Modifications

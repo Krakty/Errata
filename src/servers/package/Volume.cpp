@@ -792,6 +792,16 @@ Volume::ProcessPendingPackageActivationChanges()
 	if (!HasPendingPackageActivationChanges())
 		return;
 
+	{
+		AutoLocker<BLocker> locker(fLock);
+		if (fLatestState != fActiveState) {
+			WARN("Volume::ProcessPendingPackageActivationChanges(): the "
+				"latest state of the volume at \"%s\" is not the active one; "
+				"the changes will only take effect when it is mounted again\n",
+				Path().String());
+		}
+	}
+
 	// perform the request
 	BCommitTransactionResult result;
 	_CommitTransaction(NULL, NULL, fPackagesToBeActivated,
@@ -1179,6 +1189,7 @@ Volume::_InitLatestStateFromActivatedPackages()
 	// parse the file and mark the respective packages active
 	const char* packageName = fileContent;
 	char* const fileContentEnd = fileContent + size;
+	bool packageMissing = false;
 	while (packageName < fileContentEnd) {
 		char* packageNameEnd = strchr(packageName, '\n');
 		if (packageNameEnd == NULL)
@@ -1203,9 +1214,20 @@ Volume::_InitLatestStateFromActivatedPackages()
 		} else {
 			WARN("Package \"%s\" from activation file not in packages "
 				"directory.\n", packageName);
+			packageMissing = true;
 		}
 
 		packageName = packageNameEnd + 1;
+	}
+
+	if (packageMissing) {
+		// packagefs could not load that package either, so it ignored the
+		// file and activated all packages in the directory (a stale file, as
+		// a killed haikuporter run leaves in its chroot). Do the same:
+		// otherwise the state does not match what is active, and changes
+		// would only be written for the next mount, not activated.
+		WARN("Ignoring the stale activation file, as packagefs does.\n");
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 	}
 
 	return B_OK;

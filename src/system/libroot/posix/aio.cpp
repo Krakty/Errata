@@ -62,6 +62,21 @@
 #include <user_thread.h>
 
 
+#if __GNUC__ < 4
+// gcc 2 (the primary compiler of x86_gcc2) has neither the __atomic
+// builtins nor __thread. The atomic functions of <OS.h> are full barriers,
+// which is more than every use here needs.
+#	define __ATOMIC_RELAXED	0
+#	define __ATOMIC_ACQUIRE	0
+#	define __ATOMIC_RELEASE	0
+#	define __atomic_load_n(pointer, order) atomic_get((int32*)(pointer))
+#	define __atomic_store_n(pointer, value, order) \
+		atomic_set((int32*)(pointer), (value))
+#	define __atomic_exchange_n(pointer, value, order) \
+		atomic_get_and_set((int32*)(pointer), (value))
+#endif
+
+
 // aiocb::__state
 #define AIO_STATE_QUEUED	0x41494f71	// 'AIOq': operation outstanding
 #define AIO_STATE_DONE		0x41494f64	// 'AIOd': finished, result unclaimed
@@ -157,7 +172,10 @@ static aio_waiter* sWaiters;
 static pthread_once_t sSuspendKeyOnce = PTHREAD_ONCE_INIT;
 static pthread_key_t sSuspendKey;
 static bool sSuspendKeyCreated;
+#if __GNUC__ >= 4
 static __thread sem_id sSuspendSem = -1;
+	// the value of sSuspendKey, for quicker access
+#endif
 
 
 // #pragma mark - locking
@@ -167,7 +185,7 @@ static inline void
 cpu_relax()
 {
 #if defined(__i386__) || defined(__x86_64__)
-	__builtin_ia32_pause();
+	__asm__ __volatile__("pause");
 #elif defined(__aarch64__) || defined(__arm__)
 	__asm__ __volatile__("yield");
 #endif
@@ -1079,20 +1097,33 @@ init_suspend_key()
 static sem_id
 get_suspend_sem()
 {
-	if (sSuspendSem >= 0) {
+#if __GNUC__ >= 4
+	sem_id sem = sSuspendSem;
+#else
+	pthread_once(&sSuspendKeyOnce, &init_suspend_key);
+	sem_id sem = -1;
+	if (sSuspendKeyCreated) {
+		void* value = pthread_getspecific(sSuspendKey);
+		if (value != NULL)
+			sem = (sem_id)(addr_t)value;
+	}
+#endif
+	if (sem >= 0) {
 		// drop wake-ups that arrived after the last wait had ended
 		int32 count;
-		if (get_sem_count(sSuspendSem, &count) == B_OK && count > 0)
-			acquire_sem_etc(sSuspendSem, count, B_RELATIVE_TIMEOUT, 0);
-		return sSuspendSem;
+		if (get_sem_count(sem, &count) == B_OK && count > 0)
+			acquire_sem_etc(sem, count, B_RELATIVE_TIMEOUT, 0);
+		return sem;
 	}
 
 	pthread_once(&sSuspendKeyOnce, &init_suspend_key);
-	sem_id sem = create_sem(0, "aio suspend");
+	sem = create_sem(0, "aio suspend");
 	if (sem < 0)
 		return sem;
 
+#if __GNUC__ >= 4
 	sSuspendSem = sem;
+#endif
 	if (sSuspendKeyCreated)
 		pthread_setspecific(sSuspendKey, (void*)(addr_t)sem);
 	return sem;
@@ -1376,7 +1407,9 @@ __aio_after_fork_child()
 	sWaiters = NULL;
 
 	// only the forking thread lives on in the child
+#if __GNUC__ >= 4
 	sSuspendSem = -1;
+#endif
 	if (sSuspendKeyCreated)
 		pthread_setspecific(sSuspendKey, NULL);
 

@@ -51,6 +51,8 @@ public:
 
 			status_t		Free(Transaction& transaction, block_run run);
 
+			void			TransactionDone(bool success);
+
 			status_t		Trim(uint64 offset, uint64 size,
 								uint64& trimmedSize);
 
@@ -84,6 +86,9 @@ private:
 
 	static	status_t		_Initialize(BlockAllocator* self);
 
+			void			_GroupChanged(int32 group);
+			status_t		_RescanGroup(int32 group);
+
 private:
 			Volume*			fVolume;
 			recursive_lock	fLock;
@@ -91,6 +96,13 @@ private:
 			int32			fNumGroups;
 			uint32			fBlocksPerGroup;
 			uint32			fNumBitmapBlocks;
+
+			// allocation groups changed by the running transaction, whose
+			// counters must be recomputed from the bitmap if it is aborted
+			enum { kMaxChangedGroups = 16 };
+			int32			fChangedGroups[kMaxChangedGroups];
+			int32			fChangedGroupCount;
+			bool			fTooManyChangedGroups;
 
 			off_t			fAllowedBeginBlock;
 			off_t			fAllowedEndBlock;

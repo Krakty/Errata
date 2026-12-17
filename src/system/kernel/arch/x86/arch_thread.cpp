@@ -186,8 +186,7 @@ arch_team_init_team_struct(Team* p, bool kernel)
 status_t
 arch_thread_init_tls(Thread *thread)
 {
-	thread->user_local_storage =
-		thread->user_stack_base + thread->user_stack_size;
+	thread->user_local_storage = thread_user_local_storage(thread);
 #ifdef __x86_64__
 	// Called by the thread itself, when it is new or has called exec().
 	x86_64_reset_user_segments(thread);

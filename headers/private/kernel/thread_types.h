@@ -313,8 +313,12 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	addr_t			user_stack_base;	// protected by thread lock
 	size_t			user_stack_size;	// protected by thread lock
 	size_t			user_static_tls_size;
-		// part of the user stack reserved for static TLS, right below
-		// user_local_storage; protected by thread lock
+		// room for static TLS right below user_local_storage, on the user
+		// stack or in user_tls_area; protected by thread lock
+	area_id			user_tls_area;
+		// the TLS slots and static TLS of a thread whose own stack is too
+		// small for them, or -1; protected by thread lock
+	addr_t			user_tls_area_top;	// protected by thread lock
 
 	addr_t			user_local_storage;
 		// usually allocated at the safe side of the stack

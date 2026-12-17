@@ -29,6 +29,16 @@
 // the most trailing data a single command may have
 #define VIRTIO_GPU_STAGING_SIZE			(1024 * 1024)
 #define VIRTIO_GPU_MAX_CAPSETS			8
+
+// How long a caller waits for the host to answer a command before it gives
+// up with B_TIMED_OUT. The request stays with the device until the host
+// answers it or the device is reset.
+#define VIRTIO_GPU_COMMAND_TIMEOUT		10000000
+
+#define VIRTIO_GPU_REQUEST_PENDING		0
+#define VIRTIO_GPU_REQUEST_DONE			1
+#define VIRTIO_GPU_REQUEST_ABANDONED	2
+
 // render node resources; the display's IDs count up from 1
 #define VIRTIO_GPU_FIRST_RENDER_RESOURCE	0x10000
 
@@ -63,10 +73,12 @@ typedef struct virtio_gpu_request {
 	int32			stagingFirst;			// -1 if none
 	uint32			stagingCount;
 	bool			detached;				// nobody waits: recycled on completion
-	int32			done;
+	int32			done;					// VIRTIO_GPU_REQUEST_*
 	virtio_gpu_timeline*	timeline;		// fenced, or NULL
 	uint64			seqno;
 	ConditionVariable	condition;
+	timer			heldAnswer;				// testing: answer held back
+	bool			answerHeld;
 } virtio_gpu_request;
 
 
@@ -109,6 +121,9 @@ typedef struct {
 	ConditionVariable		poolCondition;		// a request or pages freed
 	ConditionVariable		fenceCondition;		// a timeline advanced
 	int32					asyncErrors;
+	int32					abandonedRequests;	// given up on, still with the host
+	int32					testHoldCommand;	// testing: answers held back
+	bigtime_t				testHoldTime;
 
 	// the queues, interrupts and buffers above are set up while either the
 	// display or the render node is open
@@ -162,6 +177,7 @@ typedef struct {
 
 status_t virtio_gpu_acquire_hw(virtio_gpu_driver_info* info);
 void virtio_gpu_release_hw(virtio_gpu_driver_info* info);
+void virtio_gpu_read_test_settings(virtio_gpu_driver_info* info);
 
 /*!	Queues \a cmd, followed by \a dataSize bytes of \a data (a user address
 	when \a userData is set) in a descriptor of their own.
