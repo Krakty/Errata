@@ -1107,6 +1107,14 @@ ipv6_delta_group(IPv6GroupInterface* group, int option,
 			return group->Add();
 		case IPV6_LEAVE_GROUP:
 			return group->Drop();
+		case MCAST_BLOCK_SOURCE:
+			return group->BlockSource(*sourceAddr);
+		case MCAST_UNBLOCK_SOURCE:
+			return group->UnblockSource(*sourceAddr);
+		case MCAST_JOIN_SOURCE_GROUP:
+			return group->AddSSM(*sourceAddr);
+		case MCAST_LEAVE_SOURCE_GROUP:
+			return group->DropSSM(*sourceAddr);
 	}
 
 	return B_ERROR;
@@ -1125,16 +1133,27 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	status_t status = B_OK;
 
 	switch (option) {
-		// TODO: support more options
 		case IPV6_JOIN_GROUP:
+		case MCAST_JOIN_SOURCE_GROUP:
 			status = filter.GetState(*groupAddr, interface, state, true);
 			break;
 
 		case IPV6_LEAVE_GROUP:
+		case MCAST_BLOCK_SOURCE:
+		case MCAST_UNBLOCK_SOURCE:
+		case MCAST_LEAVE_SOURCE_GROUP:
 			filter.GetState(*groupAddr, interface, state, false);
-			if (state == NULL)
-				return EADDRNOTAVAIL;
+			if (state == NULL) {
+				if (option == IPV6_LEAVE_GROUP
+					|| option == MCAST_LEAVE_SOURCE_GROUP)
+					return EADDRNOTAVAIL;
+
+				return B_BAD_VALUE;
+			}
 			break;
+
+		default:
+			return B_BAD_VALUE;
 	}
 
 	if (status != B_OK)
@@ -1227,6 +1246,13 @@ generic_to_ipv6(int option)
 			return IPV6_JOIN_GROUP;
 		case MCAST_LEAVE_GROUP:
 			return IPV6_LEAVE_GROUP;
+		case MCAST_BLOCK_SOURCE:
+		case MCAST_UNBLOCK_SOURCE:
+		case MCAST_JOIN_SOURCE_GROUP:
+		case MCAST_LEAVE_SOURCE_GROUP:
+			// there are no IPV6_* options for these; ipv6_delta_group()
+			// takes them as they are
+			return option;
 	}
 
 	return -1;
@@ -1235,9 +1261,11 @@ generic_to_ipv6(int option)
 
 static status_t
 ipv6_generic_delta_membership(ipv6_protocol* protocol, int option,
-	uint32 index, const sockaddr_storage* groupAddr)
+	uint32 index, const sockaddr_storage* groupAddr,
+	const sockaddr_storage* sourceAddr)
 {
-	if (groupAddr->ss_family != AF_INET6)
+	if (groupAddr->ss_family != AF_INET6
+		|| (sourceAddr != NULL && sourceAddr->ss_family != AF_INET6))
 		return B_BAD_VALUE;
 
 	int mapped = generic_to_ipv6(option);
@@ -1245,7 +1273,11 @@ ipv6_generic_delta_membership(ipv6_protocol* protocol, int option,
 		return B_NOT_SUPPORTED;
 
 	in6_addr group = ((const sockaddr_in6*)groupAddr)->sin6_addr;
-	return ipv6_delta_membership(protocol, mapped, index, &group, NULL);
+	if (sourceAddr == NULL)
+		return ipv6_delta_membership(protocol, mapped, index, &group, NULL);
+
+	in6_addr source = ((const sockaddr_in6*)sourceAddr)->sin6_addr;
+	return ipv6_delta_membership(protocol, mapped, index, &group, &source);
 }
 
 
@@ -1608,14 +1640,23 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 				return B_BAD_ADDRESS;
 
 			return ipv6_generic_delta_membership(protocol, option,
-				greq.gr_interface, &greq.gr_group);
+				greq.gr_interface, &greq.gr_group, NULL);
 		}
 		if (option == MCAST_BLOCK_SOURCE || option == MCAST_UNBLOCK_SOURCE
 			|| option == MCAST_JOIN_SOURCE_GROUP
 			|| option == MCAST_LEAVE_SOURCE_GROUP) {
-			// the IPv6 multicast filter does not implement source-specific
-			// operations yet
-			return B_NOT_SUPPORTED;
+			bool isDgramOrRaw = protocol->socket->type == SOCK_DGRAM
+				|| protocol->socket->type == SOCK_RAW;
+			if (!isDgramOrRaw)
+				return B_NOT_SUPPORTED;
+			group_source_req greq;
+			if (length != sizeof(group_source_req))
+				return B_BAD_VALUE;
+			if (user_memcpy(&greq, value, sizeof(group_source_req)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			return ipv6_generic_delta_membership(protocol, option,
+				greq.gsr_interface, &greq.gsr_group, &greq.gsr_source);
 		}
 
 		dprintf("IPv6::setsockopt(): set unknown option: %d\n", option);
