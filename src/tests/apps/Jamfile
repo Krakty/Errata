@@ -13,3 +13,4 @@ SubInclude HAIKU_TOP src tests apps partitioner ;
 SubInclude HAIKU_TOP src tests apps powerstatus ;
 SubInclude HAIKU_TOP src tests apps terminal ;
 SubInclude HAIKU_TOP src tests apps terminal_replicant ;
+SubInclude HAIKU_TOP src tests apps webpositive ;
