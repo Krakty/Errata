@@ -58,6 +58,7 @@ protected:
 private:
 	friend class BCertificate;
 			class Private;
+	friend class Private;
 			Private*			fPrivate;
 };
 
