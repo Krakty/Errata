@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, RenkuOS contributors.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 /*!	Regression test for Haiku tickets #20310 and #6462: a screenshot with
