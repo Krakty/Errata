@@ -148,7 +148,13 @@ TLSBlockTemplates::Unregister(unsigned dso)
 	if (dso == unsigned(-1))
 		return;
 
-	__atomic_store_n(&fGeneration, fGeneration + 1, __ATOMIC_RELEASE);
+	// Threads still have blocks of this DSO. They must not take them for
+	// those of the next image that gets the slot, so the slot becomes newer
+	// than every thread, and each destroys its block on its next access to
+	// dynamic TLS, before it can see the new image.
+	unsigned generation = fGeneration + 1;
+	fTemplates[dso].SetGeneration(generation);
+	__atomic_store_n(&fGeneration, generation, __ATOMIC_RELEASE);
 
 	fFreeDSOs.push_back(dso);
 }
