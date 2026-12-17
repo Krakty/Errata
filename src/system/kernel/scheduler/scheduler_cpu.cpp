@@ -471,9 +471,18 @@ CoreEntry::AddCPU(CPUEntry* cpu)
 
 	fIdleCPUCount++;
 	if (fCPUCount++ == 0) {
-		// core has been reenabled
-		fLoad = 0;
-		fCurrentLoad = 0;
+		// The core has been reenabled. The threads that left it have taken
+		// their load with them, and the ones that stayed (pinned to its CPU)
+		// still count: start a new measurement with what is left. Threads
+		// that went to sleep before have an older epoch and add their load
+		// to both values when they wake up.
+		{
+			WriteSpinLocker loadLocker(fLoadLock);
+			ASSERT(fCurrentLoad >= 0);
+			fLoad = fCurrentLoad;
+			fLoadMeasurementEpoch++;
+			fLastLoadUpdate = system_time();
+		}
 		fHighLoad = false;
 		gCoreLoadHeap.Insert(this, 0);
 
