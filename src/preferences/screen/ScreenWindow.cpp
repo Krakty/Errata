@@ -40,6 +40,7 @@
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <Messenger.h>
+#include <MessageRunner.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -62,6 +63,7 @@
 
 
 static const uint32 kMsgAutoResize = 'vdar';
+static const uint32 kMsgCheckApply = 'chap';
 
 /* Note, this headers defines a *private* interface to the Radeon accelerant.
  * It's a solution that works with the current BeOS interface that Haiku
@@ -1210,6 +1212,10 @@ ScreenWindow::ScreenChanged(BRect frame, color_space mode)
 		&& (frame.IntegerWidth() + 1 != fActive.width
 			|| frame.IntegerHeight() + 1 != fActive.height)) {
 		_UpdateActiveMode();
+
+		// whoever set it may set the other workspaces' modes right after
+		BMessage check(kMsgCheckApply);
+		BMessageRunner::StartSending(BMessenger(this), &check, 500000, 1);
 	}
 }
 
@@ -1451,6 +1457,10 @@ ScreenWindow::MessageReceived(BMessage* message)
 
 		case BUTTON_APPLY_MSG:
 			_Apply();
+			break;
+
+		case kMsgCheckApply:
+			_CheckApplyEnabled();
 			break;
 
 		case kMsgAutoResize:
