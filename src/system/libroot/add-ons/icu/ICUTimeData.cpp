@@ -123,8 +123,12 @@ ICUTimeData::SetTo(const Locale& locale, const char* posixLocaleName)
 
 	if (result == B_OK) {
 		try {
+			// D_FMT (and %x) is the locale's numeric date, as in the other C
+			// libraries (en_US: %m/%d/%Y), not ICU's default medium format
+			// ("Jan 1, 1970"): programs take the date separator from it.
 			DateFormat* format = DateFormat::createDateInstance(
-				DateFormat::kDefault, fLocale);
+				DateFormat::kShort, fLocale);
+			_WidenNumericDatePattern(format);
 			result = _SetLCTimePattern(format, fDateFormat, sizeof(fDateFormat));
 			delete format;
 		} catch(...) {
@@ -296,6 +300,47 @@ ICUTimeData::_SetLCTimeEntries(const UnicodeString* strings, char* destination,
 	}
 
 	return result;
+}
+
+
+/*!	Turns a short date pattern into the form C libraries use for D_FMT: two
+	digit days and months, and the full year ("M/d/yy" -> "MM/dd/y").
+*/
+void
+ICUTimeData::_WidenNumericDatePattern(DateFormat* format)
+{
+	SimpleDateFormat* simpleFormat = dynamic_cast<SimpleDateFormat*>(format);
+	if (simpleFormat == NULL)
+		return;
+
+	UnicodeString pattern;
+	simpleFormat->toPattern(pattern);
+
+	UnicodeString widened;
+	bool inQuotes = false;
+	for (int32 i = 0; i < pattern.length();) {
+		UChar c = pattern.charAt(i);
+		if (c == L'\'') {
+			inQuotes = !inQuotes;
+			widened.append(c);
+			i++;
+			continue;
+		}
+		int32 count = 1;
+		while (i + count < pattern.length() && pattern.charAt(i + count) == c)
+			count++;
+		if (!inQuotes && (c == L'd' || c == L'M') && count == 1)
+			widened.append(c).append(c);
+		else if (!inQuotes && c == L'y' && count == 2)
+			widened.append(c);
+		else {
+			for (int32 k = 0; k < count; k++)
+				widened.append(c);
+		}
+		i += count;
+	}
+
+	simpleFormat->applyPattern(widened);
 }
 
 
