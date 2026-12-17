@@ -280,6 +280,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	signal_stack_enabled(false),
 	in_kernel(true),
 	has_yielded(false),
+	scheduler_data(NULL),
 	user_thread(NULL),
 	fault_handler(0),
 	page_faults_allowed(1),
@@ -359,13 +360,17 @@ Thread::~Thread()
 	if (msg.read_sem >= 0)
 		delete_sem(msg.read_sem);
 
+	// remove from thread table, before the scheduler data goes away:
+	// thread_map() hands the threads in the table to the scheduler (#18430)
+	{
+		InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
+		sThreadHash.Remove(this);
+	}
+
 	scheduler_on_thread_destroy(this);
+	scheduler_data = NULL;
 
 	mutex_destroy(&fLock);
-
-	// remove from thread table
-	InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
-	sThreadHash.Remove(this);
 }
 
 
