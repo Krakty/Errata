@@ -8156,6 +8156,92 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 }
 
 
+/*!	Freezes or thaws writes through shared mappings of the files of a frozen
+	file system: while it is frozen, a write to such a mapping waits until it
+	thaws. Freezing removes the writable mappings of the files' pages, whose
+	modifications then are written back with the file caches.
+*/
+status_t
+vfs_freeze_mapped_files(dev_t device, bool freeze)
+{
+	if (!freeze) {
+		vm_thaw_device(device);
+		return B_OK;
+	}
+
+	struct fs_mount* mount;
+	status_t status = get_mount(device, &mount);
+	if (status != B_OK)
+		return status;
+
+	status = vm_freeze_device(device);
+	if (status != B_OK) {
+		put_mount(mount);
+		return status;
+	}
+
+	struct vnode marker;
+	memset(&marker, 0, sizeof(marker));
+	marker.SetBusy(true);
+	marker.SetRemoved(true);
+
+	// Revoke the writable mappings of all file caches, walking the vnodes
+	// as fs_sync() does
+
+	while (true) {
+		WriteLocker locker(sVnodeLock);
+
+		// synchronize access to vnode list
+		mutex_lock(&mount->lock);
+
+		struct vnode* vnode;
+		if (!marker.IsRemoved()) {
+			vnode = mount->vnodes.GetNext(&marker);
+			mount->vnodes.Remove(&marker);
+			marker.SetRemoved(true);
+		} else
+			vnode = mount->vnodes.First();
+
+		while (vnode != NULL && (vnode->cache == NULL
+			|| vnode->IsRemoved() || vnode->IsBusy())) {
+			// TODO: we could track writes (and writable mapped vnodes)
+			//	and have a simple flag that we could test for here
+			vnode = mount->vnodes.GetNext(vnode);
+		}
+
+		if (vnode != NULL) {
+			// insert marker vnode again
+			mount->vnodes.InsertBefore(mount->vnodes.GetNext(vnode), &marker);
+			marker.SetRemoved(false);
+		}
+
+		mutex_unlock(&mount->lock);
+
+		if (vnode == NULL)
+			break;
+
+		vnode = lookup_vnode(mount->id, vnode->id);
+		if (vnode == NULL || vnode->IsBusy())
+			continue;
+
+		if (inc_vnode_ref_count(vnode) == 0) {
+			// this vnode has been unused before
+			vnode_used(vnode);
+		}
+
+		locker.Unlock();
+
+		if (vnode->cache != NULL && !vnode->IsRemoved())
+			vm_revoke_writable_mappings(vnode->cache);
+
+		put_vnode(vnode);
+	}
+
+	put_mount(mount);
+	return B_OK;
+}
+
+
 static status_t
 fs_sync(dev_t device)
 {

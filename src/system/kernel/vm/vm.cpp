@@ -57,6 +57,7 @@
 
 #include "VMAddressSpaceLocking.h"
 #include "VMAnonymousCache.h"
+#include "../cache/vnode_store.h"
 #include "VMAnonymousNoSwapCache.h"
 #include "IORequest.h"
 
@@ -3685,6 +3686,138 @@ vm_get_page_mapping(team_id team, addr_t vaddr, phys_addr_t* paddr)
 }
 
 
+//	#pragma mark - frozen file systems
+
+
+/*!	While a file system is frozen for a snapshot of its device, its files'
+	data must not change. Writes through write() are held by the file system;
+	writes through shared mappings are held here: when a device is frozen, the
+	writable mappings of its file pages are removed (their modifications go
+	to the pages, which the file system then writes back), pages are mapped
+	read-only while it is frozen, and a write fault waits until it thaws.
+*/
+static const int32 kMaxFrozenDevices = 16;
+static mutex sFrozenDevicesLock = MUTEX_INITIALIZER("frozen devices");
+static ConditionVariable sFrozenDevicesCondition;
+static bool sFrozenDevicesConditionInitialized = false;
+static dev_t sFrozenDevices[kMaxFrozenDevices];
+static int32 sFrozenDeviceCount = 0;
+
+
+static bool
+is_device_frozen_locked(dev_t device)
+{
+	for (int32 i = 0; i < sFrozenDeviceCount; i++) {
+		if (sFrozenDevices[i] == device)
+			return true;
+	}
+	return false;
+}
+
+
+status_t
+vm_freeze_device(dev_t device)
+{
+	MutexLocker locker(sFrozenDevicesLock);
+	if (!sFrozenDevicesConditionInitialized) {
+		sFrozenDevicesCondition.Init(&sFrozenDevices, "frozen device");
+		sFrozenDevicesConditionInitialized = true;
+	}
+	if (is_device_frozen_locked(device))
+		return B_BUSY;
+	if (sFrozenDeviceCount == kMaxFrozenDevices)
+		return B_NO_MEMORY;
+
+	sFrozenDevices[sFrozenDeviceCount] = device;
+	atomic_add(&sFrozenDeviceCount, 1);
+	return B_OK;
+}
+
+
+void
+vm_thaw_device(dev_t device)
+{
+	MutexLocker locker(sFrozenDevicesLock);
+	for (int32 i = 0; i < sFrozenDeviceCount; i++) {
+		if (sFrozenDevices[i] == device) {
+			sFrozenDevices[i] = sFrozenDevices[sFrozenDeviceCount - 1];
+			atomic_add(&sFrozenDeviceCount, -1);
+			sFrozenDevicesCondition.NotifyAll();
+			return;
+		}
+	}
+}
+
+
+bool
+vm_is_device_frozen(dev_t device)
+{
+	if (atomic_get(&sFrozenDeviceCount) == 0)
+		return false;
+
+	MutexLocker locker(sFrozenDevicesLock);
+	return is_device_frozen_locked(device);
+}
+
+
+static void
+wait_for_device_thaw(dev_t device)
+{
+	MutexLocker locker(sFrozenDevicesLock);
+	while (is_device_frozen_locked(device)) {
+		ConditionVariableEntry entry;
+		sFrozenDevicesCondition.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+}
+
+
+/*!	Removes the writable mappings of the cache's pages, so that the next write
+	through any of them faults. A mapping's modified flag goes to its page, so
+	the page is written back with the cache's modified pages. Wired pages keep
+	their mappings: they may be written to while the device is frozen.
+	The cache must not be locked.
+*/
+void
+vm_revoke_writable_mappings(VMCache* cache)
+{
+	AutoLocker<VMCache> locker(cache);
+
+	for (VMCachePagesTree::Iterator it = cache->pages.GetIterator();
+			vm_page* page = it.Next();) {
+		if (page->busy || !page->IsMapped() || page->WiredCount() > 0)
+			continue;
+
+		DEBUG_PAGE_ACCESS_START(page);
+		bool unmapped;
+		do {
+			unmapped = false;
+			vm_page_mappings::Iterator mappings = page->mappings.GetIterator();
+			while (vm_page_mapping* mapping = mappings.Next()) {
+				VMArea* area = mapping->area;
+				if (area->wiring != B_NO_LOCK
+					|| (area->protection
+						& (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) == 0) {
+					continue;
+				}
+				area->address_space->TranslationMap()->UnmapPage(area,
+					virtual_page_address(area, page), false);
+				unmapped = true;
+				break;
+			}
+		} while (unmapped);
+
+		if (page->modified && !page->IsMapped()
+			&& page->State() != PAGE_STATE_MODIFIED) {
+			vm_page_set_state(page, PAGE_STATE_MODIFIED);
+		}
+		DEBUG_PAGE_ACCESS_END(page);
+	}
+}
+
+
 /*!	The page's cache must be locked.
 */
 bool
@@ -4501,6 +4634,22 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		context.Prepare(vm_area_get_locked_cache(area),
 			address - area->Base() + area->cache_offset);
 
+		// A file of a frozen file system: a write waits until it thaws, other
+		// accesses map the page read-only.
+		bool frozenFile = false;
+		if (context.topCache->type == CACHE_TYPE_VNODE
+			&& atomic_get(&sFrozenDeviceCount) > 0) {
+			dev_t device = ((VMVnodeCache*)context.topCache)->DeviceId();
+			if (vm_is_device_frozen(device)) {
+				if (isWrite) {
+					context.UnlockAll();
+					wait_for_device_thaw(device);
+					continue;
+				}
+				frozenFile = true;
+			}
+		}
+
 		// See if this cache has a fault handler -- this will do all the work
 		// for us.
 		{
@@ -4533,8 +4682,10 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		// it's mapped in read-only, so that we cannot overwrite someone else's
 		// data (copy-on-write)
 		uint32 newProtection = protection;
-		if (context.page->Cache() != context.topCache && !isWrite)
+		if ((context.page->Cache() != context.topCache && !isWrite)
+			|| frozenFile) {
 			newProtection &= ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA);
+		}
 
 		bool unmapPage = false;
 		bool mapPage = true;

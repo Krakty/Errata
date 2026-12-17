@@ -125,6 +125,12 @@ void vm_clear_map_flags(struct vm_page *page, uint32 flags);
 void vm_remove_all_page_mappings(struct vm_page *page);
 int32 vm_clear_page_mapping_accessed_flags(struct vm_page *page);
 int32 vm_remove_all_page_mappings_if_unaccessed(struct vm_page *page);
+
+// frozen file systems: writes to shared mappings of their files wait
+status_t vm_freeze_device(dev_t device);
+void vm_thaw_device(dev_t device);
+bool vm_is_device_frozen(dev_t device);
+void vm_revoke_writable_mappings(struct VMCache *cache);
 status_t vm_wire_page(team_id team, addr_t address, bool writable,
 			struct VMPageWiringInfo* info);
 void vm_unwire_page(struct VMPageWiringInfo* info);
