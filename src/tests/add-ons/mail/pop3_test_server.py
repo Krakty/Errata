@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """A small POP3 (RFC 1939) server for testing the mail_daemon POP3 add-on.
 
 It serves the *.eml files of a spool directory as one maildrop, in name order,

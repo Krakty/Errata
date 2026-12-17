@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """A small SMTP/ESMTP (RFC 5321) server for testing the mail_daemon SMTP add-on.
 
 It accepts every message and stores it as <save>/<n>.eml, if --save is given.
