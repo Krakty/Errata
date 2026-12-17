@@ -701,15 +701,15 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 // Map each output to a disjoint rectangle of the completed resource.
 // A user-selected desktop mode scales the host's suggested partition.
 static status_t
-virtio_gpu_bind_heads(virtio_gpu_driver_info* info,
-	const virtio_gpu_layout& layout, uint32 resource, uint32 width,
-	uint32 height, uint32 stride = 0, bool blob = false)
+virtio_gpu_set_heads(virtio_gpu_driver_info* info,
+	const virtio_gpu_layout& previous, const virtio_gpu_layout& layout,
+	uint32 resource, uint32 width, uint32 height, uint32 stride, bool blob)
 {
 	uint32 end = 0;
 	uint32 x = 0;
 	for (uint32 i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
 		if (layout.widths[i] == 0 || resource == 0) {
-			if (info->layout.widths[i] != 0) {
+			if (previous.widths[i] != 0) {
 				status_t status = virtio_gpu_set_scanout(info, i, 0, 0, 0);
 				if (status != B_OK)
 					return status;
@@ -747,6 +747,28 @@ virtio_gpu_bind_heads(virtio_gpu_driver_info* info,
 		x = right;
 	}
 	return B_OK;
+}
+
+
+// SET_SCANOUT acts on one output at a time. A rejected later output
+// must not leave an earlier one pointing at a page the caller will free.
+static status_t
+virtio_gpu_bind_heads(virtio_gpu_driver_info* info,
+	const virtio_gpu_layout& layout, uint32 resource, uint32 width,
+	uint32 height, uint32 stride = 0, bool blob = false)
+{
+	status_t status = virtio_gpu_set_heads(info, info->layout, layout,
+		resource, width, height, stride, blob);
+	if (status != B_OK && info->displayResourceId != 0 && resource != 0) {
+		uint32 old = info->scanout != 0
+			? info->scanout : info->displayResourceId;
+		status_t restore = virtio_gpu_set_heads(info, layout, info->layout, old,
+			info->displayWidth, info->displayHeight, info->scanoutStride,
+			info->scanout != 0 && info->scanoutBlob);
+		if (restore != B_OK)
+			ERROR("cannot restore scanouts: %s\n", strerror(restore));
+	}
+	return status;
 }
 
 
@@ -887,8 +909,12 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 				+ rect.top * stride + rect.left * 4;
 			const size_t bytes = (rect.right - rect.left + 1) * 4;
 			for (int32 y = rect.top; y <= rect.bottom; y++) {
-				if (user_memcpy(target, source, bytes) != B_OK)
-					break;
+				if (user_memcpy(target, source, bytes) != B_OK) {
+					// Never transfer a partially staged frame.
+					info->displayCopyValid = false;
+					virtio_gpu_pages_read(info);
+					return true;
+				}
 				source += stride;
 				target += stride;
 			}
@@ -1090,6 +1116,10 @@ virtio_update_thread(void *arg)
 				break;
 		}
 
+		// Always defer a flip if the shown page is still being drawn.
+		if (flip && info->pageDrawers > 0)
+			continue;
+
 		// Everything is copied from the newest page. What an older update
 		// queued is up to date there too: a client that flips draws each
 		// page again where the one before it changed.
@@ -1106,12 +1136,11 @@ virtio_update_thread(void *arg)
 		locker.Unlock();
 
 		// Drawing isn't held up while the page is copied. If it was drawn
-		// on meanwhile, the copy is made again once it isn't, a few times
-		// at most: then it goes as it is, and what was drawn follows with
-		// the next update.
+		// on meanwhile, redo a flip before publishing it. In-place
+		// drawing without a compositor retains its bounded retry count.
 		const bigtime_t start = system_time();
 		if (!virtio_gpu_show_updates(info, updates, count, true,
-				drawnOn || redone >= 3 ? NULL : &drawStarts)) {
+				!flip && (drawnOn || redone >= 3) ? NULL : &drawStarts)) {
 			locker.Lock();
 			virtio_gpu_requeue_updates_locked(info, updates, count, flip);
 			locker.Unlock();
@@ -1311,11 +1340,8 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 		goto err2;
 
 	status = virtio_gpu_bind_heads(info, layout, newResourceId, width, height);
-	if (status != B_OK) {
-		virtio_gpu_bind_heads(info, info->layout, oldResourceId,
-			info->displayWidth, info->displayHeight);
+	if (status != B_OK)
 		goto err2;
-	}
 	info->layout = layout;
 
 	// the new mode is on screen: from here on there is no going back
