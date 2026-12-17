@@ -193,6 +193,7 @@ private:
 		// who called connect(), for the connection policy
 	bigtime_t		fPolicyRecheck;
 
+	bigtime_t		fLastTimestampTime;
 	uint32			fReceivedTimestamp;
 
 	tcp_sequence	fReceiveSizingReference;
