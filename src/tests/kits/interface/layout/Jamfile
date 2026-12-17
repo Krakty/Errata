@@ -2,6 +2,12 @@ SubDir HAIKU_TOP src tests kits interface layout ;
 
 SetSubDirSupportedPlatforms haiku libbe_test ;
 
+SimpleTest CardLayoutVisibilityTest :
+	CardLayoutVisibilityTest.cpp
+	:
+	be [ TargetLibsupc++ ]
+;
+
 SimpleTest LayoutTest1 :
 	LayoutTest1.cpp
 	:
