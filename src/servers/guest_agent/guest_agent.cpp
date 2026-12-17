@@ -13,14 +13,16 @@
  * guest-info, guest-shutdown, guest-get-osinfo, guest-get-host-name,
  * guest-get-time, guest-get-timezone, guest-get-vcpus,
  * guest-network-get-interfaces, guest-fsfreeze-status,
- * guest-fsfreeze-freeze and guest-fsfreeze-thaw. RenkuOS cannot freeze its
- * file systems: freeze syncs them and then fails with "Unsupported", so that
- * a quiesced snapshot fails instead of being taken without a freeze; thaw
- * has nothing to thaw.
+ * guest-fsfreeze-freeze, guest-fsfreeze-freeze-list and guest-fsfreeze-thaw.
+ * Freezing works on the writable BFS volumes: BFS writes them back, empties
+ * their logs and lets no write start until the thaw, or for at most
+ * kFreezeTimeout, so that a snapshot of the disks is consistent.
  */
 
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -35,6 +37,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sockio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -43,6 +46,9 @@
 #include <unistd.h>
 
 #include <OS.h>
+#include <fs_info.h>
+
+#include "bfs_control.h"
 
 #include <map>
 #include <memory>
@@ -587,6 +593,35 @@ prefix_length(const sockaddr* mask)
 }
 
 
+/*!	Turns a RenkuOS interface name, the path of its device such as
+	/dev/net/virtio/0, into a conventional short one: the driver and the
+	unit, "virtio0" ("ipro1000_0" when the driver ends in a digit). Other
+	names, such as "loop", stay.
+*/
+static std::string
+interface_short_name(const std::string& name)
+{
+	static const char kPrefix[] = "/dev/net/";
+	if (name.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0)
+		return name;
+
+	std::string rest = name.substr(sizeof(kPrefix) - 1);
+	size_t slash = rest.rfind('/');
+	if (slash == std::string::npos || slash == 0 || slash + 1 >= rest.size())
+		return name;
+
+	std::string driver = rest.substr(0, slash);
+	std::string unit = rest.substr(slash + 1);
+	for (char& c : driver) {
+		if (c == '/')
+			c = '_';
+	}
+	if (isdigit((unsigned char)driver[driver.size() - 1]))
+		driver += '_';
+	return driver + unit;
+}
+
+
 struct InterfaceInfo {
 	std::string					name;
 	std::string					hardwareAddress;
@@ -663,7 +698,12 @@ command_network_get_interfaces(const JsonValue*, CommandError& error, bool&)
 		const InterfaceInfo& info = interfaces[i];
 		if (i > 0)
 			result += ",";
-		result += "{\"name\":" + json_string(info.name);
+		// The short name other systems' tools show, with RenkuOS's own
+		// name, the device path, beside it.
+		std::string shortName = interface_short_name(info.name);
+		result += "{\"name\":" + json_string(shortName);
+		if (shortName != info.name)
+			result += ",\"x-device-path\":" + json_string(info.name);
 		if (!info.hardwareAddress.empty()) {
 			result += ",\"hardware-address\":"
 				+ json_string(info.hardwareAddress);
@@ -701,31 +741,212 @@ command_network_get_interfaces(const JsonValue*, CommandError& error, bool&)
 }
 
 
+// The longest a freeze lasts without a thaw: then BFS thaws by itself.
+static const uint32 kFreezeTimeout = 300;
+
+
+struct FreezableVolume {
+	dev_t						device;
+	std::string					mountPoint;
+	std::vector<std::string>	aliases;
+		// every path in "/" the volume is mounted at, such as "/boot" and
+		// one with the volume's name
+};
+
+
+//!	The mounted, writable BFS volumes, which can be frozen.
+static std::vector<FreezableVolume>
+freezable_volumes()
+{
+	std::vector<FreezableVolume> volumes;
+	int32 cookie = 0;
+	dev_t device;
+	while ((device = next_dev(&cookie)) >= 0) {
+		fs_info info;
+		if (fs_stat_dev(device, &info) != 0
+			|| strcmp(info.fsh_name, "bfs") != 0
+			|| (info.flags & B_FS_IS_READONLY) != 0) {
+			continue;
+		}
+
+		// the mount points are the paths of the volume's root directory
+		FreezableVolume volume;
+		volume.device = device;
+		DIR* root = opendir("/");
+		if (root != NULL) {
+			while (struct dirent* entry = readdir(root)) {
+				if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+					continue;
+				std::string path = std::string("/") + entry->d_name;
+				struct stat st;
+				if (lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)
+					&& st.st_dev == device && st.st_ino == info.root) {
+					volume.aliases.push_back(path);
+				}
+			}
+			closedir(root);
+		}
+		if (volume.aliases.empty())
+			continue;
+		volume.mountPoint = volume.aliases[0];
+		for (const auto& alias : volume.aliases) {
+			if (alias == "/boot")
+				volume.mountPoint = alias;
+		}
+		volumes.push_back(volume);
+	}
+	return volumes;
+}
+
+
+//!	Runs a BFS freeze ioctl on the volume at \a mountPoint.
+static status_t
+volume_control(const std::string& mountPoint, uint32 op, void* data = NULL)
+{
+	int fd = open(mountPoint.c_str(), O_RDONLY);
+	if (fd < 0)
+		return errno;
+	int result = ioctl(fd, op, data, data != NULL ? sizeof(bfs_freeze) : 0);
+	status_t status = result < 0 ? errno : result;
+	close(fd);
+	return status;
+}
+
+
+static bool
+volume_frozen(const std::string& mountPoint)
+{
+	return volume_control(mountPoint, BFS_IOCTL_FREEZE_STATUS) == 1;
+}
+
+
 static std::string
 command_fsfreeze_status(const JsonValue*, CommandError&, bool&)
 {
+	for (const auto& volume : freezable_volumes()) {
+		if (volume_frozen(volume.mountPoint))
+			return "\"frozen\"";
+	}
 	return "\"thawed\"";
+}
+
+
+static int
+thaw_volumes()
+{
+	int thawed = 0;
+	for (const auto& volume : freezable_volumes()) {
+		if (volume_frozen(volume.mountPoint)
+			&& volume_control(volume.mountPoint, BFS_IOCTL_THAW) == B_OK) {
+			thawed++;
+		}
+	}
+	return thawed;
+}
+
+
+/*!	Freezes the volumes at the given mount points, or all freezable ones,
+	and returns how many. When one fails, the frozen ones thaw again.
+	Nothing may write to a frozen volume from here on, not even syslog(),
+	whose daemon would wait for the thaw, until the thaw command.
+*/
+static std::string
+freeze_volumes(const JsonValue* mountPoints, CommandError& error)
+{
+	std::vector<FreezableVolume> volumes = freezable_volumes();
+	if (mountPoints != NULL) {
+		std::vector<FreezableVolume> chosen;
+		for (const auto& mountPoint : mountPoints->array) {
+			bool found = false;
+			for (const auto& volume : volumes) {
+				for (const auto& alias : volume.aliases) {
+					if (mountPoint.type == JsonValue::kString
+						&& alias == mountPoint.string) {
+						found = true;
+						break;
+					}
+				}
+				if (found) {
+					bool listed = false;
+					for (const auto& other : chosen)
+						listed |= other.device == volume.device;
+					if (!listed)
+						chosen.push_back(volume);
+					break;
+				}
+			}
+			if (!found) {
+				error.errorClass = "GenericError";
+				error.description = "No freezable file system is mounted at "
+					+ (mountPoint.type == JsonValue::kString
+						? mountPoint.string : std::string("?"));
+				return "";
+			}
+		}
+		volumes = chosen;
+	}
+
+	for (const auto& volume : volumes) {
+		if (volume_frozen(volume.mountPoint)) {
+			error.errorClass = "GenericError";
+			error.description = "The file systems are frozen already";
+			return "";
+		}
+	}
+
+	syslog(LOG_INFO, "guest_agent: freezing %d file systems",
+		(int)volumes.size());
+	sync();
+
+	int frozen = 0;
+	for (const auto& volume : volumes) {
+		bfs_freeze freeze = { kFreezeTimeout };
+		status_t status = volume_control(volume.mountPoint, BFS_IOCTL_FREEZE,
+			&freeze);
+		if (status != B_OK) {
+			thaw_volumes();
+			error.errorClass = "GenericError";
+			error.description = "Freezing " + volume.mountPoint + " failed: "
+				+ strerror(status);
+			return "";
+		}
+		frozen++;
+	}
+	return std::to_string(frozen);
 }
 
 
 static std::string
 command_fsfreeze_freeze(const JsonValue*, CommandError& error, bool&)
 {
-	// Get the data on disk at least, then say that this is not a freeze.
-	sync();
-	error.errorClass = "Unsupported";
-	error.description = "RenkuOS cannot freeze its file systems (they were "
-		"synced)";
-	return "";
+	return freeze_volumes(NULL, error);
+}
+
+
+static std::string
+command_fsfreeze_freeze_list(const JsonValue* arguments, CommandError& error,
+	bool&)
+{
+	const JsonValue* mountPoints = arguments != NULL
+		? arguments->Get("mountpoints") : NULL;
+	if (mountPoints != NULL && mountPoints->type != JsonValue::kArray) {
+		error.errorClass = "GenericError";
+		error.description = "Invalid parameter type for 'mountpoints', "
+			"expected: array";
+		return "";
+	}
+	return freeze_volumes(mountPoints, error);
 }
 
 
 static std::string
 command_fsfreeze_thaw(const JsonValue*, CommandError&, bool&)
 {
-	// Nothing is ever frozen: no file system was thawed. Callers thaw after
-	// a failed freeze too, and that has to work.
-	return "0";
+	// Callers thaw after a failed freeze too: then nothing was thawed.
+	int thawed = thaw_volumes();
+	if (thawed > 0)
+		syslog(LOG_INFO, "guest_agent: thawed %d file systems", thawed);
+	return std::to_string(thawed);
 }
 
 
@@ -743,6 +964,7 @@ static const Command kCommands[] = {
 	{ "guest-network-get-interfaces", command_network_get_interfaces, true },
 	{ "guest-fsfreeze-status", command_fsfreeze_status, true },
 	{ "guest-fsfreeze-freeze", command_fsfreeze_freeze, true },
+	{ "guest-fsfreeze-freeze-list", command_fsfreeze_freeze_list, true },
 	{ "guest-fsfreeze-thaw", command_fsfreeze_thaw, true },
 };
 
@@ -992,6 +1214,28 @@ run_tests()
 		if (!ok)
 			failures++;
 	}
+
+	// conventional interface names
+	bool namesOk = true;
+	{
+		const char* names[][2] = {
+			{ "/dev/net/virtio/0", "virtio0" },
+			{ "/dev/net/ipro1000/1", "ipro1000_1" },
+			{ "/dev/net/usb_ecm/usb/0", "usb_ecm_usb0" },
+			{ "loop", "loop" },
+			{ "/dev/net/", "/dev/net/" },
+		};
+		for (const auto& pair : names) {
+			if (interface_short_name(pair[0]) != pair[1]) {
+				printf("FAIL: %s -> %s\n", pair[0],
+					interface_short_name(pair[0]).c_str());
+				namesOk = false;
+			}
+		}
+	}
+	printf("%s: interface short names\n", namesOk ? "PASS" : "FAIL");
+	if (!namesOk)
+		failures++;
 
 	// splitting: two requests and garbage reset by 0xff
 	RequestSplitter splitter;

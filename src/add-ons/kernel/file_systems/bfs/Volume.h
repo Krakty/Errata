@@ -11,6 +11,11 @@
 #include "bfs.h"
 #include "BlockAllocator.h"
 
+#if !defined(FS_SHELL) && !defined(_BOOT_MODE)
+#	include <condition_variable.h>
+#	define BFS_FREEZE_SUPPORT
+#endif
+
 
 class CheckVisitor;
 class Journal;
@@ -141,6 +146,17 @@ public:
 			status_t		Sync();
 			Journal*		GetJournal(off_t refBlock) const;
 
+#ifdef BFS_FREEZE_SUPPORT
+			// freezing, for consistent snapshots of the device
+			status_t		Freeze(bigtime_t timeout);
+			status_t		Thaw();
+			bool			IsFrozen();
+			bool			IsJournalFrozen() const
+								{ return fJournalFrozen; }
+			void			EnterWrite();
+			void			ExitWrite();
+#endif
+
 			void*			BlockCache() { return fBlockCache; }
 
 	static	status_t		CheckSuperBlock(const uint8* data,
@@ -149,6 +165,11 @@ public:
 
 private:
 			status_t		_EraseUnusedBootBlock();
+#ifdef BFS_FREEZE_SUPPORT
+	static	status_t		_FreezerEntry(void* data);
+			status_t		_Freezer();
+			void			_CollectFreezer();
+#endif
 
 protected:
 			fs_volume*		fVolume;
@@ -181,6 +202,21 @@ protected:
 			::CheckVisitor*	fCheckVisitor;
 
 			InodeList		fRemovedInodes;
+
+#ifdef BFS_FREEZE_SUPPORT
+			mutex			fFreezeLock;
+			ConditionVariable fFreezeCondition;
+			bool			fFrozen;
+				// no new writes from bfs_write() while set
+			volatile bool	fJournalFrozen;
+				// the freezer holds the journal
+			int32			fActiveWriters;
+			thread_id		fFreezer;
+			sem_id			fFrozenSem;
+			sem_id			fThawSem;
+			status_t		fFreezeStatus;
+			bigtime_t		fFreezeTimeout;
+#endif
 };
 
 

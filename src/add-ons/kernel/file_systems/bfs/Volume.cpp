@@ -16,6 +16,10 @@
 #include "Query.h"
 #include "Volume.h"
 
+#ifdef BFS_FREEZE_SUPPORT
+#	include <syscalls.h>
+#endif
+
 
 static const int32 kDesiredAllocationGroups = 56;
 	// This is the number of allocation groups that will be tried
@@ -138,11 +142,26 @@ Volume::Volume(fs_volume* volume)
 {
 	mutex_init(&fLock, "bfs volume");
 	mutex_init(&fQueryLock, "bfs queries");
+#ifdef BFS_FREEZE_SUPPORT
+	mutex_init(&fFreezeLock, "bfs freeze");
+	fFreezeCondition.Init(this, "bfs frozen");
+	fFrozen = false;
+	fJournalFrozen = false;
+	fActiveWriters = 0;
+	fFreezer = -1;
+	fFrozenSem = -1;
+	fThawSem = -1;
+	fFreezeStatus = B_OK;
+	fFreezeTimeout = 0;
+#endif
 }
 
 
 Volume::~Volume()
 {
+#ifdef BFS_FREEZE_SUPPORT
+	mutex_destroy(&fFreezeLock);
+#endif
 	mutex_destroy(&fQueryLock);
 	mutex_destroy(&fLock);
 }
@@ -300,6 +319,9 @@ Volume::Mount(const char* deviceName, uint32 flags)
 status_t
 Volume::Unmount()
 {
+#ifdef BFS_FREEZE_SUPPORT
+	Thaw();
+#endif
 	put_vnode(fVolume, ToVnode(Root()));
 
 	fBlockAllocator.Uninitialize();
@@ -320,8 +342,218 @@ Volume::Unmount()
 status_t
 Volume::Sync()
 {
+#ifdef BFS_FREEZE_SUPPORT
+	// A frozen volume has been written back already, and its journal stays
+	// locked until it thaws.
+	if (fJournalFrozen)
+		return B_OK;
+#endif
 	return fJournal->FlushLogAndBlocks();
 }
+
+
+#ifdef BFS_FREEZE_SUPPORT
+
+
+/*!	Freezes the volume, so that a snapshot of its device is consistent and
+	needs no journal replay: no new writes begin, the ones under way finish,
+	the file caches, the log and the block cache are written back, and the
+	journal stays locked, so no transaction starts until Thaw(), or until
+	 timeout passes, whichever comes first. Reads go on as usual.
+*/
+status_t
+Volume::Freeze(bigtime_t timeout)
+{
+	if (IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+	if (timeout <= 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(fFreezeLock);
+	if (fFrozen)
+		return B_BUSY;
+
+	// a freezer that thawed by its timeout is still to be waited for
+	_CollectFreezer();
+
+	fFrozen = true;
+
+	// let the writes under way finish
+	while (fActiveWriters > 0) {
+		ConditionVariableEntry entry;
+		fFreezeCondition.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+	locker.Unlock();
+
+	// Write back the file caches; Sync() of a frozen volume does nothing,
+	// and this one's journal is not locked yet.
+	_kern_sync();
+
+	status_t status = fFrozenSem = create_sem(0, "bfs frozen");
+	if (status >= B_OK)
+		status = fThawSem = create_sem(0, "bfs thaw");
+	if (status >= B_OK) {
+		fFreezeTimeout = timeout;
+		fFreezeStatus = B_ERROR;
+		status = fFreezer = spawn_kernel_thread(&_FreezerEntry, "bfs freezer",
+			B_NORMAL_PRIORITY, this);
+	}
+	if (status >= B_OK)
+		status = resume_thread(fFreezer);
+	if (status >= B_OK) {
+		// the freezer has the journal locked, or has given up
+		while ((status = acquire_sem(fFrozenSem)) == B_INTERRUPTED)
+			;
+		if (status == B_OK)
+			status = fFreezeStatus;
+	}
+
+	if (status != B_OK) {
+		locker.Lock();
+		if (fFreezer >= 0 && fFreezeStatus == B_OK) {
+			// cannot happen without an acquire_sem() failure: let go
+			release_sem(fThawSem);
+		}
+		_CollectFreezer();
+		fFrozen = false;
+		fFreezeCondition.NotifyAll();
+		return status;
+	}
+
+	dprintf("bfs: froze volume \"%s\" for up to %" B_PRId64 " s\n", Name(),
+		timeout / 1000000);
+	return B_OK;
+}
+
+
+/*!	Thaws a frozen volume. Returns \c B_TIMED_OUT if it had thawed already,
+	because its freeze timed out, and \c B_BAD_VALUE if it was not frozen.
+*/
+status_t
+Volume::Thaw()
+{
+	MutexLocker locker(fFreezeLock);
+	if (fFreezer < 0)
+		return B_BAD_VALUE;
+
+	bool timedOut = !fFrozen;
+	if (!timedOut)
+		release_sem(fThawSem);
+	_CollectFreezer();
+
+	return timedOut ? B_TIMED_OUT : B_OK;
+}
+
+
+bool
+Volume::IsFrozen()
+{
+	MutexLocker locker(fFreezeLock);
+	return fFrozen;
+}
+
+
+/*!	Called by bfs_write() before it writes: waits while the volume is
+	frozen.
+*/
+void
+Volume::EnterWrite()
+{
+	MutexLocker locker(fFreezeLock);
+	while (fFrozen) {
+		ConditionVariableEntry entry;
+		fFreezeCondition.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+	fActiveWriters++;
+}
+
+
+void
+Volume::ExitWrite()
+{
+	MutexLocker locker(fFreezeLock);
+	if (--fActiveWriters == 0 && fFrozen)
+		fFreezeCondition.NotifyAll();
+}
+
+
+/*static*/ status_t
+Volume::_FreezerEntry(void* data)
+{
+	return ((Volume*)data)->_Freezer();
+}
+
+
+/*!	The freezer thread owns the journal lock while the volume is frozen: the
+	lock belongs to a thread, and no thread of the caller can hold it from
+	one ioctl() to the next.
+*/
+status_t
+Volume::_Freezer()
+{
+	// Waits for the transactions under way, writes the log, and writes back
+	// the block cache, so that the log is empty and the super block clean.
+	status_t status = fJournal->FlushLogAndLockJournal();
+	if (status == B_OK) {
+		fJournalFrozen = true;
+		ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
+	}
+
+	fFreezeStatus = status;
+	release_sem(fFrozenSem);
+	if (status != B_OK)
+		return status;
+
+	status = acquire_sem_etc(fThawSem, 1, B_RELATIVE_TIMEOUT, fFreezeTimeout);
+	while (status == B_INTERRUPTED) {
+		status = acquire_sem_etc(fThawSem, 1, B_RELATIVE_TIMEOUT,
+			fFreezeTimeout);
+	}
+	if (status == B_TIMED_OUT) {
+		dprintf("bfs: volume \"%s\" thaws, its freeze timed out\n", Name());
+	}
+
+	fJournalFrozen = false;
+	fJournal->Unlock(NULL, true);
+
+	MutexLocker locker(fFreezeLock);
+	fFrozen = false;
+	fFreezeCondition.NotifyAll();
+	dprintf("bfs: thawed volume \"%s\"\n", Name());
+	return B_OK;
+}
+
+
+//!	Waits for the freezer thread to end. fFreezeLock must be held.
+void
+Volume::_CollectFreezer()
+{
+	if (fFreezer >= 0) {
+		status_t result;
+		thread_id freezer = fFreezer;
+		fFreezer = -1;
+		mutex_unlock(&fFreezeLock);
+		wait_for_thread(freezer, &result);
+		mutex_lock(&fFreezeLock);
+	}
+	if (fFrozenSem >= 0) {
+		delete_sem(fFrozenSem);
+		fFrozenSem = -1;
+	}
+	if (fThawSem >= 0) {
+		delete_sem(fThawSem);
+		fThawSem = -1;
+	}
+}
+
+
+#endif	// BFS_FREEZE_SUPPORT
 
 
 status_t

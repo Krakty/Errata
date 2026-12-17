@@ -45,6 +45,8 @@ SimpleTest ipv6_source_multicast_test : ipv6_source_multicast_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv4_multicast_loop_test : ipv4_multicast_loop_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest multicast_bound_source_test : multicast_bound_source_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs ipv4_source_multicast_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest ipv4_source_multicast_test : ipv4_source_multicast_test.c
