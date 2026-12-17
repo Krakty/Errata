@@ -72,6 +72,7 @@ SimpleTest pthread_attr_stack_test : pthread_attr_stack_test.cpp ;
 SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
 SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
 SimpleTest sem_post_wake_test : sem_post_wake_test.c ;
+SimpleTest aio_test : aio_test.c ;
 
 # XSI tests
 SimpleTest xsi_msg_queue_test1 : xsi_msg_queue_test1.cpp ;

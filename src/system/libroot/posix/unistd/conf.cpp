@@ -164,6 +164,8 @@ __sysconf(int name)
 		/* posix options */
 		case _SC_ADVISORY_INFO:
 			return _POSIX_ADVISORY_INFO;
+		case _SC_ASYNCHRONOUS_IO:
+			return _POSIX_ASYNCHRONOUS_IO;
 		case _SC_BARRIERS:
 			return _POSIX_BARRIERS;
 		case _SC_CLOCK_SELECTION:
