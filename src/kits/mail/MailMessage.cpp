@@ -463,19 +463,29 @@ BEmailMessage::GetAccountName(BString& accountName) const
 	if (file == NULL)
 		return B_ERROR;
 
-	int32 accountID;
-	size_t read = file->ReadAttr(B_MAIL_ATTR_ACCOUNT, B_INT32_TYPE, 0,
-		&accountID, sizeof(int32));
-	if (read < sizeof(int32))
-		return B_ERROR;
-
+	// The mail_daemon stores the account ID as MAIL:account_id, and the
+	// account name as the string MAIL:account.
 	BMailAccounts accounts;
-	BMailAccountSettings* account =  accounts.AccountByID(accountID);
-	if (account != NULL)
-		accountName = account->Name();
-	else
-		accountName = "";
+	BMailAccountSettings* account = NULL;
 
+	int32 accountID;
+	if (file->ReadAttr(B_MAIL_ATTR_ACCOUNT_ID, B_INT32_TYPE, 0, &accountID,
+			sizeof(int32)) == (ssize_t)sizeof(int32)) {
+		account = accounts.AccountByID(accountID);
+	}
+
+	BString name;
+	if (account == NULL
+		&& file->ReadAttrString(B_MAIL_ATTR_ACCOUNT, &name) == B_OK) {
+		account = accounts.AccountByName(name);
+	}
+
+	if (account == NULL) {
+		accountName = "";
+		return B_ERROR;
+	}
+
+	accountName = account->Name();
 	return B_OK;
 }
 
