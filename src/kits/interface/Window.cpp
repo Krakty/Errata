@@ -585,9 +585,13 @@ BWindow::Quit()
 		return;
 	}
 
-	while (!IsHidden())	{
+	// Let a subclass know through Hide(), but don't rely on it calling
+	// BWindow::Hide(): some BeOS applications override it without, and
+	// calling it until the window was hidden spun forever.
+	if (!IsHidden())
 		Hide();
-	}
+	while (!IsHidden())
+		BWindow::Hide();
 
 	if (fFlags & B_QUIT_ON_WINDOW_CLOSE)
 		be_app->PostMessage(B_QUIT_REQUESTED);
