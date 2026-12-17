@@ -243,6 +243,7 @@ SplitChallengeIntoMap(BString str, map<BString,BString>& m)
 SMTPProtocol::SMTPProtocol(const BMailAccountSettings& settings)
 	:
 	BOutboundMailProtocol("SMTP", settings),
+	fSocket(NULL),
 	fAuthType(0)
 {
 	fSettingsMessage = settings.OutboundSettings();
@@ -289,6 +290,18 @@ SMTPProtocol::Connect()
 			errorMessage << B_TRANSLATE(". The server says:\n") << fLog;
 		else {
 			errorMessage << ". " << strerror(status);
+			if (status == B_NOT_ALLOWED && use_ssl) {
+				// BSecureSocket gives this for an untrusted certificate, but
+				// also for a handshake that failed otherwise, as with a
+				// server that does not use SSL on this port
+				errorMessage << B_TRANSLATE(" (the server's certificate could "
+					"not be verified, or the server does not use SSL on this "
+					"port)");
+			} else if (use_ssl && (status == B_BAD_DATA
+					|| status == B_NOT_SUPPORTED || status == ECONNRESET)) {
+				errorMessage << B_TRANSLATE(" (no secure connection could be "
+					"established with the server on this port)");
+			}
 		}
 
 		ShowError(errorMessage.String());
@@ -391,18 +404,25 @@ SMTPProtocol::Open(const char *address, int port, bool esmtp)
 	if (!fSocket)
 		return B_NO_MEMORY;
 	
-	if (fSocket->Connect(addr) != B_OK) {
-		BString error;
-		error << "Could not connect to SMTP server "
-			<< fSettingsMessage.FindString("server");
-		error << ":" << addr.Port();
-		ShowError(error.String());
+	fLog = "";
+	status_t status = fSocket->Connect(addr);
+	if (status != B_OK) {
+		// Connect() reports the error, with its cause
 		delete fSocket;
-		return B_ERROR;
+		fSocket = NULL;
+		return status;
 	}
 
 	BString line;
 	ReceiveResponse(line);
+	if (!line.StartsWith("220")) {
+		// The server refuses service (554), or is no SMTP server
+		fLog = line.Length() > 0 ? line : BString(B_TRANSLATE("No greeting "
+			"from the server"));
+		delete fSocket;
+		fSocket = NULL;
+		return B_ERROR;
+	}
 
 	char localhost[255];
 	gethostname(localhost, 255);
@@ -702,6 +722,8 @@ SMTPProtocol::Login(const char *_login, const char *password)
 void
 SMTPProtocol::Close()
 {
+	if (fSocket == NULL)
+		return;
 
 	BString cmd = "QUIT";
 	cmd += CRLF;
@@ -711,6 +733,7 @@ SMTPProtocol::Close()
 	}
 
 	delete fSocket;
+	fSocket = NULL;
 }
 
 
