@@ -159,6 +159,8 @@ public:
 	static	status_t			UnpackAccessToken(
 									BMessage& responseEnvelopeMessage,
 									AccessToken& accessToken);
+
+	static	void				StopRequest(thread_id thread);
 private:
 			void				_SetCredentials(const UserCredentials& value);
 			UserCredentials		_Credentials();

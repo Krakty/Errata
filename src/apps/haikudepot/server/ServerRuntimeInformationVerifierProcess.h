@@ -41,6 +41,7 @@ public:
 
 protected:
 	virtual	status_t			RunInternal();
+	virtual	status_t			StopInternal();
 
 private:
 			bool				_ShouldVerify();
@@ -51,6 +52,7 @@ private:
 
 private:
 			Model*				fModel;
+			thread_id			fRunThread;
 };
 
 
