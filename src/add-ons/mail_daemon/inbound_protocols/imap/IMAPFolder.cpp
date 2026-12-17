@@ -286,8 +286,17 @@ IMAPFolder::SyncMessageFlags(uint32 uid, uint32 mailboxFlags)
 		// Update mail message attributes
 		BMessage attributes;
 		_IMAPToMailFlags(nextFlags, attributes);
+		if (_HasCustomStatus(node)) {
+			// A status of the user's own, like "Later", has no IMAP flag:
+			// leave it alone.
+			attributes.RemoveName(B_MAIL_ATTR_STATUS);
+		}
 		node << attributes;
-
+	}
+	if (nextFlags != previousFlags) {
+		// The next synchronization compares against these flags; when they
+		// were stale, it took a local change for a conflict and undid it.
+		MutexLocker locker(fLock);
 		fFlagsMap[uid] = nextFlags;
 	}
 	if (mailboxFlags != nextFlags) {
@@ -368,8 +377,14 @@ IMAPFolder::MessageStored(entry_ref& ref, BFile& file, uint32 fetchFlags,
 {
 	_WriteUniqueIDValidity(file);
 	_WriteUniqueID(file, uid);
-	if ((fetchFlags & IMAP::kFetchFlags) != 0)
+	if ((fetchFlags & IMAP::kFetchFlags) != 0) {
 		_WriteFlags(file, flags);
+
+		// SyncMessageFlags() compares against these flags; without them, the
+		// next check took every local change for a change on the server.
+		MutexLocker locker(fLock);
+		fFlagsMap[uid] = flags;
+	}
 
 	BMessage attributes;
 	_IMAPToMailFlags(flags, attributes);
@@ -646,6 +661,24 @@ IMAPFolder::_IMAPToMailFlags(uint32 flags, BMessage& attributes)
 		attributes.AddString(B_MAIL_ATTR_STATUS, "Starred");
 	else if ((flags & IMAP::kSeen) != 0)
 		attributes.AddString(B_MAIL_ATTR_STATUS, "Read");
+	else
+		attributes.AddString(B_MAIL_ATTR_STATUS, "New");
+}
+
+
+/*!	Returns whether the status of the message at \a node is one the user
+	chose (like "Later"), rather than one that follows from IMAP flags.
+*/
+bool
+IMAPFolder::_HasCustomStatus(BNode& node)
+{
+	BString mailStatus;
+	if (node.ReadAttrString(B_MAIL_ATTR_STATUS, &mailStatus) != B_OK)
+		return false;
+
+	return mailStatus != "" && mailStatus != "New" && mailStatus != "Seen"
+		&& mailStatus != "Read" && mailStatus != "Answered"
+		&& mailStatus != "Replied" && mailStatus != "Starred";
 }
 
 
@@ -660,12 +693,15 @@ IMAPFolder::_MailToIMAPFlags(BNode& node, uint32& flags)
 	flags &= ~(IMAP::kAnswered | IMAP::kSeen);
 
 	// TODO: add some utility function for this in libmail.so
-	if (mailStatus == "Answered")
+	if (mailStatus == "Answered" || mailStatus == "Replied")
 		flags |= IMAP::kAnswered | IMAP::kSeen;
-	else if (mailStatus == "Read")
-		flags |= IMAP::kSeen;
 	else if (mailStatus == "Starred")
 		flags |= IMAP::kFlagged | IMAP::kSeen;
+	else if (mailStatus != "New" && mailStatus != "Seen") {
+		// "Read", and any status of the user's own like "Later": the user
+		// has read the message.
+		flags |= IMAP::kSeen;
+	}
 
 	return B_OK;
 }
