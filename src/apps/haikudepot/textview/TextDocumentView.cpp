@@ -222,12 +222,14 @@ TextDocumentView::KeyDown(const char* bytes, int32 numBytes)
 	KeyEvent event;
 	event.bytes = bytes;
 	event.length = numBytes;
-	event.key = 0;
+	// Act on the mapped character, like BTextView, not on "raw_char": that
+	// is the key without modifiers or locks (B_HOME for keypad 7 with Num
+	// Lock on) and B_ENTER for text that an input method sends.
+	event.key = numBytes == 1 ? (uint8)bytes[0] : 0;
 	event.modifiers = modifiers();
 
 	if (Window() != NULL && Window()->CurrentMessage() != NULL) {
 		BMessage* message = Window()->CurrentMessage();
-		message->FindInt32("raw_char", &event.key);
 		message->FindInt32("modifiers", &event.modifiers);
 	}
 
