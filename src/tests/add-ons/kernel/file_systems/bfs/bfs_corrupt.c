@@ -24,6 +24,8 @@
  *                                the end of the volume
  *   btree <dir-ino>              break the root node of the directory's
  *                                B+tree (key count larger than the node)
+ *   badinode <ino>               break the magic of the inode: it cannot be
+ *                                opened, its entry and blocks are invalid
  *   bitmap-clear <ino>           mark the first data block of the inode free
  *                                in the block bitmap: "blocks weren't
  *                                allocated"
@@ -276,6 +278,15 @@ main(int argc, char** argv)
 			nodeSize);
 		put16(node + NODE_KEY_COUNT, nodeSize);
 		write_at(nodeOffset, node, sizeof(node));
+		return 0;
+	}
+
+	if (strcmp(damage, "badinode") == 0 && argc == 4) {
+		int64_t ino = atoll(argv[3]);
+		uint8_t* inode = load_inode(ino);
+		printf("breaking the magic of inode %lld\n", (long long)ino);
+		inode[0] ^= 0xff;
+		store_inode(ino, inode);
 		return 0;
 	}
 

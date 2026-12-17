@@ -13,8 +13,14 @@
  *     entry left over after its inode was freed and reused would (#13414).
  *     checkfs found "names don't match" and "has blocks already set", and
  *     its repair renamed the inode back and forth, never removing the entry.
+ *     The repair has to put file_a, which lost its entry, back.
  *   rename: the inode's name differs from its only entry. checkfs renames
  *     the inode.
+ *   btree: the B+tree of directory d is broken, so d cannot be opened.
+ *     checkfs removed d's entry and freed d and the files in it. The repair
+ *     has to keep d and its files, with their inodes.
+ *   lost: the inode of d is broken. Its files have to end up in
+ *     lost+found, with their inodes.
  *
  * usage: bfs_checkfs_repair_test [<bfs_corrupt>] [case]
  *   <bfs_corrupt> defaults to "bfs_corrupt" in the directory of this test.
@@ -65,11 +71,14 @@ output(char* line, size_t size, const char* command)
 }
 
 
+static const char* sFileDir = "d";
+
+
 static ino_t
 inode_of(const char* name)
 {
 	char path[1200];
-	snprintf(path, sizeof(path), "%s/d/%s", sMount, name);
+	snprintf(path, sizeof(path), "%s/%s/%s", sMount, sFileDir, name);
 	struct stat st;
 	return stat(path, &st) == 0 ? st.st_ino : -1;
 }
@@ -94,13 +103,21 @@ static int
 file_holds(const char* name, char letter)
 {
 	char path[1200];
-	snprintf(path, sizeof(path), "%s/d/%s", sMount, name);
+	snprintf(path, sizeof(path), "%s/%s/%s", sMount, sFileDir, name);
 	FILE* file = fopen(path, "r");
 	if (file == NULL)
 		return 0;
-	int c = fgetc(file);
+	int count = 0;
+	int c;
+	while ((c = fgetc(file)) != EOF) {
+		if (c != letter && c != '\n') {
+			fclose(file);
+			return 0;
+		}
+		count++;
+	}
 	fclose(file);
-	return c == letter;
+	return count == 3000;
 }
 
 
@@ -140,14 +157,21 @@ test(const char* name)
 		stat(path, &st);
 		dir = st.st_ino;
 	}
+	sFileDir = "d";
 	ino_t a = inode_of("file_a");
 	ino_t b = inode_of("file_b");
+	ino_t c = inode_of("file_c");
 	run("sync; unmount %s", sMount);
 
 	int status;
 	if (strcmp(name, "stale") == 0) {
 		status = run("%s %s relink %lld file_a %lld", sCorrupt, sImage,
 			(long long)dir, (long long)b);
+	} else if (strcmp(name, "btree") == 0) {
+		status = run("%s %s btree %lld", sCorrupt, sImage, (long long)dir);
+	} else if (strcmp(name, "lost") == 0) {
+		status = run("%s %s badinode %lld", sCorrupt, sImage,
+			(long long)dir);
 	} else {
 		status = run("%s %s rename %lld X", sCorrupt, sImage, (long long)a);
 	}
@@ -161,28 +185,54 @@ test(const char* name)
 		printf("FAIL: checkfs did not find the damage\n");
 		failed = 1;
 	}
+	if (strcmp(name, "btree") == 0 || strcmp(name, "lost") == 0) {
+		// the node that cannot be opened is reported, not the one after it
+		char line[64];
+		snprintf(command, sizeof(command), "checkfs -c %s 2>&1"
+			" | grep -c '^d (inode = %lld), could not be opened'", sMount,
+			(long long)dir);
+		output(line, sizeof(line), command);
+		if (atoi(line) != 1) {
+			printf("FAIL: checkfs does not report d as the broken node\n");
+			failed = 1;
+		}
+	}
 	run("checkfs %s >/dev/null 2>&1", sMount);
 	if (check_only("after the repair") != 0) {
 		printf("FAIL: checkfs did not repair the damage\n");
 		failed = 1;
 	}
+	if (strcmp(name, "lost") == 0)
+		sFileDir = "lost+found";
 	if (!file_holds("file_b", 'b') || !file_holds("file_c", 'c')) {
-		printf("FAIL: an intact file was damaged\n");
+		printf("FAIL: an intact file was damaged or lost\n");
 		failed = 1;
 	}
 	if (strcmp(name, "stale") == 0) {
-		if (inode_of("file_a") == b) {
-			printf("FAIL: the stale entry still points to file_b\n");
-			failed = 1;
-		}
 		if (inode_of("file_b") != b) {
 			printf("FAIL: file_b lost its entry\n");
 			failed = 1;
 		}
-	} else if (!file_holds("file_a", 'a')) {
+	}
+	if (!file_holds("file_a", 'a')) {
 		printf("FAIL: file_a is gone\n");
 		failed = 1;
 	}
+	if (strcmp(name, "rename") != 0 && (inode_of("file_a") != a
+			|| inode_of("file_b") != b || inode_of("file_c") != c)) {
+		printf("FAIL: a file has another inode\n");
+		failed = 1;
+	}
+	if (strcmp(name, "btree") == 0) {
+		char path[1200];
+		struct stat st;
+		snprintf(path, sizeof(path), "%s/d", sMount);
+		if (stat(path, &st) != 0 || st.st_ino != dir) {
+			printf("FAIL: directory d is gone\n");
+			failed = 1;
+		}
+	}
+	sFileDir = "d";
 
 	run("unmount %s; diskimage unregister %s >/dev/null", sMount, sDevice);
 	unlink(sImage);
@@ -211,7 +261,8 @@ main(int argc, char** argv)
 	if (argc > 2)
 		failed = test(argv[2]);
 	else
-		failed = test("rename") + test("stale");
+		failed = test("rename") + test("stale") + test("btree")
+			+ test("lost");
 
 	printf(failed == 0 ? "PASS\n" : "FAIL\n");
 	return failed == 0 ? 0 : 1;
