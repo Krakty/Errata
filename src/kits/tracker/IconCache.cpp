@@ -808,7 +808,13 @@ IconCache::GetNodeIcon(ModelNodeLazyOpener* modelOpener,
 	(*resultingOpenCache)->Lock();
 
 	entry = fNodeCache.FindItem(model->NodeRef());
-	if (entry == NULL || !entry->HaveIconBitmap(NORMAL_ICON_ONLY, size)) {
+	if (entry != NULL && entry->HaveIconBitmap(NORMAL_ICON_ONLY, size)) {
+		// The entry may have been put there by someone else, like the
+		// thumbnail generator. The model still has to know that its icon
+		// comes from the node cache, or it won't remove the entry when it
+		// goes away, and a new file that gets the same node shows it.
+		source = kNode;
+	} else {
 		modelOpener->OpenNode();
 
 		PRINT_DISK_HITS(("File %s; Line %d # hitting disk for node %s\n",
