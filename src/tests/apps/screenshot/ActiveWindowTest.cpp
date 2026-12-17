@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Ticket #18655: "screenshot --window" captured the frontmost window of the
  * active application, not its active window. With focus follows mouse, the
