@@ -7,6 +7,11 @@
 #include <Drivers.h>
 #include <KernelExport.h>
 
+#include <vm/vm_page.h>
+#include <vm/vm_types.h>
+
+
+#include <errno.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -20,6 +25,11 @@
 /* size of the bounce buffer used between the target and the caller */
 #define BOUNCE_SIZE 256
 
+/* physical memory below this is always accessible: the BIOS data area,
+   the EBDA, option ROMs, and the BIOS area with the ACPI RSDP and the
+   SMBIOS entry point */
+#define LOW_MEMORY_END 0x100000
+
 /* also publish /dev/mem */
 #define PUBLISH_DEV_MEM
 
@@ -29,6 +39,7 @@ static status_t mem_free(void*);
 static status_t mem_read(void*, off_t, void*, size_t*);
 static status_t mem_write(void*, off_t, const void*, size_t*);
 
+static status_t mem_check_range(off_t position, size_t length);
 static area_id mem_map_target(off_t position, size_t length, uint32 protection,
 	void **virtualAddress);
 static status_t mem_copy(uint8* target, uint8* buffer, size_t length,
@@ -125,14 +136,22 @@ mem_read(void* cookie, off_t position, void* buffer, size_t* numBytes)
 		return EPERM;
 	}
 
-	area = mem_map_target(position, *numBytes, B_READ_AREA, &virtualAddress);
+	status = mem_check_range(position, *numBytes);
+	if (status != B_OK || *numBytes == 0) {
+		*numBytes = 0;
+		return status;
+	}
+
+	area = mem_map_target(position, *numBytes, B_KERNEL_READ_AREA, &virtualAddress);
 	if (area < 0) {
 		*numBytes = 0;
 		return area;
 	}
 
-	if (mem_copy(virtualAddress, buffer, *numBytes, false) != B_OK)
+	if (mem_copy((uint8*)virtualAddress, (uint8*)buffer, *numBytes, false) != B_OK) {
+		*numBytes = 0;
 		status = B_BAD_ADDRESS;
+	}
 
 	delete_area(area);
 	return status;
@@ -152,20 +171,96 @@ mem_write(void* cookie, off_t position, const void* buffer, size_t* numBytes)
 		return EPERM;
 	}
 
-	area = mem_map_target(position, *numBytes, B_WRITE_AREA, &virtualAddress);
+	status = mem_check_range(position, *numBytes);
+	if (status != B_OK || *numBytes == 0) {
+		*numBytes = 0;
+		return status;
+	}
+
+	area = mem_map_target(position, *numBytes, B_KERNEL_WRITE_AREA, &virtualAddress);
 	if (area < 0) {
 		*numBytes = 0;
 		return area;
 	}
 
-	if (mem_copy(virtualAddress, (uint8*)buffer, *numBytes, true) != B_OK)
+	if (mem_copy((uint8*)virtualAddress, (uint8*)buffer, *numBytes, true) != B_OK) {
+		*numBytes = 0;
 		status = B_BAD_ADDRESS;
+	}
 
 	delete_area(area);
 	return status;
 }
 
 
+/*!	Returns the first physical address the CPU cannot address. Mapping
+	anything at or above it would set reserved bits in the page tables.
+*/
+static uint64
+mem_physical_address_end(void)
+{
+#if defined(__i386__) || defined(__x86_64__)
+	cpuid_info info;
+	uint32 bits = 36;
+	if (get_cpuid(&info, 0x80000000, 0) == B_OK
+		&& info.eax_0.max_eax >= 0x80000008
+		&& get_cpuid(&info, 0x80000008, 0) == B_OK) {
+		bits = info.regs.eax & 0xff;
+	}
+	if (bits < 32 || bits > 63)
+		bits = 36;
+	return (uint64)1 << bits;
+#else
+	return ~(uint64)0;
+#endif
+}
+
+
+/*!	Checks that \a length bytes of physical memory at \a position may be
+	accessed. Like a strict /dev/mem, the RAM the kernel manages is refused,
+	other than in the first megabyte: reading or writing it would bypass
+	every protection of the kernel and of the other teams. Firmware memory
+	(the BIOS area, ACPI tables and other reserved ranges, which the kernel
+	does not use) and device memory can be accessed. Addresses the CPU cannot address are refused.
+*/
+status_t
+mem_check_range(off_t position, size_t length)
+{
+	phys_addr_t start, end;
+	page_num_t page;
+
+	if (position < 0)
+		return EINVAL;
+	if (length == 0)
+		return B_OK;
+	if (length > SSIZE_MAX - B_PAGE_SIZE
+		|| (uint64)position >= mem_physical_address_end()
+		|| length > mem_physical_address_end() - (uint64)position)
+		return EINVAL;
+
+	start = (phys_addr_t)position;
+	end = start + length;
+	if (end <= LOW_MEMORY_END)
+		return B_OK;
+
+	page = (start < LOW_MEMORY_END ? LOW_MEMORY_END : start) / B_PAGE_SIZE;
+	for (; (phys_addr_t)page * B_PAGE_SIZE < end; page++) {
+		// Pages outside the usable RAM, but within the range of it the
+		// kernel keeps track of (firmware memory between RAM ranges, the
+		// ACPI tables say), are unused.
+		vm_page* ramPage = vm_lookup_page(page);
+		if (ramPage != NULL && ramPage->State() != PAGE_STATE_UNUSED)
+			return EPERM;
+	}
+	return B_OK;
+}
+
+
+/*!	Maps the physical memory to be accessed into the kernel. It is only
+	ever accessed by the kernel, never by the caller directly, so this must
+	be a kernel mapping: with user protection the pages would be user
+	accessible, and with SMAP the kernel faults on them.
+*/
 area_id
 mem_map_target(off_t position, size_t length, uint32 protection,
 	void **virtualAddress)

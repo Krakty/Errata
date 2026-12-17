@@ -285,6 +285,11 @@ poke_control(void* cookie, uint32 op, void* arg, size_t length)
 
 			if (ioctl.signature != POKE_SIGNATURE)
 				return B_BAD_VALUE;
+			if (!IS_USER_ADDRESS(ioctl.address)
+				|| !IS_USER_ADDRESS((addr_t)ioctl.address + ioctl.size)) {
+				// only the caller's own memory
+				return B_BAD_ADDRESS;
+			}
 
 			result = get_memory_map(ioctl.address, ioctl.size, &table, 1);
 			ioctl.physical_address = table.address;
@@ -305,6 +310,26 @@ poke_control(void* cookie, uint32 op, void* arg, size_t length)
 			char name[B_OS_NAME_LENGTH];
 			if (user_strlcpy(name, ioctl.name, B_OS_NAME_LENGTH) < B_OK)
 				return B_BAD_ADDRESS;
+
+			// The memory is mapped into the caller's team, for it to access:
+			// only user protection, and only user address specifications.
+			if ((ioctl.protection & ~(B_READ_AREA | B_WRITE_AREA)) != 0)
+				return B_BAD_VALUE;
+			switch (ioctl.flags) {
+				case B_ANY_ADDRESS:
+				case B_EXACT_ADDRESS:
+				case B_BASE_ADDRESS:
+				case B_RANDOMIZED_ANY_ADDRESS:
+				case B_RANDOMIZED_BASE_ADDRESS:
+					break;
+				default:
+					return B_BAD_VALUE;
+			}
+			if (ioctl.flags != B_ANY_ADDRESS
+				&& ioctl.flags != B_RANDOMIZED_ANY_ADDRESS
+				&& !IS_USER_ADDRESS(ioctl.address)) {
+				return B_BAD_ADDRESS;
+			}
 
 			ioctl.area = vm_map_physical_memory(team_get_current_team_id(), name,
 				(void**)&ioctl.address, ioctl.flags, ioctl.size, ioctl.protection,
