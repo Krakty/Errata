@@ -1987,15 +1987,22 @@ LaunchDaemon::_LaunchJob(Job* job, uint32 options)
 		}
 	}
 
-	// Try to launch pending jobs as well
-	count = job->Pending().CountStrings();
+	// Try to launch pending jobs as well. Take them off the pending list
+	// first: a pending job launches its requirements, this job among them.
+	// When this job was skipped, as its condition is not met, it is neither
+	// launching nor running, and would launch the pending job again, and so
+	// on, until the stack overflows.
+	BStringList pendingJobs = job->Pending();
+	job->Pending().MakeEmpty();
+
+	count = pendingJobs.CountStrings();
 	for (int32 index = 0; index < count; index++) {
-		Job* pending = FindJob(job->Pending().StringAt(index));
-		if (pending != NULL && _LaunchJob(pending, 0)) {
-			// Remove the job from the pending list once its in the launch
-			// queue, so that is not being launched again next time.
-			index--;
-			count--;
+		const BString& name = pendingJobs.StringAt(index);
+		Job* pending = FindJob(name);
+		if (pending != NULL && !_LaunchJob(pending, 0)
+			&& !job->Pending().HasString(name)) {
+			// Not in the launch queue yet: try again next time
+			job->AddPending(name);
 		}
 	}
 
