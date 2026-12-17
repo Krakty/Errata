@@ -21,6 +21,7 @@
 #include <String.h>
 
 #include <MailProtocol.h>
+#include <mail_util.h>
 
 #include "MatchHeaderSettings.h"
 
@@ -41,13 +42,19 @@ RuleFilter::RuleFilter(BMailProtocol& protocol,
 	fAttribute.CapitalizeEachWord();
 
 	fExpression = settings.Expression();
-	int32 index = fExpression.FindFirst("REGEX:");
-	if (index == B_ERROR || index > 0)
-		EscapeRegexTokens(fExpression);
-	else
+	if (fExpression.StartsWith("REGEX:")) {
 		fExpression.RemoveFirst("REGEX:");
-
-	fMatcher.SetPattern(fExpression, false);
+		fMatcher.SetPattern(fExpression, false);
+	} else if (fExpression.FindFirst('*') >= 0
+		|| fExpression.FindFirst('?') >= 0) {
+		// A wildcard value like "*spam*", as the settings view suggests.
+		// Escaping it made the '*' literal, so it never matched.
+		fMatcher.SetPattern(fExpression, true);
+	} else {
+		// plain text matches anywhere in the field
+		EscapeRegexTokens(fExpression);
+		fMatcher.SetPattern(fExpression, false);
+	}
 
 	fAction = settings.Action();
 	fMoveTarget = settings.MoveTarget();
@@ -63,13 +70,30 @@ RuleFilter::HeaderFetched(entry_ref& ref, BFile& file, BMessage& attributes)
 	if (fAttribute == "")
 		return B_NO_MAIL_ACTION;
 
-	attr_info info;
-	if (file.GetAttrInfo("Subject", &info) != B_OK
-		|| info.type != B_STRING_TYPE)
+	// The user names a header field ("Subject", "From", "X-Spam-Flag"...),
+	// so take its value from the mail header itself; the attributes only
+	// hold some fields, under their MAIL: names.
+	BString header;
+	off_t size;
+	if (file.GetSize(&size) != B_OK || size <= 0)
 		return B_NO_MAIL_ACTION;
 
-	BString data = attributes.GetString(fAttribute.String(), NULL);
-	if (data.IsEmpty() || !fMatcher.Match(data)) {
+	char* buffer = header.LockBuffer(size);
+	if (buffer == NULL)
+		return B_NO_MAIL_ACTION;
+	ssize_t bytesRead = file.ReadAt(0, buffer, size);
+	header.UnlockBuffer(bytesRead > 0 ? bytesRead : 0);
+
+	// only look at the header, not at lines of the body
+	int32 headerEnd = header.FindFirst("\r\n\r\n");
+	if (headerEnd < 0)
+		headerEnd = header.FindFirst("\n\n");
+	if (headerEnd >= 0)
+		header.Truncate(headerEnd + 1);
+
+	BString data;
+	if (extract_from_header(header, fAttribute, data) != B_OK
+		|| data.IsEmpty() || !fMatcher.Match(data)) {
 		// We're not supposed to do anything
 		return B_NO_MAIL_ACTION;
 	}
