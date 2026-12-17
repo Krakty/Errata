@@ -54,6 +54,10 @@ public:
 
 	virtual	void			MessageReceived(BMessage* message);
 
+			BPoint			ClickLocation() { return ScreenLocation(); }
+								// where the menu was opened, while it is
+								// tracking
+
 protected:
 	virtual	void			Update();
 
