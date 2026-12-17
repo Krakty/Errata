@@ -2288,6 +2288,28 @@ StyledEditWindow::_HandleNodeMonitorEvent(BMessage *message)
 }
 
 
+/*!	The document's folder may have been renamed or moved since the document
+	was opened or saved: the node monitor only follows the file itself. Point
+	the save message's "directory" to where the watched folder is now.
+*/
+void
+StyledEditWindow::_UpdateFolderRef()
+{
+	if (fSaveMessage == NULL || fFolderNodeRef.device < 0
+		|| fFolderNodeRef.node < 0)
+		return;
+
+	BDirectory folder(&fFolderNodeRef);
+	BEntry folderEntry;
+	entry_ref folderRef;
+	if (folder.InitCheck() != B_OK || folder.GetEntry(&folderEntry) != B_OK
+		|| folderEntry.GetRef(&folderRef) != B_OK)
+		return;
+
+	fSaveMessage->ReplaceRef("directory", &folderRef);
+}
+
+
 void
 StyledEditWindow::_SwitchNodeMonitor(bool on, entry_ref* ref)
 {

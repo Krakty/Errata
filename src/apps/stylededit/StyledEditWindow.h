@@ -88,6 +88,7 @@ private:
 				StyledEditWindow *fWindow;
 			public:
 				_NodeMonitorSuspender(StyledEditWindow *w) : fWindow(w) {
+					fWindow->_UpdateFolderRef();
 					fWindow->_SwitchNodeMonitor(false);
 				}
 
@@ -104,6 +105,7 @@ private:
 									bool removed);
 			void				_SwitchNodeMonitor(bool on,
 									entry_ref* ref = NULL);
+			void				_UpdateFolderRef();
 
 private:
 			BMessage*			fPrintSettings;
