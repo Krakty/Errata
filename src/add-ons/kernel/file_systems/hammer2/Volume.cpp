@@ -63,6 +63,7 @@ RandomID(hammer2_uuid& id)
 #endif
 
 
+#ifndef HAMMER2_BOOT
 /*!	The index of the highest bit set in \a value, which must not be 0.
 	(gcc 2, which builds the x86_gcc2 command line tools, has no
 	__builtin_clzll().)
@@ -79,6 +80,7 @@ highest_bit(Key value)
 	return bit;
 #endif
 }
+#endif	// !HAMMER2_BOOT
 
 
 static status_t
