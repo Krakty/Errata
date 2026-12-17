@@ -7,6 +7,8 @@
 #include "StorageUtils.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <vector>
 #include <algorithm>
@@ -295,6 +297,23 @@ StorageUtils::ExistsObject(const BPath& path,
 
     It is assumed here that the directory containing the test file exists.
 */
+
+/*!	Sets \a path to a new file name in the system's temporary directory that
+	no other call, in any thread, gets. tmpnam() is not safe for this: it
+	returns a static buffer, and the bulk load runs processes in parallel.
+*/
+/*static*/ void
+StorageUtils::TemporaryPath(BPath& path)
+{
+	static int32 sCounter = 0;
+	if (find_directory(B_SYSTEM_TEMP_DIRECTORY, &path) != B_OK)
+		path.SetTo("/tmp");
+	char leaf[64];
+	snprintf(leaf, sizeof(leaf), "haikudepot-%" B_PRId32 "-%" B_PRId32,
+		(int32)getpid(), atomic_add(&sCounter, 1));
+	path.Append(leaf);
+}
+
 
 /*static*/ status_t
 StorageUtils::CheckCanWriteTo(const BPath& path)

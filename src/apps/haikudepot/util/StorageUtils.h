@@ -25,6 +25,7 @@ public:
 								bool failOnCreateDirectory = true);
 
 	static status_t			CheckCanWriteTo(const BPath& path);
+	static void				TemporaryPath(BPath& path);
 
 	static status_t			AppendToString(const BPath& path, BString& result);
 	static status_t			AppendToFile(const BString& input,
