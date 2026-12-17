@@ -85,8 +85,14 @@ SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
 SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
+WebPositiveInProcessTest TabLabelTest : TabLabelTest.cpp ;
+
 SimpleTest RestartDownloadTest : RestartDownloadTest.cpp
 	: be network [ TargetLibstdc++ ] ;
+
+WebPositiveInProcessTest ZoomShortcutTest : ZoomShortcutTest.cpp ;
+
+WebPositiveInProcessTest TabScrollButtonsTest : TabScrollButtonsTest.cpp ;
 
 SimpleTest WindowsAnswerScriptingTest : WindowsAnswerScriptingTest.cpp
 	: be [ TargetLibsupc++ ] ;
