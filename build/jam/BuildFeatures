@@ -14,12 +14,29 @@ local unavailableBuildFeatures ;
 
 # SSL
 
-# Automatically enable the SSL feature, when the OpenSSL package is enabled.
+# libbnetapi (BSecureSocket, so https in BHttpRequest, pkgman and the like)
+# has SSL only with this feature. It is on when the image gets openssl3, as
+# with the release and nightly profiles, when HAIKU_BUILD_FEATURE_SSL is set,
+# and for a regular build without a build profile, such as a plain
+# "jam haiku.hpkg": its packages go onto images that have openssl3, and a
+# libbnetapi built silently without SSL there broke every https download.
+# The haiku package then requires lib:libssl. When SSL is wanted but cannot
+# be had, the build stops, unless HAIKU_NO_SSL is set, which also turns the
+# feature off.
+local sslWanted = $(HAIKU_BUILD_FEATURE_SSL) ;
+local sslByDefault ;
 if [ IsHaikuImagePackageAdded openssl3 ] {
-	HAIKU_BUILD_FEATURE_SSL = 1 ;
+	sslWanted = 1 ;
+} else if ! $(sslWanted) && ! $(HAIKU_BUILD_PROFILE)
+		&& $(HAIKU_BUILD_TYPE) = regular {
+	sslWanted = 1 ;
+	sslByDefault = 1 ;
+}
+if $(HAIKU_NO_SSL) {
+	sslWanted = ;
 }
 
-if $(HAIKU_BUILD_FEATURE_SSL) {
+if $(sslWanted) {
 	if [ IsPackageAvailable openssl3_devel ] {
 		ExtractBuildFeatureArchives openssl :
 			file: base openssl3
@@ -33,8 +50,20 @@ if $(HAIKU_BUILD_FEATURE_SSL) {
 			;
 
 		EnableBuildFeatures openssl ;
-	} else {
+		if $(sslByDefault) {
+			Echo "SSL enabled ($(TARGET_PACKAGING_ARCH)): no build profile,"
+				"regular build. Set HAIKU_NO_SSL = 1 to build without." ;
+		}
+	} else if $(sslByDefault) {
+		Echo "WARNING: openssl3_devel is not available for"
+			"$(TARGET_PACKAGING_ARCH): libbnetapi is built without SSL"
+			"(no https)." ;
 		unavailableBuildFeatures += openssl ;
+	} else {
+		Exit "ERROR: SSL is required (openssl3 is in the image, or"
+			"HAIKU_BUILD_FEATURE_SSL is set), but openssl3_devel is not"
+			"available for $(TARGET_PACKAGING_ARCH). Without it libbnetapi"
+			"has no https. Set HAIKU_NO_SSL = 1 to build without SSL." ;
 	}
 }
 
