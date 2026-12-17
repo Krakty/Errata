@@ -104,6 +104,11 @@ SimpleTest CMAP8AfterAppTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest OverlayUnsupportedTest :
+	OverlayUnsupportedTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest CtrlTabShortcutTest :
 	CtrlTabShortcutTest.cpp
 	: be [ TargetLibsupc++ ]
