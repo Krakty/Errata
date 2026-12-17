@@ -74,3 +74,4 @@ rule WebPositiveInProcessTest
 		SimpleTest $(1) : $(2) : $(webPositiveTestLibraries) ;
 	}
 }
+WebPositiveInProcessTest ZoomShortcutTest : ZoomShortcutTest.cpp ;
