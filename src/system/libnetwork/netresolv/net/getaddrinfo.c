@@ -1177,8 +1177,7 @@ gai_addr2scopetype(struct sockaddr *sa)
 			return 1; /* node local scope */
 		if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr))
 			return 2; /* link-local scope */
-		if (IN6_IS_ADDR_SITELOCAL(&sa6->sin6_addr))
-			return 5; /* site-local scope */
+		/* RFC 3879: fec0::/10 is ordinary unicast. */
 		return 14;	/* global scope */
 #endif
 	case AF_INET:
@@ -1832,7 +1831,7 @@ ip6_str2scopeid(char *scope, struct sockaddr_in6 *sin6, u_int32_t *scopeid)
 	}
 
 	/* still unclear about literal, allow numeric only - placeholder */
-	if (IN6_IS_ADDR_SITELOCAL(a6) || IN6_IS_ADDR_MC_SITELOCAL(a6))
+	if (IN6_IS_ADDR_MC_SITELOCAL(a6))
 		goto trynumeric;
 	if (IN6_IS_ADDR_MC_ORGLOCAL(a6))
 		goto trynumeric;
