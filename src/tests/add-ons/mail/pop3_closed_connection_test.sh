@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 #
 # Haiku ticket #14441: when the POP3 server closed the connection, the
 # mail_daemon's POP3 thread spun at full CPU, printing "SendCommand Bug! Had

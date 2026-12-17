@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """An IMAP4rev1 test server with several folders, served from a spool directory.
 
 This is an extended copy of imap_test_server.py for tests that need more than

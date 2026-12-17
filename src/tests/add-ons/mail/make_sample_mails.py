@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS contributors.
 # Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
 """Writes sample mails for the mail_daemon and Mail tests.
 
 Usage: make_sample_mails.py <directory> [first-uid]
