@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel drivers ports virtio_console ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers virtio ;
+
+KernelAddon virtio_console :
+	virtio_console.cpp
+;

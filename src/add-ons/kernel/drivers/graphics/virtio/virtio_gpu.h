@@ -192,6 +192,10 @@ typedef struct {
 	virtio_gpu_timeline		displayTimeline;
 	sem_id					retraceSem;
 
+	// display change events of the host, counted by the config interrupt
+	int32					displayEvents;
+	ConditionVariable		displayCondition;
+
 	area_id					sharedArea;
 	virtio_gpu_shared_info* sharedInfo;
 

@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests servers media_addon ;
+
+UsePrivateHeaders media ;
+
+Addon hotplug_test_addon : hotplug_test_addon.cpp : media be ;
+
+SimpleTest media_addon_hotplug_test : media_addon_hotplug_test.cpp
+	: media be ;
+
+Depends media_addon_hotplug_test : hotplug_test_addon ;

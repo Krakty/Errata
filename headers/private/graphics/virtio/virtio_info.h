@@ -83,6 +83,7 @@ enum {
 	VIRTIO_GPU_DRAW_ON_PAGE,			// virtio_gpu_draw_on_page
 	VIRTIO_GPU_DAMAGE_GIVEN,			// none: there are updates in the
 										// shared info
+	VIRTIO_GPU_WAIT_FOR_HOST_DISPLAY,	// virtio_gpu_host_display
 };
 
 
@@ -109,6 +110,18 @@ enum {
 struct virtio_gpu_draw_on_page {
 	uint32				page;
 	uint32				drawing;
+};
+
+// VIRTIO_GPU_WAIT_FOR_HOST_DISPLAY: waits until the host changed the size it
+// wants for scanout 0 (a viewer window was resized, for example) after the
+// change \c count names, or until \c timeout passed, and returns that size.
+// Count 0 returns at once.
+struct virtio_gpu_host_display {
+	uint32			count;		// in: last change seen, out: current change
+	uint32			width;		// out
+	uint32			height;		// out
+	uint32			enabled;	// out
+	bigtime_t		timeout;	// in, relative
 };
 
 

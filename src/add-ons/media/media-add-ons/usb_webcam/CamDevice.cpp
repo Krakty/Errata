@@ -244,6 +244,16 @@ CamDevice::PreferredVideoFrame(uint32 &width, uint32 &height)
 }
 
 
+/*!	The frames per second the device sends with the frame size last
+	accepted. Devices that cannot tell are paced at 5 frames per second.
+*/
+float
+CamDevice::FrameRate() const
+{
+	return 5.f;
+}
+
+
 status_t
 CamDevice::SetVideoFrame(BRect frame)
 {

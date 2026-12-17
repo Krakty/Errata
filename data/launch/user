@@ -3,6 +3,15 @@ service x-vnd.Haiku-app_server {
 	launch /system/servers/app_server
 }
 
+service x-vnd.RenkuOS-vdagent {
+	# The SPICE agent: clipboard sharing, screen size and pointer with the
+	# SPICE viewer of the VM, whenever it has the com.redhat.spice.0 port.
+	# In every session, including under the first boot prompt.
+	env /system/boot/SetupEnvironment
+	launch /system/servers/vdagent
+	no_safemode
+}
+
 target desktop {
 	env /system/boot/SetupEnvironment
 
