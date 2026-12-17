@@ -1428,7 +1428,12 @@ merge_buffer(net_buffer* _buffer, net_buffer* _with, bool after)
 			}
 
 			last = node;
-			*newNode = *node;
+			// add_data_node() owns a reference to the header that stores
+			// newNode. Do not overwrite it with the old node's location.
+			newNode->offset = node->offset;
+			newNode->start = node->start;
+			newNode->flags = node->flags;
+			newNode->used = node->used;
 			node = newNode;
 				// the old node will get freed with its buffer
 		}
