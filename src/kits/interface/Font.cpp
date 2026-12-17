@@ -38,6 +38,10 @@ using namespace std;
 const float kUninitializedAscent = INFINITY;
 const uint32 kUninitializedExtraFlags = 0xffffffff;
 
+// Replies to per-character requests have to fit into one link message
+// (64 KiB): with two BPoints per character, 2048 characters take 32 KiB.
+static const int32 kMaxEscapementChars = 2048;
+
 // The actual objects which the globals point to
 static BFont sPlainFont;
 static BFont sBoldFont;
@@ -1078,6 +1082,16 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	if (charArray == NULL || numChars < 1 || escapementArray == NULL)
 		return;
 
+	// The reply carries one float per character and must fit into one link
+	// message: ask for long strings in parts.
+	while (numChars > kMaxEscapementChars) {
+		GetEscapements(charArray, kMaxEscapementChars, delta,
+			escapementArray);
+		charArray += UTF8CountBytes(charArray, kMaxEscapementChars);
+		escapementArray += kMaxEscapementChars;
+		numChars -= kMaxEscapementChars;
+	}
+
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_GET_ESCAPEMENTS_AS_FLOATS);
 	link.Attach<uint16>(fFamilyID);
@@ -1119,6 +1133,20 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 {
 	if (charArray == NULL || numChars < 1 || escapementArray == NULL)
 		return;
+
+	// The reply carries one or two BPoints per character and must fit into
+	// one link message: ask for long strings in parts. Escapements do not
+	// depend on the neighbouring characters, so the parts add up to the
+	// whole.
+	while (numChars > kMaxEscapementChars) {
+		GetEscapements(charArray, kMaxEscapementChars, delta,
+			escapementArray, offsetArray);
+		charArray += UTF8CountBytes(charArray, kMaxEscapementChars);
+		escapementArray += kMaxEscapementChars;
+		if (offsetArray != NULL)
+			offsetArray += kMaxEscapementChars;
+		numChars -= kMaxEscapementChars;
+	}
 
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_GET_ESCAPEMENTS);
