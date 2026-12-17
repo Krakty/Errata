@@ -86,7 +86,10 @@ IMAPProtocol::CheckSubscribedFolders(IMAP::Protocol& protocol, bool idle)
 
 	MutexLocker locker(fWorkerLock);
 
-	if (newFolders.IsEmpty() && fWorkers.CountItems() == workersWanted) {
+	// A worker that quit (its connection failed) took its folders with it,
+	// and the worker that replaced it has none: hand them out again then.
+	if (newFolders.IsEmpty() && fWorkers.CountItems() == workersWanted
+		&& fWorkerMap.size() == fFolders.size()) {
 		// Nothing to do - we've already distributed everything
 		return _EnqueueCheckMailboxes();
 	}
