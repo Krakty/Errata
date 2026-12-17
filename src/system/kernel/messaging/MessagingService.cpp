@@ -302,8 +302,25 @@ MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 	area_id &areaID)
 {
 	// check, if a service is already registered
-	if (fFirstArea)
-		return B_BAD_VALUE;
+	if (fFirstArea) {
+		// A server (the registrar) that died never unregistered: let its
+		// successor take over instead of leaving the kernel without one.
+		team_info teamInfo;
+		if (get_team_info(fServerTeam, &teamInfo) == B_OK)
+			return B_BAD_VALUE;
+
+		dprintf("messaging service: server team %" B_PRId32 " is gone, "
+			"replacing it\n", fServerTeam);
+		while (fFirstArea) {
+			MessagingArea *area = fFirstArea;
+			fFirstArea = area->NextArea();
+			delete area;
+		}
+		fLastArea = NULL;
+		fLockSem = -1;
+		fCounterSem = -1;
+		fServerTeam = -1;
+	}
 
 	status_t error = B_OK;
 
