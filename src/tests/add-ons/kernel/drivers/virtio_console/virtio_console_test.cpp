@@ -15,6 +15,12 @@
  *	virtio_console_test wait-remove <name> <seconds>
  *		blocks in read() and poll() while the port is unplugged: both have
  *		to return (end of file), and the device has to go away
+ *	virtio_console_test wait-remove-late <name> <seconds> <busy seconds>
+ *		as wait-remove, but the poll() runs at the lowest priority while
+ *		threads above normal priority keep all CPUs busy for <busy seconds>:
+ *		the port is unpublished and the descriptor disconnected before
+ *		poll() gets to deselect, which used to leave its select info behind
+ *		for close() to use after it was gone (a kernel panic)
  */
 
 
@@ -254,6 +260,95 @@ test_wait_remove(const char* name, int seconds)
 }
 
 
+struct LatePoll {
+	int			fd;
+	int			timeoutMs;
+	int			result;
+	short		revents;
+};
+
+
+static volatile bool sBusy;
+
+
+static status_t
+busy_thread(void*)
+{
+	while (sBusy)
+		;
+	return B_OK;
+}
+
+
+static status_t
+late_poll_thread(void* data)
+{
+	LatePoll* late = (LatePoll*)data;
+	struct pollfd pfd = { late->fd, POLLIN, 0 };
+	late->result = poll(&pfd, 1, late->timeoutMs);
+	late->revents = pfd.revents;
+	return B_OK;
+}
+
+
+static int
+test_wait_remove_late(const char* name, int seconds, int busySeconds)
+{
+	char path[256];
+	port_path(name, path, sizeof(path));
+	int fd = open(path, O_RDWR);
+	check(fd >= 0, "open %s", path);
+	if (fd < 0)
+		return 1;
+
+	LatePoll late = { fd, seconds * 1000, -2, 0 };
+	thread_id poller = spawn_thread(late_poll_thread, "late poll",
+		B_LOWEST_ACTIVE_PRIORITY, &late);
+	resume_thread(poller);
+	snooze(200000);
+		// let it get into poll()
+
+	// READY comes before the busy threads, which keep sshd from running too;
+	// the port is to be unplugged in the busy time that starts 2 s later
+	printf("READY\n");
+	fflush(stdout);
+	snooze(2000000);
+
+	system_info info;
+	get_system_info(&info);
+	int32 busyCount = std::min((int32)info.cpu_count * 2, (int32)64);
+	thread_id busy[64];
+	sBusy = true;
+	for (int32 i = 0; i < busyCount; i++) {
+		busy[i] = spawn_thread(busy_thread, "busy", B_URGENT_DISPLAY_PRIORITY,
+			NULL);
+		resume_thread(busy[i]);
+	}
+
+	snooze(busySeconds * 1000000LL);
+	sBusy = false;
+	for (int32 i = 0; i < busyCount; i++) {
+		status_t status;
+		wait_for_thread(busy[i], &status);
+	}
+	status_t status;
+	wait_for_thread(poller, &status);
+	check(late.result == 1, "late poll() returns when the port goes (%d, %#x)",
+		late.result, late.revents);
+
+	// the port is gone: the descriptor is disconnected and this close() is
+	// the one that used to find the poll's select info still registered
+	uint8 buffer[64];
+	ssize_t bytesRead = read(fd, buffer, sizeof(buffer));
+	check(bytesRead <= 0, "read() after the port went (%zd)", bytesRead);
+	check(close(fd) == 0, "close() after the port went");
+
+	struct stat st;
+	check(stat(path, &st) != 0, "%s is gone", path);
+	return sFailures == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -263,9 +358,13 @@ main(int argc, char** argv)
 		return test_wait_add(argv[2], atoi(argv[3]));
 	if (argc >= 4 && strcmp(argv[1], "wait-remove") == 0)
 		return test_wait_remove(argv[2], atoi(argv[3]));
+	if (argc >= 5 && strcmp(argv[1], "wait-remove-late") == 0)
+		return test_wait_remove_late(argv[2], atoi(argv[3]), atoi(argv[4]));
 
 	fprintf(stderr, "usage: %s echo <name>\n"
 		"       %s wait-add <name> <seconds>\n"
-		"       %s wait-remove <name> <seconds>\n", argv[0], argv[0], argv[0]);
+		"       %s wait-remove <name> <seconds>\n"
+		"       %s wait-remove-late <name> <seconds> <busy seconds>\n",
+		argv[0], argv[0], argv[0], argv[0]);
 	return 2;
 }
