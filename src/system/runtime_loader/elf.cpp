@@ -603,7 +603,7 @@ assign_static_tls_of_references(image_t* rootImage, image_t* image)
 	only use what is left of the reserve.
 */
 static status_t
-assign_static_tls(image_t* programImage)
+assign_static_tls(image_t* programImage, bool startup)
 {
 	TLSBlockTemplates& templates = TLSBlockTemplates::Get();
 
@@ -627,6 +627,23 @@ assign_static_tls(image_t* programImage)
 			image = image->next) {
 		if ((image->flags & RFLAG_RELOCATED) == 0)
 			assign_static_tls_of_references(programImage, image);
+	}
+
+	// Where possible, put the TLS of all other images loaded with the
+	// program into the static TLS, too: __tls_get_addr() then just adds an
+	// offset to the thread pointer (see the R_X86_64_DTPMOD64 relocation).
+	// Leave half the room to the images that need it, and the reserve for
+	// libraries loaded later to those that need it.
+	for (image_t* image = get_loaded_images().head; startup && image != NULL;
+			image = image->next) {
+		if ((image->flags & RFLAG_RELOCATED) != 0
+			|| image->dso_tls_id == unsigned(-1)
+			|| templates.StaticOffset(image->dso_tls_id) != 0) {
+			continue;
+		}
+
+		templates.AssignStaticBlock(image->dso_tls_id,
+			USER_STATIC_TLS_MAX_SIZE / 2);
 	}
 #endif
 
@@ -675,7 +692,7 @@ load_program(char const *path, void **_entry)
 	// This results in the desired symbol resolution for dlopen()ed libraries.
 	set_image_flags_recursively(gProgramImage, RTLD_GLOBAL);
 
-	status = assign_static_tls(gProgramImage);
+	status = assign_static_tls(gProgramImage, true);
 	if (status < B_OK)
 		goto err;
 
@@ -818,7 +835,7 @@ load_library(char const *path, uint32 flags, bool addOn, void* caller,
 
 	// The new images that need static TLS get it from the reserve every
 	// thread has.
-	status = assign_static_tls(image);
+	status = assign_static_tls(image, false);
 	if (status < B_OK)
 		goto err;
 

@@ -938,7 +938,11 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 		STATIC_ASSERT(TLS_SIZE < MIN_USER_STACK_SIZE);
 		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize
 			&& thread->id != team->id) {
-			staticTLSSize = staticTLSInUse;
+			// Whole pages keep the thread pointer aligned for the blocks
+			// (if the stack is), where they fit.
+			staticTLSSize = PAGE_ALIGN(staticTLSInUse);
+			if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize)
+				staticTLSSize = staticTLSInUse;
 		}
 		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize)
 			return B_BAD_VALUE;

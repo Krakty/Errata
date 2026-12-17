@@ -193,7 +193,7 @@ TLSBlockTemplates::CreateBlock(unsigned dso)
 	Returns whether it fit.
 */
 bool
-TLSBlockTemplates::AssignStaticBlock(unsigned dso)
+TLSBlockTemplates::AssignStaticBlock(unsigned dso, size_t maxStaticSize)
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
 	if (dso == unsigned(-1) || dso >= fCount)
@@ -212,7 +212,7 @@ TLSBlockTemplates::AssignStaticBlock(unsigned dso)
 		offset = alignment;
 	size_t limit = fStaticReserve != 0
 		? fStaticReserve : (size_t)USER_STATIC_TLS_MAX_SIZE;
-	if (((offset + 15) & ~(size_t)15) > limit)
+	if (((offset + 15) & ~(size_t)15) > limit || offset > maxStaticSize)
 		return false;
 
 	block.SetStaticOffset(offset);
@@ -264,7 +264,12 @@ TLSBlockTemplates::InstallStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
 	size_t size = (fStaticSize + 15) & ~(size_t)15;
-	size_t reserve = std::min(size + USER_STATIC_TLS_SURPLUS,
+	// The kernel puts the thread pointer of later threads the reserve above a
+	// page boundary: a multiple of the page size keeps it aligned for every
+	// block (AssignStaticBlock() refuses alignments above a page).
+	size_t reserve = std::min(
+		(size + USER_STATIC_TLS_SURPLUS + B_PAGE_SIZE - 1)
+			/ B_PAGE_SIZE * B_PAGE_SIZE,
 		(size_t)USER_STATIC_TLS_MAX_SIZE);
 
 	uint8* image = NULL;
@@ -281,6 +286,9 @@ TLSBlockTemplates::InstallStaticBlocks()
 	}
 
 	fInstalledStaticSize = size;
+	// Blocks assigned later must lie entirely in the part added then, which
+	// is all that the existing threads get.
+	fStaticSize = size;
 	fStaticReserve = reserve;
 
 	if (size != 0) {
@@ -318,6 +326,9 @@ TLSBlockTemplates::UpdateStaticBlocks()
 	// The previous image stays allocated: a thread being created right now
 	// may still be copying it.
 	fInstalledStaticSize = size;
+	// Blocks assigned later must lie entirely in the part added then, which
+	// is all that the existing threads get.
+	fStaticSize = size;
 #endif
 	return B_OK;
 }

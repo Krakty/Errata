@@ -70,6 +70,14 @@ tls_set(int32 index, void* value)
 extern "C" void*
 __tls_get_addr(tls_index* ti)
 {
+	// A module in the static TLS (see the runtime loader's
+	// R_X86_64_DTPMOD64): its block is at a fixed offset below the thread
+	// pointer, which is also the address of the TLS slots.
+	if (__builtin_expect((ti->module & TLS_STATIC_MODULE_FLAG) != 0, 1)) {
+		addr_t offset = ti->module & ~TLS_STATIC_MODULE_FLAG;
+		return (void*)((addr_t)get_tls() - offset + ti->offset);
+	}
+
 	return __gRuntimeLoader->get_tls_address(ti->module, ti->offset);
 }
 

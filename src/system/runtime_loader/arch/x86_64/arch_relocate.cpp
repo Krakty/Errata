@@ -10,6 +10,7 @@
 #include "images.h"
 
 #include <runtime_loader.h>
+#include <tls.h>
 
 #include <string.h>
 #include <stdio.h>
@@ -61,9 +62,19 @@ relocate_rela(image_t* rootImage, image_t* image, Elf64_Rela* rel,
 				relocValue = image->regions[0].delta + rel[i].r_addend;
 				break;
 			case R_X86_64_DTPMOD64:
-				relocValue = symbolImage == NULL
-							? image->dso_tls_id : symbolImage->dso_tls_id;
+			{
+				// For a module in the static TLS, the module ID passed to
+				// __tls_get_addr() is the block's offset below the thread
+				// pointer, marked with the top bit, so that it need not ask
+				// the runtime loader (see libroot's tls.cpp).
+				unsigned dso = symbolImage == NULL
+					? image->dso_tls_id : symbolImage->dso_tls_id;
+				size_t staticOffset
+					= TLSBlockTemplates::Get().StaticOffset(dso);
+				relocValue = staticOffset != 0
+					? TLS_STATIC_MODULE_FLAG | staticOffset : dso;
 				break;
+			}
 			case R_X86_64_DTPOFF32:
 			case R_X86_64_DTPOFF64:
 				relocValue = symAddr;
