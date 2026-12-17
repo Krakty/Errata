@@ -58,9 +58,33 @@ uint32 get_hybrid_sentinel(uint64 trampolineStack);
 static bool sX2APIC = false;
 
 
-// Other CPUs are booted after ExitBootServices, so we can't use the loader's spin().
-// Use the HPET (which we conveniently don't need to calibrate) instead.
-#define spin hpet_spin
+// AP startup runs after ExitBootServices. Without a usable HPET, measure
+// the TSC while EFI Stall is still available, then use it for AP delays.
+static uint64 sTicksPerMicrosecond;
+
+
+static uint64
+read_tsc()
+{
+	uint32 low, high;
+	asm volatile("rdtsc" : "=a"(low), "=d"(high));
+	return ((uint64)high << 32) | low;
+}
+
+
+static void
+smp_delay(uint32 microseconds)
+{
+	if (sTicksPerMicrosecond == 0) {
+		hpet_spin(microseconds);
+		return;
+	}
+
+	uint64 start = read_tsc();
+	uint64 ticks = microseconds * sTicksPerMicrosecond;
+	while (read_tsc() - start < ticks)
+		asm volatile("pause");
+}
 
 
 static uint32
@@ -258,6 +282,21 @@ arch_smp_init_other_cpus(void)
 	if (gKernelArgs.num_cpus < 2)
 		return;
 
+	if (gHPET == NULL || HPET_GET_PERIOD(gHPET) == 0) {
+		cpuid_info info;
+		if (get_current_cpuid(&info, 1, 0) == B_OK
+			&& (info.eax_1.features & IA32_FEATURE_TSC) != 0) {
+			uint64 start = read_tsc();
+			if (kBootServices->Stall(1000) == EFI_SUCCESS)
+				sTicksPerMicrosecond = (read_tsc() - start) / 1000;
+		}
+		if (sTicksPerMicrosecond == 0) {
+			dprintf("No usable AP startup timer, disabling SMP.\n");
+			gKernelArgs.num_cpus = 1;
+			return;
+		}
+	}
+
 	for (uint32 i = 1; i < gKernelArgs.num_cpus; i++) {
 		// create a final stack the trampoline code will put the ap processor on
 		void * stack = NULL;
@@ -324,7 +363,7 @@ arch_smp_boot_other_cpus(addr_t pagedir, uint64 kernelEntry, addr_t virtKernelAr
 		while (!apic_interrupt_delivered())
 			asm volatile ("pause;");
 
-		spin(200);
+		smp_delay(200);
 
 		/* deassert INIT */
 		apic_set_interrupt_command(gKernelArgs.arch_args.cpu_apic_id[i],
@@ -335,7 +374,7 @@ arch_smp_boot_other_cpus(addr_t pagedir, uint64 kernelEntry, addr_t virtKernelAr
 			asm volatile ("pause;");
 
 		/* wait 10ms */
-		spin(10000);
+		smp_delay(10000);
 		/* is this a local apic or an 82489dx ? */
 		numStartups = (gKernelArgs.arch_args.cpu_apic_version[i] & 0xf0)
 			? 2 : 0;
@@ -348,7 +387,7 @@ arch_smp_boot_other_cpus(addr_t pagedir, uint64 kernelEntry, addr_t virtKernelAr
 				APIC_DELIVERY_MODE_STARTUP | (trampolineCode >> 12));
 
 			/* wait */
-			spin(200);
+			smp_delay(200);
 
 			while (!apic_interrupt_delivered())
 				asm volatile ("pause");
@@ -366,7 +405,7 @@ arch_smp_boot_other_cpus(addr_t pagedir, uint64 kernelEntry, addr_t virtKernelAr
 #endif
 			if (get_sentinel(trampolineStack) == 0)
 				break;
-			spin(1000);
+			smp_delay(1000);
 		}
 	}
 
