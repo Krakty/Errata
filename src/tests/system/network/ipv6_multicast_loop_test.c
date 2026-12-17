@@ -9,9 +9,9 @@
  * IPV6_MULTICAST_LOOP is off. The datagram arrives as received on the
  * sending interface.
  *
- * Needs a route for the group, for example
- *	route add /dev/net/<driver>/0 inet6 ff00:: prefixlen 8
- * Without one the test is skipped.
+ * The stack gives every interface that can do IPv6 a route for ff00::/8,
+ * so no route has to be added for the group; sendto() failing for the lack
+ * of one is a failure.
  */
 
 
@@ -143,8 +143,8 @@ main()
 	unsigned arrivedOn = 0;
 	int result = receives(receiver, sender, &group, &arrivedOn);
 	if (result < 0) {
-		printf("SKIP: no route for %s\n", kGroup);
-		return 0;
+		printf("FAIL: no route for %s\n", kGroup);
+		return 1;
 	}
 	printf("%s: the own datagram to %s on interface %u arrives\n",
 		result ? "PASS" : "FAIL", kGroup, index);

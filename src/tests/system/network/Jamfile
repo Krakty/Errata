@@ -34,6 +34,10 @@ ObjectSysHdrs ipv6_multicast_loop_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest ipv6_multicast_loop_test : ipv6_multicast_loop_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_multicast_route_test.cpp
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest ipv6_multicast_route_test : ipv6_multicast_route_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs ipv6_source_multicast_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest ipv6_source_multicast_test : ipv6_source_multicast_test.c
