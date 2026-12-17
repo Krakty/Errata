@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests kits media decode_all_test ;
+
+SimpleTest decode_all_test
+	: decode_all_test.cpp
+	: media be [ TargetLibsupc++ ]
+;
