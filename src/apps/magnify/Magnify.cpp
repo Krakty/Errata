@@ -34,6 +34,8 @@
 #include <TranslatorRoster.h>
 #include <WindowScreen.h>
 
+#include <algorithm>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1044,6 +1046,7 @@ TInfoView::TInfoView(BRect frame)
 	SetFont(be_plain_font);
 	fFontHeight = FontHeight(this, true);
 	fMagView = NULL;
+	fPopUp = NULL;
 
 	fSelectionColor = kBlack;
 	fCH1Loc.x = fCH1Loc.y = fCH2Loc.x = fCH2Loc.y = 0;
@@ -1231,12 +1234,16 @@ void
 TInfoView::GetPreferredSize(float* _width, float* _height)
 {
 	if (_width) {
-		float str1Width = StringWidth(fCH1Str)
-			+ StringWidth(fCH2Str)
-			+ StringWidth(fRGBStr)
-			+ 30;
-		float str2Width = StringWidth(fInfoStr) + 30;
-		*_width = str1Width > str2Width ? str1Width : str2Width;
+		// The strings are drawn on lines of their own (see Draw()), so the
+		// widest line counts, not the sum of their widths.
+		float textLeft = 15;
+		if (fPopUp != NULL)
+			textLeft += fPopUp->Bounds().Width();
+		float textWidth = std::max(StringWidth(fInfoStr),
+			StringWidth(fRGBStr));
+		float crossHairWidth = std::max(StringWidth(fCH1Str),
+			StringWidth(fCH2Str) + 20);
+		*_width = std::max(textLeft + textWidth, 10 + crossHairWidth) + 15;
 	}
 
 	if (_height)
