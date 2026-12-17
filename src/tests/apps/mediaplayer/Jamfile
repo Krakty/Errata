@@ -8,6 +8,11 @@ SubDirHdrs [ FDirName $(HAIKU_TOP) src apps mediaplayer support ] ;
 # Let Jam know where to find some of our source files
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps mediaplayer support ] ;
 
+SimpleTest MediaPlayerShortAudioTest
+	: ShortAudioTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 UnitTestLib libmediaplayertest.so
 	: MediaPlayerTestAddon.cpp
 
