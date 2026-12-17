@@ -28,6 +28,11 @@
 #	define USER_STATIC_TLS_MAX_SIZE	0
 #endif
 
+/** Static TLS every thread has room for beyond what the images loaded with
+ * the program use, for libraries loaded later (dlopen()) that use the
+ * initial-exec model. */
+#define USER_STATIC_TLS_SURPLUS		(B_PAGE_SIZE)
+
 
 // The type of object a thread blocks on (thread::wait::type, set by
 // thread_prepare_to_block()).
