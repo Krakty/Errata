@@ -206,7 +206,11 @@ Job::Requirements()
 void
 Job::AddRequirement(const char* requirement)
 {
-	fRequirements.Add(requirement);
+	// A job amended by another launch file gets its requirements again (and
+	// the system launch_daemon adds "init" to each job it reads): Init()
+	// takes a repeated requirement for a cyclic dependency.
+	if (!fRequirements.HasString(requirement))
+		fRequirements.Add(requirement);
 }
 
 
