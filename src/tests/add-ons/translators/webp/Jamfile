@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests add-ons translators webp ;
+
+SimpleTest webp_small_image_test :
+	webp_small_image_test.cpp
+	: be translation
+;
