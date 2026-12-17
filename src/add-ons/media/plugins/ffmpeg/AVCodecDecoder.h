@@ -72,9 +72,18 @@ private:
 			status_t	_NegotiateAudioOutputFormat(media_format* inOutFormat);
 
 			status_t	_NegotiateVideoOutputFormat(media_format* inOutFormat);
-			const AVCodec* _VideoCodec() const;
+			const AVCodec* _VideoCodec();
 			status_t	_AllocateCodecContext(const AVCodec* codec);
 			status_t	_OpenVideoCodec();
+
+			// Vulkan Video (VulkanVideo.cpp)
+			const AVCodec* _VulkanVideoCodec();
+			void		_SetUpVulkanVideoContext();
+			status_t	_DownloadVulkanFrame();
+			status_t	_FallBackToSoftwareDecoding(const char* reason);
+			void		_CountVulkanDecodeResult(bool ok);
+	static	enum AVPixelFormat _GetVulkanFormat(AVCodecContext* context,
+							const enum AVPixelFormat* formats);
 
 			status_t	_DecodeAudio(void* outBuffer, int64* outFrameCount,
 							media_header* mediaHeader,
@@ -181,6 +190,17 @@ private:
 			int32				fLastWidth;
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
+
+			// Vulkan Video
+			AVBufferRef*		fVulkanDevice;
+									// held while the stream may use it
+			bool				fVulkanChosen;
+									// get_format() picked AV_PIX_FMT_VULKAN
+			bool				fVulkanFailed;
+									// the stream decodes in software
+			int32				fVulkanErrors;
+									// consecutive hardware decode errors
+			AVFrame*			fDownloadedFrame;
 };
 
 #endif // AVCODEC_DECODER_H

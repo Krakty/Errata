@@ -97,7 +97,6 @@ AVCodecEncoder::~AVCodecEncoder()
 	}
 
 	if (fCodecContext != NULL) {
-		avcodec_close(fCodecContext);
 		avcodec_free_context(&fCodecContext);
 	}
 
@@ -389,7 +388,6 @@ AVCodecEncoder::_Setup()
 	int rawBitRate;
 
 	if (fCodecContext != NULL) {
-		avcodec_close(fCodecContext);
 		avcodec_free_context(&fCodecContext);
 	}
 
