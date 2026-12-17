@@ -7,3 +7,9 @@ SimpleTest header_test :
 
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] mail
 ;
+
+SimpleTest account_without_addon_test :
+	account_without_addon_test.cpp
+
+	: be [ TargetLibstdc++ ] mail
+;
