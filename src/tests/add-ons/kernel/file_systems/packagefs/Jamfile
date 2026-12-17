@@ -4,3 +4,8 @@ SimpleTest packagefs_dir_mtime_index_test :
 	packagefs_dir_mtime_index_test.c
 	: be
 ;
+
+SimpleTest packagefs_last_modified_query_test :
+	packagefs_last_modified_query_test.c
+	: be
+;
