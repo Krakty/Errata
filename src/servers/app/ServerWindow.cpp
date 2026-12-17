@@ -4723,6 +4723,18 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 }
 
 
+status_t
+ServerWindow::SetDirectDrawingEnabled(bool enabled)
+{
+	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
+
+	if (!fDirectWindowInfo.IsSet() || !fIsDirectlyAccessing)
+		return B_NO_INIT;
+
+	return fDirectWindowInfo->SetDrawingEnabled(enabled);
+}
+
+
 /*!	Shows what a direct window drew to the back buffer since the last time.
 	The application is stopped meanwhile, as when its window is moved: what
 	it is in the middle of drawing isn't shown. The windows must be locked.

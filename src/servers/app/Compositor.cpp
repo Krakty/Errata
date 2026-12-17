@@ -57,6 +57,33 @@ static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
 
 
+// A legacy direct client has a single writable buffer. Its STOP reply is
+// the acquire fence for that buffer. Release it once all software helpers
+// or texture uploads have consumed the pixels, before waiting for scanout.
+class DirectWindowReader {
+public:
+	~DirectWindowReader()
+	{
+		for (size_t i = 0; i < fStopped.size(); i++)
+			fStopped[i]->SetDirectDrawingEnabled(true);
+	}
+
+	bool Acquire(Window* window)
+	{
+		ServerWindow* server = window->ServerWindow();
+		if (!server->IsDirectlyAccessing())
+			return true;
+		if (server->SetDirectDrawingEnabled(false) != B_OK)
+			return false;
+		fStopped.push_back(server);
+		return true;
+	}
+
+private:
+	std::vector<ServerWindow*> fStopped;
+};
+
+
 /*!	A window that wobbles. Its pixels are drawn along the springs as they are
 	at rest, from the left top of its shape's bounds: so is the shadow.
 */
@@ -648,6 +675,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BRegion screenDamage(remaining);
 
+	DirectWindowReader reader;
+
 	// What windows are drawing again right now is left as it is on the screen
 	BRegion held;
 	BRegion updating;
@@ -766,6 +795,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			&& layer->shadow.CountRects() == 0) {
 			continue;
 		}
+
+		if (layer->region.CountRects() != 0 && !reader.Acquire(window))
+			continue;
 
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
@@ -1999,6 +2031,10 @@ Compositor::StartMinimizeLamp(Window* window, BPoint point)
 
 	{
 		BAutolock _(fWobbleLock);
+
+		DirectWindowReader reader;
+		if (!reader.Acquire(window))
+			return;
 
 		// What it was doing before is over: what it last drew has to go.
 		Wobble* wobble = _WobbleFor(window);

@@ -107,6 +107,7 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			status_t			SetDirectDrawingEnabled(bool enabled);
 			void				PresentDirectFrame();
 
 			void				ResyncDrawState();

@@ -35,6 +35,8 @@ public:
 									const BRegion& clipRegion,
 									area_id bitsArea = -1);
 
+			status_t			SetDrawingEnabled(bool enabled);
+
 			void				EnableFullScreen(const BRect& frame,
 									window_feel feel);
 			void				DisableFullScreen();
@@ -50,6 +52,7 @@ private:
 			sem_id				fSem;
 			sem_id				fAcknowledgeSem;
 			area_id				fBufferArea;
+			status_t			fSyncStatus;
 
 			BRect				fOriginalFrame;
 			window_feel			fOriginalFeel;
