@@ -416,11 +416,13 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 	if (ntohs(port) <= kLastReservedPort && geteuid() != 0)
 		return B_PERMISSION_DENIED;
 
-	bool retrying = false;
-	int32 retry = 0;
-	do {
+	// Closing local connections are waited for a little, as they go away
+	// quickly, and then ignored. They must not hide another user of the
+	// address, though: one listening there still makes it in use.
+	int32 retries = 5;
+	while (true) {
 		EndpointTable::ValueIterator portUsers = fEndpointHash.Lookup(port);
-		retry = false;
+		bool waitForClosing = false;
 
 		while (portUsers.HasNext()) {
 			TCPEndpoint* user = portUsers.Next();
@@ -437,15 +439,8 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 					&& (userState > ESTABLISHED || userState == CLOSED)) {
 					// This is a closing local connection - wait until it's
 					// gone away for real
-					locker.Unlock();
-					snooze(10000);
-					locker.Lock();
-						// TODO: make this better
-					if (!retrying) {
-						retrying = true;
-						retry = 5;
-					}
-					break;
+					waitForClosing = true;
+					continue;
 				}
 
 				if ((endpoint->socket->options & SO_REUSEADDR) == 0)
@@ -455,7 +450,15 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 					return EADDRINUSE;
 			}
 		}
-	} while (retry-- > 0);
+
+		if (!waitForClosing || retries-- <= 0)
+			break;
+
+		locker.Unlock();
+		snooze(10000);
+		locker.Lock();
+			// TODO: make this better
+	}
 
 	return _Bind(endpoint, *address);
 }

@@ -19,6 +19,16 @@
 enum net_buffer_flags {
 	NET_BUFFER_L3_CHECKSUM_VALID = (1 << 0),
 	NET_BUFFER_L4_CHECKSUM_VALID = (1 << 1),
+
+	// Outgoing TCP or UDP packets: the checksum field holds the checksum of
+	// the pseudo header only (not complemented); the device computes the
+	// rest. Only used if the device has NET_DEVICE_OFFLOAD_TX_CHECKSUM_*.
+	NET_BUFFER_L4_CHECKSUM_PARTIAL = (1 << 2),
+	// Outgoing TCP segments larger than the MTU: the device splits them into
+	// segments of segment_size payload bytes each, every one with a copy of
+	// the headers. Implies NET_BUFFER_L4_CHECKSUM_PARTIAL. Only used if the
+	// device has NET_DEVICE_OFFLOAD_TSO_*.
+	NET_BUFFER_TCP_SEGMENTATION = (1 << 3),
 };
 
 
@@ -42,6 +52,8 @@ typedef struct net_buffer {
 	uint32					size;
 	uint8					protocol;
 	uint16					buffer_flags;
+	uint16					segment_size;
+		// with NET_BUFFER_TCP_SEGMENTATION
 } net_buffer;
 
 struct ancillary_data_container;

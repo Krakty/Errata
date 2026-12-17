@@ -6,28 +6,78 @@ SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_disconnect_test : udp_disconnect_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest poll_hangup_test : poll_hangup_test.c : $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_data_after_close_test : tcp_data_after_close_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_bind_in_use_test : tcp_bind_in_use_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs link_local_connect_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest link_local_connect_test : link_local_connect_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_multicast_loop_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest ipv6_multicast_loop_test : ipv6_multicast_loop_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_multicast_route_test.cpp
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest ipv6_multicast_route_test : ipv6_multicast_route_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_source_multicast_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest ipv6_source_multicast_test : ipv6_source_multicast_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest ipv4_multicast_loop_test : ipv4_multicast_loop_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv4_source_multicast_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest ipv4_source_multicast_test : ipv4_source_multicast_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_server : ipv46_server.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
+SimpleTest empty_iovec_test : empty_iovec_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest empty_datagram_poll_test : empty_datagram_poll_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs getifaddrs_scope_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest getifaddrs_scope_test : getifaddrs_scope_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest localhost_without_settings_test
+	: localhost_without_settings_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest alias_route_test : alias_route_test.c : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest getsockopt_length_test : getsockopt_length_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest sock_nonblock_test : sock_nonblock_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest unix_dgram_test : unix_dgram_test.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest unix_recv_test : unix_recv_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_send_test : unix_send_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest unix_connect_non_socket_test : unix_connect_non_socket_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest socket_fchmod_test : socket_fchmod_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_stream_send_test : unix_stream_send_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_stream_rights_test : unix_stream_rights_test.cpp

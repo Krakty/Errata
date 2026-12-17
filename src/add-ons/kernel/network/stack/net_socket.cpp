@@ -71,6 +71,8 @@ struct net_socket_private : net_socket,
 
 	bool						is_connected;
 	bool						is_in_socket_list;
+	bool						send_shut_down;
+		// shutdown(SHUT_WR or SHUT_RDWR) was called
 };
 
 
@@ -100,7 +102,8 @@ net_socket_private::net_socket_private()
 	child_count(0),
 	select_pool(NULL),
 	is_connected(false),
-	is_in_socket_list(false)
+	is_in_socket_list(false),
+	send_shut_down(false)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -948,6 +951,18 @@ socket_aborted(net_socket* _socket)
 //	#pragma mark - notifications
 
 
+/*!	Whether the socket receives messages: then it is readable whenever one
+	is queued, whatever the receive low water mark, as on other systems.
+	A datagram socket of a protocol that also does streams (AF_UNIX) is one.
+*/
+static bool
+is_message_based(net_socket_private* socket)
+{
+	return (socket->first_info->flags & NET_PROTOCOL_ATOMIC_MESSAGES) != 0
+		|| socket->type == SOCK_DGRAM;
+}
+
+
 status_t
 socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 {
@@ -970,8 +985,26 @@ socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 		case B_SELECT_READ:
 		{
 			ssize_t available = socket_read_avail(socket);
-			if ((ssize_t)socket->receive.low_water_mark <= available
-				|| available < B_OK)
+			if (available < B_OK) {
+				notify_select_event(sync, event);
+				break;
+			}
+
+			if (is_message_based(socket)) {
+				// Any queued message can be read, whatever the low water
+				// mark (as socket_notify() treats them), and an empty
+				// datagram is a message although read_avail() counts
+				// no bytes for it.
+				if (available > 0
+					|| (socket->first_info->has_message != NULL
+						&& socket->first_info->has_message(
+							socket->first_protocol))) {
+					notify_select_event(sync, event);
+				}
+				break;
+			}
+
+			if ((ssize_t)socket->receive.low_water_mark <= available)
 				notify_select_event(sync, event);
 			break;
 		}
@@ -992,9 +1025,13 @@ socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 			break;
 		case B_SELECT_DISCONNECTED:
 		{
-			ssize_t available = socket_read_avail(socket);
-			if (available < 0)
+			// A hang-up (POLLHUP) means that neither direction can be used
+			// any more. If only the peer has finished sending, the socket
+			// is readable (at the end of the stream) and still writable.
+			if (socket_read_avail(socket) < 0
+				&& (socket->send_shut_down || socket_send_avail(socket) < 0)) {
 				notify_select_event(sync, event);
+			}
 			break;
 		}
 	}
@@ -1018,7 +1055,7 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	bool notify = true;
-	bool atomic = (socket->first_info->flags & NET_PROTOCOL_ATOMIC_MESSAGES) != 0;
+	bool atomic = is_message_based(socket);
 
 	switch (event) {
 		case B_SELECT_READ:
@@ -1045,8 +1082,15 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 	if (notify && socket->select_pool != NULL) {
 		notify_select_event_pool(socket->select_pool, event);
 
-		if (event == B_SELECT_READ && value < 0)
+		if (event == B_SELECT_READ && value < 0 && socket->send_shut_down) {
+			// The end of the stream after our own shutdown(SHUT_WR): now
+			// both directions are closed. (The send side state cannot be
+			// asked for here, protocols notify with their locks held.)
+			// A write fails at once now, too: a poll() waiting for POLLOUT
+			// must not get POLLHUP alone.
 			notify_select_event_pool(socket->select_pool, B_SELECT_DISCONNECTED);
+			notify_select_event_pool(socket->select_pool, B_SELECT_WRITE);
+		}
 		if (event == B_SELECT_ERROR) {
 			// always notify read/write on error
 			notify_select_event_pool(socket->select_pool, B_SELECT_READ);
@@ -1458,7 +1502,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	else if (address == NULL)
 		return B_BAD_VALUE;
 
-	if (socket->peer.ss_len != 0) {
+	if (socket->peer.ss_len != 0 && socket->peer.ss_family != AF_UNSPEC) {
+		// (a datagram socket disconnected with an AF_UNSPEC connect() keeps
+		// an AF_UNSPEC peer address)
 		if (address != NULL)
 			return EISCONN;
 
@@ -1740,9 +1786,28 @@ socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 
 
 int
-socket_shutdown(net_socket* socket, int direction)
+socket_shutdown(net_socket* _socket, int direction)
 {
-	return socket->first_info->shutdown(socket->first_protocol, direction);
+	net_socket_private* socket = (net_socket_private*)_socket;
+
+	status_t status = socket->first_info->shutdown(socket->first_protocol,
+		direction);
+	if (status == B_OK && (direction == SHUT_WR || direction == SHUT_RDWR)) {
+		// (protocols lock themselves before the socket, so ask first)
+		bool readClosed = socket_read_avail(socket) < 0;
+
+		MutexLocker _(socket->lock);
+		socket->send_shut_down = true;
+		if (socket->select_pool != NULL) {
+			// writing fails at once from now on: that does not block
+			notify_select_event_pool(socket->select_pool, B_SELECT_WRITE);
+			if (readClosed) {
+				notify_select_event_pool(socket->select_pool,
+					B_SELECT_DISCONNECTED);
+			}
+		}
+	}
+	return status;
 }
 
 

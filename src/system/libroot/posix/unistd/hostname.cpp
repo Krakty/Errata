@@ -68,17 +68,25 @@ gethostname(char *hostName, size_t nameSize)
 {
 	// look up hostname from network settings hostname file
 
-	char path[B_PATH_NAME_LENGTH];
-	if (get_path(path, false) != B_OK) {
-		__set_errno(B_ERROR);
+	if (hostName == NULL || nameSize == 0) {
+		__set_errno(EINVAL);
 		return -1;
 	}
 
-	int file = open(path, O_RDONLY);
-	if (file < 0)
-		return -1;
-
 	nameSize = min_c(nameSize, MAXHOSTNAMELEN);
+
+	char path[B_PATH_NAME_LENGTH];
+	int file = -1;
+	if (get_path(path, false) == B_OK)
+		file = open(path, O_RDONLY);
+	if (file < 0) {
+		// The host has no name set (yet): the net_server writes the file
+		// when it starts, and a chroot may have no settings at all. Like
+		// other systems, which always have some node name, answer with the
+		// name the loopback address has.
+		strlcpy(hostName, "localhost", nameSize);
+		return 0;
+	}
 
 	int length = read(file, hostName, nameSize - 1);
 	close(file);

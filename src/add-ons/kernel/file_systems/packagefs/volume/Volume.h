@@ -108,6 +108,7 @@ private:
 
 private:
 			struct ShineThroughDirectory;
+			struct OldDirectoryAttributes;
 			struct ActivationChangeRequest;
 
 private:
@@ -144,6 +145,8 @@ private:
 			void				_RemovePackageNode(Directory* directory,
 									PackageNode* packageNode, Node* node,
 									bool notify);
+			void				_DirectoryEntriesChanged(
+									Directory* directory);
 
 			status_t			_CreateUnpackingNode(mode_t mode,
 									Directory* parent, const String& name,

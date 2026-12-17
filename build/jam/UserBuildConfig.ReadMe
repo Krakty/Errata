@@ -150,6 +150,13 @@ AddHaikuImageSystemPackages WonderBrush ;
 AddOptionalHaikuImagePackages WebPositive ;
 SuppressHaikuImagePackages SQLite ;
 
+# Activate the development packages of the Development, DevelopmentBase and
+# DevelopmentMin optional packages (gcc, binutils, make, haiku_devel, ...)
+# instead of putting them into the _packages_ directory, from which only
+# Installer installs them. For an image that is booted directly, like a
+# virtual machine disk.
+HAIKU_ACTIVATE_DEVELOPMENT_PACKAGES = 1 ;
+
 # Specify scripts that shall be run when populating the image/installation
 # directory. The "early" script is run before anything has been copied onto
 # the image/into the installation directory. The "late" script is run after

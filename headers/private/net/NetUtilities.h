@@ -73,9 +73,23 @@ public:
 		return result;
 	}
 
+	// the sum folded to 16 bits, not complemented
+	inline uint16 Folded()
+	{
+		uint32 sum = fSum;
+		while (sum >> 16)
+			sum = (sum & 0xffff) + (sum >> 16);
+		return (uint16)sum;
+	}
+
 	static uint16 PseudoHeader(net_address_module_info* addressModule,
 		net_buffer_module_info* bufferModule, net_buffer* buffer,
 		uint16 protocol);
+
+	// The pseudo header alone, for a device that computes the rest of the
+	// checksum (NET_BUFFER_L4_CHECKSUM_PARTIAL).
+	static uint16 PartialPseudoHeader(net_address_module_info* addressModule,
+		net_buffer* buffer, uint16 protocol);
 
 private:
 	uint32 fSum;
@@ -92,6 +106,18 @@ Checksum::PseudoHeader(net_address_module_info* addressModule,
 	checksum << (uint16)htons(protocol) << (uint16)htons(buffer->size)
 		<< Checksum::BufferHelper(buffer, bufferModule);
 	return checksum;
+}
+
+
+inline uint16
+Checksum::PartialPseudoHeader(net_address_module_info* addressModule,
+	net_buffer* buffer, uint16 protocol)
+{
+	Checksum checksum;
+	addressModule->checksum_address(&checksum, buffer->source);
+	addressModule->checksum_address(&checksum, buffer->destination);
+	checksum << (uint16)htons(protocol) << (uint16)htons(buffer->size);
+	return checksum.Folded();
 }
 
 

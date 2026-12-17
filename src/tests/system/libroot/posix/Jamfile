@@ -14,6 +14,7 @@ SimpleTest abort_signal_test : abort_signal_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
+SimpleTest nofile_limit_test : nofile_limit_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
@@ -29,9 +30,11 @@ SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;
 SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
+SimpleTest nobody_user_test : nobody_user_test.c ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
 SimpleTest posix_madvise_test : posix_madvise_test.c ;
+SimpleTest priority_test : priority_test.c ;
 SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;
@@ -102,6 +105,7 @@ SimpleTest tst-wprintf2 : tst-wprintf2.c ;
 SimpleTest tst-wscanf : tst-wscanf.c ;
 SimpleTest test_wcfuncs : test_wcfuncs.c ;
 SimpleTest test_wctype : test_wctype.c ;
+SimpleTest utimensat_now_test : utimensat_now_test.c ;
 SimpleTest wcs_test : wcs_test.cpp ;
 SimpleTest pthread_sigqueue : pthread_sigqueue.cpp : [ TargetLibstdc++ ] libbsd.so ;
 

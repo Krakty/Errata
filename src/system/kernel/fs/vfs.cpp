@@ -5051,8 +5051,11 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 	if (parentContext != NULL) {
 		parentLocker.SetTo(parentContext->lock, false);
 		tableSize = parentContext->table_size;
-	} else
+		context->max_table_size = parentContext->max_table_size;
+	} else {
 		tableSize = DEFAULT_FD_TABLE_SIZE;
+		context->max_table_size = MAX_FD_TABLE_SIZE;
+	}
 
 	if (vfs_resize_fd_table(context, tableSize) != B_OK) {
 		contextLocker.Unlock();
@@ -5135,7 +5138,8 @@ vfs_put_io_context(io_context* context)
 status_t
 vfs_resize_fd_table(struct io_context* context, uint32 newSize)
 {
-	if (newSize == 0 || newSize > MAX_FD_TABLE_SIZE)
+	if (newSize == 0 || newSize > MAX_FD_TABLE_SIZE
+		|| (context->max_table_size != 0 && newSize > context->max_table_size))
 		return B_BAD_VALUE;
 
 	TIOC(ResizeIOContext(context, newSize));
@@ -5332,7 +5336,7 @@ vfs_getrlimit(int resource, struct rlimit* rlp)
 			ReadLocker _(context->lock);
 
 			rlp->rlim_cur = context->table_size;
-			rlp->rlim_max = MAX_FD_TABLE_SIZE;
+			rlp->rlim_max = context->max_table_size;
 			return 0;
 		}
 
@@ -5360,14 +5364,35 @@ vfs_setrlimit(int resource, const struct rlimit* rlp)
 
 	switch (resource) {
 		case RLIMIT_NOFILE:
-			/* TODO: check getuid() */
-			if (rlp->rlim_max != RLIM_SAVED_MAX
-				&& rlp->rlim_max != UINT32_MAX
-				&& rlp->rlim_max != MAX_FD_TABLE_SIZE)
-				return B_NOT_ALLOWED;
+		{
+			// Any process may lower its hard limit, only root may raise it
+			// again; the table cannot grow beyond MAX_FD_TABLE_SIZE.
+			struct io_context* context = get_current_io_context(false);
+			rlim_t max = rlp->rlim_max;
+			if (max == RLIM_SAVED_MAX || max == UINT32_MAX
+				|| max > MAX_FD_TABLE_SIZE) {
+				max = MAX_FD_TABLE_SIZE;
+			}
+			rlim_t current = rlp->rlim_cur;
+			if (current == RLIM_SAVED_CUR || current == UINT32_MAX
+				|| current > max) {
+				current = max;
+			}
 
-			return vfs_resize_fd_table(get_current_io_context(false),
-				rlp->rlim_cur);
+			WriteLocker locker(context->lock);
+			if (max > context->max_table_size && geteuid() != 0)
+				return B_NOT_ALLOWED;
+			uint32 previousMax = context->max_table_size;
+			context->max_table_size = max;
+			locker.Unlock();
+
+			status_t status = vfs_resize_fd_table(context, current);
+			if (status != B_OK) {
+				locker.Lock();
+				context->max_table_size = previousMax;
+			}
+			return status;
+		}
 
 		case RLIMIT_NOVMON:
 			/* TODO: check getuid() */
