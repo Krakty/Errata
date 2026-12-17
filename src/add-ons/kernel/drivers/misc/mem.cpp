@@ -221,7 +221,8 @@ mem_physical_address_end(void)
 	other than in the first megabyte: reading or writing it would bypass
 	every protection of the kernel and of the other teams. Firmware memory
 	(the BIOS area, ACPI tables and other reserved ranges, which the kernel
-	does not use) and device memory can be accessed. Addresses the CPU cannot address are refused.
+	does not use) and device memory can be accessed. Addresses the CPU
+	cannot address are refused.
 */
 status_t
 mem_check_range(off_t position, size_t length)
