@@ -8,3 +8,9 @@ SimpleTest MoveFailedCopyTest :
 
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest AttributeEditNarrowColumnTest :
+	AttributeEditNarrowColumnTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
