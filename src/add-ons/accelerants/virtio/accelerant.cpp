@@ -242,6 +242,18 @@ virtio_gpu_accelerant_update_display(uint32 page, const display_update_rect* rec
 
 
 status_t
+virtio_gpu_accelerant_draw_on_display_page(uint32 page, bool drawing)
+{
+	virtio_gpu_draw_on_page draw = { page, drawing ? 1u : 0u };
+	if (ioctl(gInfo->device, VIRTIO_GPU_DRAW_ON_PAGE, &draw, sizeof(draw))
+			!= 0) {
+		return errno;
+	}
+	return B_OK;
+}
+
+
+status_t
 virtio_gpu_accelerant_set_display_updates(uint32 mode)
 {
 	if (ioctl(gInfo->device, VIRTIO_GPU_SET_DISPLAY_UPDATES, &mode,

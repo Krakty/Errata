@@ -126,6 +126,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccMoveDisplay(NULL),
 	fAccUpdateDisplay(NULL),
 	fAccSetDisplayUpdates(NULL),
+	fAccDrawOnDisplayPage(NULL),
 
 	// dpms hooks
 	fAccDPMSCapabilities(NULL),
@@ -422,9 +423,12 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	fAccUpdateDisplay = (update_display)fAccelerantHook(B_UPDATE_DISPLAY, NULL);
 	fAccSetDisplayUpdates
 		= (set_display_updates)fAccelerantHook(B_SET_DISPLAY_UPDATES, NULL);
+	fAccDrawOnDisplayPage
+		= (draw_on_display_page)fAccelerantHook(B_DRAW_ON_DISPLAY_PAGE, NULL);
 	if (fAccUpdateDisplay == NULL || fAccSetDisplayUpdates == NULL) {
 		fAccUpdateDisplay = NULL;
 		fAccSetDisplayUpdates = NULL;
+		fAccDrawOnDisplayPage = NULL;
 	}
 
 	// dpms
@@ -1534,7 +1538,9 @@ status_t
 AccelerantHWInterface::CopyBackToFront(const BRect& frame)
 {
 	if (!fFlipping) {
+		_DrawOnDisplayPage(0, true);
 		status_t status = HWInterface::CopyBackToFront(frame);
+		_DrawOnDisplayPage(0, false);
 		if (status == B_OK)
 			_UpdateDisplay(0, BRegion(frame));
 		return status;
@@ -1545,7 +1551,9 @@ AccelerantHWInterface::CopyBackToFront(const BRect& frame)
 	BAutolock _(fFlipLock);
 	fWritePage = fShownPage;
 	fPageBehind.Include(frame);
+	_DrawOnDisplayPage(fShownPage, true);
 	status_t status = HWInterface::CopyBackToFront(frame);
+	_DrawOnDisplayPage(fShownPage, false);
 	if (status == B_OK)
 		_UpdateDisplay(fShownPage, BRegion(frame));
 	return status;
@@ -1567,11 +1575,16 @@ AccelerantHWInterface::InvalidateRegion(const BRegion& region)
 	if (!fExplicitUpdates || sCollectedUpdates != NULL)
 		return HWInterface::InvalidateRegion(region);
 
+	// What is copied to the screen is drawn on the page the display shows:
+	// it waits until all of it is there.
+	const int32 page = fFlipping ? fShownPage : 0;
+	_DrawOnDisplayPage(page, true);
 	BRegion collected;
 	sCollectedUpdates = &collected;
 	sCollectedPage = -1;
 	status_t status = HWInterface::InvalidateRegion(region);
 	sCollectedUpdates = NULL;
+	_DrawOnDisplayPage(page, false);
 
 	if (collected.CountRects() > 0)
 		_UpdateDisplay(sCollectedPage, collected);
@@ -1775,6 +1788,20 @@ AccelerantHWInterface::_UpdateDisplay(int32 page, const BRegion& region)
 		}
 	}
 	return fAccUpdateDisplay(page, rects, count);
+}
+
+
+/*!	Tells a display that shows a copy of the frame buffer that the page it
+	shows is being drawn on, or no longer: it doesn't copy from it meanwhile.
+	Not while collecting updates, which the collector does for all of them.
+*/
+void
+AccelerantHWInterface::_DrawOnDisplayPage(int32 page, bool drawing)
+{
+	if (fAccDrawOnDisplayPage != NULL && fExplicitUpdates
+		&& sCollectedUpdates == NULL) {
+		fAccDrawOnDisplayPage(page, drawing);
+	}
 }
 
 

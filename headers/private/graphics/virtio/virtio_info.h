@@ -45,6 +45,7 @@ enum {
 	VIRTIO_GPU_SET_DISPLAY_MODE,
 	VIRTIO_GPU_UPDATE_DISPLAY,			// virtio_gpu_update_display
 	VIRTIO_GPU_SET_DISPLAY_UPDATES,		// uint32, B_DISPLAY_UPDATES_*
+	VIRTIO_GPU_DRAW_ON_PAGE,			// virtio_gpu_draw_on_page
 };
 
 
@@ -55,6 +56,12 @@ struct virtio_gpu_update_display {
 	uint32				page;
 	uint32				count;
 	display_update_rect	rects[VIRTIO_GPU_MAX_UPDATE_RECTS];
+};
+
+
+struct virtio_gpu_draw_on_page {
+	uint32				page;
+	uint32				drawing;
 };
 
 

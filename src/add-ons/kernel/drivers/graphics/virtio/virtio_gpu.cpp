@@ -760,6 +760,21 @@ virtio_gpu_release_retrace(virtio_gpu_driver_info* info)
 }
 
 
+/*!	Tells whoever waits to queue an update for another page that the
+	framebuffer isn't read anymore.
+*/
+static void
+virtio_gpu_pages_read(virtio_gpu_driver_info* info)
+{
+	InterruptsSpinLocker locker(info->updateLock);
+	if (info->readPage < 0)
+		return;
+	info->readPage = -1;
+	locker.Unlock();
+	info->readCondition.NotifyAll();
+}
+
+
 /*!	Copies \a count rectangles of the framebuffer, each from its page, to the
 	display resource and flushes them to the screen, in one go: the display
 	shows all of them, or none yet. Returns once the device has done so, which
@@ -834,6 +849,10 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 		bounds.right = max_c(bounds.right, rect.right);
 		bounds.bottom = max_c(bounds.bottom, rect.bottom);
 	}
+	// The device reads the copy from here on: the client may draw on any
+	// page again while the display is busy with this update.
+	if (mirror)
+		virtio_gpu_pages_read(info);
 	if (mirror && bounds.left <= bounds.right
 		&& virtio_gpu_queue_transfer(info, info->displayResourceId, bounds,
 			info->framebufferSize + bounds.top * stride + bounds.left * 4)
@@ -953,6 +972,22 @@ virtio_update_thread(void *arg)
 			continue;
 		}
 
+		// What is being drawn on the shown page right now is only half
+		// there: the copy waits for it, a refresh at most. That catches a
+		// client that draws on the page it shows, as app_server does
+		// without a compositor.
+		bigtime_t drawnBy = system_time() + info->frameInterval;
+		while (info->pageDrawers > 0 && info->explicitOwner != NULL
+			&& info->updateThreadRunning) {
+			ConditionVariableEntry entry;
+			info->drawersCondition.Add(&entry);
+			locker.Unlock();
+			status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT, drawnBy);
+			locker.Lock();
+			if (status == B_TIMED_OUT)
+				break;
+		}
+
 		// Everything is copied from the newest page. What an older update
 		// queued is up to date there too: a client that flips draws each
 		// page again where the one before it changed.
@@ -972,10 +1007,7 @@ virtio_update_thread(void *arg)
 		virtio_gpu_show_updates(info, updates, count, true);
 		lastShown = system_time();
 
-		locker.Lock();
-		info->readPage = -1;
-		locker.Unlock();
-		info->readCondition.NotifyAll();
+		virtio_gpu_pages_read(info);
 		virtio_gpu_release_retrace(info);
 	}
 
@@ -1057,6 +1089,42 @@ virtio_gpu_queue_updates(virtio_gpu_driver_info* info, uint32 page,
 }
 
 
+/*!	The client starts or stops drawing on the page that is shown. The
+	update thread doesn't copy from the framebuffer while it does, and it
+	doesn't start while the update thread copies.
+*/
+static status_t
+virtio_gpu_set_page_drawing(virtio_gpu_driver_info* info,
+	virtio_gpu_handle* handle, bool drawing)
+{
+	InterruptsSpinLocker locker(info->updateLock);
+	if (info->explicitOwner != handle)
+		return B_NOT_ALLOWED;
+
+	if (!drawing) {
+		if (info->pageDrawers > 0 && --info->pageDrawers == 0) {
+			locker.Unlock();
+			info->drawersCondition.NotifyAll();
+		}
+		return B_OK;
+	}
+
+	bigtime_t timeout = system_time() + 100000;
+	while (info->readPage >= 0 && info->explicitOwner == handle) {
+		ConditionVariableEntry entry;
+		info->readCondition.Add(&entry);
+		locker.Unlock();
+		status_t status = entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT,
+			timeout);
+		locker.Lock();
+		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
+			break;
+	}
+	info->pageDrawers++;
+	return B_OK;
+}
+
+
 /*!	Switches between automatic and explicit updates. Explicit updates belong
 	to the handle that asked for them, and end with it.
 */
@@ -1073,11 +1141,13 @@ virtio_gpu_set_display_updates(virtio_gpu_driver_info* info,
 		if (info->explicitOwner != NULL && info->explicitOwner != handle)
 			return B_NOT_ALLOWED;
 		info->explicitOwner = NULL;
+		info->pageDrawers = 0;
 	} else
 		return B_BAD_VALUE;
 	locker.Unlock();
 
 	info->updateCondition.NotifyAll();
+	info->drawersCondition.NotifyAll();
 	return B_OK;
 }
 
@@ -1457,6 +1527,8 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 		info->readCondition.NotifyAll();
 	}
 	info->explicitOwner = NULL;
+	info->pageDrawers = 0;
+	info->drawersCondition.NotifyAll();
 	if (info->retraceSem >= 0) {
 		delete_sem(info->retraceSem);
 		info->retraceSem = -1;
@@ -1600,6 +1672,8 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	B_INITIALIZE_SPINLOCK(&info->updateLock);
 	info->updateCondition.Init(info, "virtio_gpu updates");
 	info->readCondition.Init(info, "virtio_gpu page read");
+	info->drawersCondition.Init(info, "virtio_gpu page drawn");
+	info->pageDrawers = 0;
 	info->firstPending = 0;
 	info->lastPending = 0;
 	info->pendingFlip = false;
@@ -1801,6 +1875,17 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			return virtio_gpu_set_display_updates(info, handle, mode);
+		}
+
+		case VIRTIO_GPU_DRAW_ON_PAGE:
+		{
+			virtio_gpu_draw_on_page draw;
+			if (length < sizeof(draw)
+				|| user_memcpy(&draw, buffer, sizeof(draw)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			return virtio_gpu_set_page_drawing(info, handle,
+				draw.drawing != 0);
 		}
 		default:
 			ERROR("ioctl: unknown message %" B_PRIx32 "\n", op);

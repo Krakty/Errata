@@ -123,6 +123,8 @@ private:
 			void				_SetDisplayUpdates();
 			status_t			_UpdateDisplay(int32 page,
 									const BRegion& region);
+			void				_DrawOnDisplayPage(int32 page,
+									bool drawing);
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
 
@@ -154,6 +156,7 @@ private:
 			move_display_area		fAccMoveDisplay;
 			update_display			fAccUpdateDisplay;
 			set_display_updates		fAccSetDisplayUpdates;
+			draw_on_display_page	fAccDrawOnDisplayPage;
 
 			// dpms hooks
 			dpms_capabilities	fAccDPMSCapabilities;
