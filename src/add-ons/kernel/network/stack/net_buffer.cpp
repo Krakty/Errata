@@ -40,6 +40,7 @@
 #endif
 
 #define BUFFER_SIZE 2048
+#define LARGE_BUFFER_SIZE 16384
 	// maximum implementation derived buffer size is 65536
 
 #define ENABLE_DEBUGGER_COMMANDS	1
@@ -64,7 +65,7 @@ struct free_data {
 
 struct data_header {
 	int32			ref_count;
-	addr_t			physical_address;
+	object_cache*	cache;
 	free_data*		first_free;
 	uint8*			data_end;
 	header_space	space;
@@ -151,6 +152,7 @@ struct net_buffer_private : net_buffer {
 
 static object_cache* sNetBufferCache;
 static object_cache* sDataNodeCache;
+static object_cache* sLargeDataNodeCache;
 
 
 static status_t append_data(net_buffer* buffer, const void* data, size_t size);
@@ -746,8 +748,12 @@ check_buffer_contents(net_buffer* buffer, size_t offset, net_buffer* source,
 
 
 static inline data_header*
-allocate_data_header()
+allocate_data_header(object_cache* cache)
 {
+	data_header* header = (data_header*)object_cache_alloc(cache, 0);
+	if (header == NULL)
+		return NULL;
+
 #if ENABLE_STATS
 	int32 current = atomic_add(&sAllocatedDataHeaderCount, 1) + 1;
 	int32 max = atomic_get(&sMaxAllocatedDataHeaderCount);
@@ -756,7 +762,7 @@ allocate_data_header()
 
 	atomic_add(&sEverAllocatedDataHeaderCount, 1);
 #endif
-	return (data_header*)object_cache_alloc(sDataNodeCache, 0);
+	return header;
 }
 
 
@@ -782,7 +788,7 @@ free_data_header(data_header* header)
 	if (header != NULL)
 		atomic_add(&sAllocatedDataHeaderCount, -1);
 #endif
-	object_cache_free(sDataNodeCache, header, 0);
+	object_cache_free(header->cache, header, 0);
 }
 
 
@@ -798,19 +804,20 @@ free_net_buffer(net_buffer_private* buffer)
 
 
 static data_header*
-create_data_header(size_t headerSpace)
+create_data_header(size_t headerSpace, size_t capacity = BUFFER_SIZE)
 {
-	data_header* header = allocate_data_header();
+	object_cache* cache = capacity == BUFFER_SIZE
+		? sDataNodeCache : sLargeDataNodeCache;
+	data_header* header = allocate_data_header(cache);
 	if (header == NULL)
 		return NULL;
 
 	header->ref_count = 1;
-	header->physical_address = 0;
-		// TODO: initialize this correctly
+	header->cache = cache;
 	header->space.size = headerSpace;
 	header->space.free = headerSpace;
 	header->data_end = (uint8*)header + DATA_HEADER_SIZE;
-	header->tail_space = (uint8*)header + BUFFER_SIZE - header->data_end
+	header->tail_space = (uint8*)header + capacity - header->data_end
 		- headerSpace;
 	header->first_free = NULL;
 
@@ -1413,8 +1420,7 @@ merge_buffer(net_buffer* _buffer, net_buffer* _with, bool after)
 		if (node == NULL)
 			break;
 
-		if ((uint8*)node > (uint8*)node->header
-			&& (uint8*)node < (uint8*)node->header + BUFFER_SIZE) {
+		if (node->located == node->header) {
 			// The node is already in the buffer, we can just move it
 			// over to the new owner
 			with->buffers.Remove(node);
@@ -1699,7 +1705,6 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 		// we need to append at least one new buffer
 		uint32 previousTailSpace = node->TailSpace();
 		uint32 headerSpace = DATA_NODE_SIZE;
-		uint32 sizeUsed = MAX_FREE_BUFFER_SIZE - headerSpace;
 
 		// allocate space left in the node
 		node->SetTailSpace(0);
@@ -1712,12 +1717,14 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 		// allocate all buffers
 
 		while (sizeAdded < size) {
-			if (sizeAdded + sizeUsed > size) {
-				// last data_header and not all available space is used
-				sizeUsed = size - sizeAdded;
-			}
-
-			data_header* header = create_data_header(headerSpace);
+			// Keep small packets compact. Large socket writes need only a
+			// handful of nodes to describe a full segmentation-offload burst.
+			size_t remaining = size - sizeAdded;
+			size_t capacity = remaining >= LARGE_BUFFER_SIZE / 2
+				? LARGE_BUFFER_SIZE : BUFFER_SIZE;
+			data_header* header = create_data_header(headerSpace, capacity);
+			if (header == NULL && capacity == LARGE_BUFFER_SIZE)
+				header = create_data_header(headerSpace);
 			if (header == NULL) {
 				remove_trailer(buffer, sizeAdded);
 				return B_NO_MEMORY;
@@ -1729,6 +1736,7 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 				return B_NO_MEMORY;
 			}
 
+			size_t sizeUsed = min_c(remaining, node->TailSpace());
 			node->SetTailSpace(node->TailSpace() - sizeUsed);
 			node->used = sizeUsed;
 			node->offset = buffer->size;
@@ -2333,9 +2341,19 @@ std_ops(int32 op, ...)
 			if (sNetBufferCache == NULL)
 				return B_NO_MEMORY;
 
-			sDataNodeCache = create_object_cache("data node cache",
-				BUFFER_SIZE, 0);
+			// Size the slab's per-CPU magazines for a 64 KiB packet, with
+			// room to exchange full magazines between readers and senders.
+			sDataNodeCache = create_object_cache_etc("data node cache",
+				BUFFER_SIZE, 0, 0, 40, 20, 0, NULL, NULL, NULL, NULL);
 			if (sDataNodeCache == NULL) {
+				delete_object_cache(sNetBufferCache);
+				return B_NO_MEMORY;
+			}
+
+			sLargeDataNodeCache = create_object_cache("large data node cache",
+				LARGE_BUFFER_SIZE, 0);
+			if (sLargeDataNodeCache == NULL) {
+				delete_object_cache(sDataNodeCache);
 				delete_object_cache(sNetBufferCache);
 				return B_NO_MEMORY;
 			}
@@ -2361,6 +2379,7 @@ std_ops(int32 op, ...)
 #endif
 			delete_object_cache(sNetBufferCache);
 			delete_object_cache(sDataNodeCache);
+			delete_object_cache(sLargeDataNodeCache);
 			return B_OK;
 
 		default:
