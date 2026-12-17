@@ -31,7 +31,9 @@ for file in "$@"; do
 	hw_frames=$(wc -l <"$out/$name.hw.md5" | tr -d ' ')
 	match=$(paste -d ' ' "$out/$name.sw.md5" "$out/$name.hw.md5" |
 		awk '$3 == $6 && $3 != "" { n++ } END { print n + 0 }')
-	if grep -q 'Vulkan Video' "$out/$name.hw.log"; then
+	# "<codec> <w>x<h>: Vulkan Video" when a session was set up; the
+	# probe's "no Vulkan Video decode queue" means software
+	if grep -q ': Vulkan Video$' "$out/$name.hw.log"; then
 		path=vulkan
 	else
 		path=software
