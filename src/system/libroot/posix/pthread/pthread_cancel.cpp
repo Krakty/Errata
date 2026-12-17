@@ -54,7 +54,10 @@ pthread_cancel(pthread_t thread)
 	// asynchronous_cancel_thread() handler.
 	if ((oldFlags & THREAD_CANCEL_ENABLED) != 0) {
 		int result = _kern_cancel_thread(thread->id, &asynchronous_cancel_thread);
-		if (result == B_BAD_THREAD_ID)
+		// A pthread belongs to this team. During exit the kernel moves
+		// it to the kernel team just before removing the ID, so a racing
+		// cancellation can find the ID but no longer a thread of ours.
+		if (result == B_BAD_THREAD_ID || result == B_NOT_ALLOWED)
 			return ESRCH;
 		return result;
 	}
