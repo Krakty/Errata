@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src tests kits tracker ;
 
-UsePrivateHeaders interface mount shared storage support tracker ;
+UsePrivateHeaders interface locale mount shared storage support tracker ;
 SubDirHdrs $(HAIKU_TOP) src kits tracker ;
 
 SimpleTest MoveFailedCopyTest :
@@ -33,3 +33,9 @@ SimpleTest ReplaceSymlinkTest :
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+
+SimpleTest ColumnTitleLocaleTest :
+	ColumnTitleLocaleTest.cpp
+
+	: be tracker localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
