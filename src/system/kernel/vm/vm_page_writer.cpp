@@ -400,7 +400,8 @@ void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
 	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially
+	// and the last page has at least been written partially. A short write
+	// means that the file was cut meanwhile, not that the disk failed.
 	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE)
 		status = B_PARTIAL_WRITE;
 
@@ -894,6 +895,9 @@ ModifiedPageQueue::_WriterThreadEntry(void* _this)
 		at this offset is not included.
 	\param markedOnly Write only pages already known to be modified, without
 		asking the translation maps of all their mappings.
+	\return \c B_OK, or the first error of a page that could not be
+		written. Such pages stay modified. Pages behind the end of a file
+		that was cut meanwhile are no error.
 */
 status_t
 vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
@@ -990,7 +994,8 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 			// took its pages, and those behind its new end are about to go)
 			if (!wrappers[i]->Done(status) && status != B_PARTIAL_WRITE) {
 				failedPages++;
-				error = status;
+				if (error == B_OK)
+					error = status;
 			}
 		}
 
@@ -1030,7 +1035,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 		delete[] wrappers;
 	}
 
-	return B_OK;
+	return error;
 }
 
 
