@@ -1064,6 +1064,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 	};
 
 	status_t status = B_OK;
+	bool fillOverQuota = false;
 	while (bytesLeft > 0) {
 		// periodic rechecks
 		if ((pagesProcessed % MAX_IO_VECS) == 0) {
@@ -1108,14 +1109,32 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 				// with SA_RESTART, or if the signal is ignored, and a signal
 				// to the team interrupts all of its threads: but no one
 				// expects that of a regular file (GNU ld takes a short write
-				// for a full disk). The wait is a matter of the page writer
-				// catching up, not of something that might never happen.
-				locker.Unlock();
-				status = modifiedQueue->WaitIfOverQuota(toModified, 0,
-					B_KILL_CAN_INTERRUPT);
-				locker.Lock();
-				if (status != B_OK)
-					return partial(status);
+				// for a full disk).
+				// Without a buffer, this is a file system filling the new
+				// part of a growing file with zeros: if a signal ended the
+				// fill half way, the rest would show old disk contents. The
+				// file system may hold a transaction the page writers need to
+				// get under the quota (a removed file's pages go only once
+				// its vnode is freed), so the fill waits at most a second,
+				// then goes on over the quota.
+				if (useBuffer || !fillOverQuota) {
+					uint32 waitFlags = B_KILL_CAN_INTERRUPT;
+					bigtime_t timeout = 0;
+					if (!useBuffer) {
+						waitFlags = B_KILL_CAN_INTERRUPT | B_RELATIVE_TIMEOUT;
+						timeout = 1000000;
+					}
+					locker.Unlock();
+					status = modifiedQueue->WaitIfOverQuota(toModified,
+						timeout, waitFlags);
+					locker.Lock();
+					if (status == B_TIMED_OUT && !useBuffer) {
+						fillOverQuota = true;
+						status = B_OK;
+					}
+					if (status != B_OK)
+						return partial(status);
+				}
 			}
 		}
 
