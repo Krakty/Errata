@@ -1121,7 +1121,8 @@ BPlusTree::_FindKey(const bplustree_node* node, const uint8* key,
 				> (uint8*)node + fNodeSize
 			|| searchLength > BPLUSTREE_MAX_KEY_LENGTH) {
 #if !_BOOT_MODE
-			fStream->GetVolume()->Panic();
+			fStream->GetVolume()->Panic("B+tree key out of its node",
+				fStream->ID(), -1, __func__);
 #endif
 			RETURN_ERROR(B_BAD_DATA);
 		}
@@ -1607,7 +1608,8 @@ BPlusTree::_SplitNode(bplustree_node* node, off_t nodeOffset,
 			if (droppedKey + newLength + sizeof(off_t) + sizeof(uint16)
 					> (uint8*)node + fNodeSize
 				|| newLength > BPLUSTREE_MAX_KEY_LENGTH) {
-				fStream->GetVolume()->Panic();
+				fStream->GetVolume()->Panic("B+tree key out of its node",
+					fStream->ID(), -1, __func__);
 				RETURN_ERROR(B_BAD_DATA);
 			}
 			newKey = (uint8*)malloc(newLength);
@@ -2154,7 +2156,8 @@ BPlusTree::_RemoveKey(bplustree_node* node, uint16 index)
 		FATAL(("Invalid key %u in inode %" B_PRIdOFF ": offset %ld, length %u, "
 			"length of all keys %u\n", index, fStream->ID(),
 			(long)(key - node->Keys()), length, node->AllKeyLength()));
-		fStream->GetVolume()->Panic();
+		fStream->GetVolume()->Panic("B+tree key out of its node",
+			fStream->ID(), -1, __func__);
 		return;
 	}
 
@@ -2852,7 +2855,8 @@ TreeIterator::Traverse(int8 direction, void* key, uint16* keyLength,
 			> (uint8*)node + fTree->fNodeSize
 		|| length > BPLUSTREE_MAX_KEY_LENGTH) {
 #if !_BOOT_MODE
-		fTree->fStream->GetVolume()->Panic();
+		fTree->fStream->GetVolume()->Panic("B+tree key out of its node",
+			fTree->fStream->ID(), -1, __func__);
 #endif
 		RETURN_ERROR(B_BAD_DATA);
 	}

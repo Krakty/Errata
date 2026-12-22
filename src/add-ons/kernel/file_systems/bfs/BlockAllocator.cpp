@@ -810,7 +810,8 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 			if (status != B_OK) {
 				FATAL(("Could not allocate reserved space for block "
 					"bitmap/log!\n"));
-				volume->Panic();
+				volume->Panic("no room for the block bitmap and log", -1, 0,
+					__func__);
 			} else {
 				transaction.Done();
 				FATAL(("Space for block bitmap or log area was not "

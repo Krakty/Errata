@@ -51,7 +51,9 @@ public:
 			bool			IsValidBlockRange(off_t block, off_t count = 1)
 								const;
 			bool			IsReadOnly() const;
-			void			Panic();
+			void			Panic(const char* what = NULL,
+								ino_t inode = -1, off_t block = -1,
+								const char* caller = NULL);
 			mutex&			Lock();
 
 			block_run		Root() const { return fSuperBlock.root_dir; }
@@ -205,6 +207,7 @@ protected:
 			DoublyLinkedList<Query> fQueries;
 
 			uint32			fFlags;
+			bool			fDebuggerOnCorruption;
 
 			void*			fBlockCache;
 			thread_id		fCheckingThread;
