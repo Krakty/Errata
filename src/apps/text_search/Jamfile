@@ -14,7 +14,7 @@ Application TextSearch :
 	Model.cpp
 	TextSearch.cpp
 	: be localestub tracker textencoding shared
-		[ TargetLibsupc++ ]
+		[ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	: TextSearch.rdef
 ;
 
