@@ -169,7 +169,9 @@ struct BTextView::LayoutData {
 		  bottomInset(0),
 		  valid(false),
 		  overridden(false),
-		  followsSystemFont(false)
+		  followsSystemFont(false),
+		  goalOffset(-1),
+		  goalX(0)
 	{
 	}
 
@@ -184,6 +186,10 @@ struct BTextView::LayoutData {
 	bool				overridden : 1;
 	bool				followsSystemFont;
 		// the text uses be_plain_font; only used when not stylable
+	int32				goalOffset;
+	float				goalX;
+		// the column the caret moves up and down in, as long as it stays
+		// at goalOffset, where the last move up or down left it
 };
 
 
@@ -3150,6 +3156,8 @@ BTextView::InsertText(const char* text, int32 length, int32 offset,
 {
 	CALLED();
 
+	fLayoutData->goalOffset = -1;
+
 	if (length < 0)
 		length = 0;
 
@@ -3188,6 +3196,8 @@ void
 BTextView::DeleteText(int32 fromOffset, int32 toOffset)
 {
 	CALLED();
+
+	fLayoutData->goalOffset = -1;
 
 	if (fromOffset < 0)
 		fromOffset = 0;
@@ -3552,6 +3562,7 @@ BTextView::_HandleArrowKey(uint32 arrowKey, int32 modifiers)
 				} else {
 					float height;
 					BPoint point = PointAt(fCaretOffset, &height);
+					point.x = _GoalX(point.x);
 					// find the caret position on the previous
 					// line by gently stepping onto this line
 					for (int i = 1; i <= height; i++) {
@@ -3562,6 +3573,7 @@ BTextView::_HandleArrowKey(uint32 arrowKey, int32 modifiers)
 							break;
 						}
 					}
+					fLayoutData->goalOffset = fCaretOffset;
 				}
 
 				if (shiftKeyDown && fCaretOffset != lastClickOffset) {
@@ -3596,8 +3608,10 @@ BTextView::_HandleArrowKey(uint32 arrowKey, int32 modifiers)
 				} else {
 					float height;
 					BPoint point = PointAt(fCaretOffset, &height);
+					point.x = _GoalX(point.x);
 					point.y += height;
 					fCaretOffset = OffsetAt(point);
+					fLayoutData->goalOffset = fCaretOffset;
 				}
 
 				if (shiftKeyDown && fCaretOffset != lastClickOffset) {
@@ -3629,6 +3643,18 @@ BTextView::_HandleArrowKey(uint32 arrowKey, int32 modifiers)
 		// scroll if needed
 		ScrollToOffset(fCaretOffset);
 	}
+}
+
+
+/*!	Returns the column, as \a caretX, the caret keeps moving up and down in:
+	where it was when it started to, unless it was moved otherwise since.
+*/
+float
+BTextView::_GoalX(float caretX)
+{
+	if (fLayoutData->goalOffset != fCaretOffset)
+		fLayoutData->goalX = caretX;
+	return fLayoutData->goalX;
 }
 
 
