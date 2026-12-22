@@ -1948,6 +1948,31 @@ symbol_found:
 }
 
 
+/*!	Looks up a symbol by address in all images loaded in kernel space, for
+	callers outside of the kernel debugger: the images are locked, and the
+	names are copied to the caller's buffers (they are empty, if there is no
+	symbol respectively no image).
+*/
+status_t
+elf_lookup_symbol_address(addr_t address, addr_t* _baseAddress,
+	char* symbolName, size_t symbolNameSize, char* imageName,
+	size_t imageNameSize, bool* _exactMatch)
+{
+	MutexLocker locker(sImageMutex);
+
+	const char* symbol = NULL;
+	const char* image = NULL;
+	status_t status = elf_debug_lookup_symbol_address(address, _baseAddress,
+		&symbol, &image, _exactMatch);
+	if (status != B_OK)
+		return status;
+
+	strlcpy(symbolName, symbol != NULL ? symbol : "", symbolNameSize);
+	strlcpy(imageName, image != NULL ? image : "", imageNameSize);
+	return B_OK;
+}
+
+
 /*!	Tries to find a matching user symbol for the given address.
 	Note that the given team's address space must already be in effect.
 */
@@ -2132,8 +2157,13 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 	if (!mappedAreas.IsValid())
 		return B_NO_MEMORY;
 
-	extended_image_info imageInfo;
-	memset(&imageInfo, 0, sizeof(imageInfo));
+	// (with a path of B_PATH_NAME_LENGTH, too large for the stack the file
+	// system and disk I/O of the loading is stacked on)
+	extended_image_info* imageInfo
+		= (extended_image_info*)calloc(1, sizeof(extended_image_info));
+	if (imageInfo == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter imageInfoDeleter(imageInfo);
 
 	addr_t delta = 0;
 	uint32 addressSpec = B_RANDOMIZED_BASE_ADDRESS;
@@ -2209,8 +2239,8 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 				}
 			}
 
-			imageInfo.basic_info.data = regionAddress;
-			imageInfo.basic_info.data_size = memUpperBound;
+			imageInfo->basic_info.data = regionAddress;
+			imageInfo->basic_info.data_size = memUpperBound;
 
 			image->data_region.start = (addr_t)regionAddress;
 			image->data_region.size = memUpperBound;
@@ -2239,8 +2269,8 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 
 			mappedAreas[i] = id;
 
-			imageInfo.basic_info.text = regionAddress;
-			imageInfo.basic_info.text_size = segmentSize;
+			imageInfo->basic_info.text = regionAddress;
+			imageInfo->basic_info.text_size = segmentSize;
 
 			image->text_region.start = (addr_t)regionAddress;
 			image->text_region.size = segmentSize;
@@ -2286,26 +2316,28 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 	}
 
 	// register the loaded image
-	imageInfo.basic_info.type = B_LIBRARY_IMAGE;
-	imageInfo.basic_info.device = st.st_dev;
-	imageInfo.basic_info.node = st.st_ino;
-	strlcpy(imageInfo.basic_info.name, path, sizeof(imageInfo.basic_info.name));
+	imageInfo->basic_info.type = B_LIBRARY_IMAGE;
+	imageInfo->basic_info.device = st.st_dev;
+	imageInfo->basic_info.node = st.st_ino;
+	strlcpy(imageInfo->basic_info.name, path,
+		sizeof(imageInfo->basic_info.name));
 
-	imageInfo.basic_info.api_version = B_HAIKU_VERSION;
-	imageInfo.basic_info.abi = B_HAIKU_ABI;
+	imageInfo->basic_info.api_version = B_HAIKU_VERSION;
+	imageInfo->basic_info.abi = B_HAIKU_ABI;
 		// TODO: Get the actual values for the shared object. Currently only
 		// the runtime loader is loaded, so this is good enough for the time
 		// being.
 
-	imageInfo.text_delta = delta;
-	imageInfo.symbol_table = image->syms;
-	imageInfo.symbol_hash = image->symhash;
-	imageInfo.string_table = image->strtab;
+	imageInfo->text_delta = delta;
+	imageInfo->symbol_table = image->syms;
+	imageInfo->symbol_hash = image->symhash;
+	imageInfo->string_table = image->strtab;
 
-	imageInfo.basic_info.id = register_image(team, &imageInfo,
-		sizeof(imageInfo));
-	if (imageInfo.basic_info.id >= 0 && team_get_current_team_id() == team->id)
-		user_debug_image_created(&imageInfo.basic_info);
+	imageInfo->basic_info.id = register_image(team, imageInfo,
+		sizeof(*imageInfo));
+	if (imageInfo->basic_info.id >= 0
+		&& team_get_current_team_id() == team->id)
+		user_debug_image_created(&imageInfo->basic_info);
 		// Don't care, if registering fails. It's not crucial.
 
 	TRACE(("elf_load: done!\n"));
