@@ -40,6 +40,7 @@ public:
 	inline	int32		GetPriority() const	{ return fThread->priority; }
 	inline	Thread*		GetThread() const	{ return fThread; }
 	inline	CPUSet		GetCPUMask() const	{ return fThread->cpumask.And(gCPUEnabled); }
+	inline	bool		MayRunOn(int32 cpu) const;
 
 	inline	bool		IsRealTime() const;
 	inline	bool		IsIdle() const;
@@ -80,6 +81,9 @@ public:
 
 	inline	void		UpdateActivity(bigtime_t active);
 
+	inline	void		StartsWaiting()	{ fWaitingSince = system_time(); }
+	inline	bigtime_t	WaitingSince() const	{ return fWaitingSince; }
+
 	inline	bool		IsEnqueued() const	{ return fEnqueued; }
 	inline	void		SetDequeued()	{ fEnqueued = false; }
 
@@ -111,6 +115,12 @@ private:
 
 			bigtime_t	fWentSleep;
 			bigtime_t	fWentSleepActive;
+
+			// When the thread last became ready or used up a quantum: since
+			// then it has been waiting for its turn (see
+			// CPUEntry::ChooseNextThread()). Being preempted before the
+			// quantum is over does not change it.
+			bigtime_t	fWaitingSince;
 
 			bool		fEnqueued;
 			bool		fReady;
@@ -160,6 +170,19 @@ ThreadData::_GetMinimalPriority() const
 
 	int32 priority = GetPriority() / kDivisor;
 	return std::max(std::min(priority, kMaximalPriority), kMinimalPriority);
+}
+
+
+/*!	Whether the thread's CPU mask allows \a cpu; a mask without any enabled
+	CPU allows all of them.
+*/
+inline bool
+ThreadData::MayRunOn(int32 cpu) const
+{
+	if (fThread->cpumask.IsEmpty())
+		return true;
+	CPUSet mask = GetCPUMask();
+	return mask.IsEmpty() || mask.GetBit(cpu);
 }
 
 

@@ -1,0 +1,458 @@
+/*
+ * Copyright 2026, Errata contributors.
+ * SPDX-License-Identifier: MIT
+ */
+
+/*!	scheduler_starvation_test [seconds [limit-ms]]: threads that use the CPU
+	without a break must not be kept from running by threads of the same or
+	a higher priority that never earn a penalty.
+
+	Load: eight threads per CPU that work for 1 ms, sleep for 0.6 ms, and so
+	on. Such a thread has short bursts, and each sleep is long enough to
+	clear what penalty it has, so it keeps its priority, although the eight
+	of them could use five CPUs. Threads that often wait briefly for a lock
+	or for I/O behave like that.
+
+	Victims:
+	- two threads per CPU at B_NORMAL_PRIORITY that never sleep;
+	- one such thread at B_LOW_PRIORITY, like the kernel's daemons;
+	- a thread that works for 200 ms, sleeps for 50 ms, and so on: it wakes
+	  up with the penalty of a thread that uses a lot of CPU time.
+
+	The main thread, at B_URGENT_DISPLAY_PRIORITY, looks at them every 25 ms.
+	The test fails if a victim made no progress at all for longer than the
+	limit (default 250 ms; the scheduler lets a ready thread wait for about
+	20 ms), or the sleeping one woke up that much too late. It runs for 15 s
+	by default.
+
+	Pinned threads: before that, if the scheduler_pin_test driver is
+	installed (src/tests/add-ons/kernel/drivers/scheduler), the
+	same with threads that are pinned to CPU 0, which wait in the run queue
+	of the CPU instead of the one of its core: eight that work and sleep as
+	above, and one victim at B_LOW_PRIORITY that never sleeps. Without the
+	driver this part is skipped, and the result says so.
+
+	Prints PASS, FAIL or INCONCLUSIVE and exits with status 0, 1 or 2.
+	INCONCLUSIVE: the load could not be started, or did not use at least
+	60% of the CPUs (all of them, or CPU 0 for the pinned threads), so that
+	the victims were not put to the test.
+*/
+
+
+#include <OS.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <scheduler_pin_test.h>
+
+
+extern "C" status_t _kern_set_thread_affinity(thread_id id, const void* mask,
+	size_t size);
+
+
+enum {
+	kPassed = 0,
+	kFailed = 1,
+	kInconclusive = 2,
+	kSkipped = 3
+};
+
+static const int32 kChattyPerCPU = 8;
+static const bigtime_t kChattyWork = 1000;
+static const bigtime_t kChattySleep = 600;
+static const bigtime_t kSampleInterval = 25000;
+
+static int64 sLoopsPerMillisecond;
+static int64 sSleeperDue;
+	// when the sleeping victim should have woken up, 0 while it works
+
+
+static void
+loops(int64 count)
+{
+	volatile uint64 x = 1;
+	for (int64 i = 0; i < count; i++)
+		x = x * 6364136223846793005ULL + 1;
+}
+
+
+/*!	Uses the CPU for about \a microseconds of CPU time: unlike a loop that
+	watches the clock, this takes longer when the thread has to wait for a
+	CPU, so that the load does not shrink when the CPUs are busy.
+*/
+static void
+burn(bigtime_t microseconds)
+{
+	loops(sLoopsPerMillisecond * microseconds / 1000);
+}
+
+
+static void
+calibrate()
+{
+	int64 count = 0;
+	bigtime_t end = system_time() + 50000;
+	while (system_time() < end) {
+		loops(10000);
+		count += 10000;
+	}
+	sLoopsPerMillisecond = count / 50;
+}
+
+
+static bigtime_t
+cpu_time(const thread_id* threads, int32 count)
+{
+	bigtime_t time = 0;
+	for (int32 i = 0; i < count; i++) {
+		thread_info info;
+		if (get_thread_info(threads[i], &info) == B_OK)
+			time += info.user_time + info.kernel_time;
+	}
+	return time;
+}
+
+
+static bool
+start_thread(thread_func function, const char* name, int32 priority,
+	void* cookie, thread_id* _thread)
+{
+	thread_id thread = spawn_thread(function, name, priority, cookie);
+	if (thread < 0 || resume_thread(thread) != B_OK) {
+		printf("INCONCLUSIVE: starting thread \"%s\": %s\n", name,
+			strerror(thread < 0 ? thread : B_ERROR));
+		return false;
+	}
+	*_thread = thread;
+	return true;
+}
+
+
+// #pragma mark - threads of the core
+
+
+static status_t
+chatty(void*)
+{
+	while (true) {
+		burn(kChattyWork);
+		snooze(kChattySleep);
+	}
+	return B_OK;
+}
+
+
+static status_t
+hog(void* cookie)
+{
+	int64* progress = (int64*)cookie;
+	while (true) {
+		burn(100);
+		atomic_add64(progress, 1);
+	}
+	return B_OK;
+}
+
+
+static status_t
+sleeper(void* cookie)
+{
+	int64* progress = (int64*)cookie;
+	while (true) {
+		// the hogs' way of making progress, so that the main thread sees a
+		// stall here as well, should this thread never get to sleep
+		for (int32 i = 0; i < 2000; i++) {
+			burn(100);
+			atomic_add64(progress, 1);
+		}
+
+		atomic_set64(&sSleeperDue, system_time() + 50000);
+		snooze(50000);
+		atomic_set64(&sSleeperDue, 0);
+		atomic_add64(progress, 1);
+	}
+	return B_OK;
+}
+
+
+/*!	The threads are left running: the caller exits. */
+static int
+run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
+{
+	const int32 normalCount = 2 * cpuCount;
+	const int32 victimCount = normalCount + 2;
+	const int32 chattyCount = kChattyPerCPU * cpuCount;
+
+	int64* progress = new int64[victimCount];
+	int64* last = new int64[victimCount];
+	int64* first = new int64[victimCount];
+	bigtime_t* lastChange = new bigtime_t[victimCount];
+	bigtime_t* longestStall = new bigtime_t[victimCount];
+	const char** names = new const char*[victimCount];
+	thread_id* chattyThreads = new thread_id[chattyCount];
+	memset(progress, 0, victimCount * sizeof(int64));
+
+	thread_id thread;
+	for (int32 i = 0; i < victimCount; i++) {
+		bool started;
+		if (i < normalCount) {
+			names[i] = "normal priority";
+			started = start_thread(hog, "hog", B_NORMAL_PRIORITY,
+				&progress[i], &thread);
+		} else if (i == normalCount) {
+			names[i] = "low priority";
+			started = start_thread(hog, "low priority hog", B_LOW_PRIORITY,
+				&progress[i], &thread);
+		} else {
+			names[i] = "sleeping";
+			started = start_thread(sleeper, "sleeper", B_NORMAL_PRIORITY,
+				&progress[i], &thread);
+		}
+		if (!started)
+			return kInconclusive;
+	}
+
+	// let the victims earn their penalty
+	snooze(1000000);
+
+	for (int32 i = 0; i < chattyCount; i++) {
+		if (!start_thread(chatty, "chatty", B_NORMAL_PRIORITY, NULL,
+				&chattyThreads[i])) {
+			return kInconclusive;
+		}
+	}
+
+	bigtime_t start = system_time();
+	bigtime_t chattyStart = cpu_time(chattyThreads, chattyCount);
+	for (int32 i = 0; i < victimCount; i++) {
+		first[i] = last[i] = atomic_get64(&progress[i]);
+		lastChange[i] = start;
+		longestStall[i] = 0;
+	}
+	bigtime_t latestWakeup = 0;
+
+	bigtime_t now;
+	while ((now = system_time()) - start < seconds * 1000000LL) {
+		for (int32 i = 0; i < victimCount; i++) {
+			int64 current = atomic_get64(&progress[i]);
+			if (current != last[i]) {
+				last[i] = current;
+				lastChange[i] = now;
+			} else if (now - lastChange[i] > longestStall[i])
+				longestStall[i] = now - lastChange[i];
+		}
+
+		bigtime_t due = atomic_get64(&sSleeperDue);
+		if (due != 0 && now - due > latestWakeup)
+			latestWakeup = now - due;
+
+		snooze(kSampleInterval);
+	}
+
+	double elapsed = (now - start) / 1e6;
+	double load = (cpu_time(chattyThreads, chattyCount) - chattyStart) / 1e6
+		/ elapsed;
+
+	bool failed = false;
+	bigtime_t longestNormal = 0;
+	for (int32 i = 0; i < victimCount; i++) {
+		if (longestStall[i] > limit) {
+			printf("%s thread %d: no progress for %.3f s\n", names[i],
+				(int)i, longestStall[i] / 1e6);
+			failed = true;
+		}
+		if (i < normalCount && longestStall[i] > longestNormal)
+			longestNormal = longestStall[i];
+	}
+	if (latestWakeup > limit) {
+		printf("sleeping thread woke up %.3f s late\n", latestWakeup / 1e6);
+		failed = true;
+	}
+
+	int64 normalProgress = 0;
+	for (int32 i = 0; i < normalCount; i++)
+		normalProgress += last[i] - first[i];
+
+	int result = failed ? kFailed : kPassed;
+	if (!failed && load < 0.6 * cpuCount)
+		result = kInconclusive;
+
+	printf("%s: %d CPUs, %d s, the load used %.2f CPUs; longest time "
+		"without progress: normal priority %.3f s, low priority %.3f s, "
+		"sleeping %.3f s; latest wake-up %.3f s; normal priority threads "
+		"got %.2f CPUs\n",
+		result == kPassed ? "PASS" : result == kFailed
+			? "FAIL" : "INCONCLUSIVE (too little load)",
+		(int)cpuCount, (int)seconds, load, longestNormal / 1e6,
+		longestStall[normalCount] / 1e6, longestStall[normalCount + 1] / 1e6,
+		latestWakeup / 1e6, normalProgress * 100e-6 / elapsed);
+	return result;
+}
+
+
+// #pragma mark - threads pinned to a CPU
+
+
+struct pinned_thread {
+	int			fd;
+	bigtime_t	work;
+	bigtime_t	sleep;
+	bigtime_t	duration;
+	status_t	error;
+};
+
+
+static status_t
+pinned(void* cookie)
+{
+	pinned_thread* self = (pinned_thread*)cookie;
+
+	// more than any CPUSet: the kernel takes its size from the front
+	uint32 mask[64];
+	memset(mask, 0, sizeof(mask));
+	mask[0] = 1;
+	_kern_set_thread_affinity(find_thread(NULL), mask, sizeof(mask));
+		// fails with a single CPU
+
+	scheduler_pin_test_run run;
+	run.cpu = 0;
+	run.work = self->work;
+	run.sleep = self->sleep;
+	run.duration = self->duration;
+
+	// A core's threads run on any of its CPUs: try until this is CPU 0.
+	bigtime_t giveUp = system_time() + 5000000;
+	do {
+		if (ioctl(self->fd, SCHEDULER_PIN_TEST_RUN, &run, sizeof(run)) == 0)
+			return B_OK;
+		self->error = errno;
+		snooze(1000);
+	} while (self->error == B_BUSY && system_time() < giveUp);
+
+	return self->error;
+}
+
+
+static int
+run_pinned_case(int32 seconds, bigtime_t limit)
+{
+	const char* path = "/dev/" SCHEDULER_PIN_TEST_DEVICE;
+	const int32 count = kChattyPerCPU + 1;
+		// the last one is the victim
+	pinned_thread threads[count];
+	thread_id ids[count];
+
+	for (int32 i = 0; i < count; i++) {
+		threads[i].fd = open(path, O_RDWR);
+		if (threads[i].fd < 0) {
+			printf("SKIPPED: pinned threads: %s: %s\n", path,
+				strerror(errno));
+			return kSkipped;
+		}
+		bool victim = i == count - 1;
+		threads[i].work = victim ? 100 : kChattyWork;
+		threads[i].sleep = victim ? 0 : kChattySleep;
+		threads[i].duration = seconds * 1000000LL + (victim ? 2000000 : 0);
+		threads[i].error = B_OK;
+	}
+
+	// the victim first, to earn its penalty
+	pinned_thread& victim = threads[count - 1];
+	if (!start_thread(pinned, "pinned hog", B_LOW_PRIORITY, &victim,
+			&ids[count - 1])) {
+		return kInconclusive;
+	}
+	snooze(2000000);
+	for (int32 i = 0; i < count - 1; i++) {
+		if (!start_thread(pinned, "pinned chatty", B_NORMAL_PRIORITY,
+				&threads[i], &ids[i])) {
+			return kInconclusive;
+		}
+	}
+	snooze(200000);
+
+	bigtime_t start = system_time();
+	bigtime_t chattyStart = cpu_time(ids, count - 1);
+	int64 last = 0;
+	ioctl(victim.fd, SCHEDULER_PIN_TEST_GET_PROGRESS, &last, sizeof(last));
+	int64 first = last;
+	bigtime_t lastChange = start;
+	bigtime_t longestStall = 0;
+
+	// the load ends with the duration given to it: stop looking before
+	bigtime_t now;
+	while ((now = system_time()) - start < (seconds - 1) * 1000000LL) {
+		int64 current = last;
+		ioctl(victim.fd, SCHEDULER_PIN_TEST_GET_PROGRESS, &current,
+			sizeof(current));
+		if (current != last) {
+			last = current;
+			lastChange = now;
+		} else if (now - lastChange > longestStall)
+			longestStall = now - lastChange;
+
+		snooze(kSampleInterval);
+	}
+
+	double elapsed = (now - start) / 1e6;
+	double load = (cpu_time(ids, count - 1) - chattyStart) / 1e6 / elapsed;
+
+	int result = longestStall > limit ? kFailed : kPassed;
+	for (int32 i = 0; i < count; i++) {
+		status_t status;
+		wait_for_thread(ids[i], &status);
+		close(threads[i].fd);
+		if (status != B_OK) {
+			printf("INCONCLUSIVE: pinned thread %d: %s\n", (int)i,
+				strerror(status));
+			result = kInconclusive;
+		}
+	}
+	if (result == kPassed && load < 0.6)
+		result = kInconclusive;
+
+	printf("%s: pinned to CPU 0, %d s, the load used %.2f CPUs; longest "
+		"time without progress: %.3f s; the low priority thread got %.2f "
+		"CPUs\n",
+		result == kPassed ? "PASS" : result == kFailed
+			? "FAIL" : "INCONCLUSIVE (too little load)",
+		(int)seconds - 1, load, longestStall / 1e6,
+		(last - first) * 100e-6 / elapsed);
+	return result;
+}
+
+
+int
+main(int argc, char** argv)
+{
+	int32 seconds = argc > 1 ? atoi(argv[1]) : 15;
+	bigtime_t limit = (argc > 2 ? atoi(argv[2]) : 250) * 1000LL;
+	if (seconds < 3) {
+		fprintf(stderr, "usage: %s [seconds [limit-ms]], 3 s or more\n",
+			argv[0]);
+		return kInconclusive;
+	}
+
+	system_info info;
+	get_system_info(&info);
+
+	set_thread_priority(find_thread(NULL), B_URGENT_DISPLAY_PRIORITY);
+	calibrate();
+
+	int pinnedResult = run_pinned_case(seconds, limit);
+	fflush(stdout);
+	int coreResult = run_core_case(info.cpu_count, seconds, limit);
+	fflush(stdout);
+
+	// not waiting for the threads: the victims may not get to run
+	if (pinnedResult == kFailed || coreResult == kFailed)
+		exit(kFailed);
+	if (pinnedResult == kInconclusive || coreResult == kInconclusive)
+		exit(kInconclusive);
+	exit(kPassed);
+}

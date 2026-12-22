@@ -11,6 +11,7 @@
 #include <smp.h>
 #include <thread.h>
 #include <util/AutoLock.h>
+#include <util/DoublyLinkedList.h>
 #include <util/Heap.h>
 #include <util/MinMaxHeap.h>
 
@@ -43,6 +44,8 @@ public:
 						void			Dump() const;
 };
 
+typedef DoublyLinkedList<ThreadData> WaitingThreadList;
+
 class CPUEntry : public HeapLinkImpl<CPUEntry, int32> {
 public:
 										CPUEntry();
@@ -71,6 +74,8 @@ public:
 						void			Remove(ThreadData* thread);
 						ThreadData*		PeekThread() const;
 						ThreadData*		PeekIdleThread() const;
+						ThreadData*		PeekStarvingThread(bigtime_t now)
+											const;
 
 						void			UpdatePriority(int32 priority);
 
@@ -101,6 +106,9 @@ private:
 						rw_spinlock 	fSchedulerModeLock;
 
 						ThreadRunQueue	fRunQueue;
+						// the threads in fRunQueue but the idle thread, see
+						// CoreEntry::fWaitingThreads
+						WaitingThreadList	fWaitingThreads;
 						spinlock		fQueueLock;
 
 						int32			fLoad;
@@ -109,6 +117,10 @@ private:
 						bigtime_t		fMeasureTime;
 
 						bool			fUpdateLoadEvent;
+
+						// the running thread was chosen for having waited
+						// too long, not for its priority
+						bool			fRunsStarvingThread;
 
 						friend class DebugDumper;
 } CACHE_LINE_ALIGN;
@@ -151,6 +163,9 @@ public:
 											int32 priority);
 						void			Remove(ThreadData* thread);
 						ThreadData*		PeekThread() const;
+						ThreadData*		PeekThread(int32 cpu) const;
+						ThreadData*		PeekStarvingThread(bigtime_t now,
+											int32 cpu) const;
 
 	inline				bigtime_t		GetActiveTime() const;
 	inline				void			IncreaseActiveTime(
@@ -193,6 +208,13 @@ private:
 
 						int32			fThreadCount;
 						ThreadRunQueue	fRunQueue;
+						// The threads in fRunQueue, the one waiting longest
+						// first (ThreadData::WaitingSince()); approximately:
+						// a preempted thread that is neither the oldest nor
+						// among the newest 16 is put behind those 16. It is
+						// then found late by as much as it takes them to
+						// run or to become the oldest, never missed.
+						WaitingThreadList	fWaitingThreads;
 						spinlock		fQueueLock;
 
 						bigtime_t		fActiveTime;

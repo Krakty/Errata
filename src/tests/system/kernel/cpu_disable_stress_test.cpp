@@ -14,6 +14,11 @@
 
 	Usage: cpu_disable_stress_test [seconds [workers]]
 	Must run as root. Leaves all CPUs enabled.
+
+	Run it with one CPU per core and with several (hyper-threading; in QEMU
+	"-smp 8,sockets=1,cores=4,threads=2"): disabling a CPU while the caller
+	ran on another CPU of the same core used to end in a panic at once
+	("ASSERT FAILED ... smp_get_current_cpu() == cpuID").
 */
 
 
