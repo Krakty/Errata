@@ -228,6 +228,7 @@ Volume::_Remember(const Ref& ref, const void* bytes, size_t length)
 		return;
 	unsigned i = fReplace++ % 16;
 	fRecentRefs[i] = ref;
+	fRecentRefs[i].key = 0;
 	memcpy(fRecent + i * kBlock, bytes, length);
 }
 
@@ -248,8 +249,11 @@ Volume::ReadBlock(const Ref& ref, void* buffer, size_t capacity)
 	else {
 		const uint8_t* cached = NULL;
 		if (fRecent && ref.type == HAMMER2_BREF_TYPE_DATA) {
+			// Deduplication changes only the logical key of a shared block.
+			Ref physical = ref;
+			physical.key = 0;
 			for (size_t i = 0; i < 16; i++) {
-				if (!memcmp(&fRecentRefs[i], &ref, sizeof(Ref))) {
+				if (!memcmp(&fRecentRefs[i], &physical, sizeof(Ref))) {
 					cached = fRecent + i * kBlock;
 					break;
 				}

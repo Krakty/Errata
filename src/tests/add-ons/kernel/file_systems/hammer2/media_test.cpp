@@ -89,6 +89,23 @@ main(int argc, char** argv)
 			corrupt = refs[0].data_off & HAMMER2_OFF_MASK;
 		}
 		assert(volume.Sync() == B_OK);
+
+		// Prime the cache with the first logical block of each file.
+		// Disconnect the device to expose any miss on the deduplicated alias.
+		assert(volume.TrackMount() == B_OK);
+		for (int i = 0; i < 2; i++) {
+			Node* file;
+			assert(volume.GetNode(HAMMER2_INODE_START + i, file) == B_OK);
+			size_t bytes = kBlock;
+			assert(volume.Read(*file, 0, sRead, bytes) == B_OK);
+			volume.fd = -1;
+			assert(volume.Read(*file, kBlock, sRead, bytes) == B_OK);
+			assert(bytes == kBlock && memcmp(sData, sRead, bytes) == 0);
+			Ref other = file->refs.items[1];
+			other.modify_tid++;
+			assert(volume.ReadBlock(other, sRead, sizeof(sRead)) == B_IO_ERROR);
+			volume.fd = fd;
+		}
 	}
 	{
 		Volume volume(fd, size);
