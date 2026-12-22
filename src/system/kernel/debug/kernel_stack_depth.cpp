@@ -47,6 +47,9 @@ static int32 sRecordChangeCount;
 static int32 sReportedChangeCount;
 static stack_depth_record sReportRecord;
 	// copy used by the kernel daemon
+static size_t sDeletedThreadMax = kReportThreshold;
+	// the deepest use found in the stack of a deleted thread, protected by
+	// sRecordLock
 
 
 /*!	Saves the current thread's call chain. Uses no stack of its own beyond
@@ -77,6 +80,42 @@ kernel_stack_depth_record(Thread* thread, size_t used)
 
 	release_spinlock(&sRecordLock);
 	restore_interrupts(state);
+}
+
+
+/*!	Called when \a thread is deleted. With KDEBUG init_thread_kernel_stack()
+	has filled the stack with 0xcc; what the thread has overwritten of that,
+	in interrupt handlers as well, is the most it ever used.
+*/
+void
+kernel_stack_depth_thread_deleted(Thread* thread)
+{
+#if KDEBUG > 0 && defined(STACK_GROWS_DOWNWARDS)
+	const uint32* bottom = (const uint32*)(thread->kernel_stack_base
+		+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE);
+	const uint32* top = (const uint32*)thread->kernel_stack_top;
+	const uint32* unused = bottom;
+	while (unused < top && *unused == 0xcccccccc)
+		unused++;
+	if (unused == bottom) {
+		// never filled (an idle thread, for instance)
+		return;
+	}
+
+	size_t used = (addr_t)top - (addr_t)unused;
+	if (used <= sDeletedThreadMax)
+		return;
+
+	InterruptsSpinLocker locker(sRecordLock);
+	if (used <= sDeletedThreadMax)
+		return;
+	sDeletedThreadMax = used;
+	locker.Unlock();
+
+	dprintf("kernel stack: thread %" B_PRId32 " \"%s\" has used %" B_PRIuSIZE
+		" of %" B_PRIuSIZE " bytes\n", thread->id, thread->name, used,
+		(size_t)((addr_t)top - (addr_t)bottom));
+#endif
 }
 
 
@@ -160,8 +199,14 @@ dump_stack_depth(int argc, char** argv)
 		gKernelStackDepthMax = kReportThreshold;
 		sRecord.count = 0;
 		sRecord.used = 0;
+		sDeletedThreadMax = kReportThreshold;
 		kprintf("kernel stack depth record reset\n");
 		return 0;
+	}
+
+	if (sDeletedThreadMax > kReportThreshold) {
+		kprintf("deepest kernel stack use of a deleted thread: %" B_PRIuSIZE
+			" bytes\n", sDeletedThreadMax);
 	}
 
 	if (sRecord.used == 0) {
@@ -185,7 +230,8 @@ kernel_stack_depth_init(void)
 		"Show the deepest kernel stack use seen",
 		"[ reset ]\n"
 		"Prints the deepest kernel stack use seen when a thread blocked or\n"
-		"faulted, with its call chain. Only chains deeper than half the\n"
-		"stack are recorded.\n"
+		"faulted, with its call chain, and the deepest use found in the\n"
+		"stack of a deleted thread (KDEBUG only). Only uses of more than\n"
+		"half the stack are recorded.\n"
 		"  reset  -  Forgets the record.\n", 0);
 }

@@ -34,6 +34,7 @@
 #include <cpu.h>
 #include <elf.h>
 #include <interrupts.h>
+#include <kernel_stack_depth.h>
 #include <kimage.h>
 #include <kscheduler.h>
 #include <ksignal.h>
@@ -349,8 +350,10 @@ Thread::~Thread()
 
 	// delete the resources, that may remain in either case
 
-	if (kernel_stack_area >= 0)
+	if (kernel_stack_area >= 0) {
+		kernel_stack_depth_thread_deleted(this);
 		free_kernel_stack(kernel_stack_area, kernel_stack_base, kernel_stack_top);
+	}
 
 	fPendingSignals.Clear();
 

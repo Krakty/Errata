@@ -18,6 +18,13 @@
 	and the "stack_depth" debugger command shows it. Overflows of the stack
 	(16 kB on x86_64) end in a double fault without a usable trace, so this
 	finds the deep chains before they get there.
+
+	Interrupt handlers run on top of such a chain, and they go deeper than
+	the point where the interrupted thread is rescheduled. On kernels with
+	KDEBUG, where the stack of a new thread is filled with 0xcc,
+	kernel_stack_depth_thread_deleted() looks how much of the fill is left
+	when the thread is deleted, and the deepest use any thread has made of its
+	stack is written to the syslog, too.
 */
 
 
@@ -30,6 +37,7 @@ extern "C" {
 
 void kernel_stack_depth_init(void);
 void kernel_stack_depth_record(Thread* thread, size_t used);
+void kernel_stack_depth_thread_deleted(Thread* thread);
 
 #ifdef __cplusplus
 }
