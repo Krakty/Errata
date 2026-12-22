@@ -167,7 +167,10 @@ LaunchButton::MouseDown(BPoint where)
 	if (BMessage* message = Window()->CurrentMessage()) {
 		uint32 buttons;
 		message->FindInt32("buttons", (int32*)&buttons);
-		if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0 && IsInside()) {
+		// Not IsInside(): BIconButton does not track the pointer for a
+		// button without an icon, so an empty button never was "inside".
+		if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0
+			&& Bounds().Contains(where)) {
 			if (PadView* parent = dynamic_cast<PadView*>(Parent())) {
 				parent->DisplayMenu(ConvertToParent(where), this);
 				SetInside(false);
