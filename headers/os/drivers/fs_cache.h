@@ -90,6 +90,7 @@ extern status_t file_cache_disable(void *cacheRef);
 extern status_t file_cache_set_size(void *cacheRef, off_t size);
 extern status_t file_cache_set_size_unwritten(void *cacheRef, off_t size);
 extern void file_cache_clear_unwritten(void *cacheRef);
+extern void file_cache_set_write_throttled(void *cacheRef, bool throttled);
 extern status_t file_cache_sync(void *cache);
 
 extern status_t file_cache_read(void *cacheRef, void *cookie, off_t offset,

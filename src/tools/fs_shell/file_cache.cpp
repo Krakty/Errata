@@ -336,6 +336,13 @@ fssh_file_cache_clear_unwritten(void *_cacheRef)
 }
 
 
+void
+fssh_file_cache_set_write_throttled(void *_cacheRef, bool throttled)
+{
+	// The FS shell's file cache does not hold writes back.
+}
+
+
 fssh_status_t
 fssh_file_cache_sync(void *_cacheRef)
 {

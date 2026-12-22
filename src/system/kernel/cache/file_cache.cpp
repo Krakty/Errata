@@ -53,6 +53,9 @@ struct file_cache_ref {
 		//	write vs. read)
 	int32			last_access_index;
 	uint16			disabled_count;
+	bool			write_throttled;
+		// writes wait for the modified page quota, see
+		// file_cache_set_write_throttled()
 
 	// The file's blocks in [unwritten_start, unwritten_end) may still hold
 	// whatever they held before the file system allocated them: the file
@@ -1055,7 +1058,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 			} else
 				function = doWrite ? write_to_cache : read_into_cache;
 
-			if (doWrite) {
+			if (doWrite && ref->write_throttled) {
 				// Make sure there's enough space in the modified queue for the
 				// next set of pages. The situation can change while we have locks
 				// released, but since the modified quota is "best effort" anyway
@@ -1759,6 +1762,7 @@ file_cache_create(dev_t mountID, ino_t vnodeID, off_t size)
 	memset(ref->last_access, 0, sizeof(ref->last_access));
 	ref->last_access_index = 0;
 	ref->disabled_count = 0;
+	ref->write_throttled = true;
 	ref->unwritten_start = 0;
 	ref->unwritten_end = 0;
 	ref->unwritten_generation = 0;
@@ -1931,6 +1935,32 @@ file_cache_set_size_unwritten(void* _cacheRef, off_t newSize)
 	if (ref->unwritten_end > newSize)
 		ref->unwritten_end = newSize;
 	return B_OK;
+}
+
+
+/*!	Sets whether file_cache_write() waits until the device has few enough
+	modified pages before it adds to them (the default), or never does.
+
+	The wait is for the page writer, which needs what the file system's
+	write hooks need for every file it writes back: in most file systems a
+	lock of the node. A file system that calls file_cache_write() with such
+	a lock held, of any node that may have modified pages, cannot wait: the
+	page writer would wait for the lock in turn, and neither would get
+	anywhere. If it cannot avoid that for some of its files (those it writes
+	in a transaction that has locked other nodes, say), it turns the wait
+	off for them. Their writes are then not held back when the device cannot
+	keep up, so this is for files that are written rarely, or in small
+	amounts.
+*/
+extern "C" void
+file_cache_set_write_throttled(void* _cacheRef, bool throttled)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	if (ref == NULL)
+		return;
+
+	AutoLocker<VMCache> _(ref->cache);
+	ref->write_throttled = throttled;
 }
 
 
