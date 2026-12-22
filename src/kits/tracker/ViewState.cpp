@@ -35,6 +35,7 @@ All rights reserved.
 
 #include <Debug.h>
 #include <AppDefs.h>
+#include <Catalog.h>
 #include <InterfaceDefs.h>
 
 #include "Attributes.h"
@@ -130,6 +131,8 @@ BColumn::BColumn(BMallocIO* stream, int32 version, bool endianSwap)
 
 	fOffset = ceilf(fOffset * _Scale());
 	fWidth = ceilf(fWidth * _Scale());
+
+	_LocalizeTitle();
 }
 
 
@@ -174,6 +177,48 @@ BColumn::BColumn(const BMessage &message, int32 index)
 
 	if (message.FindBool(kColumnEditableName, index, &fEditable) != B_OK)
 		fEditable = false;
+
+	_LocalizeTitle();
+}
+
+
+/*!	The title is stored with the column, in the language Tracker ran in
+	when the column was added. Show the columns of Tracker's own attributes
+	in the current language instead, with the titles the attributes menu
+	uses.
+*/
+void
+BColumn::_LocalizeTitle()
+{
+	static const struct {
+		const char* attribute;
+		const char* title;
+	} kTitles[] = {
+		{ kAttrStatName, B_TRANSLATE_MARK_CONTEXT("Name", "ContainerWindow") },
+		{ kAttrRealName,
+			B_TRANSLATE_MARK_CONTEXT("Real name", "ContainerWindow") },
+		{ kAttrStatSize, B_TRANSLATE_MARK_CONTEXT("Size", "ContainerWindow") },
+		{ kAttrStatModified,
+			B_TRANSLATE_MARK_CONTEXT("Modified", "ContainerWindow") },
+		{ kAttrStatCreated,
+			B_TRANSLATE_MARK_CONTEXT("Created", "ContainerWindow") },
+		{ kAttrMIMEType, B_TRANSLATE_MARK_CONTEXT("Kind", "ContainerWindow") },
+		{ kAttrOriginalPath,
+			B_TRANSLATE_MARK_CONTEXT("Original name", "ContainerWindow") },
+		{ kAttrPath, B_TRANSLATE_MARK_CONTEXT("Location", "ContainerWindow") },
+		{ kAttrStatOwner, B_TRANSLATE_MARK_CONTEXT("Owner", "ContainerWindow") },
+		{ kAttrStatGroup, B_TRANSLATE_MARK_CONTEXT("Group", "ContainerWindow") },
+		{ kAttrStatMode,
+			B_TRANSLATE_MARK_CONTEXT("Permissions", "ContainerWindow") },
+	};
+
+	for (size_t i = 0; i < sizeof(kTitles) / sizeof(kTitles[0]); i++) {
+		if (fAttrName == kTitles[i].attribute) {
+			fTitle = B_TRANSLATE_NOCOLLECT_ALL(kTitles[i].title,
+				"ContainerWindow", NULL);
+			return;
+		}
+	}
 }
 
 

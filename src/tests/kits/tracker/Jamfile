@@ -50,4 +50,8 @@ SimpleTest LockedFolderCreateTest :
 	LockedFolderCreateTest.cpp
 
 	: be [ TargetLibsupc++ ]
+SimpleTest ColumnTitleLocaleTest :
+	ColumnTitleLocaleTest.cpp
+
+	: be tracker localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;

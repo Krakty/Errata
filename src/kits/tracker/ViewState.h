@@ -84,6 +84,7 @@ private:
 		const char* displayAs, bool statField, bool editable);
 	static BColumn* _Sanitize(BColumn* column);
 	static float _Scale();
+	void _LocalizeTitle();
 
 	BString fTitle;
 	float fOffset;
