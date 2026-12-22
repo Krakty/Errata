@@ -1948,6 +1948,31 @@ symbol_found:
 }
 
 
+/*!	Looks up a symbol by address in all images loaded in kernel space, for
+	callers outside of the kernel debugger: the images are locked, and the
+	names are copied to the caller's buffers (they are empty, if there is no
+	symbol respectively no image).
+*/
+status_t
+elf_lookup_symbol_address(addr_t address, addr_t* _baseAddress,
+	char* symbolName, size_t symbolNameSize, char* imageName,
+	size_t imageNameSize, bool* _exactMatch)
+{
+	MutexLocker locker(sImageMutex);
+
+	const char* symbol = NULL;
+	const char* image = NULL;
+	status_t status = elf_debug_lookup_symbol_address(address, _baseAddress,
+		&symbol, &image, _exactMatch);
+	if (status != B_OK)
+		return status;
+
+	strlcpy(symbolName, symbol != NULL ? symbol : "", symbolNameSize);
+	strlcpy(imageName, image != NULL ? image : "", imageNameSize);
+	return B_OK;
+}
+
+
 /*!	Tries to find a matching user symbol for the given address.
 	Note that the given team's address space must already be in effect.
 */

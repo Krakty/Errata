@@ -104,14 +104,32 @@ print_record(const stack_depth_record& record, bool debugger)
 
 	for (int32 i = 0; i < record.count; i++) {
 		addr_t address = record.returnAddresses[i];
-		addr_t baseAddress;
-		const char* symbol;
-		const char* image;
-		bool exactMatch;
-		if (elf_debug_lookup_symbol_address(address, &baseAddress, &symbol,
-				&image, &exactMatch) == B_OK && symbol != NULL) {
+		addr_t baseAddress = 0;
+		const char* symbol = NULL;
+		const char* image = NULL;
+		if (debugger) {
+			elf_debug_lookup_symbol_address(address, &baseAddress, &symbol,
+				&image, NULL);
+		} else {
+			// Outside of the kernel debugger the images have to be locked
+			// and the names copied. Only the kernel daemon gets here, hence
+			// the static buffers.
+			static char sSymbolName[256];
+			static char sImageName[B_FILE_NAME_LENGTH];
+			if (elf_lookup_symbol_address(address, &baseAddress, sSymbolName,
+					sizeof(sSymbolName), sImageName, sizeof(sImageName),
+					NULL) == B_OK) {
+				if (sSymbolName[0] != '\0')
+					symbol = sSymbolName;
+				if (sImageName[0] != '\0')
+					image = sImageName;
+			}
+		}
+
+		if (symbol != NULL) {
 			print("  %2" B_PRId32 " %#" B_PRIxADDR " <%s> %s + %#" B_PRIxADDR
-				"\n", i, address, image, symbol, address - baseAddress);
+				"\n", i, address, image != NULL ? image : "?", symbol,
+				address - baseAddress);
 		} else {
 			print("  %2" B_PRId32 " %#" B_PRIxADDR " <%s>\n", i, address,
 				image != NULL ? image : "?");
