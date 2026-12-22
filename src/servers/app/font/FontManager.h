@@ -21,6 +21,7 @@
 
 class FontFamily;
 class FontStyle;
+struct font_style_info;
 
 
 /*!
@@ -73,6 +74,10 @@ protected:
 
 			status_t			_AddFont(FT_Face face, node_ref nodeRef,
 									const char* path,
+									uint16& familyID, uint16& styleID);
+			status_t			_AddFont(FT_Face face,
+									const font_style_info& info,
+									node_ref nodeRef, const char* path,
 									uint16& familyID, uint16& styleID);
 			FontStyle*			_RemoveFont(uint16 familyID, uint16 styleID);
 			void				_RemoveAllFonts();

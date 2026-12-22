@@ -306,31 +306,50 @@ status_t
 FontManager::_AddFont(FT_Face face, node_ref nodeRef, const char* path,
 	uint16& familyID, uint16& styleID)
 {
+	font_style_info info;
+	font_style_info::FromFace(face, info);
+	return _AddFont(face, info, nodeRef, path, familyID, styleID);
+}
+
+
+/*!	Adds the style described by \a info. The style takes over \a face; if
+	there is none, the style opens its font file when it needs the face.
+*/
+status_t
+FontManager::_AddFont(FT_Face face, const font_style_info& info,
+	node_ref nodeRef, const char* path, uint16& familyID, uint16& styleID)
+{
 	ASSERT(IsLocked());
 
-	BReference<FontFamily> family(_FindFamily(face->family_name));
+	const char* familyName = info.familyName.String();
+	const char* styleName = info.styleName.String();
+
+	BReference<FontFamily> family(_FindFamily(familyName));
 	bool isNewFontFamily = !family.IsSet();
 
-	if (family.IsSet() && family->HasStyle(face->style_name)) {
+	if (family.IsSet() && family->HasStyle(styleName)) {
 		// prevent adding the same style twice
 		// (this indicates a problem with the installed fonts maybe?)
-		FT_Done_Face(face);
+		if (face != NULL)
+			FT_Done_Face(face);
 		return B_NAME_IN_USE;
 	}
 
 	if (!family.IsSet()) {
-		family.SetTo(new (std::nothrow) FontFamily(face->family_name, _NextID()), true);
+		family.SetTo(new (std::nothrow) FontFamily(familyName, _NextID()), true);
 
 		if (!family.IsSet() || !fFamilies.BinaryInsert(family, compare_font_families)) {
-			FT_Done_Face(face);
+			if (face != NULL)
+				FT_Done_Face(face);
 			return B_NO_MEMORY;
 		}
 	}
 
-	FTRACE(("\tadd style: %s, %s\n", face->family_name, face->style_name));
+	FTRACE(("\tadd style: %s, %s\n", familyName, styleName));
 
 	// the FontStyle takes over ownership of the FT_Face object
-	FontStyle* style = new (std::nothrow) FontStyle(nodeRef, path, face, this);
+	FontStyle* style = new (std::nothrow) FontStyle(nodeRef, path, face, info,
+		this);
 
 	if (style == NULL || !family->AddStyle(style)) {
 		delete style;
