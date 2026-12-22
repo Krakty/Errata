@@ -5858,6 +5858,17 @@ BPoseView::EntryCreated(const node_ref* dirNode, const node_ref* itemNode,
 		return NULL;
 	}
 
+	if (*model->NodeRef() != *itemNode) {
+		// The name was given to another node after this notification was
+		// sent (a file being rotated, for example). That node gets its own
+		// notification, and so does this one if it still exists under
+		// another name (see EntryMoved()): don't show either under a stale
+		// node now.
+		StopWatchingNode(itemNode);
+		delete model;
+		return NULL;
+	}
+
 	PoseInfo poseInfo;
 	ReadPoseInfo(model, &poseInfo);
 
@@ -5938,6 +5949,18 @@ BPoseView::EntryMoved(const BMessage* message)
 		|| targetModel->IsVirtualDirectory()) {
 		// rename or move of entry in this directory (or query)
 
+		// If the new name was given to another node since this notification
+		// was sent, opening the model by name would get that node: wait for
+		// the later notification that brings this node's current name.
+		BEntry newEntry;
+		node_ref newEntryNode;
+		entry_ref newRef(dirNode.device, dirNode.node, name);
+		if (newEntry.SetTo(&newRef) == B_OK
+			&& newEntry.GetNodeRef(&newEntryNode) == B_OK
+			&& newEntryNode != itemNode) {
+			return true;
+		}
+
 		int32 index;
 		BPose* pose = fPoseList->FindPose(&itemNode, &index);
 		int32 poseListIndex = index;
@@ -5976,8 +5999,14 @@ BPoseView::EntryMoved(const BMessage* message)
 				PRINT(("converting model %s from a zombie\n", zombie->Name()));
 				zombie->UpdateEntryRef(&dirNode, name);
 				pose = ConvertZombieToPose(zombie, index);
-			} else
-				return false;
+			} else {
+				// We have no pose for it, possibly because EntryCreated()
+				// found its name already taken by another node: show it
+				// under its new name.
+				pose = EntryCreated(&dirNode, &itemNode, name);
+				if (pose == NULL)
+					return false;
+			}
 		}
 		if (pose != NULL)
 			pendingNodeMonitorCache.PoseCreatedOrMoved(this, pose);
@@ -8337,8 +8366,10 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 	if (pose == NULL)
 		pose = fPoseList->FindPose(itemNode, &index);
 
+	// the node is gone from this view, with or without a pose
+	fInsertedNodes.Remove(*itemNode);
+
 	if (pose != NULL) {
-		fInsertedNodes.Remove(*itemNode);
 		if (pose->TargetModel()->IsSymLink()) {
 			fBrokenLinks->RemoveItem(pose->TargetModel());
 			StopWatchingParentsOf(pose->TargetModel()->EntryRef());

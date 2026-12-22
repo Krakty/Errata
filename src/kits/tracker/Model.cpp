@@ -507,6 +507,17 @@ Model::OpenNodeCommon(bool writable)
 		return fStatus;
 	}
 
+	// The node is opened by name. If the name was given to another node
+	// since this model was set up (a file being rotated, for example), that
+	// is not this model's node: don't let the model take it over.
+	node_ref openedNode;
+	if (fStatBuf.st_ino != 0 && fNode->GetNodeRef(&openedNode) == B_OK
+		&& openedNode != *NodeRef()) {
+		delete fNode;
+		fNode = NULL;
+		return fStatus = B_ENTRY_NOT_FOUND;
+	}
+
 	fWritable = writable;
 
 	if (fMimeType.Length() <= 0)
