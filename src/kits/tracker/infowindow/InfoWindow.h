@@ -78,6 +78,9 @@ private:
 	static BRect InfoWindowRect();
 	static int32 CalcSize(void*);
 
+	void _WatchLinkTargetDirectory();
+	void _LinkTargetChanged();
+
 	Model* fModel;
 	volatile bool fStopCalc;
 	int32 fIndex;
@@ -89,6 +92,8 @@ private:
 	HeaderView* fHeaderView;
 	BFilePanel* fFilePanel;
 	bool fFilePanelOpen;
+	node_ref fLinkTargetDirectory;
+		// for a symlink, the folder its target is (or would be) in
 
 	typedef BWindow _inherited;
 };
