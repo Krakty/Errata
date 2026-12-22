@@ -164,6 +164,7 @@ public:
 	virtual	void				ScreenRemoved(Screen* screen) {}
 	virtual	void				ScreenAdded(Screen* screen) {}
 	virtual	void				ScreenChanged(Screen* screen);
+	virtual	void				DisplaysChanged(Screen* screen);
 	virtual	bool				ReleaseScreen(Screen* screen) { return false; }
 
 	// Workspace methods
@@ -260,6 +261,7 @@ public:
 			void				Redraw();
 			void				RedrawBackground();
 			void				WindowShapesChanged();
+			void				RoundedCornersChanged();
 
 			bool				ReloadDecor(DecorAddOn* oldDecor);
 
@@ -347,7 +349,7 @@ private:
 			void				_ResumeDirectFrameBufferAccess();
 
 			void				_ScreenChanged(Screen* screen);
-			void				_SetCurrentWorkspaceConfiguration();
+			uint32				_SetCurrentWorkspaceConfiguration();
 			void				_SetWorkspace(int32 index,
 									bool moveFocusWindow = false);
 

@@ -27,6 +27,7 @@
 #include <StackOrHeapArray.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
+#include <util/Vector.h>
 #include <util/DoublyLinkedList.h>
 #include <util/MultiHashTable.h>
 
@@ -838,25 +839,27 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	if (mtu < (uint32)headersLength + sizeof(ip6_frag) + 8)
 		return EMSGSIZE;
 
-	// TODO: this is rather inefficient
-	net_buffer* headerBuffer = gBufferModule->clone(buffer, false);
-	if (headerBuffer == NULL)
+	// The headers go in front of every fragment; each fragment gets its own
+	// copy, as the fragments may still be queued when the next one is made.
+	BStackOrHeapArray<uint8, 128> headers(headersLength);
+	if (!headers.IsValid())
 		return B_NO_MEMORY;
-
-	status = gBufferModule->remove_trailer(headerBuffer, bytesLeft);
+	status = gBufferModule->read(buffer, 0, headers, headersLength);
 	if (status != B_OK)
 		return status;
 
-	BStackOrHeapArray<uint8, 128> data(bytesLeft);
-	if (!data.IsValid())
-		return B_NO_MEMORY;
-	status = gBufferModule->read(buffer, headersLength, data, bytesLeft);
+	ip6_frag fragmentHeader;
+	fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
+	fragmentHeader.ip6f_reserved = 0;
+	// one identification for all fragments of the packet [RFC 8200 4.5]
+	fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
+
+	ip6_hdr* header = (ip6_hdr*)(uint8*)headers;
+	header->ip6_nxt = IPPROTO_FRAGMENT;
+
+	status = gBufferModule->remove_header(buffer, headersLength);
 	if (status != B_OK)
 		return status;
-
-	// TODO (from ipv4): we need to make sure all header space is contiguous or
-	// use another construct.
-	NetBufferHeaderReader<IPv6Header> bufferHeader(headerBuffer);
 
 	// Adapt MTU to be a multiple of 8 (fragment offsets can only be specified
 	// this way)
@@ -870,48 +873,31 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 		bytesLeft -= fragmentLength;
 		bool lastFragment = bytesLeft == 0;
 
-		bufferHeader->header.ip6_nxt = IPPROTO_FRAGMENT;
-		bufferHeader->header.ip6_plen
-			= htons(fragmentLength + extensionHeadersLength);
-		bufferHeader.Sync();
-
-		ip6_frag fragmentHeader;
-		fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
-		fragmentHeader.ip6f_reserved = 0;
+		header->ip6_plen = htons(fragmentLength + extensionHeadersLength);
 		fragmentHeader.ip6f_offlg = htons(fragmentOffset) & IP6F_OFF_MASK;
 		if (!lastFragment)
 			fragmentHeader.ip6f_offlg |= IP6F_MORE_FRAG;
-		fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
 
 		TRACE("  send fragment of %" B_PRIu32 " bytes (%" B_PRIu32
 			" bytes left)", fragmentLength, bytesLeft);
 
-		net_buffer* fragmentBuffer;
+		// The last fragment is what is left of the buffer.
+		net_buffer* fragmentBuffer = buffer;
 		if (!lastFragment)
-			fragmentBuffer = gBufferModule->clone(headerBuffer, false);
-		else
-			fragmentBuffer = buffer;
-
+			fragmentBuffer = gBufferModule->split(buffer, fragmentLength);
 		if (fragmentBuffer == NULL) {
 			status = B_NO_MEMORY;
 			break;
 		}
 
-		// copy data to fragment
-		do {
-			status = gBufferModule->append(
-				fragmentBuffer, &fragmentHeader, sizeof(ip6_frag));
-			if (status != B_OK)
-				break;
-
-			status = gBufferModule->append(
-				fragmentBuffer, &data[fragmentOffset], fragmentLength);
-			if (status != B_OK)
-				break;
-
-			// send fragment
+		status = gBufferModule->prepend(fragmentBuffer, &fragmentHeader,
+			sizeof(ip6_frag));
+		if (status == B_OK) {
+			status = gBufferModule->prepend(fragmentBuffer, headers,
+				headersLength);
+		}
+		if (status == B_OK)
 			status = sDatalinkModule->send_routed_data(route, fragmentBuffer);
-		} while (false);
 
 		if (lastFragment) {
 			// we don't own the last buffer, so we don't have to free it
@@ -926,7 +912,6 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 		fragmentOffset += fragmentLength;
 	}
 
-	gBufferModule->free(headerBuffer);
 	return status;
 }
 
@@ -939,13 +924,16 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 	if (module->deliver_data == NULL)
 		return false;
 
-	MutexLocker _(sMulticastGroupsLock);
-
 	sockaddr_in6* multicastAddr = (sockaddr_in6*)buffer->destination;
 
 	uint32 index = buffer->index;
 	if (buffer->interface_address != NULL)
 		index = buffer->interface_address->interface->index;
+
+	net_socket* socketToRelease = NULL;
+	Vector<net_socket*> socketsToRelease;
+
+	MutexLocker locker(sMulticastGroupsLock);
 
 	MulticastState::ValueIterator it = sMulticastState->Lookup(std::make_pair(
 		&multicastAddr->sin6_addr, index));
@@ -965,11 +953,26 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 
 		if (state->FilterAccepts(buffer)) {
 			net_protocol* protocol = ipProtocol;
-			if (protocol->module != module) {
+			net_socket* socket = ipProtocol->socket;
+			int32 releaseIndex = -1;
+
+			if (socketToRelease != NULL) {
+				releaseIndex = socketsToRelease.Count();
+				if (socketsToRelease.Add((net_socket*)NULL) != B_OK)
+					continue;
+			}
+
+			// make sure the socket isn't being destroyed
+			if (!sSocketModule->acquire_socket(socket)) {
+				protocol = NULL;
+				socket = NULL;
+			}
+
+			if (protocol != NULL && protocol->module != module) {
 				// as multicast filters are installed with an IPv6 protocol
 				// reference, we need to go and find the appropriate instance
 				// related to the 'receiving protocol' with module 'module'.
-				protocol = ipProtocol->socket->first_protocol;
+				protocol = socket->first_protocol;
 
 				while (protocol != NULL && protocol->module != module)
 					protocol = protocol->next;
@@ -979,7 +982,24 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 				module->deliver_data(protocol, buffer);
 				count++;
 			}
+
+			if (socket != NULL) {
+				if (socketToRelease == NULL)
+					socketToRelease = socket;
+				else
+					socketsToRelease[releaseIndex] = socket;
+			}
 		}
+	}
+
+	// We must release sockets without the multicast lock held.
+	locker.Unlock();
+
+	if (socketToRelease != NULL)
+		sSocketModule->release_socket(socketToRelease);
+	for (int32 i = 0; i < socketsToRelease.Count(); i++) {
+		if (socketsToRelease[i] != NULL)
+			sSocketModule->release_socket(socketsToRelease[i]);
 	}
 
 	return count > 0;
@@ -1408,8 +1428,16 @@ ipv6_close(net_protocol* _protocol)
 
 
 status_t
-ipv6_free(net_protocol* protocol)
+ipv6_free(net_protocol* _protocol)
 {
+	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+
+	// Leave the socket's multicast groups now. The protocols above this one
+	// are uninitialized first, and deliver_multicast() would reach them
+	// through a group that is still registered.
+	MulticastGroupsLocker _;
+	protocol->multicast_filter.ClearStates();
+
 	return B_OK;
 }
 
