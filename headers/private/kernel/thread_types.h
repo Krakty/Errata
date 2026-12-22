@@ -488,6 +488,10 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	char			*executable_path;
 		// normalized path of the executable, NULL if unknown; for the OOM
 		// killer, which can't look at images. Protected by fLock.
+	dev_t			executable_device;	// protected by fLock
+	ino_t			executable_node;	// protected by fLock
+		// the file the team was loaded from or last exec()ed; a fork
+		// inherits it
 	ThreadDeathEntryList	dead_threads;
 
 	// protected by the team's fLock

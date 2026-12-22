@@ -18,6 +18,7 @@
 #include <MessagingServiceDefs.h>
 #include <team.h>
 #include <thread.h>
+#include <vfs.h>
 
 #include "MessagingService.h"
 
@@ -301,53 +302,44 @@ MessagingService::Unlock()
 
 
 
-/*!	Returns the ID of the parent of \a team, and whether the first argument
-	(the path) of \a team is one of the given \a paths.
+/*!	Returns the parent of \a team, and whether \a team runs the file at
+	\a path: the kernel records the file a team was loaded from or exec()ed,
+	whatever argv[0] the team was given.
 */
 static team_id
-team_parent_and_path(Team* team, const char* const* paths, bool& pathMatches)
+team_parent_and_executable(Team* team, const char* path, bool& matches)
 {
+	matches = false;
+
+	struct stat st;
+	bool found = vfs_read_stat(-1, path, true, &st, true) == B_OK;
+
 	team->LockTeamAndParent(false);
 	team_id parent = team->parent != NULL ? team->parent->id : -1;
-
-	char path[B_PATH_NAME_LENGTH];
-	strlcpy(path, team->Args(), sizeof(path));
+	if (found && team->executable_device == st.st_dev
+		&& team->executable_node == st.st_ino) {
+		matches = true;
+	}
 	team->UnlockTeamAndParent();
 
-	char* space = strchr(path, ' ');
-	if (space != NULL)
-		*space = '\0';
-
-	pathMatches = false;
-	for (int32 i = 0; paths[i] != NULL; i++) {
-		if (strcmp(path, paths[i]) == 0)
-			pathMatches = true;
-	}
 	return parent;
 }
 
 
 /*!	Whether the current team is the registrar that the system launch_daemon
 	started: only that one may serve the kernel's messages, which include
-	every node monitor and system notification. Its binary must be the one
-	in the (read-only) system package, and its parent the launch_daemon the
-	kernel started.
+	every node monitor and system notification. It must run the registrar
+	binary of the (read-only) system package, and its parent must run the
+	launch_daemon binary and be a child of the kernel.
 */
 static bool
 is_registrar_team()
 {
-	static const char* const kRegistrarPaths[] = {
-		"/boot/system/servers/registrar", "/system/servers/registrar", NULL
-	};
-	static const char* const kLaunchDaemonPaths[] = {
-		"/boot/system/servers/launch_daemon",
-		"/system/servers/launch_daemon", NULL
-	};
-
-	bool pathMatches;
-	team_id parentID = team_parent_and_path(thread_get_current_thread()->team,
-		kRegistrarPaths, pathMatches);
-	if (!pathMatches || parentID < 0)
+	bool matches;
+	team_id parentID = team_parent_and_executable(
+		thread_get_current_thread()->team, "/boot/system/servers/registrar",
+		matches);
+	if (!matches || parentID < 0)
 		return false;
 
 	Team* parent = Team::Get(parentID);
@@ -355,10 +347,11 @@ is_registrar_team()
 		return false;
 	BReference<Team> parentReference(parent, true);
 
-	team_id grandParentID = team_parent_and_path(parent, kLaunchDaemonPaths,
-		pathMatches);
-	return pathMatches && grandParentID == team_get_kernel_team_id();
+	team_id grandParentID = team_parent_and_executable(parent,
+		"/boot/system/servers/launch_daemon", matches);
+	return matches && grandParentID == team_get_kernel_team_id();
 }
+
 
 status_t
 MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
