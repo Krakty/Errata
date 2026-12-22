@@ -22,6 +22,11 @@ SimpleTest minimized_stack_activate_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest tabless_window_border_test :
+	tabless_window_border_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test
