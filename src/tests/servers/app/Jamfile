@@ -27,6 +27,11 @@ SimpleTest tabless_window_border_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest screenshot_drag_bitmap_test :
+	screenshot_drag_bitmap_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test

@@ -1411,7 +1411,8 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
 		bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
 
 	if (drawCursor) {
-		ServerCursorReference cursorRef = fGraphicsCard->Cursor();
+		ServerCursorReference cursorRef = fGraphicsCard->CursorAndDragBitmap();
+			// with the bitmap being dragged, if there is one
 		ServerCursor* cursor = cursorRef.Get();
 		if (!cursor)
 			return result;
