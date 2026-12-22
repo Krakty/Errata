@@ -258,6 +258,48 @@ do_io(void* cookie, IOOperation* operation)
 }
 
 
+// Serialize the flush with data requests using the shared command buffer.
+static status_t
+virtio_block_flush(virtio_block_driver_info* info)
+{
+	if ((info->features & VIRTIO_BLK_F_FLUSH) == 0)
+		return B_NOT_SUPPORTED;
+
+	MutexLocker locker(&info->lock);
+	virtio_blk_outhdr* header = (virtio_blk_outhdr*)info->bufferAddr;
+	header->type = VIRTIO_BLK_T_FLUSH;
+	header->sector = 0;
+	header->ioprio = 1;
+
+	uint8* ack = (uint8*)info->bufferAddr + sizeof(*header);
+	*ack = 0xff;
+	physical_entry entries[2];
+	entries[0].address = info->bufferPhysAddr;
+	entries[0].size = sizeof(*header);
+	entries[1].address = info->bufferPhysAddr + sizeof(*header);
+	entries[1].size = sizeof(*ack);
+
+	atomic_add(&info->currentRequest, 1);
+	ConditionVariableEntry entry;
+	info->interruptCondition.Add(&entry);
+	status_t status = info->virtio->queue_request_v(info->virtio_queue,
+		entries, 1, 1, (void*)(addr_t)info->currentRequest);
+	if (status == B_OK)
+		status = entry.Wait(B_RELATIVE_TIMEOUT, 10 * 1000 * 1000);
+	if (status != B_OK)
+		return B_IO_ERROR;
+
+	switch (*ack) {
+		case VIRTIO_BLK_S_OK:
+			return B_OK;
+		case VIRTIO_BLK_S_UNSUPP:
+			return B_NOT_SUPPORTED;
+		default:
+			return B_IO_ERROR;
+	}
+}
+
+
 //	#pragma mark - device module API
 
 
@@ -470,8 +512,8 @@ virtio_block_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return user_memcpy(buffer, &iconData, sizeof(device_icon));
 		}
 
-		/*case B_FLUSH_DRIVE_CACHE:
-			return synchronize_cache(info);*/
+		case B_FLUSH_DRIVE_CACHE:
+			return virtio_block_flush(info);
 	}
 
 	return B_DEV_INVALID_IOCTL;
