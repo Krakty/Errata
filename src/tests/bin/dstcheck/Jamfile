@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests bin dstcheck ;
+
+UsePrivateSystemHeaders ;
+UsePrivateHeaders kernel ;
+
+SimpleTest DstCheckGMTTest :
+	DstCheckGMTTest.cpp
+	: be [ TargetLibsupc++ ]
+;

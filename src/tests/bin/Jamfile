@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests bin ;
+
+SubInclude HAIKU_TOP src tests bin dstcheck ;
