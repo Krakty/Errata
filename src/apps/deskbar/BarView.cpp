@@ -112,6 +112,13 @@ BarViewMessageFilter::Filter(BMessage* message, BHandler** target)
 
 		switch (message->what) {
 			case B_MOUSE_DOWN:
+				// A drag ends with the buttons going up, so a click is never
+				// part of one. Forget what is left of an earlier drag that
+				// ended in a menu without reaching a target (dropped on the
+				// leaf or next to an item), or the menu opened by this click
+				// would still be set up for dropping: all items disabled.
+				if (dragMessage == NULL)
+					fBarView->DragStop(true);
 				fBarView->MouseDown(where);
 				break;
 
