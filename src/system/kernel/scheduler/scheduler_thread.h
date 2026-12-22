@@ -80,6 +80,9 @@ public:
 
 	inline	void		UpdateActivity(bigtime_t active);
 
+	inline	void		StartsWaiting()	{ fWaitingSince = system_time(); }
+	inline	bigtime_t	WaitingSince() const	{ return fWaitingSince; }
+
 	inline	bool		IsEnqueued() const	{ return fEnqueued; }
 	inline	void		SetDequeued()	{ fEnqueued = false; }
 
@@ -111,6 +114,12 @@ private:
 
 			bigtime_t	fWentSleep;
 			bigtime_t	fWentSleepActive;
+
+			// When the thread last became ready or used up a quantum: since
+			// then it has been waiting for its turn (see
+			// CPUEntry::ChooseNextThread()). Being preempted before the
+			// quantum is over does not change it.
+			bigtime_t	fWaitingSince;
 
 			bool		fEnqueued;
 			bool		fReady;

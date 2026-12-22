@@ -53,6 +53,7 @@ scheduler_mode_operations* gCurrentMode;
 bool gSingleCore;
 bool gTrackCoreLoad;
 bool gBurstScheduling;
+bool gStarvationGuard;
 bool gTrackCPULoad;
 
 }	// namespace Scheduler
@@ -194,6 +195,7 @@ scheduler_enqueue_in_run_queue(Thread *thread)
 	if (threadData->ShouldCancelPenalty())
 		threadData->CancelPenalty();
 
+	threadData->StartsWaiting();
 	enqueue(thread, true);
 }
 
@@ -435,12 +437,17 @@ reschedule(int32 nextState)
 						" %ld\n", oldThread->id,
 						oldThreadData->GetEffectivePriority());
 					putOldThreadAtBack = true;
+					oldThreadData->StartsWaiting();
 				} else {
 					TRACE("putting thread %ld back in run queue priority ="
 						" %ld\n", oldThread->id,
 						oldThreadData->GetEffectivePriority());
 					putOldThreadAtBack = false;
 				}
+			} else if (!oldThreadData->IsIdle()) {
+				// It is moved to a CPU of its mask below, and has not been
+				// waiting for that one.
+				oldThreadData->StartsWaiting();
 			}
 
 			break;
@@ -916,6 +923,14 @@ scheduler_init()
 	gBurstScheduling = get_safemode_boolean("scheduler_burst", true);
 	dprintf("scheduler: burst-based priority penalty %s\n",
 		gBurstScheduling ? "on" : "off");
+
+	// "scheduler_starvation_guard false" brings back strict priorities:
+	// a ready thread then waits for as long as its core has threads of a
+	// higher effective priority to run
+	gStarvationGuard = get_safemode_boolean("scheduler_starvation_guard",
+		true);
+	dprintf("scheduler: starvation guard %s\n",
+		gStarvationGuard ? "on" : "off");
 
 	scheduler_set_operation_mode(SCHEDULER_MODE_LOW_LATENCY);
 

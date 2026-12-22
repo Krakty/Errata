@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers scheduler ;
+
+UsePrivateKernelHeaders ;
+
+# For scheduler_starvation_test (src/tests/system/kernel): install it as
+# add-ons/kernel/drivers/bin/scheduler_pin_test in a non-packaged directory,
+# with a link to it in add-ons/kernel/drivers/dev/misc.
+KernelAddon scheduler_pin_test :
+	scheduler_pin_test.cpp
+;
