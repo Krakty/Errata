@@ -22,5 +22,5 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src libs linprog ] ;
 SimpleTest LayoutOptimizerSizeTest :
 	LayoutOptimizerSizeTest.cpp
 	:
-	be alm [ TargetLibsupc++ ] [ TargetLibstdc++ ]
+	be libalm.so [ TargetLibsupc++ ] [ TargetLibstdc++ ]
 ;
