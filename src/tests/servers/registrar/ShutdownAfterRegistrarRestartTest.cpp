@@ -36,6 +36,9 @@
 #include <unistd.h>
 
 
+extern char** environ;
+
+
 static const char* kBlockerSignature
 	= "application/x-vnd.RenkuOS-shutdown-blocker";
 

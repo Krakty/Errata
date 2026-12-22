@@ -27,6 +27,9 @@
 #include <unistd.h>
 
 
+extern char** environ;
+
+
 static int sResult = 1;
 static const char* sSelf;
 

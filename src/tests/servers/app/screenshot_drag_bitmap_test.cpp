@@ -75,7 +75,8 @@ public:
 			// time for the pointer to move
 
 		BBitmap* screenshot = NULL;
-		BScreen(Window()).GetBitmap(&screenshot, true);
+		BScreen screen(Window());
+		screen.GetBitmap(&screenshot, true);
 		int red = screenshot != NULL
 			? count_red(screenshot, screenWhere + BPoint(24, 24)) : 0;
 		delete screenshot;
