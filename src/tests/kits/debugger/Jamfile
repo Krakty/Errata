@@ -20,3 +20,12 @@ ObjectCcFlags DwarfSample5.c : -gdwarf-5 -O0 ;
 
 SimpleTest DebuggerDwarf4Sample : DwarfSample4.c ;
 SimpleTest DebuggerDwarf5Sample : DwarfSample5.c ;
+UsePrivateHeaders shared ;
+UsePrivateHeaders [ FDirName debugger util ] ;
+UsePrivateSystemHeaders ;
+
+SimpleTest DebuggerWorkerTwoDependenciesTest :
+	WorkerTwoDependenciesTest.cpp
+	:
+	libdebugger.so be [ TargetLibstdc++ ]
+;
