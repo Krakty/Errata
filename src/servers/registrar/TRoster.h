@@ -109,6 +109,7 @@ private:
 
 			status_t		_LoadRosterSettings(const char* path = NULL);
 			status_t		_SaveRosterSettings(const char* path = NULL);
+			void			_RecentListsChanged();
 	static	const char*		kDefaultRosterSettingsFile;
 
 private:

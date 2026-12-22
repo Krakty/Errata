@@ -312,6 +312,10 @@ BPackageRoster::StartWatching(const BMessenger& target, uint32 eventMask)
 		return (status_t)error;
 	}
 
+	// a restarted registrar has to get it again
+	BRoster::Private::RememberSubscription(BRoster::Private::kRegistrar,
+		request);
+
 	return B_OK;
 #else
 	return B_NOT_SUPPORTED;
@@ -326,6 +330,9 @@ BPackageRoster::StopWatching(const BMessenger& target)
 // tools.
 #if defined(__HAIKU__) && !defined(HAIKU_HOST_PLATFORM_HAIKU)
 	// compose the registrar request
+	BRoster::Private::ForgetSubscription(
+		::BPrivate::B_REG_PACKAGE_START_WATCHING, target);
+
 	BMessage request(::BPrivate::B_REG_PACKAGE_STOP_WATCHING);
 	status_t error = request.AddMessenger("target", target);
 	if (error  != B_OK)

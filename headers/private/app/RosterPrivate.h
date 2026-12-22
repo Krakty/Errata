@@ -69,7 +69,29 @@ class BRoster::Private {
 
 		void Reconnect();
 			// after a registrar restart: find the new registrar, and
-			// register the roster watchers again
+			// send the remembered subscriptions to it again
+
+		// Requests to the registrar that subscribe to something (watching
+		// the roster, the MIME database, a clipboard, packages), which a
+		// restarted registrar has to get again.
+		enum {
+			kRegistrar = 0,
+			kMimeManager,
+			kClipboardHandler
+		};
+		static void RememberSubscription(uint32 destination,
+					const BMessage& request);
+		static void ForgetSubscription(uint32 startWhat,
+					const BMessenger& target, const char* name = NULL);
+
+		static const BMessenger& RegistrarMessenger(const BRoster* roster);
+			// the roster's registrar messenger, looked up again if the
+			// registrar it pointed to is gone (it was restarted)
+
+		status_t ReAddApplication(const char* signature,
+					const entry_ref* ref, uint32 flags, team_id team,
+					thread_id thread, port_id port) const;
+			// registers a running application with a restarted registrar
 
 		status_t RemoveApp(team_id team) const
 			{ return fRoster->_RemoveApp(team); }

@@ -639,7 +639,7 @@ BRoster::GetAppList(BList* teamIDList) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -674,7 +674,7 @@ BRoster::GetAppList(const char* signature, BList* teamIDList) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -703,7 +703,7 @@ BRoster::GetAppInfo(const char* signature, app_info* info) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -729,7 +729,7 @@ BRoster::GetAppInfo(entry_ref* ref, app_info* info) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -755,7 +755,7 @@ BRoster::GetRunningAppInfo(team_id team, app_info* info) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -778,7 +778,7 @@ BRoster::GetActiveAppInfo(app_info* info) const
 	BMessage request(B_REG_GET_APP_INFO);
 	// send the request
 	BMessage reply;
-	status_t error = fMessenger.SendMessage(&request, &reply);
+	status_t error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 	// evaluate the reply
 	if (error == B_OK) {
 		if (reply.what == B_REG_SUCCESS)
@@ -837,7 +837,7 @@ BRoster::Broadcast(BMessage* message, BMessenger replyTo) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -848,33 +848,67 @@ BRoster::Broadcast(BMessage* message, BMessenger replyTo) const
 }
 
 
-// The roster watchers of this team, to register them again with a
-// restarted registrar.
-struct RosterWatcher {
-	BMessenger	target;
-	uint32		events;
+// The subscriptions of this team (watchers of the roster, the MIME
+// database, clipboards and packages), to send them again to a restarted
+// registrar.
+struct RegistrarSubscription {
+	uint32		destination;
+	BMessage	request;
 };
-static BObjectList<RosterWatcher, true> sRosterWatchers(4);
-static BLocker sRosterWatchersLock("roster watchers");
+static BObjectList<RegistrarSubscription, true> sSubscriptions(4);
+static BLocker sSubscriptionsLock("registrar subscriptions");
 
 
-static void
-remember_roster_watcher(const BMessenger& target, uint32 events, bool add)
+static bool
+is_same_subscription(const BMessage& request, uint32 startWhat,
+	const BMessenger& target, const char* name)
 {
-	BAutolock locker(sRosterWatchersLock);
-	for (int32 i = sRosterWatchers.CountItems() - 1; i >= 0; i--) {
-		if (sRosterWatchers.ItemAt(i)->target == target)
-			delete sRosterWatchers.RemoveItemAt(i);
+	BMessenger requestTarget;
+	if (request.what != startWhat
+		|| request.FindMessenger("target", &requestTarget) != B_OK
+		|| requestTarget != target) {
+		return false;
 	}
-	if (!add)
+	const char* requestName = request.GetString("name", NULL);
+	if (name == NULL || requestName == NULL)
+		return name == requestName;
+	return strcmp(name, requestName) == 0;
+}
+
+
+/*static*/ void
+BRoster::Private::ForgetSubscription(uint32 startWhat,
+	const BMessenger& target, const char* name)
+{
+	BAutolock locker(sSubscriptionsLock);
+	for (int32 i = sSubscriptions.CountItems() - 1; i >= 0; i--) {
+		if (is_same_subscription(sSubscriptions.ItemAt(i)->request, startWhat,
+				target, name)) {
+			delete sSubscriptions.RemoveItemAt(i);
+		}
+	}
+}
+
+
+/*static*/ void
+BRoster::Private::RememberSubscription(uint32 destination,
+	const BMessage& request)
+{
+	BMessenger target;
+	request.FindMessenger("target", &target);
+	ForgetSubscription(request.what, target,
+		request.GetString("name", NULL));
+
+	RegistrarSubscription* subscription
+		= new(std::nothrow) RegistrarSubscription;
+	if (subscription == NULL)
 		return;
-	RosterWatcher* watcher = new(std::nothrow) RosterWatcher;
-	if (watcher == NULL)
-		return;
-	watcher->target = target;
-	watcher->events = events;
-	if (!sRosterWatchers.AddItem(watcher))
-		delete watcher;
+	subscription->destination = destination;
+	subscription->request = request;
+
+	BAutolock locker(sSubscriptionsLock);
+	if (!sSubscriptions.AddItem(subscription))
+		delete subscription;
 }
 
 
@@ -892,7 +926,7 @@ BRoster::StartWatching(BMessenger target, uint32 eventMask) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -900,7 +934,7 @@ BRoster::StartWatching(BMessenger target, uint32 eventMask) const
 		error = B_ERROR;
 
 	if (error == B_OK)
-		remember_roster_watcher(target, eventMask, true);
+		Private::RememberSubscription(Private::kRegistrar, request);
 
 	return error;
 }
@@ -918,14 +952,14 @@ BRoster::StopWatching(BMessenger target) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
 		&& reply.FindInt32("error", &error) != B_OK)
 		error = B_ERROR;
 
-	remember_roster_watcher(target, 0, false);
+	Private::ForgetSubscription(B_REG_START_WATCHING, target);
 
 	return error;
 }
@@ -1100,7 +1134,7 @@ BRoster::GetRecentDocuments(BMessage* refList, int32 maxCount,
 	if (error == B_OK && signature)
 		error = message.AddString("app sig", signature);
 
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (error == B_OK) {
 		error = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1148,7 +1182,7 @@ BRoster::GetRecentDocuments(BMessage* refList, int32 maxCount,
 	if (error == B_OK && signature)
 		error = message.AddString("app sig", signature);
 
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (error == B_OK) {
 		error = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1190,7 +1224,7 @@ BRoster::GetRecentFolders(BMessage* refList, int32 maxCount,
 	if (error == B_OK && signature)
 		error = message.AddString("app sig", signature);
 
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (error == B_OK) {
 		error = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1229,7 +1263,7 @@ BRoster::GetRecentApps(BMessage* refList, int32 maxCount) const
 		message.what = B_REG_GET_RECENT_APPS;
 		err = message.AddInt32("max count", maxCount);
 	}
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (!err) {
 		err = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1278,7 +1312,7 @@ BRoster::AddToRecentDocuments(const entry_ref* document,
 		error = message.AddString("app sig", signature != NULL
 			? signature : callingApplicationSignature);
 	}
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (error == B_OK) {
 		error = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1325,7 +1359,7 @@ BRoster::AddToRecentFolders(const entry_ref* folder,
 		error = message.AddString("app sig",
 			signature != NULL ? signature : callingApplicationSignature);
 	}
-	fMessenger.SendMessage(&message, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&message, &reply);
 	if (error == B_OK) {
 		error = reply.what == B_REG_RESULT
 			? (status_t)B_OK : (status_t)B_BAD_REPLY;
@@ -1382,7 +1416,7 @@ BRoster::_ShutDown(bool reboot, bool confirm, bool synchronous)
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1413,7 +1447,7 @@ BRoster::_IsShutDownInProgress(bool* inProgress)
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -1506,7 +1540,7 @@ BRoster::_AddApplication(const char* signature, const entry_ref* ref,
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK) {
@@ -1568,7 +1602,7 @@ BRoster::_SetSignature(team_id team, const char* signature) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1623,7 +1657,7 @@ BRoster::_SetThreadAndTeam(uint32 entryToken, thread_id thread,
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1673,7 +1707,7 @@ BRoster::_CompleteRegistration(team_id team, thread_id thread,
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1722,7 +1756,7 @@ BRoster::_IsAppRegistered(const entry_ref* ref, team_id team,
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	bool isRegistered = false;
@@ -1784,7 +1818,7 @@ BRoster::_RemovePreRegApp(uint32 entryToken) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1822,7 +1856,7 @@ BRoster::_RemoveApp(team_id team) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	if (error == B_OK && reply.what != B_REG_SUCCESS
@@ -1869,7 +1903,7 @@ BRoster::_UpdateActiveApp(team_id team) const
 		return status;
 
 	// send the request
-	return fMessenger.SendMessage(&request);
+	return Private::RegistrarMessenger(this).SendMessage(&request);
 }
 
 
@@ -2868,7 +2902,7 @@ BRoster::_AddToRecentApps(const char* signature) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	status_t result;
@@ -2894,7 +2928,7 @@ BRoster::_ClearRecentDocuments() const
 {
 	BMessage request(B_REG_CLEAR_RECENT_DOCUMENTS);
 	BMessage reply;
-	fMessenger.SendMessage(&request, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 }
 
 
@@ -2904,7 +2938,7 @@ BRoster::_ClearRecentFolders() const
 {
 	BMessage request(B_REG_CLEAR_RECENT_FOLDERS);
 	BMessage reply;
-	fMessenger.SendMessage(&request, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 }
 
 
@@ -2914,7 +2948,7 @@ BRoster::_ClearRecentApps() const
 {
 	BMessage request(B_REG_CLEAR_RECENT_APPS);
 	BMessage reply;
-	fMessenger.SendMessage(&request, &reply);
+	Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 }
 
 
@@ -2938,7 +2972,7 @@ BRoster::_LoadRecentLists(const char* filename) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	status_t result;
@@ -2975,7 +3009,7 @@ BRoster::_SaveRecentLists(const char* filename) const
 	// send the request
 	BMessage reply;
 	if (error == B_OK)
-		error = fMessenger.SendMessage(&request, &reply);
+		error = Private::RegistrarMessenger(this).SendMessage(&request, &reply);
 
 	// evaluate the reply
 	status_t result;
@@ -3003,13 +3037,60 @@ BRoster::Private::Reconnect()
 	fRoster->fMimeMessenger = BMessenger();
 	atomic_set(&fRoster->fMimeMessengerInitOnce, INIT_ONCE_UNINITIALIZED);
 
-	BAutolock locker(sRosterWatchersLock);
-	for (int32 i = 0; i < sRosterWatchers.CountItems(); i++) {
-		RosterWatcher* watcher = sRosterWatchers.ItemAt(i);
-		BMessage request(B_REG_START_WATCHING);
-		request.AddMessenger("target", watcher->target);
-		request.AddInt32("events", (int32)watcher->events);
-		BMessage reply;
-		fRoster->fMessenger.SendMessage(&request, &reply);
+	BMessenger clipboardHandler;
+	BMessage request(B_REG_GET_CLIPBOARD_MESSENGER);
+	BMessage reply;
+	if (fRoster->fMessenger.SendMessage(&request, &reply) == B_OK)
+		reply.FindMessenger("messenger", &clipboardHandler);
+
+	BAutolock locker(sSubscriptionsLock);
+	for (int32 i = 0; i < sSubscriptions.CountItems(); i++) {
+		RegistrarSubscription* subscription = sSubscriptions.ItemAt(i);
+		switch (subscription->destination) {
+			case kRegistrar:
+				fRoster->fMessenger.SendMessage(&subscription->request,
+					&reply);
+				break;
+			case kMimeManager:
+				SendTo(&subscription->request, &reply, true);
+				break;
+			case kClipboardHandler:
+			{
+				// the clipboard has to exist before it can be watched
+				BMessage addClipboard(B_REG_ADD_CLIPBOARD);
+				addClipboard.AddString("name",
+					subscription->request.GetString("name", "system"));
+				clipboardHandler.SendMessage(&addClipboard, &reply);
+				clipboardHandler.SendMessage(&subscription->request, &reply);
+				break;
+			}
+		}
 	}
+}
+
+
+status_t
+BRoster::Private::ReAddApplication(const char* signature,
+	const entry_ref* ref, uint32 flags, team_id team, thread_id thread,
+	port_id port) const
+{
+	BMessage request(B_REG_ADD_APP);
+	request.AddString("signature", signature);
+	if (ref != NULL)
+		request.AddRef("ref", ref);
+	request.AddInt32("flags", (int32)flags);
+	request.AddInt32("team", team);
+	request.AddInt32("thread", thread);
+	request.AddInt32("port", port);
+	request.AddBool("full_registration", true);
+	request.AddBool("registrar restarted", true);
+		// the application didn't just start: no recent apps entry
+
+	BMessage reply;
+	status_t error = fRoster->fMessenger.SendMessage(&request, &reply);
+	if (error == B_OK && reply.what != B_REG_SUCCESS
+		&& reply.FindInt32("error", &error) != B_OK) {
+		error = B_ERROR;
+	}
+	return error;
 }

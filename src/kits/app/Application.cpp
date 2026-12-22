@@ -803,8 +803,8 @@ register_with_restarted_registrar(const char* signature, port_id port,
 	if (fileInfo.SetTo(&file) == B_OK)
 		fileInfo.GetAppFlags(&appFlags);
 
-	status_t status = roster.AddApplication(signature, &ref, appFlags,
-		current_team(), thread, port, true, NULL, NULL);
+	status_t status = roster.ReAddApplication(signature, &ref, appFlags,
+		current_team(), thread, port);
 	if (status != B_OK && status != B_ALREADY_RUNNING) {
 		syslog(LOG_ERR, "%s: cannot register with the restarted registrar: "
 			"%s\n", signature, strerror(status));
