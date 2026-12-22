@@ -85,7 +85,9 @@ kernel_stack_depth_record(Thread* thread, size_t used)
 
 /*!	Called when \a thread is deleted. With KDEBUG init_thread_kernel_stack()
 	has filled the stack with 0xcc; what the thread has overwritten of that,
-	in interrupt handlers as well, is the most it ever used.
+	in interrupt handlers as well, is the most it ever used. (Up to the
+	deepest word that is not 0xcccccccc: a few bytes less are reported, if the
+	thread happened to store just that value at its deepest point.)
 */
 void
 kernel_stack_depth_thread_deleted(Thread* thread)
@@ -196,6 +198,11 @@ dump_stack_depth(int argc, char** argv)
 	}
 
 	if (argc == 2) {
+		// Without sRecordLock: the other CPUs are halted in the kernel
+		// debugger, possibly one of them with the lock held, in
+		// kernel_stack_depth_record(). That one completes its record when
+		// the system continues, which is as good as a record made after the
+		// reset.
 		gKernelStackDepthMax = kReportThreshold;
 		sRecord.count = 0;
 		sRecord.used = 0;
