@@ -39,6 +39,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			HttpSession.cpp
 			HttpTime.cpp
 			NetServicesMisc.cpp
+			ProxyTunnelSocket.cpp
 			;
 
 		LinkAgainst <$(architecture)>libnetservices.a :

@@ -26,6 +26,7 @@ namespace Network {
 
 class BHttpFields;
 class HttpBuffer;
+struct HttpProxySettings;
 class HttpSerializer;
 
 
@@ -131,7 +132,8 @@ private:
 	struct Data;
 
 			bool				RewindBody() noexcept;
-			void				SerializeHeaderTo(HttpBuffer& buffer) const;
+			void				SerializeHeaderTo(HttpBuffer& buffer,
+									const HttpProxySettings* proxy = nullptr) const;
 
 			std::unique_ptr<Data> fData;
 };

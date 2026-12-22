@@ -11,6 +11,7 @@
 #include <ExclusiveBorrow.h>
 #include <Messenger.h>
 
+class BString;
 class BUrl;
 
 
@@ -47,6 +48,12 @@ public:
 	// Concurrency limits
 			void				SetMaxConnectionsPerHost(size_t maxConnections);
 			void				SetMaxHosts(size_t maxConnections);
+
+	// Proxy for the requests executed from now on
+			void				SetProxy(const BString& host, uint16 port);
+			void				SetProxy(const BString& host, uint16 port,
+									const BString& username, const BString& password);
+			void				ClearProxy();
 
 private:
 	struct Redirect;
