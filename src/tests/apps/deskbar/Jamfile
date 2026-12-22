@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps deskbar ;
+
+UsePrivateHeaders app interface ;
+
+SimpleTest DeskbarLaunchWhileAlertTest :
+	LaunchWhileAlertTest.cpp
+	: be [ TargetLibsupc++ ]
+;
