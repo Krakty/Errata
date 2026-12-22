@@ -46,4 +46,8 @@ SimpleTest ReplaceDialogDateTest :
 	ReplaceDialogDateTest.cpp
 
 	: be tracker localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+SimpleTest LockedFolderCreateTest :
+	LockedFolderCreateTest.cpp
+
+	: be [ TargetLibsupc++ ]
 ;

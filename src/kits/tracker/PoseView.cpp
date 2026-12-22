@@ -226,6 +226,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fSelectionList(new PoseList()),
 	fMimeTypesInSelectionCache(20),
 	fZombieList(new BObjectList<Model, true>(10)),
+	fLastZombieRetry(0),
 	fColumnList(new BObjectList<BColumn, true>(4)),
 	fBrokenLinks(new BObjectList<Model>(10)),
 	fCountView(NULL),
@@ -954,6 +955,18 @@ BPoseView::Pulse()
 
 	window->PulseTaskLoop();
 		// make sure task loop gets pulsed properly, if installed
+
+	// An entry whose folder was locked (BNode::Lock()) when it was created
+	// could not be read then (B_BUSY), and unlocking the folder sends no
+	// notification: retry such entries.
+	if (!fZombieList->IsEmpty() && system_time() - fLastZombieRetry > 500000) {
+		fLastZombieRetry = system_time();
+		for (int32 index = fZombieList->CountItems() - 1; index >= 0; index--) {
+			Model* zombie = fZombieList->ItemAt(index);
+			if (zombie->InitCheck() == B_BUSY)
+				ConvertZombieToPose(zombie, index);
+		}
+	}
 
 	// update item count view in window if necessary
 	UpdateCount();
