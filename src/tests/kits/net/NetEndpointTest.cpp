@@ -325,10 +325,16 @@ int32 testClient(void *)
 int
 main(int argc, const char* const* argv)
 {
+	// BNetEndpoint is part of the ABI: its size must never change. It is 208
+	// bytes on 32-bit x86 (the BeOS R5 layout) and 224 bytes with 64-bit
+	// pointers, the same members laid out for LP64 since the x86_64 port:
+	// BArchivable grows from 12 to 16 bytes, each BNetAddress from 52 to 56,
+	// and fTimeout is aligned to 8.
+	static const size_t kExpectedSize = sizeof(void*) == 4 ? 208 : 224;
 	BNetEndpoint dummy(SOCK_DGRAM);
-	if (sizeof(dummy) != 208) {
-		fprintf(stderr, "expected sizeof(netEndpoint) to be 208 - is %ld\n",
-			sizeof(dummy));
+	if (sizeof(dummy) != kExpectedSize) {
+		fprintf(stderr, "expected sizeof(BNetEndpoint) to be %zu - is %zu\n",
+			kExpectedSize, sizeof(dummy));
 		exit(1);
 	}
 	dummy.Close();

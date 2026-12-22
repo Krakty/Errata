@@ -69,6 +69,7 @@
 #include "vfs_tracing.h"
 #include "Vnode.h"
 #include "../cache/vnode_store.h"
+#include "../vm/ModifiedPageQueue.h"
 
 
 //#define TRACE_VFS
@@ -1039,6 +1040,26 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// vnode's ref count negative.
 	vnode->ref_count = -1;
 
+	if (vnode->IsRemoved() && vnode->cache != NULL) {
+		// The file's data is gone with it, so are its modified pages: drop
+		// them now. Left to the file system's remove_vnode(), they count
+		// against the modified page quota until then, and the file system
+		// may first have to wait for a lock that a writer holds while it
+		// waits for that quota (BFS's journal lock, held by a write that
+		// grows a file): nobody would ever get on. No one else can get at
+		// the cache anymore: its areas and the file cache's users would have
+		// held references to the vnode.
+		VMCache* cache = vnode->cache;
+		cache->Lock();
+		cache->Discard(0, cache->virtual_end);
+		cache->Unlock();
+
+		ModifiedPageQueue* queue = cache->ModifiedQueue();
+		if (queue == NULL)
+			queue = vm_page_default_modified_queue();
+		queue->NotifyWriter();
+	}
+
 	if (!vnode->IsUnpublished()) {
 		if (vnode->IsRemoved())
 			FS_CALL(vnode, remove_vnode, reenter);
@@ -1224,6 +1245,17 @@ get_vnode(dev_t mountID, ino_t vnodeID, struct vnode** _vnode, bool canWait,
 restart:
 	struct vnode* vnode = lookup_vnode(mountID, vnodeID);
 
+	if (vnode != NULL && vnode->mount->unmounting && !reenter) {
+		// fs_unmount() has checked that the vnodes of the mount are unused
+		// and is tearing them down. Only its root is not busy meanwhile,
+		// and it must not get a new reference, which fs_unmount() could not
+		// drop anymore: someone with an entry_ref (like the package daemon
+		// for a packagefs it saw mounted) would make it outlive its mount.
+		// The file system itself may still get it while it unmounts.
+		rw_lock_read_unlock(&sVnodeLock);
+		return B_BUSY;
+	}
+
 	if (vnode != NULL && !vnode->IsBusy()) {
 		// Try to increment the vnode's reference count without locking.
 		// (We can't use atomic_add here, as if the vnode is unused,
@@ -1247,8 +1279,10 @@ restart:
 		nodeLocker.Unlock();
 		rw_lock_read_unlock(&sVnodeLock);
 		if (!canWait) {
-			dprintf("vnode %" B_PRIdDEV ":%" B_PRIdINO " is busy!\n",
-				mountID, vnodeID);
+			// The caller (the page writer) copes with that: a vnode on its
+			// way out can be busy for long, so don't flood the syslog.
+			TRACE(("vnode %" B_PRIdDEV ":%" B_PRIdINO " is busy!\n",
+				mountID, vnodeID));
 			return B_BUSY;
 		}
 		if (doNotWait || !retry_busy_vnode(tries, mountID, vnodeID))
@@ -1689,6 +1723,68 @@ advisory_lock_intersects(struct advisory_lock* lock, struct flock* flock)
 }
 
 
+/*!	Removes the range of \a flock (all if \c NULL) from the locks bound to
+	\a boundTo, shortening or splitting those that extend beyond it.
+	The caller must hold \a locking's lock. Sets \a _changed, if any lock
+	was changed or removed.
+*/
+static status_t
+remove_advisory_lock_range(struct advisory_locking* locking, void* boundTo,
+	struct flock* flock, bool* _changed)
+{
+	// A lock of the owner contains the range at most once, as its locks don't
+	// overlap: allocate the second part of a split up front.
+	struct advisory_lock* spare = new(std::nothrow) advisory_lock;
+	if (spare == NULL)
+		return B_NO_MEMORY;
+
+	LockList::Iterator iterator = locking->locks.GetIterator();
+	while (iterator.HasNext()) {
+		struct advisory_lock* lock = iterator.Next();
+		if (lock->bound_to != boundTo || !advisory_lock_intersects(lock, flock))
+			continue;
+
+		*_changed = true;
+
+		bool endsBeyond = false;
+		bool startsBefore = false;
+		if (flock != NULL) {
+			startsBefore = lock->start < flock->l_start;
+			endsBeyond = lock->end > flock->l_start - 1 + flock->l_len;
+		}
+
+		if (!startsBefore && !endsBeyond) {
+			// lock is completely contained in flock
+			iterator.Remove();
+			delete lock;
+		} else if (startsBefore && !endsBeyond) {
+			// cut the end of the lock
+			lock->end = flock->l_start - 1;
+		} else if (!startsBefore && endsBeyond) {
+			// cut the start of the lock
+			lock->start = flock->l_start + flock->l_len;
+		} else if (spare != NULL) {
+			// divide the lock into two locks
+			spare->bound_to = lock->bound_to;
+			spare->team = lock->team;
+			spare->session = lock->session;
+			// values must already be normalized when getting here
+			spare->start = flock->l_start + flock->l_len;
+			spare->end = lock->end;
+			spare->shared = lock->shared;
+
+			lock->end = flock->l_start - 1;
+
+			locking->locks.Add(spare);
+			spare = NULL;
+		}
+	}
+
+	delete spare;
+	return B_OK;
+}
+
+
 /*!	Tests whether acquiring a lock would block.
 */
 static status_t
@@ -1740,62 +1836,18 @@ release_advisory_lock(struct vnode* vnode, struct io_context* context,
 
 	// find matching lock entries
 
-	LockList::Iterator iterator = locking->locks.GetIterator();
-	while (iterator.HasNext()) {
-		struct advisory_lock* lock = iterator.Next();
-		bool removeLock = false;
+	bool changed = false;
+	if (descriptor != NULL) {
+		// Remove flock() locks
+		remove_advisory_lock_range(locking, descriptor, NULL, &changed);
+	}
 
-		if (descriptor != NULL && lock->bound_to == descriptor) {
-			// Remove flock() locks
-			removeLock = true;
-		} else if (lock->bound_to == context
-				&& advisory_lock_intersects(lock, flock)) {
-			// Remove POSIX locks
-			bool endsBeyond = false;
-			bool startsBefore = false;
-			if (flock != NULL) {
-				startsBefore = lock->start < flock->l_start;
-				endsBeyond = lock->end > flock->l_start - 1 + flock->l_len;
-			}
-
-			if (!startsBefore && !endsBeyond) {
-				// lock is completely contained in flock
-				removeLock = true;
-			} else if (startsBefore && !endsBeyond) {
-				// cut the end of the lock
-				lock->end = flock->l_start - 1;
-			} else if (!startsBefore && endsBeyond) {
-				// cut the start of the lock
-				lock->start = flock->l_start + flock->l_len;
-			} else {
-				// divide the lock into two locks
-				struct advisory_lock* secondLock = new advisory_lock;
-				if (secondLock == NULL) {
-					// TODO: we should probably revert the locks we already
-					// changed... (ie. allocate upfront)
-					put_advisory_locking(locking);
-					return B_NO_MEMORY;
-				}
-
-				lock->end = flock->l_start - 1;
-
-				secondLock->bound_to = context;
-				secondLock->team = lock->team;
-				secondLock->session = lock->session;
-				// values must already be normalized when getting here
-				secondLock->start = flock->l_start + flock->l_len;
-				secondLock->end = lock->end;
-				secondLock->shared = lock->shared;
-
-				locking->locks.Add(secondLock);
-			}
-		}
-
-		if (removeLock) {
-			// this lock is no longer used
-			iterator.Remove();
-			delete lock;
-		}
+	// Remove POSIX locks
+	status_t status = remove_advisory_lock_range(locking, context, flock,
+		&changed);
+	if (status != B_OK) {
+		put_advisory_locking(locking);
+		return status;
 	}
 
 	bool removeLocking = locking->locks.IsEmpty();
@@ -1910,6 +1962,20 @@ acquire_advisory_lock(struct vnode* vnode, io_context* context,
 	if (lock == NULL) {
 		put_advisory_locking(locking);
 		return B_NO_MEMORY;
+	}
+
+	// The new lock replaces those of the same owner in its range: for
+	// example, a read lock downgrades a write lock to it.
+	bool replaced = false;
+	status = remove_advisory_lock_range(locking, boundTo, flock, &replaced);
+	if (status != B_OK) {
+		delete lock;
+		put_advisory_locking(locking);
+		return status;
+	}
+	if (replaced) {
+		// others may now be able to get what they wait for
+		release_sem_etc(locking->wait_sem, 1, B_RELEASE_ALL);
 	}
 
 	lock->bound_to = boundTo;
@@ -3552,7 +3618,8 @@ dump_io_context(int argc, char** argv)
 	kprintf(" root vnode:\t%p\n", context->root);
 	kprintf(" cwd vnode:\t%p\n", context->cwd);
 	kprintf(" used fds:\t%" B_PRIu32 "\n", context->num_used_fds);
-	kprintf(" max fds:\t%" B_PRIu32 "\n", context->table_size);
+	kprintf(" fd slots:\t%" B_PRIu32 "\n", context->table_size);
+	kprintf(" max fds:\t%" B_PRIu32 "\n", context->fd_limit);
 
 	if (context->num_used_fds) {
 		kprintf("   no.    %*s  ref  open  mode         pos    %*s\n",
@@ -5201,8 +5268,13 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 	if (parentContext != NULL) {
 		parentLocker.SetTo(parentContext->lock, false);
 		tableSize = parentContext->table_size;
-	} else
+		context->fd_limit = parentContext->fd_limit;
+		context->max_table_size = parentContext->max_table_size;
+	} else {
 		tableSize = DEFAULT_FD_TABLE_SIZE;
+		context->fd_limit = MAX_FD_TABLE_SIZE;
+		context->max_table_size = MAX_FD_TABLE_SIZE;
+	}
 
 	if (vfs_resize_fd_table(context, tableSize) != B_OK) {
 		contextLocker.Unlock();
@@ -5285,7 +5357,8 @@ vfs_put_io_context(io_context* context)
 status_t
 vfs_resize_fd_table(struct io_context* context, uint32 newSize)
 {
-	if (newSize == 0 || newSize > MAX_FD_TABLE_SIZE)
+	if (newSize == 0 || newSize > MAX_FD_TABLE_SIZE
+		|| (context->max_table_size != 0 && newSize > context->max_table_size))
 		return B_BAD_VALUE;
 
 	TIOC(ResizeIOContext(context, newSize));
@@ -5481,8 +5554,8 @@ vfs_getrlimit(int resource, struct rlimit* rlp)
 			struct io_context* context = get_current_io_context(false);
 			ReadLocker _(context->lock);
 
-			rlp->rlim_cur = context->table_size;
-			rlp->rlim_max = MAX_FD_TABLE_SIZE;
+			rlp->rlim_cur = context->fd_limit;
+			rlp->rlim_max = context->max_table_size;
 			return 0;
 		}
 
@@ -5510,14 +5583,35 @@ vfs_setrlimit(int resource, const struct rlimit* rlp)
 
 	switch (resource) {
 		case RLIMIT_NOFILE:
-			/* TODO: check getuid() */
-			if (rlp->rlim_max != RLIM_SAVED_MAX
-				&& rlp->rlim_max != UINT32_MAX
-				&& rlp->rlim_max != MAX_FD_TABLE_SIZE)
-				return B_NOT_ALLOWED;
+		{
+			// Any process may lower its hard limit, only root may raise it
+			// again; the table cannot grow beyond MAX_FD_TABLE_SIZE.
+			struct io_context* context = get_current_io_context(false);
+			rlim_t max = rlp->rlim_max;
+			if (max == RLIM_SAVED_MAX || max == UINT32_MAX
+				|| max > MAX_FD_TABLE_SIZE) {
+				max = MAX_FD_TABLE_SIZE;
+			}
+			rlim_t current = rlp->rlim_cur;
+			if (current == RLIM_SAVED_CUR || current == UINT32_MAX
+				|| current > max) {
+				current = max;
+			}
 
-			return vfs_resize_fd_table(get_current_io_context(false),
-				rlp->rlim_cur);
+			WriteLocker locker(context->lock);
+			if (max > context->max_table_size && geteuid() != 0)
+				return B_NOT_ALLOWED;
+			// Shrinking can fail if a descriptor would be lost. Publish both
+			// limits only after that check, under the same write lock.
+			if (current < context->table_size) {
+				status_t status = vfs_resize_fd_table(context, current);
+				if (status != B_OK)
+					return status;
+			}
+			context->fd_limit = current;
+			context->max_table_size = max;
+			return B_OK;
+		}
 
 		case RLIMIT_NOVMON:
 			/* TODO: check getuid() */
@@ -8289,6 +8383,92 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 	}
 
 	delete mount;
+	return B_OK;
+}
+
+
+/*!	Freezes or thaws writes through shared mappings of the files of a frozen
+	file system: while it is frozen, a write to such a mapping waits until it
+	thaws. Freezing removes the writable mappings of the files' pages, whose
+	modifications then are written back with the file caches.
+*/
+status_t
+vfs_freeze_mapped_files(dev_t device, bool freeze)
+{
+	if (!freeze) {
+		vm_thaw_device(device);
+		return B_OK;
+	}
+
+	struct fs_mount* mount;
+	status_t status = get_mount(device, &mount);
+	if (status != B_OK)
+		return status;
+
+	status = vm_freeze_device(device);
+	if (status != B_OK) {
+		put_mount(mount);
+		return status;
+	}
+
+	struct vnode marker;
+	memset(&marker, 0, sizeof(marker));
+	marker.SetBusy(true);
+	marker.SetRemoved(true);
+
+	// Revoke the writable mappings of all file caches, walking the vnodes
+	// as fs_sync() does
+
+	while (true) {
+		WriteLocker locker(sVnodeLock);
+
+		// synchronize access to vnode list
+		mutex_lock(&mount->lock);
+
+		struct vnode* vnode;
+		if (!marker.IsRemoved()) {
+			vnode = mount->vnodes.GetNext(&marker);
+			mount->vnodes.Remove(&marker);
+			marker.SetRemoved(true);
+		} else
+			vnode = mount->vnodes.First();
+
+		while (vnode != NULL && (vnode->cache == NULL
+			|| vnode->IsRemoved() || vnode->IsBusy())) {
+			// TODO: we could track writes (and writable mapped vnodes)
+			//	and have a simple flag that we could test for here
+			vnode = mount->vnodes.GetNext(vnode);
+		}
+
+		if (vnode != NULL) {
+			// insert marker vnode again
+			mount->vnodes.InsertBefore(mount->vnodes.GetNext(vnode), &marker);
+			marker.SetRemoved(false);
+		}
+
+		mutex_unlock(&mount->lock);
+
+		if (vnode == NULL)
+			break;
+
+		vnode = lookup_vnode(mount->id, vnode->id);
+		if (vnode == NULL || vnode->IsBusy())
+			continue;
+
+		if (inc_vnode_ref_count(vnode) == 0) {
+			// this vnode has been unused before
+			vnode_used(vnode);
+		}
+
+		locker.Unlock();
+
+		if (vnode->cache != NULL && !vnode->IsRemoved())
+			vm_revoke_writable_mappings(vnode->cache);
+
+		put_vnode(vnode);
+	}
+
+	put_mount(mount);
 	return B_OK;
 }
 

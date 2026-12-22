@@ -222,7 +222,7 @@ status_t
 arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	void* args2)
 {
-	addr_t stackTop = thread->user_stack_base + thread->user_stack_size;
+	addr_t stackTop = thread_user_stack_top(thread);
 	uint32 args[3];
 
 	TRACE(("arch_thread_enter_userspace: entry 0x%lx, args %p %p, "
@@ -245,7 +245,11 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	// prepare the user iframe
 	iframe frame = {};
 	frame.type = IFRAME_TYPE_SYSCALL;
-	frame.gs = USER_DATA_SELECTOR;
+	frame.gs = USER_TLS_SELECTOR;
+		// The initial-exec and local-exec TLS models address the static
+		// TLS through %gs. Its base is the thread pointer, set like that
+		// of %fs on every context switch; the selector is loaded again
+		// on every return to userland.
 	// frame.fs not used, we call x86_set_tls_context() on context switch
 	frame.es = USER_DATA_SELECTOR;
 	frame.ds = USER_DATA_SELECTOR;

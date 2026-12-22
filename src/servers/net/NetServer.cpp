@@ -38,6 +38,7 @@
 #include <Entry.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
+#include <NetworkRoute.h>
 #include <NetworkRoster.h>
 #include <NetworkSettings.h>
 #include <Path.h>
@@ -113,6 +114,8 @@ private:
 			status_t			_DisableInterface(const char* name);
 			bool				_TestForInterface(const char* name);
 			status_t			_ConfigureInterface(BMessage& interface);
+	static	bool				_HasDefaultRoute(BNetworkInterface& interface,
+									const BNetworkAddress& gateway);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
 			status_t			_WriteResolverConfiguration();
@@ -385,6 +388,11 @@ NetServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgServiceExited:
+			// from a thread that waited for a service process
+			fServices.SendMessage(message);
+			break;
+
 		case kMsgIsServiceRunning:
 		{
 			// Forward the message to the handler that can answer it
@@ -501,12 +509,16 @@ NetServer::_RemoveInterface(const char* name)
 {
 	BNetworkRoster& roster = BNetworkRoster::Default();
 	status_t status = roster.RemoveInterface(name);
-	if (status != B_OK) {
+	if (status != B_OK && BNetworkInterface(name).Exists()) {
 		fprintf(stderr, "%s: Could not delete interface %s: %s\n",
 			Name(), name, strerror(status));
 		return status;
 	}
 
+	// The stack takes the interface of a device that is unplugged down
+	// itself, before its node goes: the autoconfiguration and the name
+	// servers of the device have to go all the same. Its sockets would keep
+	// the device in the stack, and the name servers in resolv.conf.
 	_QuitLooperForDevice(name);
 	_ClearResolverInterface(name);
 	return B_OK;
@@ -640,7 +652,8 @@ NetServer::_ConfigureInterface(BMessage& message)
 
 		// set gateway
 
-		if (!addressSettings.Gateway().IsEmpty()) {
+		if (!addressSettings.Gateway().IsEmpty()
+			&& !_HasDefaultRoute(interface, addressSettings.Gateway())) {
 			// add gateway route, if we're asked for it
 			interface.RemoveDefaultRoute(addressSettings.Family());
 				// Try to remove a previous default route, doesn't matter
@@ -733,6 +746,23 @@ NetServer::_ConfigureInterface(BMessage& message)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Whether \a interface already has a default route through \a gateway.
+	A DHCP renewal sends the configuration again; the route then stays, so
+	that there is no moment without it.
+*/
+/*static*/ bool
+NetServer::_HasDefaultRoute(BNetworkInterface& interface,
+	const BNetworkAddress& gateway)
+{
+	BNetworkRoute route;
+	if (interface.GetDefaultRoute(gateway.Family(), route) != B_OK
+		|| route.Gateway() == NULL)
+		return false;
+
+	return BNetworkAddress(*route.Gateway()) == gateway;
 }
 
 

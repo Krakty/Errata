@@ -137,6 +137,8 @@ UnitTestLib libapptest.so
 
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
+SimpleTest LooperExitTest : LooperExitTest.cpp : be ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp
@@ -152,6 +154,7 @@ SEARCH on [ FGristFiles
 	] = [ FDirName $(HAIKU_TOP) src servers registrar mime ] ;
 
 #SubInclude HAIKU_TOP src tests kits app bmessageQueue ;
+SubInclude HAIKU_TOP src tests kits app bapplication ;
 SubInclude HAIKU_TOP src tests kits app bmessenger ;
 SubInclude HAIKU_TOP src tests kits app common ;
 SubInclude HAIKU_TOP src tests kits app messaging ;

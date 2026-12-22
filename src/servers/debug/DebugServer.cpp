@@ -42,6 +42,11 @@
 static const char* kDebuggerSignature = "application/x-vnd.Haiku-Debugger";
 static const int32 MSG_DEBUG_THIS_TEAM = 'dbtt';
 
+// how long the Debugger may take to take over a team
+static const bigtime_t kHandoverTimeout = 30000000;
+// how long a killed team may take to go away
+static const bigtime_t kTeamDeletionTimeout = 5000000;
+
 
 //#define TRACE_DEBUG_SERVER
 #ifdef TRACE_DEBUG_SERVER
@@ -223,7 +228,8 @@ public:
 	status_t PushMessage(DebugMessage *message);
 
 private:
-	status_t _PopMessage(DebugMessage *&message);
+	status_t _PopMessage(DebugMessage *&message,
+		bigtime_t deadline = B_INFINITE_TIMEOUT);
 
 	thread_id _EnterDebugger(bool saveReport);
 	status_t _SetupGDBArguments(BStringList &arguments, bool usingConsoled);
@@ -231,6 +237,8 @@ private:
 	bool _IsDebuggerAvailable() const;
 	status_t _SaveReport();
 	void _KillTeam();
+	bool _TeamDeletedMessageQueued();
+	void _WaitForTeamDeleted();
 
 	int32 _HandleMessage(DebugMessage *message);
 
@@ -238,7 +246,7 @@ private:
 		const void *address, char *buffer, int32 bufferSize);
 	void _PrintStackTrace(thread_id thread, FILE* file = NULL);
 	void _NotifyAppServer(team_id team);
-	void _NotifyRegistrar(team_id team, bool openAlert, bool stopShutdown);
+	bool _NotifyRegistrar(team_id team, bool openAlert, bool stopShutdown);
 
 	status_t _InitGUI();
 
@@ -265,6 +273,10 @@ private:
 	debug_context			fDebugContext;
 	thread_id				fCrashedThread;
 	char					fCrashReason[512];
+	bool					fShuttingDown;
+		// the alert was opened during a shutdown
+	bool					fRegistrarWaiting;
+		// the registrar waits for this team until the action is done
 };
 
 
@@ -343,6 +355,12 @@ public:
 		BAutolock _(this);
 
 		TeamDebugHandler *handler = HandlerFor(team);
+		if (!handler && message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED) {
+			// The team is gone, and so is its handler, which gave up waiting
+			// for this message. There is nothing to handle: a new handler
+			// would only query and kill a team that doesn't exist anymore.
+			return B_OK;
+		}
 		if (!handler) {
 			// no handler yet, we need to create one
 			handler = new(nothrow) TeamDebugHandler(team);
@@ -417,7 +435,9 @@ TeamDebugHandler::TeamDebugHandler(team_id team)
 	fMessageCountSem(-1),
 	fTeam(team),
 	fHandlerThread(-1),
-	fCrashedThread(-1)
+	fCrashedThread(-1),
+	fShuttingDown(false),
+	fRegistrarWaiting(false)
 {
 	fDebugContext.nub_port = -1;
 	fDebugContext.reply_port = -1;
@@ -533,12 +553,17 @@ TeamDebugHandler::PushMessage(DebugMessage *message)
 
 
 status_t
-TeamDebugHandler::_PopMessage(DebugMessage *&message)
+TeamDebugHandler::_PopMessage(DebugMessage *&message, bigtime_t deadline)
 {
 	// acquire the semaphore
 	status_t error;
 	do {
-		error = acquire_sem(fMessageCountSem);
+		if (deadline == B_INFINITE_TIMEOUT)
+			error = acquire_sem(fMessageCountSem);
+		else {
+			error = acquire_sem_etc(fMessageCountSem, 1, B_ABSOLUTE_TIMEOUT,
+				deadline);
+		}
 	} while (error == B_INTERRUPTED);
 
 	if (error != B_OK)
@@ -756,6 +781,48 @@ TeamDebugHandler::_KillTeam()
 }
 
 
+/*!	Returns whether the kernel has already told that the team is gone. */
+bool
+TeamDebugHandler::_TeamDeletedMessageQueued()
+{
+	BAutolock _(this);
+
+	for (DebugMessageList::Iterator it = fMessages.GetIterator();
+			DebugMessage *message = it.Next();) {
+		if (message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Waits until the kernel tells that the team is gone, the last message it
+	sends for it. Until this handler is removed from the roster, the message
+	comes here; arriving later, it would look like the first message of a
+	new team.
+*/
+void
+TeamDebugHandler::_WaitForTeamDeleted()
+{
+	bigtime_t deadline = system_time() + kTeamDeletionTimeout;
+	while (true) {
+		DebugMessage *message;
+		status_t error = _PopMessage(message, deadline);
+		if (error != B_OK) {
+			debug_printf("debug_server: Team %" B_PRId32 " did not go away: "
+				"%s\n", fTeam, strerror(error));
+			return;
+		}
+
+		bool deleted = message->Code() == B_DEBUGGER_MESSAGE_TEAM_DELETED;
+		delete message;
+		if (deleted)
+			return;
+	}
+}
+
+
 status_t
 TeamDebugHandler::_WriteCoreFile()
 {
@@ -874,7 +941,8 @@ TeamDebugHandler::_SaveReport()
 
 	fprintf(file, "Debug information for team %s (%" B_PRId32 "):\n",
 		fTeamInfo.args, fTeam);
-	fprintf(file, "Written by debug_server: the Debugger is not available.\n");
+	fprintf(file, "Written by debug_server: %s.\n", fShuttingDown
+		? "the system is shutting down" : "the Debugger is not available");
 
 	struct utsname name;
 	if (uname(&name) == 0) {
@@ -1005,15 +1073,19 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 
 	// ask the user whether to debug or kill the team
 	if (_IsGUIServer()) {
-		// App server, input server, or registrar. We always debug those.
-		// if not specifically overridden.
+		// App server, input server, or registrar. Handing those to the
+		// Debugger on the console made the crashed thread wait, holding its
+		// locks, until someone typed there: a crash froze the display for
+		// good. Write a report and let them die, so that the launch_daemon
+		// restarts them, unless the settings ask for something else
+		// ("executable_actions { app_server debug }").
 		if (!explicitActionFound)
-			debugAction = kActionDebugTeam;
+			debugAction = kActionSaveReportTeam;
 	} else if (debugAction == kActionPromptUser && USE_GUI
 		&& _AreGUIServersAlive() && _InitGUI() == B_OK) {
 		// normal app -- tell the user
 		_NotifyAppServer(fTeam);
-		_NotifyRegistrar(fTeam, true, false);
+		fShuttingDown = _NotifyRegistrar(fTeam, true, false);
 
 		DebugWindow *alert = new DebugWindow(fTeamInfo.args);
 
@@ -1024,7 +1096,21 @@ TeamDebugHandler::_HandleMessage(DebugMessage *message)
 			// Happens when closed by escape key
 			debugAction = kActionKillTeam;
 		}
-		_NotifyRegistrar(fTeam, false, debugAction != kActionKillTeam);
+
+		// Only debugging the team stops a shutdown. A report or a core
+		// file is written while the shutdown waits for this team, which
+		// is killed afterwards (see _HandlerThread()).
+		if (fShuttingDown && (debugAction == kActionSaveReportTeam
+				|| debugAction == kActionWriteCoreFile)) {
+			fRegistrarWaiting = true;
+		} else {
+			_NotifyRegistrar(fTeam, false,
+				debugAction == kActionDebugTeam);
+		}
+	} else if (debugAction == kActionPromptUser) {
+		// There is nobody to ask (no GUI): don't leave the team waiting
+		// for an answer on the console.
+		debugAction = kActionSaveReportTeam;
 	}
 
 	return debugAction;
@@ -1170,7 +1256,10 @@ TeamDebugHandler::_NotifyAppServer(team_id team)
 }
 
 
-void
+/*!	Tells the registrar about the debugger alert of \a team. Returns whether
+	the system is shutting down.
+*/
+bool
 TeamDebugHandler::_NotifyRegistrar(team_id team, bool openAlert,
 	bool stopShutdown)
 {
@@ -1181,7 +1270,10 @@ TeamDebugHandler::_NotifyRegistrar(team_id team, bool openAlert,
 
 	BRoster::Private roster;
 	BMessage reply;
-	roster.SendTo(&notify, &reply, false);
+	if (roster.SendTo(&notify, &reply, false) != B_OK)
+		return false;
+
+	return reply.GetBool("shutting down", false);
 }
 
 
@@ -1233,15 +1325,31 @@ TeamDebugHandler::_HandlerThread()
 		_WriteCoreFile();
 		debugAction = kActionKillTeam;
 	} else if (debugAction == kActionSaveReportTeam
-		&& !_IsDebuggerAvailable()) {
+		&& (!_IsDebuggerAvailable() || fShuttingDown || _IsGUIServer()
+			|| !_AreGUIServersAlive())) {
+		// Write the report ourselves when the Debugger is missing, or when
+		// it can't run: it is an application, and needs the GUI servers.
+		// During a shutdown, a Debugger started to write the report would
+		// be asked to quit with the other applications: write it here too.
 		_SaveReport();
 		debugAction = kActionKillTeam;
 	} else if ((debuggerThread = _EnterDebugger(
 			debugAction == kActionSaveReportTeam)) >= 0) {
-		// wait for the "handed over" or a "team deleted" message
+		// wait for the "handed over" or a "team deleted" message, but not
+		// forever: a Debugger that never takes over must not keep the team
+		// stopped (with whatever locks its crashed thread holds)
 		bool terminate = false;
+		bigtime_t deadline = system_time() + kHandoverTimeout;
 		do {
-			error = _PopMessage(message);
+			error = _PopMessage(message, deadline);
+			if (error == B_TIMED_OUT) {
+				debug_printf("debug_server: The debugger did not take over "
+					"team %" B_PRId32 " within %" B_PRId64 " s, killing it.\n",
+					fTeam, kHandoverTimeout / 1000000);
+				kill_thread(debuggerThread);
+				debugAction = kActionKillTeam;
+				break;
+			}
 			if (error != B_OK) {
 				debug_printf("TeamDebugHandler::_HandlerThread(): Failed to "
 					"pop message: %s", strerror(error));
@@ -1277,9 +1385,17 @@ TeamDebugHandler::_HandlerThread()
 	} else
 		debugAction = kActionKillTeam;
 
+	if (fRegistrarWaiting) {
+		// the report or core file is written, let the shutdown go on
+		_NotifyRegistrar(fTeam, false, false);
+	}
+
 	if (debugAction == kActionKillTeam) {
-		// kill the team
-		_KillTeam();
+		// kill the team, unless it is gone already, and stay in the roster
+		// until it is
+		if (!_TeamDeletedMessageQueued())
+			_KillTeam();
+		_WaitForTeamDeleted();
 	}
 
 	// remove this handler from the roster and delete it

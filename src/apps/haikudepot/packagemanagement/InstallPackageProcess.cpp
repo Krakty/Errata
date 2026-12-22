@@ -17,6 +17,7 @@
 #include "InstallPackageProcess.h"
 
 #include <algorithm>
+#include <string.h>
 
 #include <AutoDeleter.h>
 #include <AutoLocker.h>
@@ -95,10 +96,12 @@ private:
 InstallPackageProcess::InstallPackageProcess(const BString& packageName, Model* model)
 	:
 	AbstractPackageProcess(packageName, model),
-	fLastDownloadUpdate(0)
+	fLastDownloadUpdate(0),
+	fPackagesToDownloadCount(0)
 {
-	fDescription = B_TRANSLATE("Installing \"%PackageName%\"");
-	fDescription.ReplaceAll("%PackageName%", packageName);
+	fPackageDescription = B_TRANSLATE("Installing \"%PackageName%\"");
+	fPackageDescription.ReplaceAll("%PackageName%", packageName);
+	strlcpy(fDescription, fPackageDescription.String(), sizeof(fDescription));
 }
 
 
@@ -155,14 +158,18 @@ InstallPackageProcess::RunInternal()
 		PackageManager(static_cast<BPackageInstallationLocation>(InstallLocation()));
 	ObjectDeleter<PackageManager> solverDeleter(packageManager);
 
+	// Remember the state before marking the package pending: it is restored
+	// when the installation is cancelled or fails.
+	PackageInfoRef package = FindPackageByName(fPackageName);
+	PackageState state = PackageUtils::State(package);
+
 	SetPackageState(fPackageName, PENDING);
 
 	packageManager->Init(BPackageManager::B_ADD_INSTALLED_REPOSITORIES
 		| BPackageManager::B_ADD_REMOTE_REPOSITORIES | BPackageManager::B_REFRESH_REPOSITORIES);
 
-
-	PackageInfoRef package = FindPackageByName(fPackageName);
-	PackageState state = PackageUtils::State(package);
+	// SetPackageState() replaced the model's package
+	package = FindPackageByName(fPackageName);
 
 	packageManager->SetCurrentActionPackage(package, true);
 	packageManager->AddProgressListener(this);
@@ -257,7 +264,10 @@ InstallPackageProcess::ConfirmedChanges(BPackageManager::InstalledRepository& re
 	for (int32 i = 0; (package = activationList.ItemAt(i)); i++) {
 		BString packageName = package->Info().Name();
 		SetPackageState(packageName, PENDING);
+		if (dynamic_cast<BPackageManager::RemoteRepository*>(package->Repository()) != NULL)
+			fPackagesToDownloadCount++;
 	}
+	_UpdateDescription();
 }
 
 
@@ -291,7 +301,39 @@ InstallPackageProcess::_DeriveSimplePackageName(const BString& canonicalForm,
 void
 InstallPackageProcess::_SetDownloadProgress(const BString& simplePackageName, float progress)
 {
-	DownloadProgress downloadProgress(simplePackageName, progress);
-	fDownloadProgresses[simplePackageName] = downloadProgress;
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		DownloadProgress downloadProgress(simplePackageName, progress);
+		fDownloadProgresses[simplePackageName] = downloadProgress;
+	}
+	_UpdateDescription();
 	_NotifyChanged();
+}
+
+
+/*!	When the package needs others, the status shows which of the packages
+	to download is on its way, e.g. 'Installing "x" (downloading 2 of 5)'.
+*/
+void
+InstallPackageProcess::_UpdateDescription()
+{
+	BString description = fPackageDescription;
+	int32 started;
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		started = static_cast<int32>(fDownloadProgresses.size());
+	}
+
+	if (fPackagesToDownloadCount > 1) {
+		BString index;
+		index << std::max((int32)1, std::min(started, fPackagesToDownloadCount));
+		BString count;
+		count << fPackagesToDownloadCount;
+		description = B_TRANSLATE("Installing \"%PackageName%\" (downloading %Index% of %Count%)");
+		description.ReplaceAll("%PackageName%", fPackageName);
+		description.ReplaceAll("%Index%", index);
+		description.ReplaceAll("%Count%", count);
+	}
+
+	strlcpy(fDescription, description.String(), sizeof(fDescription));
 }

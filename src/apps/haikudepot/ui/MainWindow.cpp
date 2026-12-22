@@ -26,8 +26,12 @@
 #include <LayoutBuilder.h>
 #include <MenuBar.h>
 #include <MenuItem.h>
+#include <Directory.h>
+#include <FindDirectory.h>
 #include <MessageRunner.h>
 #include <Messenger.h>
+#include <NodeMonitor.h>
+#include <Path.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <StopWatch.h>
@@ -68,6 +72,7 @@
 
 enum {
 	MSG_REFRESH_REPOS								= 'mrrp',
+	MSG_REPOSITORIES_CHANGED						= 'mrch',
 	MSG_MANAGE_REPOS								= 'mmrp',
 	MSG_SOFTWARE_UPDATER							= 'mswu',
 	MSG_SETTINGS									= 'stgs',
@@ -237,7 +242,9 @@ MainWindow::MainWindow(const BMessage& settings)
 	fCoordinator(NULL),
 	fShouldCloseWhenNoProcessesToCoordinate(false),
 	fSinglePackageMode(false),
-	fIncrementViewCounterDelayedRunner(NULL)
+	fIncrementViewCounterDelayedRunner(NULL),
+	fRepositoriesChangedRunner(NULL),
+	fWatchingRepositories(false)
 {
 	if ((fCoordinatorRunningSem = create_sem(1, "ProcessCoordinatorSem")) < B_OK)
 		debugger("unable to create the process coordinator semaphore");
@@ -305,6 +312,7 @@ MainWindow::MainWindow(const BMessage& settings)
 
 	// start worker threads
 	BPackageRoster().StartWatching(this, B_WATCH_PACKAGE_INSTALLATION_LOCATIONS);
+	_StartWatchingRepositories();
 
 	_AdoptModel();
 	_StartServerRuntimeInformationVerify();
@@ -334,7 +342,9 @@ MainWindow::MainWindow(const BMessage& settings, const PackageInfoRef package)
 	fCoordinator(NULL),
 	fShouldCloseWhenNoProcessesToCoordinate(false),
 	fSinglePackageMode(true),
-	fIncrementViewCounterDelayedRunner(NULL)
+	fIncrementViewCounterDelayedRunner(NULL),
+	fRepositoriesChangedRunner(NULL),
+	fWatchingRepositories(false)
 {
 	SetTitle(_WindowTitleForPackage(package));
 
@@ -393,6 +403,9 @@ MainWindow::~MainWindow()
 	fCoordinatorRunningSem = 0;
 
 	BPackageRoster().StopWatching(this);
+	if (fWatchingRepositories)
+		stop_watching(this);
+	delete fRepositoriesChangedRunner;
 
 	if (fScreenshotWindow != NULL) {
 		if (fScreenshotWindow->Lock())
@@ -476,6 +489,16 @@ MainWindow::MessageReceived(BMessage* message)
 
 		case MSG_REFRESH_REPOS:
 			_StartBulkLoad(true);
+			break;
+
+		case B_NODE_MONITOR:
+			// a repository was added, removed or changed in the system
+			// settings; wait for it to settle before reloading
+			_ScheduleRepositoriesChanged();
+			break;
+
+		case MSG_REPOSITORIES_CHANGED:
+			_HandleRepositoriesChanged();
 			break;
 
 		case MSG_WORK_STATUS_CLEAR:
@@ -1455,6 +1478,66 @@ MainWindow::_StartBulkLoad(bool force)
 }
 
 
+
+/*!	The repositories are configured in the system settings by pkgman,
+	the Repositories preferences (which HaikuDepot opens from its menu) and
+	others. Watch that directory so that the depots, the Repositories menu
+	and the packages follow such changes without a restart.
+*/
+void
+MainWindow::_StartWatchingRepositories()
+{
+	BPath path;
+	if (find_directory(B_SYSTEM_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("package-repositories") != B_OK) {
+		return;
+	}
+
+	node_ref nodeRef;
+	BDirectory directory(path.Path());
+	if (directory.GetNodeRef(&nodeRef) != B_OK)
+		return;
+
+	status_t result = watch_node(&nodeRef, B_WATCH_DIRECTORY, this);
+	if (result != B_OK) {
+		HDERROR("unable to watch the repositories in [%s]; %s", path.Path(),
+			strerror(result));
+		return;
+	}
+
+	fWatchingRepositories = true;
+}
+
+
+void
+MainWindow::_ScheduleRepositoriesChanged()
+{
+	// several entries change for one repository; reload once, a moment
+	// after the last change
+	delete fRepositoriesChangedRunner;
+	BMessage message(MSG_REPOSITORIES_CHANGED);
+	fRepositoriesChangedRunner
+		= new(std::nothrow) BMessageRunner(BMessenger(this), &message, 2000000, 1);
+}
+
+
+void
+MainWindow::_HandleRepositoriesChanged()
+{
+	delete fRepositoriesChangedRunner;
+	fRepositoriesChangedRunner = NULL;
+
+	if (!fRefreshRepositoriesItem->IsEnabled()) {
+		// a load is running already; try again once it is complete
+		_ScheduleRepositoriesChanged();
+		return;
+	}
+
+	HDINFO("the configured repositories have changed; will reload");
+	_StartBulkLoad(false);
+}
+
+
 void
 MainWindow::_BulkLoadCompleteReceived(status_t errorStatus)
 {
@@ -1512,6 +1595,13 @@ MainWindow::_BulkLoadCompleteReceived(status_t errorStatus)
 		HDINFO("no prominent packages; will display all packages instead");
 		fModel.SetPackageListViewMode(ALL);
 	}
+
+	// The lists and the package information were cleared for the load
+	// (_StartBulkLoad()); the model still has the selected package, so show
+	// and select it again.
+	PackageInfoRef selectedPackage = fModel.SelectedPackage();
+	if (selectedPackage.IsSet())
+		_AdoptPackage(selectedPackage);
 }
 
 

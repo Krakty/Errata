@@ -72,6 +72,7 @@ VirtioDevice::VirtioDevice(device_node *node)
 	fQueues(NULL),
 	fFeatures(0),
 	fAlignment(0),
+	fIndirectSize(0),
 	fVirtio1(false),
 	fConfigHandler(NULL),
 	fDriverCookie(NULL)
@@ -135,8 +136,10 @@ VirtioDevice::NegotiateFeatures(uint64 supported, uint64* negotiated,
 
 	fFeatures &= supported;
 
-	// filter our own features
-	fFeatures &= (VIRTIO_FEATURE_TRANSPORT_MASK
+	// In addition to the low device bits, 41, 42 and 50 upward are
+	// device-specific. Only pass bits the driver requested above.
+	const uint64 highDeviceFeatures = (3ULL << 41) | (~0ULL << 50);
+	fFeatures &= (VIRTIO_FEATURE_TRANSPORT_MASK | highDeviceFeatures
 		| VIRTIO_FEATURE_RING_INDIRECT_DESC | VIRTIO_FEATURE_RING_EVENT_IDX
 		| VIRTIO_FEATURE_VERSION_1);
 
@@ -160,6 +163,13 @@ VirtioDevice::NegotiateFeatures(uint64 supported, uint64* negotiated,
 	*negotiated = fFeatures;
 
 	return B_OK;
+}
+
+
+status_t
+VirtioDevice::ReadDeviceFeatures(uint64* features)
+{
+	return fController->read_host_features(fCookie, features);
 }
 
 
@@ -192,6 +202,20 @@ VirtioDevice::WriteDeviceConfig(uint8 offset, const void* buffer,
 
 
 status_t
+VirtioDevice::GetSharedMemoryRegion(uint8 id, phys_addr_t* _address,
+	uint64* _size)
+{
+	if (_address == NULL || _size == NULL)
+		return B_BAD_VALUE;
+	// Controllers built before shared memory support leave this NULL.
+	if (fController->get_shared_memory_region == NULL)
+		return B_NOT_SUPPORTED;
+	return fController->get_shared_memory_region(fCookie, id, _address,
+		_size);
+}
+
+
+status_t
 VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 	uint16 *requestedSizes)
 {
@@ -220,7 +244,11 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 		}
 
 		if (status == B_OK) {
-			fQueues[index] = new(std::nothrow) VirtioQueue(this, index, size);
+			// By default, an indirect table holds as many descriptors as
+			// the ring (VirtioQueue caps it at a page).
+			uint16 indirectSize = fIndirectSize != 0 ? fIndirectSize : size;
+			fQueues[index] = new(std::nothrow) VirtioQueue(this, index, size,
+				indirectSize);
 			queues[index] = fQueues[index];
 			status = B_NO_MEMORY;
 			if (fQueues[index] != NULL)
@@ -228,6 +256,8 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 		}
 
 		if (status != B_OK) {
+			ERROR("queue %" B_PRIuSIZE " of %" B_PRIuSIZE " (ring size %u) failed:"
+				" %s\n", index, count, size, strerror(status));
 			_DestroyQueues(index + 1);
 			return status;
 		}
@@ -237,14 +267,24 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 }
 
 
+status_t
+VirtioDevice::SetIndirectSize(uint16 maxEntries)
+{
+	fIndirectSize = maxEntries;
+	return B_OK;
+}
+
+
 void
 VirtioDevice::FreeQueues()
 {
-	if (fQueues != NULL)
-		_DestroyQueues(fQueueCount);
-
+	// Reset first: until then the device may still write to the rings and
+	// to the buffers of requests it has not answered.
 	fController->set_status(fCookie, VIRTIO_CONFIG_STATUS_RESET);
 	fController->set_status(fCookie, VIRTIO_CONFIG_STATUS_DRIVER);
+
+	if (fQueues != NULL)
+		_DestroyQueues(fQueueCount);
 }
 
 

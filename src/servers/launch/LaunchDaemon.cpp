@@ -8,12 +8,14 @@
 
 #include <map>
 #include <set>
+#include <strings.h>
 
 #include <errno.h>
 #include <grp.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -160,6 +162,12 @@ public:
 
 	// TeamListener
 	virtual	void				TeamLaunched(Job* job, status_t status);
+
+			struct _RegistrarWatch {
+				LaunchDaemon*	daemon;
+				team_id			team;
+			};
+	static	status_t			_WatchRegistrar(void* data);
 
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
@@ -489,6 +497,47 @@ LaunchDaemon::TeamLaunched(Job* job, status_t status)
 
 	MutexLocker locker(fTeamsLock);
 	fTeams.insert(std::make_pair(job->Team(), job));
+	locker.Unlock();
+
+	if (status == B_OK && job->Team() >= 0
+		&& strcasecmp(job->Name(), "x-vnd.haiku-registrar") == 0) {
+		// The kernel delivers its notifications through the registrar,
+		// including the one that a team has been deleted. When the
+		// registrar itself ends, that notification is never delivered:
+		// wait for it here instead, so that it gets restarted.
+		_RegistrarWatch* watch = new(std::nothrow) _RegistrarWatch;
+		if (watch != NULL) {
+			watch->daemon = this;
+			watch->team = job->Team();
+			thread_id thread = spawn_thread(&_WatchRegistrar,
+				"registrar watch", B_LOW_PRIORITY, watch);
+			if (thread < 0 || resume_thread(thread) != B_OK)
+				delete watch;
+		}
+	}
+}
+
+
+/*static*/ status_t
+LaunchDaemon::_WatchRegistrar(void* data)
+{
+	_RegistrarWatch* watch = (_RegistrarWatch*)data;
+
+	status_t exitStatus = B_OK;
+	status_t status;
+	do {
+		status = wait_for_thread(watch->team, &exitStatus);
+	} while (status == B_INTERRUPTED);
+
+	BMessage message(B_SYSTEM_OBJECT_UPDATE);
+	message.AddInt32("opcode", B_TEAM_DELETED);
+	message.AddInt32("team", watch->team);
+	if (status == B_OK)
+		message.AddInt32("exit status", exitStatus);
+	BMessenger(watch->daemon).SendMessage(&message);
+
+	delete watch;
+	return B_OK;
 }
 
 
@@ -519,6 +568,13 @@ LaunchDaemon::ReadyToRun()
 		BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kUserLaunchDirectory,
 			B_FIND_PATHS_SYSTEM_ONLY, paths);
 		_ReadPaths(paths);
+
+		// The same, from packages installed in the home hierarchy: a
+		// package puts its file into $dataDir/user_launch, wherever it is
+		// installed.
+		BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kUserLaunchDirectory,
+			B_FIND_PATHS_USER_ONLY, paths);
+		_ReadPaths(paths);
 	}
 
 	BPathFinder::FindPaths(B_FIND_PATH_DATA_DIRECTORY, kLaunchDirectory,
@@ -545,11 +601,14 @@ LaunchDaemon::ReadyToRun()
 	_InitJobs(NULL);
 	_LaunchJobs(NULL);
 
-	// Launch run targets (ignores events)
+	// Launch run targets; those that wait for an event are launched when
+	// it triggers
 	for (int32 index = 0; index < fRunTargets.CountStrings(); index++) {
 		Target* target = FindTarget(fRunTargets.StringAt(index));
-		if (target != NULL)
+		if (target != NULL) {
+			target->SetRequested(true);
 			_LaunchJobs(target);
+		}
 	}
 
 	if (fUserMode)
@@ -569,6 +628,7 @@ struct _DeferredRestart {
 	LaunchDaemon*	daemon;
 	BString			name;
 	bigtime_t		delay;
+	uint32			generation;
 };
 
 
@@ -582,6 +642,7 @@ deferred_restart_thread(void* data)
 
 	BMessage message(kMsgRestartJob);
 	message.AddString("name", restart->name);
+	message.AddUInt32("generation", restart->generation);
 	status_t status = restart->daemon->PostMessage(&message);
 	if (status != B_OK) {
 		fprintf(stderr, "launch_daemon: could not post deferred restart "
@@ -611,9 +672,11 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				Job* job = found->second;
 				TRACE("Job %s ended!\n", job->Name());
 
-				// Get the exit status, and pass it on to the log
+				// Get the exit status, and pass it on to the log (the
+				// registrar watch has waited for it already)
 				status_t exitStatus = B_OK;
-				wait_for_thread(team, &exitStatus);
+				if (message->FindInt32("exit status", &exitStatus) != B_OK)
+					wait_for_thread(team, &exitStatus);
 				fLog.JobTerminated(job, exitStatus);
 				job->TeamDeleted();
 
@@ -636,7 +699,30 @@ LaunchDaemon::MessageReceived(BMessage* message)
 						static const bigtime_t kMinRestartInterval = 1000000;
 						bigtime_t elapsed
 							= system_time() - job->LastLaunchTime();
-						if (elapsed >= kMinRestartInterval) {
+
+						// On top of that, a service that keeps exiting soon
+						// after its launch (one that can't run at all, like
+						// Tracker without a display) is relaunched after
+						// longer and longer delays, up to a minute, instead
+						// of once a second forever.
+						RestartBackoff::Change change;
+						bigtime_t delay
+							= job->RestartBackoff().Exited(elapsed, &change);
+						if (change == RestartBackoff::kStarted) {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" exited "
+								"%.1f s after its launch, relaunching it with "
+								"increasing delays\n", job->Name(),
+								elapsed / 1000000.0);
+						} else if (change == RestartBackoff::kCapped) {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" keeps "
+								"exiting, relaunching it every %d s\n",
+								job->Name(), (int)(RestartBackoff::kMaxDelay
+									/ 1000000));
+						}
+						if (delay < kMinRestartInterval - elapsed)
+							delay = kMinRestartInterval - elapsed;
+
+						if (delay <= 0) {
 							_LaunchJob(job);
 						} else {
 							_DeferredRestart* restart
@@ -644,7 +730,9 @@ LaunchDaemon::MessageReceived(BMessage* message)
 							if (restart != NULL) {
 								restart->daemon = this;
 								restart->name = job->Name();
-								restart->delay = kMinRestartInterval - elapsed;
+								restart->delay = delay;
+								restart->generation
+									= job->RestartBackoff().Generation();
 
 								thread_id thread = spawn_thread(
 									deferred_restart_thread,
@@ -771,7 +859,11 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				break;
 
 			Job* job = FindJob(name);
-			if (job != NULL && !job->IsRunning()) {
+			if (job != NULL && !job->IsRunning()
+				&& message->GetUInt32("generation", 0)
+					== job->RestartBackoff().Generation()) {
+				// (a restart scheduled before the backoff was reset, by an
+				// explicit start, is stale)
 				// The throttle delay means real time passed since the
 				// B_TEAM_DELETED handler decided to defer this -- shutdown
 				// could have started in the meantime, same check as there.
@@ -806,7 +898,10 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			Target* target = FindTarget(name);
 			if (target != NULL) {
 				fLog.EventTriggered(target, event);
-				_LaunchJobs(target);
+				// The event only starts targets the session asked for;
+				// the run block picks one of first_boot and desktop.
+				if (target->IsRequested())
+					_LaunchJobs(target);
 				break;
 			}
 			break;
@@ -928,6 +1023,7 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	if (message->FindMessage("data", &data) == B_OK)
 		target->AddData(data.GetString("name"), data);
 
+	target->SetRequested(true);
 	_LaunchJobs(target);
 
 	BMessage reply((uint32)B_OK);
@@ -995,6 +1091,25 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 	}
 
 	job->SetEnabled(true);
+	// an explicit start by the user ends any restart backoff
+	job->RestartBackoff().Reset();
+
+	// An explicit start is a request by the user: it launches the job even
+	// when its target hasn't been launched, as when the target waits for an
+	// event that hasn't happened (the desktop target without a desktop).
+	// Such a job hasn't been initialized yet. Its event is registered when
+	// its target is launched.
+	if (job->InitCheck() == B_NO_INIT) {
+		std::set<BString> dependencies;
+		status_t status = job->Init(*this, dependencies);
+		if (status != B_OK) {
+			BMessage reply(status);
+			message->SendReply(&reply);
+			return;
+		}
+		fLog.JobInitialized(job);
+	}
+
 	_LaunchJob(job, FORCE_NOW);
 
 	BMessage reply((uint32)B_OK);
@@ -1402,6 +1517,10 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		info.SetBool("running", job->IsRunning());
 		info.SetBool("launched", job->IsLaunched());
 		info.SetBool("service", job->IsService());
+		if (job->RestartBackoff().IsBackingOff()) {
+			info.SetInt64("restart backoff",
+				job->RestartBackoff().Delay());
+		}
 
 		if (job->Target() != NULL)
 			info.SetString("target", job->Target()->Name());
@@ -1876,8 +1995,9 @@ LaunchDaemon::_CanLaunchJobRequirements(Job* job, uint32 options)
 /*!	Adds the specified \a job to the launch queue
 	queue, except those that are triggered by events.
 
-	Unless \c FORCE_NOW is set, the target is only launched if its events,
-	if any, have been triggered already.
+	Unless \c FORCE_NOW is set, the job is only launched if its events,
+	if any, have been triggered already, and its target has been launched.
+	\c FORCE_NOW is used for explicit starts by the user.
 
 	Calling this method will trigger a demand event if \c TRIGGER_DEMAND has
 	been set.
@@ -1918,8 +2038,11 @@ LaunchDaemon::_LaunchJob(Job* job, uint32 options)
 		job->Event()->ResetTrigger();
 
 	if (!job->IsLaunching() && !job->IsRunning()) {
-
-		if (job->CheckCondition(*this)) {
+		// A forced (explicit) launch only needs the job's own conditions;
+		// automatic launches also wait for the job's target.
+		bool conditionMet = (options & FORCE_NOW) != 0
+			? job->BaseJob::CheckCondition(*this) : job->CheckCondition(*this);
+		if (conditionMet) {
 			job->SetLaunching(true);
 			status_t status = fJobQueue.AddJob(job);
 			if (status != B_OK) {
@@ -1935,15 +2058,22 @@ LaunchDaemon::_LaunchJob(Job* job, uint32 options)
 		}
 	}
 
-	// Try to launch pending jobs as well
-	count = job->Pending().CountStrings();
+	// Try to launch pending jobs as well. Take them off the pending list
+	// first: a pending job launches its requirements, this job among them.
+	// When this job was skipped, as its condition is not met, it is neither
+	// launching nor running, and would launch the pending job again, and so
+	// on, until the stack overflows.
+	BStringList pendingJobs = job->Pending();
+	job->Pending().MakeEmpty();
+
+	count = pendingJobs.CountStrings();
 	for (int32 index = 0; index < count; index++) {
-		Job* pending = FindJob(job->Pending().StringAt(index));
-		if (pending != NULL && _LaunchJob(pending, 0)) {
-			// Remove the job from the pending list once its in the launch
-			// queue, so that is not being launched again next time.
-			index--;
-			count--;
+		const BString& name = pendingJobs.StringAt(index);
+		Job* pending = FindJob(name);
+		if (pending != NULL && !_LaunchJob(pending, 0)
+			&& !job->Pending().HasString(name)) {
+			// Not in the launch queue yet: try again next time
+			job->AddPending(name);
 		}
 	}
 
@@ -2075,6 +2205,16 @@ LaunchDaemon::_ResolveExternalEvents(ExternalEventSource* eventSource,
 			iterator++) {
 		Event* externalEvent = Events::ResolveExternalEvent(iterator->second->Event(),
 			name, eventSource->Flags());
+		if (externalEvent != NULL)
+			eventSource->AddDestination(externalEvent);
+	}
+
+	// Targets can wait for an event as well (for example, the desktop
+	// target waits until the app_server has a desktop)
+	for (TargetMap::iterator iterator = fTargets.begin();
+			iterator != fTargets.end(); iterator++) {
+		Event* externalEvent = Events::ResolveExternalEvent(
+			iterator->second->Event(), name, eventSource->Flags());
 		if (externalEvent != NULL)
 			eventSource->AddDestination(externalEvent);
 	}

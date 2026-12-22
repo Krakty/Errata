@@ -138,7 +138,19 @@ POP3Protocol::SyncMessages()
 		leaveOnServer = true;
 
 	// create directory if not exist
-	create_directory(fDestinationDir, 0777);
+	status_t error = create_directory(fDestinationDir, 0777);
+	if (error == B_OK) {
+		// An existing folder on a read-only volume: fetching would download
+		// the first message, fail to store it, and say nothing
+		BVolume volume;
+		if (BNode(fDestinationDir).GetVolume(&volume) == B_OK
+			&& volume.IsReadOnly())
+			error = B_READ_ONLY_DEVICE;
+	}
+	if (error != B_OK) {
+		_ShowDestinationError(fDestinationDir, error);
+		return error;
+	}
 
 	printf("POP3Protocol::SyncMessages()\n");
 	_ReadManifest();
@@ -146,7 +158,7 @@ POP3Protocol::SyncMessages()
 	SetTotalItems(2);
 	ReportProgress(1, 0, B_TRANSLATE("Connect to server" B_UTF8_ELLIPSIS));
 
-	status_t error = Connect();
+	error = Connect();
 	if (error != B_OK) {
 		printf("POP3 could not connect: %s\n", strerror(error));
 		ResetProgress();
@@ -200,6 +212,7 @@ POP3Protocol::SyncMessages()
 		error = file.InitCheck();
 		if (error != B_OK) {
 			printf("POP3: Can't create file %s\n ", path.Path());
+			_ShowDestinationError(fDestinationDir, error);
 			break;
 		}
 		BMailMessageIO mailIO(this, &file, toRetrieve);
@@ -247,6 +260,16 @@ POP3Protocol::SyncMessages()
 	CheckForDeletedMessages();
 	Disconnect();
 	return error;
+}
+
+
+void
+POP3Protocol::_ShowDestinationError(const char* directory, status_t error)
+{
+	BString message(B_TRANSLATE("Cannot store mail in %dir: %error"));
+	message.ReplaceFirst("%dir", directory);
+	message.ReplaceFirst("%error", strerror(error));
+	ShowError(message.String());
 }
 
 
@@ -746,7 +769,13 @@ POP3Protocol::ReceiveLine(BString& line)
 		if (bytesReceived < 0)
 			return bytesReceived;
 
-		if (c == '\n' || bytesReceived == 0)
+		if (bytesReceived == 0) {
+			// The server closed the connection
+			if (length == 0 && !flag)
+				return B_IO_ERROR;
+			break;
+		}
+		if (c == '\n')
 			break;
 
 		if (length >= kMaxLineLength) {
@@ -783,6 +812,14 @@ POP3Protocol::SendCommand(const char* cmd)
 			sizeof(buffer) - 1);
 		if (amountReceived < 0)
 			return amountReceived;
+		if (amountReceived == 0) {
+			// Readable without data: the server closed the connection.
+			// Waiting again would return at once, forever.
+			fLog = "Connection closed by the server";
+			printf("POP3Protocol::SendCommand \"%s\": the server closed "
+				"the connection\n", cmd);
+			return B_IO_ERROR;
+		}
 
 		buffer[amountReceived] = 0;
 		printf("POP3Protocol::SendCommand Bug! Had to flush %" B_PRIdSSIZE

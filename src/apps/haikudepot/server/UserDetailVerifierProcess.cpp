@@ -24,7 +24,8 @@ UserDetailVerifierProcess::UserDetailVerifierProcess(Model* model,
 	UserDetailVerifierListener* listener)
 	:
 	fModel(model),
-	fListener(listener)
+	fListener(listener),
+	fRunThread(-1)
 {
 }
 
@@ -53,6 +54,12 @@ UserDetailVerifierProcess::RunInternal()
 {
 	status_t result = B_OK;
 
+	// StopInternal() stops the request this thread waits for.
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		fRunThread = find_thread(NULL);
+	}
+
 	if (_ShouldVerify()) {
 		UserDetail userDetail;
 		result = _TryFetchUserDetail(userDetail);
@@ -74,7 +81,25 @@ UserDetailVerifierProcess::RunInternal()
 		}
 	}
 
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		fRunThread = -1;
+	}
+
 	return result;
+}
+
+
+/*!	Stops the request to the server that is underway, if any, so that the
+	process does not hold up quitting HaikuDepot until it times out (#16314).
+	Called with fLock held.
+*/
+status_t
+UserDetailVerifierProcess::StopInternal()
+{
+	if (fRunThread >= 0)
+		WebAppInterface::StopRequest(fRunThread);
+	return B_OK;
 }
 
 

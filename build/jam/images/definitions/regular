@@ -154,6 +154,7 @@ rule HaikuImageGetPrivateSystemLibs
 
 
 SYSTEM_SERVERS += [ FFilterByBuildFeatures
+	guest_agent
 	mail_daemon
 	media_addon_server
 	media_server
@@ -162,6 +163,7 @@ SYSTEM_SERVERS += [ FFilterByBuildFeatures
 	bluetooth_server
 	print_server
 	print_addon_server
+	vdagent
 ] ;
 
 # Bluetooth stack + drivers

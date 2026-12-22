@@ -12,6 +12,7 @@
 #include <DateTimeFormat.h>
 #include <Locale.h>
 #include <LocaleRoster.h>
+#include <NumberFormat.h>
 #include <StringFormat.h>
 
 #include "HaikuDepotConstants.h"
@@ -76,6 +77,24 @@ LocaleUtils::TimestampToDateString(uint64 millis)
 		return "!";
 
 	return buffer;
+}
+
+
+/*!	Formats a rating, like the average user rating of a package, with one
+	fraction digit and the decimal separator of the given locale (or of the
+	system default locale if it is NULL).
+*/
+/*static*/ BString
+LocaleUtils::FormatRating(float rating, const BLocale* locale)
+{
+	BNumberFormat numberFormat(locale);
+	BString result;
+	if (numberFormat.SetPrecision(1) != B_OK
+		|| numberFormat.Format(result, (double)rating) != B_OK) {
+		HDERROR("unable to format the rating %f", rating);
+		result.SetToFormat("%.1f", rating);
+	}
+	return result;
 }
 
 

@@ -64,6 +64,9 @@ public:
 
 	virtual	ssize_t				Sendable() = 0;
 	virtual	ssize_t				Receivable() = 0;
+	virtual	bool				HasMessage() { return false; }
+									// a datagram, maybe an empty one, is
+									// queued
 
 	virtual	status_t			SetReceiveBufferSize(size_t size) = 0;
 	virtual	status_t			GetPeerCredentials(ucred* credentials) = 0;

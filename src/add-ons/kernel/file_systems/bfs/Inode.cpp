@@ -810,18 +810,26 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 		while (!last->IsLast(node))
 			last = last->Next();
 
+		// A write at position 0 replaces the value (fs_write_attr() truncates
+		// it then, Attribute::_Truncate() relies on this). A write at another
+		// position keeps the data around it, as in an attribute file.
+		size_t newDataSize = pos + length;
+		if (pos != 0 && item->DataSize() > newDataSize)
+			newDataSize = item->DataSize();
+		spaceNeeded = sizeof(small_data) + nameLength + 3 + newDataSize + 1;
+
 		// try to change the attributes value
-		if (item->data_size > pos + length
+		if (item->DataSize() >= newDataSize
 			|| force
-			|| ((uint8*)last + pos + length - item->DataSize())
+			|| ((uint8*)last + newDataSize - item->DataSize())
 					<= ((uint8*)node + fVolume->InodeSize())) {
 			// Make room for the new attribute if needed (and we are forced
 			// to do so)
-			if (force && ((uint8*)last + pos + length - item->DataSize())
+			if (force && ((uint8*)last + newDataSize - item->DataSize())
 					> ((uint8*)node + fVolume->InodeSize())) {
 				// We also take the free space at the end of the small_data
 				// section into account, and request only what's really needed
-				uint32 needed = pos + length - item->DataSize() -
+				uint32 needed = newDataSize - item->DataSize() -
 					(uint32)((uint8*)node + fVolume->InodeSize()
 						- (uint8*)last);
 
@@ -846,7 +854,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 
 			// Normally, we can just overwrite the attribute data as the size
 			// is specified by the type and does not change that often
-			if (pos + length != item->DataSize()) {
+			if (newDataSize != item->DataSize()) {
 				// move the attributes after the current one
 				small_data* next = item->Next();
 				if (!next->IsLast(node)) {
@@ -863,7 +871,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 						- (uint8*)last);
 				}
 
-				item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
+				item->data_size = HOST_ENDIAN_TO_BFS_INT16(newDataSize);
 			}
 
 			item->type = HOST_ENDIAN_TO_BFS_INT32(type);
@@ -874,7 +882,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			}
 			if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 				return B_BAD_ADDRESS;
-			item->Data()[pos + length] = '\0';
+			item->Data()[newDataSize] = '\0';
 
 			return B_OK;
 		}
@@ -905,7 +913,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 	memset(item, 0, spaceNeeded);
 	item->type = HOST_ENDIAN_TO_BFS_INT32(type);
 	item->name_size = HOST_ENDIAN_TO_BFS_INT16(nameLength);
-	item->data_size = HOST_ENDIAN_TO_BFS_INT16(length);
+	item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
 	strcpy(item->Name(), name);
 	if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 		return B_BAD_ADDRESS;
@@ -1191,8 +1199,10 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		recursive_lock_lock(&fSmallDataLock);
 
 		small_data* smallData = FindSmallData(node.Node(), name);
+		size_t smallDataSize = 0;
 		if (smallData != NULL) {
-			oldLength = smallData->DataSize();
+			smallDataSize = smallData->DataSize();
+			oldLength = smallDataSize;
 			if (oldLength > 0) {
 				if (oldLength > MAX_INDEX_KEY_LENGTH)
 					oldLength = MAX_INDEX_KEY_LENGTH;
@@ -1209,19 +1219,71 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		status = _AddSmallData(transaction, node, name, type, pos, buffer,
 			*_length);
 		if (status == B_DEVICE_FULL) {
-			if (smallData != NULL) {
+			// The attribute file (and the attribute directory) that we are
+			// about to create cannot be taken back: if writing its data
+			// failed afterwards, the transaction would be aborted with their
+			// inodes still published, which panics. Make sure there is room
+			// for all of it first. The transaction keeps everybody else from
+			// allocating in the meantime.
+			off_t dataSize = max_c(pos + (off_t)*_length,
+				(off_t)smallDataSize);
+			off_t blocksNeeded = ((dataSize + fVolume->BlockSize() - 1)
+					>> fVolume->BlockShift())
+				// the attribute inode, and the attribute directory's inode
+				// and B+tree node
+				+ 3
+				// arrays for indirect ranges of a fragmented stream, and a
+				// B+tree split
+				+ 3 * NUM_ARRAY_BLOCKS;
+			if (blocksNeeded > fVolume->FreeBlocks())
+				return B_DEVICE_FULL;
+
+			// A write behind the start keeps the current value, so it has to
+			// move into the attribute file as well.
+			uint8* keptData = NULL;
+			if (smallData != NULL && pos != 0 && smallDataSize > 0) {
+				keptData = (uint8*)malloc(smallDataSize);
+				if (keptData == NULL)
+					RETURN_ERROR(B_NO_MEMORY);
+
+				RecursiveLocker locker(fSmallDataLock);
+				smallData = FindSmallData(node.Node(), name);
+				if (smallData == NULL || smallData->DataSize() != smallDataSize)
+					status = B_ERROR;
+				else {
+					memcpy(keptData, smallData->Data(), smallDataSize);
+					status = B_OK;
+				}
+			} else
+				status = B_OK;
+			MemoryDeleter keptDataDeleter(keptData);
+
+			if (status == B_OK && smallData != NULL) {
 				// remove the old attribute from the small data section - there
 				// is no space left for the new data
 				status = _RemoveSmallData(transaction, node, name);
-			} else
-				status = B_OK;
+			}
 
 			if (status == B_OK)
 				status = CreateAttribute(transaction, name, type, &attribute);
 			if (status != B_OK)
 				RETURN_ERROR(status);
 
-			created = true;
+			if (keptData != NULL) {
+				// (WriteAt() locks the attribute itself)
+				size_t keptLength = smallDataSize;
+				status = attribute->WriteAt(transaction, 0, keptData,
+					&keptLength);
+				if (status == B_OK && keptLength != smallDataSize)
+					status = B_IO_ERROR;
+				if (status != B_OK) {
+					attribute->WriteLockInTransaction(transaction);
+					ReleaseAttribute(attribute);
+					RETURN_ERROR(status);
+				}
+			}
+
+			created = smallData == NULL;
 		} else if (status == B_OK) {
 			// Update status time on attribute write
 			Node().status_change_time = HOST_ENDIAN_TO_BFS_INT64(
@@ -1255,7 +1317,8 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			}
 		}
 
-		// check if the data fits into the small_data section again
+		// check if the data fits into the small_data section again; only
+		// when the write leaves nothing of the file's current contents
 		NodeGetter node(fVolume);
 		status = node.SetToWritable(transaction, this);
 		if (status != B_OK) {
@@ -1264,8 +1327,12 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			return status;
 		}
 
-		status = _AddSmallData(transaction, node, name, type, pos, buffer,
-			*_length);
+		if (attribute->Size() == 0
+			|| (pos == 0 && (off_t)*_length >= attribute->Size())) {
+			status = _AddSmallData(transaction, node, name, type, pos, buffer,
+				*_length);
+		} else
+			status = B_DEVICE_FULL;
 
 		if (status == B_OK) {
 			// it does - remove its file
@@ -1717,8 +1784,9 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	status_t status = B_OK;
 
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
-		// let's grow the data stream to the size needed
-		status = SetFileSize(transaction, pos + length);
+		// let's grow the data stream to the size needed; until we have
+		// filled the new part, it reads as zeros
+		status = SetFileSize(transaction, pos + length, true);
 		if (status != B_OK) {
 			*_length = 0;
 			writeLocker.Unlock();
@@ -1746,9 +1814,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
 	}
 
-	if (gapLockedExclusively)
+	if (gapLockedExclusively) {
+		// the new part is filled now (or we failed, and leave it as it is)
+		file_cache_clear_unwritten(FileCache());
 		rw_lock_write_unlock(&fGapLock);
-	else
+	} else
 		rw_lock_read_unlock(&fGapLock);
 
 	if (transaction.IsStarted())
@@ -2203,6 +2273,12 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 			// a new one
 			if (run.length == 0)
 				continue;
+
+			// The rest of the run is a multiple of the double indirect
+			// block length now: add it
+			status = _AddBlockRun(transaction, data, run, size);
+			if (status != B_OK)
+				return status;
 		}
 	}
 	// update the size of the data stream
@@ -2255,6 +2331,11 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 	// set the file offset to the current block run
 	offset += (off_t)index * indirectSize;
 
+	// At a run boundary there is no partially retained run below to
+	// update the range. The next write must allocate from this offset.
+	if (offset == size)
+		max = HOST_ENDIAN_TO_BFS_INT64(size);
+
 	for (int32 i = index / runsPerBlock; i < run.Length(); i++) {
 		status_t status = cached.SetToWritable(transaction, blockNumber + i);
 		if (status != B_OK)
@@ -2273,16 +2354,18 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 			if (level == 0) {
 				status = _FreeStaticStreamArray(transaction, 1, array[index],
 					size, offset, max);
-			} else if (offset >= size)
-				status = fVolume->Free(transaction, array[index]);
-			else
+				if (status != B_OK)
+					RETURN_ERROR(status);
+			} else if (offset < size)
 				max = HOST_ENDIAN_TO_BFS_INT64(offset + indirectSize);
 
-			if (status < B_OK)
-				RETURN_ERROR(status);
-
-			if (offset >= size)
+			if (offset >= size) {
+				// Free the array itself once all its runs have been freed.
+				status = fVolume->Free(transaction, array[index]);
+				if (status != B_OK)
+					RETURN_ERROR(status);
 				array[index].SetTo(0, 0, 0);
+			}
 
 			offset += indirectSize;
 		}
@@ -2370,7 +2453,9 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 		data->max_double_indirect_range = maxDoubleIndirect;
 
 		if (size <= data->MaxIndirectRange()) {
-			fVolume->Free(transaction, data->double_indirect);
+			status = fVolume->Free(transaction, data->double_indirect);
+			if (status != B_OK)
+				return status;
 			data->double_indirect.SetTo(0, 0, 0);
 			data->max_double_indirect_range = 0;
 		}
@@ -2418,8 +2503,15 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 }
 
 
+/*!	Changes the file's size. If the file grows and \a fillLater is \c true,
+	the caller fills the new part (with FillGapWithZeros(), or data), and
+	calls file_cache_clear_unwritten() when it is done, holding fGapLock
+	exclusively all the while. Until then, reading the file's new blocks,
+	which still hold what they held before they were allocated, gives
+	zeros.
+*/
 status_t
-Inode::SetFileSize(Transaction& transaction, off_t size)
+Inode::SetFileSize(Transaction& transaction, off_t size, bool fillLater)
 {
 	if (size < 0)
 		return B_BAD_VALUE;
@@ -2446,7 +2538,10 @@ Inode::SetFileSize(Transaction& transaction, off_t size)
 	if (status < B_OK)
 		return status;
 
-	file_cache_set_size(FileCache(), size);
+	if (fillLater && size > oldSize)
+		file_cache_set_size_unwritten(FileCache(), size);
+	else
+		file_cache_set_size(FileCache(), size);
 	file_map_set_size(Map(), size);
 
 	return WriteBack(transaction);

@@ -425,9 +425,8 @@ public:
 		if (hasAverageRating) {
 			fRatingView->SetRating(userRatingSummary->AverageRating());
 
-			BString avgRating;
-			avgRating.SetToFormat("%.1f", userRatingSummary->AverageRating());
-			fAvgRating->SetText(avgRating);
+			fAvgRating->SetText(
+				LocaleUtils::FormatRating(userRatingSummary->AverageRating()));
 
 			BString votes;
 			votes.SetToFormat("%d", userRatingSummary->RatingCount());

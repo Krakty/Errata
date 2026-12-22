@@ -7,6 +7,7 @@
 
 
 #include "BaseJob.h"
+#include "RestartBackoff.h"
 
 #include <map>
 #include <set>
@@ -83,6 +84,9 @@ public:
 
 			bigtime_t			LastLaunchTime() const;
 
+			::RestartBackoff&	RestartBackoff()
+									{ return fRestartBackoff; }
+
 			const PortMap&		Ports() const;
 			port_id				Port(const char* name = NULL) const;
 
@@ -147,6 +151,7 @@ private:
 			BObjectList<BMessage>
 								fPendingLaunchDataReplies;
 			::TeamListener*		fTeamListener;
+			::RestartBackoff	fRestartBackoff;
 };
 
 

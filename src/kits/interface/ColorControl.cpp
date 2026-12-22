@@ -464,11 +464,21 @@ BColorControl::MessageReceived(BMessage* message)
 				data->AddInt32("_val", Value());
 
 				// reinititialize
+				// fCellSize is already scaled to the font size, which
+				// _InitData() would apply once more: keep it as it is.
+				float cellSize = fCellSize;
 				bool useOffscreen = fOffscreenBitmap != NULL;
 				_InitData((color_control_layout)fColumns, fCellSize,
 					useOffscreen, data);
+				if (fCellSize != cellSize) {
+					fCellSize = cellSize;
+					ResizeToPreferred();
+				}
 				if (useOffscreen)
 					_InitOffscreen();
+
+				// the palette and the ramps look different, redraw it all
+				Invalidate();
 
 				// cleanup
 				delete data;

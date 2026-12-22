@@ -10,6 +10,7 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_device.h>
 #include <net_policy.h>
 #include <net_protocol.h>
 #include <net_stack.h>
@@ -30,6 +31,9 @@
 #include <algorithm>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/ip6.h>
+#include <netinet/udp.h>
+#include <net/route.h>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +108,7 @@ public:
 			ssize_t				SendAvailable();
 
 			ssize_t				BytesAvailable();
+			bool				MessageAvailable();
 			status_t			FetchData(size_t numBytes, uint32 flags,
 									net_buffer** _buffer);
 
@@ -115,11 +120,18 @@ public:
 			bool				IsActive() const { return fActive; }
 			void				SetActive(bool newValue) { fActive = newValue; }
 
+			int32				SegmentSize() { return atomic_get(&fSegmentSize); }
+			void				SetSegmentSize(int32 size)
+									{ atomic_set(&fSegmentSize, size); }
+
 			UdpEndpoint*&		HashTableLink() { return fLink; }
 
 			void				Dump() const;
 
 private:
+			status_t			_SendDatagram(net_buffer* buffer, net_route* route,
+									bool partial, bool local = false);
+
 			UdpDomainSupport*	fManager;
 			bool				fActive;
 									// an active UdpEndpoint is part of the
@@ -128,6 +140,7 @@ private:
 
 			UdpEndpoint*		fLink;
 			uint32				fFlags;
+			int32				fSegmentSize;
 };
 
 
@@ -485,6 +498,16 @@ UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 				&& ((const sockaddr_in *)address)->sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
 					return EADDRNOTAVAIL;
 			}
+
+			// Endpoints on different local addresses do not share any
+			// datagrams, so they may use the same port without
+			// SO_REUSEADDR, as in BSD: the DHCPv6 clients of two interfaces
+			// bind to port 546 of their own link-local addresses. Only the
+			// wildcard address overlaps with every address.
+			if (!otherEndpoint->LocalAddress().IsEmpty(false)
+				&& !AddressModule()->is_empty_address(address, false)
+				&& !otherEndpoint->LocalAddress().EqualTo(address, false))
+				continue;
 
 			// port is already bound, SO_REUSEADDR or SO_REUSEPORT is required:
 			if ((otherEndpoint->Socket()->options
@@ -1020,7 +1043,8 @@ UdpEndpoint::UdpEndpoint(net_socket *socket)
 	:
 	DatagramSocket<>("udp endpoint", socket),
 	fActive(false),
-	fFlags(0)
+	fFlags(0),
+	fSegmentSize(0)
 {
 }
 
@@ -1146,6 +1170,67 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 		}
 	}
 
+	net_device* device = route->interface_address->interface->device;
+	const uint32 mtu = route->mtu != 0 ? route->mtu : device->mtu;
+	const bool ipv4 = Domain()->family == AF_INET;
+	const size_t headers = sizeof(udp_header)
+		+ (ipv4 ? sizeof(struct ip) : sizeof(ip6_hdr));
+	const uint32 capability = ipv4 ? NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4
+		: NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV6;
+	bool partial = (device->offload & capability) != 0
+		&& (route->flags & RTF_LOCAL) == 0 && (device->flags & IFF_LOOPBACK) == 0;
+
+	// Multicast can be delivered locally before reaching the device.
+	if (ipv4) {
+		uint32 address = ((sockaddr_in*)buffer->destination)->sin_addr.s_addr;
+		if (IN_MULTICAST(ntohl(address)) || address == INADDR_BROADCAST)
+			partial = false;
+	} else if (IN6_IS_ADDR_MULTICAST(
+			&((sockaddr_in6*)buffer->destination)->sin6_addr))
+		partial = false;
+
+	const bool local = (route->flags & RTF_LOCAL) != 0;
+	const uint32 segmentSize = SegmentSize();
+	if (segmentSize != 0 && buffer->size > segmentSize) {
+		if (segmentSize + headers > mtu || buffer->size + headers > 65535
+			|| buffer->size > 64 * segmentSize)
+			return EMSGSIZE;
+
+		if (partial && (device->offload & NET_DEVICE_OFFLOAD_USO) != 0) {
+			buffer->segment_size = segmentSize;
+			buffer->buffer_flags |= NET_BUFFER_UDP_SEGMENTATION;
+			return _SendDatagram(buffer, route, true);
+		}
+
+		// A local or non-USO route still needs separate datagrams.
+		for (uint32 offset = 0; offset < buffer->size; offset += segmentSize) {
+			net_buffer* part = gBufferModule->clone(buffer, false);
+			if (part == NULL)
+				return ENOBUFS;
+			status = gBufferModule->remove_header(part, offset);
+			if (status == B_OK && part->size > segmentSize)
+				status = gBufferModule->trim(part, segmentSize);
+			if (status == B_OK)
+				status = _SendDatagram(part, route, partial, local);
+			if (status != B_OK) {
+				gBufferModule->free(part);
+				return status;
+			}
+		}
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
+
+	// IP fragments must carry the checksum of the entire datagram.
+	const bool fits = buffer->size + headers <= mtu;
+	return _SendDatagram(buffer, route, partial && fits, local && fits);
+}
+
+
+status_t
+UdpEndpoint::_SendDatagram(net_buffer* buffer, net_route* route, bool partial,
+	bool local)
+{
 	buffer->protocol = IPPROTO_UDP;
 
 	// add and fill UDP-specific header:
@@ -1161,12 +1246,20 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 
 	header.Sync();
 
-	uint16 calculatedChecksum = Checksum::PseudoHeader(AddressModule(),
-		gBufferModule, buffer, IPPROTO_UDP);
-	if (calculatedChecksum == 0)
-		calculatedChecksum = 0xffff;
-
-	*UDPChecksumField(buffer) = calculatedChecksum;
+	if (local) {
+		// IPv6 requires a nonzero field even when marked verified.
+		*UDPChecksumField(buffer) = 0xffff;
+		buffer->local_queue = NULL;
+		buffer->buffer_flags |= NET_BUFFER_LOCAL_DELIVERY;
+	} else if (partial) {
+		*UDPChecksumField(buffer) = Checksum::PartialPseudoHeader(
+			AddressModule(), buffer, IPPROTO_UDP);
+		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_PARTIAL;
+	} else {
+		uint16 checksum = Checksum::PseudoHeader(AddressModule(),
+			gBufferModule, buffer, IPPROTO_UDP);
+		*UDPChecksumField(buffer) = checksum != 0 ? checksum : 0xffff;
+	}
 	buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_VALID;
 
 	return next->module->send_routed_data(next, route, buffer);
@@ -1219,6 +1312,13 @@ UdpEndpoint::BytesAvailable()
 		bytes = ESHUTDOWN;
 	TRACE_EP("BytesAvailable(): %ld", bytes);
 	return bytes;
+}
+
+
+bool
+UdpEndpoint::MessageAvailable()
+{
+	return (fFlags & FLAG_NO_RECEIVE) == 0 && HasMessage();
 }
 
 
@@ -1370,6 +1470,15 @@ status_t
 udp_getsockopt(net_protocol *protocol, int level, int option, void *value,
 	int *length)
 {
+	if (level == IPPROTO_UDP && option == UDP_SEGMENT) {
+		if (*length < (int)sizeof(int))
+			return B_BAD_VALUE;
+		int size = ((UdpEndpoint*)protocol)->SegmentSize();
+		memcpy(value, &size, sizeof(size));
+		*length = sizeof(size);
+		return B_OK;
+	}
+
 	return protocol->next->module->getsockopt(protocol->next, level, option,
 		value, length);
 }
@@ -1379,6 +1488,17 @@ status_t
 udp_setsockopt(net_protocol *protocol, int level, int option,
 	const void *value, int length)
 {
+	if (level == IPPROTO_UDP && option == UDP_SEGMENT) {
+		if (length != sizeof(int))
+			return B_BAD_VALUE;
+		int size;
+		memcpy(&size, value, sizeof(size));
+		if (size < 0 || size > UINT16_MAX)
+			return B_BAD_VALUE;
+		((UdpEndpoint*)protocol)->SetSegmentSize(size);
+		return B_OK;
+	}
+
 	return protocol->next->module->setsockopt(protocol->next, level, option,
 		value, length);
 }
@@ -1446,6 +1566,13 @@ ssize_t
 udp_read_avail(net_protocol *protocol)
 {
 	return ((UdpEndpoint *)protocol)->BytesAvailable();
+}
+
+
+bool
+udp_has_message(net_protocol *protocol)
+{
+	return ((UdpEndpoint *)protocol)->MessageAvailable();
 }
 
 
@@ -1685,7 +1812,8 @@ net_protocol_module_info sUDPModule = {
 	NULL,		// process_ancillary_data()
 	udp_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	udp_has_message
 };
 
 module_dependency module_dependencies[] = {

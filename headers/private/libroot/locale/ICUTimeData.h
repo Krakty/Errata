@@ -45,6 +45,8 @@ private:
 										UnicodeString* strings,
 									char* destination, int entrySize,
 									int count, int maxCount);
+			void				_WidenNumericDatePattern(
+									U_NAMESPACE_QUALIFIER DateFormat* format);
 			status_t			_SetLCTimePattern(U_NAMESPACE_QUALIFIER
 										DateFormat* format,
 									char* destination, int destinationSize);

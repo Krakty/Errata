@@ -21,9 +21,26 @@ class StringUtilsTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(InSituTrimSpaceAndControl_None);
 	CPPUNIT_TEST(InSituStripSpaceAndControl_Mixed);
 	CPPUNIT_TEST(InSituStripSpaceAndControl_None);
+	CPPUNIT_TEST(InSituNormalizeLineBreaks_Mixed);
+	CPPUNIT_TEST(InSituNormalizeLineBreaks_None);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
+	/*!	DOS and old Mac OS line breaks become "\n" (#18912). */
+	void InSituNormalizeLineBreaks_Mixed()
+	{
+		BString value("a\r\nb\rc\nd\r\r\n\u00e9\r");
+		StringUtils::InSituNormalizeLineBreaks(value);
+		CPPUNIT_ASSERT_EQUAL(BString("a\nb\nc\nd\n\n\u00e9\n"), value);
+	}
+
+	void InSituNormalizeLineBreaks_None()
+	{
+		BString value("one\ntwo\n");
+		StringUtils::InSituNormalizeLineBreaks(value);
+		CPPUNIT_ASSERT_EQUAL(BString("one\ntwo\n"), value);
+	}
+
 	void InSituStripSpaceAndControl_None()
 	{
 		BString string = "Tonic Water";

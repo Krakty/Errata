@@ -261,8 +261,11 @@ UnixStreamEndpoint::Connect(const struct sockaddr* _address)
 		if (error != B_OK)
 			RETURN_ERROR(error);
 
-		if (!S_ISSOCK(st.st_mode))
-			RETURN_ERROR(B_BAD_VALUE);
+		if (!S_ISSOCK(st.st_mode)) {
+			// Nothing can be listening there: report a refused connection,
+			// as Linux does.
+			RETURN_ERROR(ECONNREFUSED);
+		}
 
 		unixAddress.SetTo(st.st_dev, st.st_ino, NULL);
 	}
@@ -451,50 +454,42 @@ UnixStreamEndpoint::_SendChunk(const iovec* vecs, size_t vecCount,
 {
 	UnixStreamEndpointLocker locker(this);
 
-	BReference<UnixStreamEndpoint> peerReference;
-	UnixStreamEndpointLocker peerLocker;
+	if (fState != unix_stream_endpoint_state::Connected)
+		RETURN_ERROR(fWasConnected ? EPIPE : ENOTCONN);
 
-	status_t error = _LockConnectedEndpoints(locker, peerLocker);
-	if (error != B_OK)
-		RETURN_ERROR(error);
-
+	// Disconnect needs both endpoint locks. Ours alone pins the connection
+	// while we take references. Never wait for the FIFO with either held.
 	UnixStreamEndpoint* peerEndpoint = fPeerEndpoint;
-	peerReference.SetTo(peerEndpoint);
-
-	// lock the peer's FIFO
+	BReference<UnixStreamEndpoint> peerReference(peerEndpoint);
 	UnixFifo* peerFifo = peerEndpoint->fReceiveFifo;
-	BReference<UnixFifo> _(peerFifo);
-	UnixFifoLocker fifoLocker(peerFifo);
-
-	// unlock endpoints
+	BReference<UnixFifo> fifoReference(peerFifo);
 	locker.Unlock();
-	peerLocker.Unlock();
 
+	UnixFifoLocker fifoLocker(peerFifo);
 	ssize_t result = peerFifo->Write(vecs, vecCount, ancillaryData, NULL, timeout);
 
 	// Notify select()ing readers, if we successfully wrote anything.
 	size_t readable = peerFifo->Readable();
-	bool notifyRead = (error == B_OK && readable > 0
+	bool notifyRead = (result >= 0 && readable > 0
 		&& !peerFifo->IsReadShutdown());
 
 	// Notify select()ing writers, if we failed to write anything and there's
 	// still room to write.
 	size_t writable = peerFifo->Writable();
-	bool notifyWrite = (error != B_OK && writable > 0
+	bool notifyWrite = (result < 0 && writable > 0
 		&& !peerFifo->IsWriteShutdown());
 
-	// re-lock our endpoint (unlock FIFO to respect locking order)
 	fifoLocker.Unlock();
+	if (result >= 0 && !notifyRead)
+		return result;
+
 	locker.Lock();
-
-	bool peerLocked = (fPeerEndpoint == peerEndpoint
-		&& _LockConnectedEndpoints(locker, peerLocker) == B_OK);
-
-	// send notifications
-	if (peerLocked && notifyRead)
-		gSocketModule->notify(peerEndpoint->socket, B_SELECT_READ, readable);
-	if (notifyWrite)
-		gSocketModule->notify(socket, B_SELECT_WRITE, writable);
+	if (fPeerEndpoint == peerEndpoint && peerEndpoint->fReceiveFifo == peerFifo) {
+		if (notifyRead)
+			gSocketModule->notify(peerEndpoint->socket, B_SELECT_READ, readable);
+		if (notifyWrite)
+			gSocketModule->notify(socket, B_SELECT_WRITE, writable);
+	}
 
 	switch (result) {
 		case UNIX_FIFO_SHUTDOWN:
@@ -564,14 +559,11 @@ UnixStreamEndpoint::Receive(const iovec* vecs, size_t vecCount,
 		*_addressLength = addrLen;
 	}
 
-	// lock our FIFO
 	UnixFifo* fifo = fReceiveFifo;
-	BReference<UnixFifo> _(fifo);
-	UnixFifoLocker fifoLocker(fifo);
-
-	// unlock endpoint
+	BReference<UnixFifo> fifoReference(fifo);
 	locker.Unlock();
 
+	UnixFifoLocker fifoLocker(fifo);
 	ssize_t result = fifo->Read(vecs, vecCount, _ancillaryData, NULL, timeout,
 		(flags & MSG_PEEK) != 0);
 
@@ -586,19 +578,17 @@ UnixStreamEndpoint::Receive(const iovec* vecs, size_t vecCount,
 	bool notifyRead = (result < 0 && readable > 0
 		&& !fifo->IsReadShutdown());
 
-	// re-lock our endpoint (unlock FIFO to respect locking order)
 	fifoLocker.Unlock();
+	if (result >= 0 && (!notifyWrite || peerEndpoint == NULL))
+		return result;
+
 	locker.Lock();
-
-	UnixStreamEndpointLocker peerLocker;
-	bool peerLocked = (peerEndpoint != NULL && fPeerEndpoint == peerEndpoint
-		&& _LockConnectedEndpoints(locker, peerLocker) == B_OK);
-
-	// send notifications
-	if (notifyRead)
-		gSocketModule->notify(socket, B_SELECT_READ, readable);
-	if (peerLocked && notifyWrite)
-		gSocketModule->notify(peerEndpoint->socket, B_SELECT_WRITE, writable);
+	if (fReceiveFifo == fifo) {
+		if (notifyRead)
+			gSocketModule->notify(socket, B_SELECT_READ, readable);
+		if (notifyWrite && peerEndpoint != NULL && fPeerEndpoint == peerEndpoint)
+			gSocketModule->notify(peerEndpoint->socket, B_SELECT_WRITE, writable);
+	}
 
 	switch (result) {
 		case UNIX_FIFO_SHUTDOWN:

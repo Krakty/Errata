@@ -527,13 +527,17 @@ BMenu::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_MOUSE_WHEEL_CHANGED:
 		{
+			BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
+			if (window == NULL) {
+				// A menu bar (of a BMenuField, say) in an ordinary window:
+				// let the views it sits in scroll.
+				BView::MessageReceived(message);
+				return;
+			}
+
 			float deltaY = 0;
 			message->FindFloat("be:wheel_delta_y", &deltaY);
 			if (deltaY == 0)
-				return;
-
-			BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
-			if (window == NULL)
 				return;
 
 			float largeStep;
@@ -2134,11 +2138,16 @@ BMenu::_Track(int* action, long start)
 
 	bool releasedOnce = buttons == 0;
 	while (fState != MENU_STATE_CLOSED) {
-		if (_CustomTrackingWantsToQuit())
+		if (_CustomTrackingWantsToQuit() || _TrackingStopped())
 			break;
 
 		if (!LockLooper())
 			break;
+
+		// The menu may have removed and deleted the item while it was
+		// unlocked (menus that update themselves while open do).
+		if (item != NULL && IndexOf(item) < 0)
+			item = NULL;
 
 		BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
 		BPoint screenLocation = ConvertToScreen(location);
@@ -2247,17 +2256,22 @@ BMenu::_Track(int* action, long start)
 			uint32 newButtons = buttons;
 
 			// If user doesn't move the mouse, loop here,
-			// so we don't interfere with keyboard menu navigation
+			// so we don't interfere with keyboard menu navigation.
+			// Only look at the item while the menu is locked, and only if
+			// it is still in the menu.
+			bool submenuToOpen = false;
 			do {
 				snooze(snoozeAmount);
 				if (!LockLooper())
 					break;
 				GetMouse(&newLocation, &newButtons, true);
+				if (item != NULL && IndexOf(item) < 0)
+					item = NULL;
+				submenuToOpen = item != NULL && item->Submenu() != NULL
+					&& item->Submenu()->Window() == NULL;
 				UnlockLooper();
 			} while (newLocation == location && newButtons == buttons
-				&& !(item != NULL && item->Submenu() != NULL
-					&& item->Submenu()->Window() == NULL)
-				&& fState == MENU_STATE_TRACKING);
+				&& !submenuToOpen && fState == MENU_STATE_TRACKING);
 
 			if (newLocation != location || newButtons != buttons) {
 				if (!releasedOnce && newButtons == 0 && buttons != 0)
@@ -2479,6 +2493,9 @@ BMenu::_UpdateStateClose(BMenuItem* item, const BPoint& where,
 				// to be executed next time
 		} else {
 			if (item != fSelected && LockLooper()) {
+				// the tracking loop let go of the lock since it found item
+				if (item != NULL && IndexOf(item) < 0)
+					item = NULL;
 				_SelectItem(item, false);
 				UnlockLooper();
 			}
@@ -3015,7 +3032,7 @@ BMenu::_InvokeItem(BMenuItem* item, bool now)
 		parent = rootMenu->Supermenu();
 	} while (parent != NULL);
 
-	if (rootMenu->LockLooper()) {
+	if (_LockRootLooper(rootMenu)) {
 		item->Invoke();
 		rootMenu->UnlockLooper();
 	}
@@ -3695,7 +3712,7 @@ BMenu::_SetStickyMode(bool sticky)
 	} else {
 		// TODO: Ugly hack, but it needs to be done in this method
 		BMenuBar* menuBar = dynamic_cast<BMenuBar*>(this);
-		if (sticky && menuBar != NULL && menuBar->LockLooper()) {
+		if (sticky && menuBar != NULL && menuBar->_LockLooperForTracking()) {
 			// If we are switching to sticky mode,
 			// steal the focus from the current focus view
 			// (needed to handle keyboard navigation)
@@ -3988,6 +4005,34 @@ BMenu::_CustomTrackingWantsToQuit()
 	}
 
 	return false;
+}
+
+
+/*!	Whether the menu bar this menu belongs to is being deleted, so that its
+	tracking thread has to end.
+*/
+bool
+BMenu::_TrackingStopped()
+{
+	BMenu* root = this;
+	while (root->Supermenu() != NULL)
+		root = root->Supermenu();
+
+	BMenuBar* menuBar = dynamic_cast<BMenuBar*>(root);
+	return menuBar != NULL && atomic_get(&menuBar->fStopTracking) != 0;
+}
+
+
+/*!	Locks the looper of the root menu from a tracking thread. A menu bar's
+	window may be held by a thread that waits for the tracking to end.
+*/
+bool
+BMenu::_LockRootLooper(BMenu* root)
+{
+	BMenuBar* menuBar = dynamic_cast<BMenuBar*>(root);
+	if (menuBar != NULL)
+		return menuBar->_LockLooperForTracking();
+	return root->LockLooper();
 }
 
 

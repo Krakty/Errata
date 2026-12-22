@@ -717,7 +717,8 @@ status_t
 arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	void* args2)
 {
-	addr_t stackTop = thread->user_stack_base + thread->user_stack_size;
+	// the static TLS block is at the top of the stack, below the TLS slots
+	addr_t stackTop = thread_user_stack_top(thread);
 	addr_t codeAddr;
 
 	TRACE("arch_thread_enter_userspace: entry %#lx, args %p %p, "

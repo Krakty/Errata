@@ -204,6 +204,75 @@ virtio_queue_dequeue(virtio_queue _queue, void** _cookie, uint32* _usedLength)
 }
 
 
+status_t
+virtio_get_shared_memory_region(virtio_device _device, uint8 id,
+	phys_addr_t* _address, uint64* _size)
+{
+	CALLED();
+	VirtioDevice *device = (VirtioDevice *)_device;
+	return device->GetSharedMemoryRegion(id, _address, _size);
+}
+
+
+status_t
+virtio_set_indirect_size(virtio_device _device, uint16 maxEntries)
+{
+	VirtioDevice *device = (VirtioDevice *)_device;
+	return device->SetIndirectSize(maxEntries);
+}
+
+
+status_t
+virtio_queue_request_etc(virtio_queue _queue, const physical_entry* vector,
+	size_t readVectorCount, size_t writtenVectorCount, void* cookie,
+	uint32 flags)
+{
+	VirtioQueue *queue = (VirtioQueue *)_queue;
+	return queue->QueueRequest(vector, readVectorCount, writtenVectorCount,
+		cookie, flags);
+}
+
+
+void
+virtio_queue_notify(virtio_queue _queue)
+{
+	VirtioQueue *queue = (VirtioQueue *)_queue;
+	queue->NotifyHost();
+}
+
+
+void
+virtio_queue_disable_interrupt(virtio_queue _queue)
+{
+	VirtioQueue *queue = (VirtioQueue *)_queue;
+	queue->DriverDisableInterrupt();
+}
+
+
+bool
+virtio_queue_enable_interrupt(virtio_queue _queue)
+{
+	VirtioQueue *queue = (VirtioQueue *)_queue;
+	return queue->DriverEnableInterrupt();
+}
+
+
+uint16
+virtio_queue_free_count(virtio_queue _queue)
+{
+	VirtioQueue *queue = (VirtioQueue *)_queue;
+	return queue->FreeCount();
+}
+
+
+status_t
+virtio_read_device_features(virtio_device _device, uint64* features)
+{
+	VirtioDevice *device = (VirtioDevice *)_device;
+	return device->ReadDeviceFeatures(features);
+}
+
+
 //	#pragma mark -
 
 
@@ -300,7 +369,15 @@ virtio_device_interface virtio_device_module = {
 	virtio_queue_is_full,
 	virtio_queue_is_empty,
 	virtio_queue_size,
-	virtio_queue_dequeue
+	virtio_queue_dequeue,
+	virtio_get_shared_memory_region,
+	virtio_set_indirect_size,
+	virtio_queue_request_etc,
+	virtio_queue_notify,
+	virtio_queue_disable_interrupt,
+	virtio_queue_enable_interrupt,
+	virtio_queue_free_count,
+	virtio_read_device_features
 };
 
 virtio_for_controller_interface virtio_for_controller_module = {

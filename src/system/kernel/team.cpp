@@ -480,6 +480,10 @@ Team::Team(team_id id, bool kernel)
 	user_data_size = 0;
 	free_user_threads = NULL;
 
+	static_tls_image = 0;
+	static_tls_size = 0;
+	static_tls_reserve = 0;
+
 	commpage_address = NULL;
 
 	clear_team_debug_info(&debug_info, true);
@@ -2090,6 +2094,9 @@ exec_team_args(struct team_arg* teamArgs)
 
 	delete_team_user_data(team);
 	vm_delete_areas(team->address_space, false);
+	team->static_tls_image = 0;
+	team->static_tls_size = 0;
+	team->static_tls_reserve = 0;
 	xsi_sem_undo(team);
 	delete_owned_ports(team);
 	sem_delete_owned_sems(team);
@@ -2287,6 +2294,11 @@ fork_team(void)
 
 	team->commpage_address = parentTeam->commpage_address;
 
+	// the address space is copied, so is the static TLS image
+	team->static_tls_image = parentTeam->static_tls_image;
+	team->static_tls_size = parentTeam->static_tls_size;
+	team->static_tls_reserve = parentTeam->static_tls_reserve;
+
 	// Inherit the parent's user/group and jail.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
@@ -2361,6 +2373,8 @@ fork_team(void)
 
 			if (info.area == parentThread->user_stack_area)
 				thread->user_stack_area = area;
+			if (info.area == parentThread->user_tls_area)
+				thread->user_tls_area = area;
 		}
 	}
 
@@ -2378,6 +2392,8 @@ fork_team(void)
 
 	thread->user_stack_base = parentThread->user_stack_base;
 	thread->user_stack_size = parentThread->user_stack_size;
+	thread->user_static_tls_size = parentThread->user_static_tls_size;
+	thread->user_tls_area_top = parentThread->user_tls_area_top;
 	thread->user_local_storage = parentThread->user_local_storage;
 	thread->sig_block_mask = parentThread->sig_block_mask;
 	thread->signal_stack_base = parentThread->signal_stack_base;
@@ -2423,6 +2439,19 @@ fork_team(void)
 			parentThread->name, parentThread->priority, NULL, team->id, thread);
 		threadCreationAttributes.forkArgs = forkArgs;
 		threadCreationAttributes.flags |= THREAD_CREATION_FLAG_DEFER_SIGNALS;
+
+		// The child's only thread is a replica of the calling thread, so it
+		// keeps that thread's pthread: pthread_self() and the thread-specific
+		// data must not change to the main thread's when a thread other than
+		// the main thread forks. The address space is a copy, so the pointer
+		// is valid in the child.
+		pthread_t pthread = NULL;
+		if (user_memcpy(&pthread, &parentThread->user_thread->pthread,
+				sizeof(pthread)) != B_OK) {
+			status = B_BAD_ADDRESS;
+			goto err6;
+		}
+		threadCreationAttributes.pthread = pthread;
 		threadCreationAttributes.signal_mask = thread->sig_block_mask;
 		threadID = thread_create_thread(threadCreationAttributes, false);
 		if (threadID < 0) {
@@ -2666,8 +2695,19 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 
 	pid_t originalChild = child;
 
+	// If SA_NOCLDWAIT is set or SIGCHLD is ignored, children leave no wait
+	// status: we shall wait until all of them are dead and fail with ECHILD.
+	// Death entries the team has already got are passed over as well.
 	bool ignoreFoundEntries = false;
-	bool ignoreFoundEntriesChecked = false;
+	{
+		// the signal actions are protected by the team's signal_lock
+		InterruptsSpinLocker signalLocker(team->signal_lock);
+		struct sigaction& handler = team->SignalActionFor(SIGCHLD);
+		if ((handler.sa_flags & SA_NOCLDWAIT) != 0
+			|| handler.sa_handler == SIG_IGN) {
+			ignoreFoundEntries = true;
+		}
+	}
 
 	while (true) {
 		// lock the team
@@ -2754,23 +2794,6 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		if (status == B_INTERRUPTED) {
 			T(WaitForChildDone(status));
 			return status;
-		}
-
-		// If SA_NOCLDWAIT is set or SIGCHLD is ignored, we shall wait until
-		// all our children are dead and fail with ECHILD. We check the
-		// condition at this point.
-		if (!ignoreFoundEntriesChecked) {
-			InterruptsSpinLocker signalLocker(team->signal_lock);
-
-			struct sigaction& handler = team->SignalActionFor(SIGCHLD);
-			if ((handler.sa_flags & SA_NOCLDWAIT) != 0
-				|| handler.sa_handler == SIG_IGN) {
-				ignoreFoundEntries = true;
-			}
-
-			signalLocker.Unlock();
-
-			ignoreFoundEntriesChecked = true;
 		}
 	}
 

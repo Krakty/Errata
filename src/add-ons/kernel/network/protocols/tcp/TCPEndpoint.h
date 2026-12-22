@@ -62,6 +62,7 @@ public:
 
 			status_t	DelayedAcknowledge();
 
+			bool		DeferAcknowledge(net_buffer* buffer);
 			int32		SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
 			status_t	ErrorReceived(net_error error, net_error_data* errorData,
@@ -81,11 +82,13 @@ private:
 							uint32 length, uint32 segmentMaxSize,
 							uint32 flightSize);
 			status_t	_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
-							bool isRetransmit);
+							bool isRetransmit, uint32 offload = 0,
+							uint32 segmentSize = 0, struct list* localQueue = NULL);
+			uint32		_DeviceOffload() const;
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
 			void		_EnsureSendIsRetried();
-			status_t	_SendQueued(bool force = false);
+			status_t	_SendQueued(bool force = false, struct list* localQueue = NULL);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
 			status_t	_Disconnect(bool closing);
@@ -141,6 +144,7 @@ private:
 	friend class	EndpointHashDefinition;
 
 	mutex			fLock;
+	net_buffer*		fPendingAck;
 	EndpointManager* fManager;
 	ConditionVariable
 					fReceiveCondition;
@@ -192,6 +196,7 @@ private:
 		// who called connect(), for the connection policy
 	bigtime_t		fPolicyRecheck;
 
+	bigtime_t		fLastTimestampTime;
 	uint32			fReceivedTimestamp;
 
 	tcp_sequence	fReceiveSizingReference;

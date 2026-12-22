@@ -69,16 +69,30 @@ namespace media {
 DormantNodeManager* gDormantNodeManager;
 	// initialized by BMediaRoster.
 
+// How long PutAddOnDelayed() keeps an add-on loaded: the node destructor that
+// calls it still runs code of the add-on when it returns.
+static const bigtime_t kDelayedPutTimeout = 1000000;
+
 
 DormantNodeManager::DormantNodeManager()
 	:
-	fLock("dormant node manager locker")
+	fLock("dormant node manager locker"),
+	fDelayedPutSem(-1),
+	fDelayedPutThread(-1)
 {
 }
 
 
 DormantNodeManager::~DormantNodeManager()
 {
+	// Stop the delayed puts; the add-ons they would have put are unloaded
+	// below with all the others.
+	if (fDelayedPutSem >= 0) {
+		delete_sem(fDelayedPutSem);
+		status_t result;
+		wait_for_thread(fDelayedPutThread, &result);
+	}
+
 	// force unloading all currently loaded images
 
 	AddOnMap::iterator iterator = fAddOnMap.begin();
@@ -180,14 +194,91 @@ DormantNodeManager::PutAddOn(media_addon_id id)
 }
 
 
+/*!	Like PutAddOn(), but only after kDelayedPutTimeout: it is called from the
+	destructor of a node of the add-on (through BMediaRoster::UnregisterNode()),
+	which still runs code of the add-on afterwards. Without it, the reference
+	that instantiating the node took was never returned, and the add-on was
+	never unloaded, not even when its file was removed.
+*/
 void
 DormantNodeManager::PutAddOnDelayed(media_addon_id id)
 {
-	// Called from a node destructor of the loaded media-add-on.
-	// We must make sure that the media-add-on stays in memory
-	// a couple of seconds longer.
+	BAutolock locker(fLock);
 
-	UNIMPLEMENTED();
+	if (fDelayedPutSem < 0) {
+		fDelayedPutSem = create_sem(0, "delayed add-on puts");
+		if (fDelayedPutSem < 0) {
+			ERROR("DormantNodeManager::PutAddOnDelayed: no semaphore, add-on %"
+				B_PRId32 " stays loaded\n", id);
+			return;
+		}
+		fDelayedPutThread = spawn_thread(&_DelayedPutThread,
+			"delayed add-on puts", B_LOW_PRIORITY, this);
+		if (fDelayedPutThread < 0 || resume_thread(fDelayedPutThread) != B_OK) {
+			ERROR("DormantNodeManager::PutAddOnDelayed: no thread, add-on %"
+				B_PRId32 " stays loaded\n", id);
+			delete_sem(fDelayedPutSem);
+			fDelayedPutSem = -1;
+			fDelayedPutThread = -1;
+			return;
+		}
+	}
+
+	delayed_put put = { id, system_time() + kDelayedPutTimeout };
+	try {
+		fDelayedPuts.push_back(put);
+	} catch (std::bad_alloc& exception) {
+		return;
+	}
+	release_sem(fDelayedPutSem);
+}
+
+
+/*static*/ status_t
+DormantNodeManager::_DelayedPutThread(void* data)
+{
+	((DormantNodeManager*)data)->_DelayedPutLoop();
+	return B_OK;
+}
+
+
+void
+DormantNodeManager::_DelayedPutLoop()
+{
+	while (true) {
+		bigtime_t next = B_INFINITE_TIMEOUT;
+		std::vector<media_addon_id> due;
+		{
+			BAutolock locker(fLock);
+			bigtime_t now = system_time();
+			DelayedPutList::iterator iterator = fDelayedPuts.begin();
+			while (iterator != fDelayedPuts.end()) {
+				if (iterator->due <= now) {
+					due.push_back(iterator->id);
+					iterator = fDelayedPuts.erase(iterator);
+				} else {
+					if (iterator->due < next)
+						next = iterator->due;
+					iterator++;
+				}
+			}
+		}
+
+		// PutAddOn() takes the lock itself and unloads without it.
+		for (size_t i = 0; i < due.size(); i++)
+			PutAddOn(due[i]);
+
+		status_t status;
+		if (next == B_INFINITE_TIMEOUT)
+			status = acquire_sem(fDelayedPutSem);
+		else {
+			status = acquire_sem_etc(fDelayedPutSem, 1, B_ABSOLUTE_TIMEOUT,
+				next);
+		}
+		if (status != B_OK && status != B_TIMED_OUT && status != B_INTERRUPTED)
+			break;
+				// the semaphore was deleted: the manager goes away
+	}
 }
 
 

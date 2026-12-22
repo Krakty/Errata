@@ -1011,6 +1011,16 @@ handle_signals(Thread* thread)
 		ASSERT(signal != NULL);
 		SignalHandledCaller signalHandledCaller(signal);
 
+		// A stop signal is no longer pending, but the thread hasn't suspended
+		// yet: wait_for_thread() must still see that it is about to (see
+		// resume_thread_if_suspended()), and a resume_thread() meanwhile
+		// must not be lost.
+		bool stopping = signal->Number() <= MAX_SIGNAL_NUMBER
+			&& (SIGNAL_TO_MASK(signal->Number()) & STOP_SIGNALS) != 0
+			&& team->SignalActionFor(signal->Number()).sa_handler == SIG_DFL;
+		if (stopping)
+			thread_prepare_suspend();
+
 		// get the action for the signal
 		struct sigaction handler;
 		if (signal->Number() <= MAX_SIGNAL_NUMBER) {
@@ -1119,8 +1129,10 @@ handle_signals(Thread* thread)
 				{
 					// notify the debugger
 					if (debugSignal
-						&& !notify_debugger(thread, signal, handler, false))
+						&& !notify_debugger(thread, signal, handler, false)) {
+						thread->going_to_suspend = false;
 						continue;
+					}
 
 					// The terminal-sent stop signals are allowed to stop the
 					// process only, if it doesn't belong to an orphaned process
@@ -1129,6 +1141,7 @@ handle_signals(Thread* thread)
 					AutoLocker<ProcessGroup> groupLocker(team->group, true);
 					if (signal->Number() != SIGSTOP
 						&& team->group->IsOrphaned()) {
+						thread->going_to_suspend = false;
 						continue;
 					}
 
@@ -1427,6 +1440,46 @@ signal_interrupt_thread(Thread* thread, bool kill)
 }
 
 
+/*!	Returns whether the given pending signals of \a thread should interrupt it.
+	A signal whose action is to ignore it (SIG_IGN, or SIG_DFL for SIGCHLD,
+	SIGWINCH, SIGCONT and the realtime signals) is discarded on delivery, so it
+	must not make a blocking syscall fail with EINTR. Exceptions: a thread
+	waiting in sigwait() or sigsuspend() wakes up for any signal it does not
+	block, and with a debugger installed every signal is still reported.
+
+	The caller must hold \c team->signal_lock.
+*/
+static bool
+signals_interrupt_thread(Thread* thread, sigset_t signals)
+{
+	if (signals == 0)
+		return false;
+
+	Team* team = thread->team;
+	if (thread->wait.type == THREAD_BLOCK_TYPE_SIGNAL
+		|| (atomic_get(&team->debug_info.flags)
+			& B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
+		return true;
+	}
+
+	for (int32 number = 1; number <= MAX_SIGNAL_NUMBER; number++) {
+		sigset_t mask = SIGNAL_TO_MASK(number);
+		if ((signals & mask) == 0)
+			continue;
+
+		const struct sigaction& action = team->SignalActionFor(number);
+		bool ignored = action.sa_handler == SIG_IGN
+			|| (action.sa_handler == SIG_DFL
+				&& (mask & DEFAULT_IGNORE_SIGNALS) != 0);
+		if (!ignored)
+			return true;
+	}
+
+	// Signals beyond MAX_SIGNAL_NUMBER are kernel-internal ones.
+	return (signals & ~SIGNAL_RANGE_TO_MASK(1, MAX_SIGNAL_NUMBER)) != 0;
+}
+
+
 /*!	Delivers a signal to the \a thread, but doesn't handle the signal -- it just
 	makes sure the thread gets the signal, i.e. unblocks it if needed.
 
@@ -1558,9 +1611,8 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 		}
 		default:
 			// If the signal is not masked, interrupt the thread.
-			if ((thread->AllPendingSignals()
-						& (~thread->sig_block_mask | SIGNAL_TO_MASK(SIGCHLD)))
-					!= 0) {
+			if (signals_interrupt_thread(thread, thread->AllPendingSignals()
+					& (~thread->sig_block_mask | SIGNAL_TO_MASK(SIGCHLD)))) {
 				SpinLocker locker(thread->scheduler_lock);
 				signal_interrupt_thread(thread, false);
 			}
@@ -1803,7 +1855,8 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 					thread = team->thread_list.GetNext(thread)) {
 				sigset_t nonBlocked = ~thread->sig_block_mask
 					| SIGNAL_TO_MASK(SIGCHLD);
-				if ((thread->AllPendingSignals() & nonBlocked) != 0) {
+				if (signals_interrupt_thread(thread,
+						thread->AllPendingSignals() & nonBlocked)) {
 					SpinLocker locker(thread->scheduler_lock);
 					signal_interrupt_thread(thread, false);
 				}
@@ -1989,9 +2042,13 @@ send_signal_internal(pid_t id, uint signalNumber, union sigval userValue,
 
 	Thread* thread = thread_get_current_thread();
 
-	Signal signal(signalNumber,
-		(flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0 ? SI_QUEUE : SI_USER,
-		B_OK, thread->team->id);
+	int32 signalCode = SI_USER;
+	if ((flags & SIGNAL_FLAG_ASYNC_IO) != 0)
+		signalCode = SI_ASYNCIO;
+	else if ((flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0)
+		signalCode = SI_QUEUE;
+
+	Signal signal(signalNumber, signalCode, B_OK, thread->team->id);
 		// Note: SI_USER/SI_QUEUE is not correct, if called from within the
 		// kernel (or a driver), but we don't have any info here.
 	signal.SetUserValue(userValue);
@@ -2337,7 +2394,8 @@ _user_send_signal(int32 id, uint32 signalNumber,
 	const union sigval* userUserValue, uint32 flags)
 {
 	// restrict flags to the allowed ones and add B_CHECK_PERMISSION
-	flags &= SIGNAL_FLAG_QUEUING_REQUIRED | SIGNAL_FLAG_SEND_TO_THREAD;
+	flags &= SIGNAL_FLAG_QUEUING_REQUIRED | SIGNAL_FLAG_SEND_TO_THREAD
+		| SIGNAL_FLAG_ASYNC_IO;
 	flags |= B_CHECK_PERMISSION;
 
 	// Copy the user value from userland. If not given, use a dummy value.
@@ -2362,9 +2420,13 @@ _user_send_signal(int32 id, uint32 signalNumber,
 
 	Thread* thread = thread_get_current_thread();
 
-	Signal signal(signalNumber,
-		(flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0 ? SI_QUEUE : SI_USER,
-		B_OK, thread->team->id);
+	int32 signalCode = SI_USER;
+	if ((flags & SIGNAL_FLAG_ASYNC_IO) != 0)
+		signalCode = SI_ASYNCIO;
+	else if ((flags & SIGNAL_FLAG_QUEUING_REQUIRED) != 0)
+		signalCode = SI_QUEUE;
+
+	Signal signal(signalNumber, signalCode, B_OK, thread->team->id);
 	signal.SetUserValue(userValue);
 
 	// send to current team for id == 0, otherwise to the respective team

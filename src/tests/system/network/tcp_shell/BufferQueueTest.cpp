@@ -3,7 +3,6 @@
  * Distributed under the terms of the MIT License.
  */
 
-#define DEBUG_TCP_BUFFER_QUEUE 1
 
 #include "BufferQueue.h"
 
@@ -19,7 +18,7 @@ extern struct net_buffer_module_info gNetBufferModule;
 struct net_socket_module_info gNetSocketModule;
 struct net_buffer_module_info* gBufferModule;
 
-BufferQueue gQueue(32768);
+static BufferQueue* sQueue;
 
 
 net_buffer*
@@ -48,7 +47,7 @@ create_filled_buffer(size_t bytes)
 void
 add(size_t bytes, uint32 at)
 {
-	gQueue.Add(create_filled_buffer(bytes), at);
+	sQueue->Add(create_filled_buffer(bytes), at);
 }
 
 
@@ -56,7 +55,7 @@ void
 eat(size_t bytes)
 {
 	net_buffer* buffer = NULL;
-	status_t status = gQueue.Get(bytes, true, &buffer);
+	status_t status = sQueue->Get(bytes, true, &buffer);
 	if (status == B_OK) {
 		ASSERT(buffer->size == bytes);
 		gBufferModule->free(buffer);
@@ -68,24 +67,26 @@ eat(size_t bytes)
 void
 dump(const char* text = "")
 {
-	printf("%s (available %lu at %lu)\n", text, gQueue.Available(),
-		(uint32)gQueue.FirstSequence());
-	gQueue.Dump();
+	printf("%s (available %" B_PRIuSIZE " at %" B_PRIu32 ")\n", text,
+		sQueue->Available(), sQueue->FirstSequence().Number());
+#if DEBUG_TCP_BUFFER_QUEUE
+	sQueue->Dump();
+#endif
 }
 
 
-int
-main()
+static void
+run_test()
 {
-	_add_builtin_module((module_info*)&gNetBufferModule);
-	get_module(NET_BUFFER_MODULE_NAME, (module_info**)&gBufferModule);
-	gQueue.SetInitialSequence(100);
+	BufferQueue queue(32768);
+	sQueue = &queue;
+	sQueue->SetInitialSequence(100);
 
 	add(100, 100);
 	add(100, 300);
 	add(100, 250);
 	add(100, 175);
-	ASSERT(gQueue.Available() == 300);
+	ASSERT(sQueue->Available() == 300);
 	dump("add 4");
 
 	eat(99);
@@ -139,7 +140,17 @@ main()
 	add(998, 1002);
 	add(500, 1000);
 	dump("added data covered by next");
+}
 
+
+int
+main()
+{
+	_add_builtin_module((module_info*)&gNetBufferModule);
+	if (get_module(NET_BUFFER_MODULE_NAME, (module_info**)&gBufferModule) != B_OK)
+		return 1;
+
+	run_test();
 	put_module(NET_BUFFER_MODULE_NAME);
 	return 0;
 }

@@ -7,6 +7,9 @@
 
 #include <stdint.h>
 
+// IPPROTO_UDP socket option. Payload bytes per datagram, or 0 to disable.
+#define UDP_SEGMENT 103
+
 struct udphdr {
 	uint16_t uh_sport;
 	uint16_t uh_dport;

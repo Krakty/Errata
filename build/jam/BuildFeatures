@@ -14,12 +14,30 @@ local unavailableBuildFeatures ;
 
 # SSL
 
-# Automatically enable the SSL feature, when the OpenSSL package is enabled.
+# libbnetapi (BSecureSocket, so https in BHttpRequest, pkgman and the like)
+# has SSL only with this feature. It is on when the image gets openssl3, as
+# with the release and nightly profiles, when HAIKU_BUILD_FEATURE_SSL is set,
+# and for a regular build without a build profile, such as a plain
+# "jam haiku.hpkg": its packages go onto images that have openssl3, and a
+# libbnetapi built silently without SSL there broke every https download.
+# The haiku package then requires lib:libssl. When SSL is wanted but cannot
+# be had, the build stops, unless HAIKU_NO_SSL is set, which also turns the
+# feature off.
+local sslWanted = $(HAIKU_BUILD_FEATURE_SSL) ;
+local sslByDefault ;
 if [ IsHaikuImagePackageAdded openssl3 ] {
-	HAIKU_BUILD_FEATURE_SSL = 1 ;
+	sslWanted = 1 ;
+} else if ! $(sslWanted) && ! $(HAIKU_BUILD_PROFILE)
+		&& $(HAIKU_BUILD_TYPE) = regular {
+	sslWanted = 1 ;
+	sslByDefault = 1 ;
+}
+if $(HAIKU_NO_SSL) {
+	sslWanted = ;
 }
 
-if $(HAIKU_EXTERNAL_OPENSSL_DIR) && ! [ IsPackageAvailable openssl3_devel ] {
+if $(HAIKU_EXTERNAL_OPENSSL_DIR) && ! $(HAIKU_NO_SSL)
+		&& ! [ IsPackageAvailable openssl3_devel ] {
 	# An OpenSSL built elsewhere for the target (extracted package), when the
 	# repositories have none for it: the network kit gets HTTPS support, the
 	# image must then contain the package that provides libssl.so.3.
@@ -29,7 +47,7 @@ if $(HAIKU_EXTERNAL_OPENSSL_DIR) && ! [ IsPackageAvailable openssl3_devel ] {
 		: [ FDirName $(HAIKU_EXTERNAL_OPENSSL_DIR) develop lib libcrypto.so ]
 		  [ FDirName $(HAIKU_EXTERNAL_OPENSSL_DIR) develop lib libssl.so ] ;
 	EnableBuildFeatures openssl ;
-} else if $(HAIKU_BUILD_FEATURE_SSL) {
+} else if $(sslWanted) {
 	if [ IsPackageAvailable openssl3_devel ] {
 		ExtractBuildFeatureArchives openssl :
 			file: base openssl3
@@ -43,8 +61,20 @@ if $(HAIKU_EXTERNAL_OPENSSL_DIR) && ! [ IsPackageAvailable openssl3_devel ] {
 			;
 
 		EnableBuildFeatures openssl ;
-	} else {
+		if $(sslByDefault) {
+			Echo "SSL enabled ($(TARGET_PACKAGING_ARCH)): no build profile,"
+				"regular build. Set HAIKU_NO_SSL = 1 to build without." ;
+		}
+	} else if $(sslByDefault) {
+		Echo "WARNING: openssl3_devel is not available for"
+			"$(TARGET_PACKAGING_ARCH): libbnetapi is built without SSL"
+			"(no https)." ;
 		unavailableBuildFeatures += openssl ;
+	} else {
+		Exit "ERROR: SSL is required (openssl3 is in the image, or"
+			"HAIKU_BUILD_FEATURE_SSL is set), but openssl3_devel is not"
+			"available for $(TARGET_PACKAGING_ARCH). Without it libbnetapi"
+			"has no https. Set HAIKU_NO_SSL = 1 to build without SSL." ;
 	}
 }
 
@@ -225,7 +255,15 @@ if $(HAIKU_EXTERNAL_GL_DIR) && ! [ IsPackageAvailable mesa_devel ] {
 
 
 # FFmpeg
-if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! [ IsPackageAvailable ffmpeg6_devel ] {
+# FFmpeg 8 where the repositories have it: its Vulkan hwaccel decodes VP9 and
+# AV1 as well as H.264 and H.265 (the ffmpeg plugin's Vulkan Video path).
+local ffmpegPackage ;
+if [ IsPackageAvailable ffmpeg8_devel ] {
+	ffmpegPackage = ffmpeg8 ;
+} else if [ IsPackageAvailable ffmpeg6_devel ] {
+	ffmpegPackage = ffmpeg6 ;
+}
+if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! $(ffmpegPackage) {
 	# An FFmpeg built elsewhere for the target (extracted package), when the
 	# repositories have none for it.
 	local ffmpegDir = $(HAIKU_EXTERNAL_FFMPEG_DIR) ;
@@ -239,14 +277,14 @@ if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! [ IsPackageAvailable ffmpeg6_devel ] {
 	}
 	SetBuildFeatureAttribute ffmpeg : libraries : $(ffmpegLibraries) ;
 	EnableBuildFeatures ffmpeg ;
-} else if [ IsPackageAvailable ffmpeg6_devel ] {
+} else if $(ffmpegPackage) {
 	local ffmpegLibs = libavformat.so libavcodec.so libavfilter.so libswscale.so
 		libavutil.so libswresample.so ;
 
 	ExtractBuildFeatureArchives ffmpeg :
-		file: base ffmpeg6
+		file: base $(ffmpegPackage)
 			runtime: lib
-		file: devel ffmpeg6_devel
+		file: devel $(ffmpegPackage)_devel
 			depends: base
 			libraries: $(developLibDir)/$(ffmpegLibs)
 			headers: $(developHeadersDir)
@@ -757,6 +795,25 @@ if [ IsPackageAvailable expat_devel ] {
 	EnableBuildFeatures expat ;
 } else {
 	unavailableBuildFeatures += expat ;
+}
+
+
+# nghttp2 (MIT): HTTP/2 framing, HPACK and flow control for libnetservices2.
+# Only the library is used, not the nghttp2 tools. Without it, BHttpSession
+# speaks HTTP/1.1 only.
+if [ IsPackageAvailable nghttp2_devel ] {
+	ExtractBuildFeatureArchives nghttp2 :
+		file: base nghttp2
+			runtime: lib
+		file: devel nghttp2_devel
+			depends: base
+			library: $(developLibDir)/libnghttp2.so
+			headers: $(developHeadersDir)
+		;
+
+	EnableBuildFeatures nghttp2 ;
+} else {
+	unavailableBuildFeatures += nghttp2 ;
 }
 
 

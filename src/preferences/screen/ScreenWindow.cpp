@@ -29,6 +29,7 @@
 #include <Box.h>
 #include <Button.h>
 #include <Catalog.h>
+#include <CheckBox.h>
 #include <ControlLook.h>
 #include <Directory.h>
 #include <File.h>
@@ -40,6 +41,7 @@
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <Messenger.h>
+#include <MessageRunner.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -51,13 +53,19 @@
 #include <Window.h>
 
 #include <InterfacePrivate.h>
+#include <VDAgentSettings.h>
 
 #include "AlertWindow.h"
 #include "Constants.h"
 #include "RefreshWindow.h"
 #include "MonitorView.h"
+#include "VesaSettings.h"
 #include "ScreenSettings.h"
 #include "Utility.h"
+
+
+static const uint32 kMsgAutoResize = 'vdar';
+static const uint32 kMsgCheckApply = 'chap';
 
 /* Note, this headers defines a *private* interface to the Radeon accelerant.
  * It's a solution that works with the current BeOS interface that Haiku
@@ -192,6 +200,8 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	fBootWorkspaceApplied(false),
 	fUserSelectedColorSpace(NULL),
 	fOtherRefresh(NULL),
+	fAutoResizeCheckBox(NULL),
+	fAutoResizeTurnedOff(false),
 	fScreenMode(this),
 	fUndoScreenMode(this),
 	fModified(false)
@@ -627,6 +637,23 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	// TODO: we don't support getting the screen's preferred settings
 	/* fDefaultsButton = new BButton(buttonRect, "DefaultsButton", "Defaults",
 		new BMessage(BUTTON_DEFAULTS_MSG));*/
+
+	// In a VM with a SPICE viewer, the agent can follow the window's size.
+	BMessenger agent(VDAGENT_SIGNATURE);
+	BMessage autoResizeRequest(VDAGENT_GET_AUTO_RESIZE);
+	BMessage autoResize;
+	if (agent.IsValid()
+		&& agent.SendMessage(&autoResizeRequest, &autoResize, 1000000,
+			1000000) == B_OK) {
+		fAutoResizeCheckBox = new BCheckBox("AutoResize",
+			B_TRANSLATE("Resize desktop with viewer window"),
+			new BMessage(kMsgAutoResize));
+		fAutoResizeCheckBox->SetValue(
+			autoResize.GetBool("enabled", true) ? B_CONTROL_ON
+				: B_CONTROL_OFF);
+		BLayoutBuilder::Group<>(outerControlsView)
+			.Add(fAutoResizeCheckBox);
+	}
 
 	fApplyButton = new BButton("ApplyButton", B_TRANSLATE("Apply"),
 		new BMessage(BUTTON_APPLY_MSG));
@@ -1188,6 +1215,18 @@ ScreenWindow::ScreenChanged(BRect frame, color_space mode)
 		MoveTo((frame.Width() - Frame().Width()) / 2,
 			(frame.Height() - Frame().Height()) / 2);
 	}
+
+	// Show a mode set by someone else, such as the SPICE agent, unless the
+	// user is about to apply one.
+	if (fSelected == fActive
+		&& (frame.IntegerWidth() + 1 != fActive.width
+			|| frame.IntegerHeight() + 1 != fActive.height)) {
+		_UpdateActiveMode();
+
+		// whoever set it may set the other workspaces' modes right after
+		BMessage check(kMsgCheckApply);
+		BMessageRunner::StartSending(BMessenger(this), &check, 500000, 1);
+	}
 }
 
 
@@ -1396,6 +1435,12 @@ ScreenWindow::MessageReceived(BMessage* message)
 		case BUTTON_UNDO_MSG:
 			fUndoScreenMode.Revert();
 			_UpdateActiveMode();
+			if (fAutoResizeTurnedOff) {
+				// the resolution the user chose is gone again
+				fAutoResizeCheckBox->SetValue(B_CONTROL_ON);
+				_SetAutoResize(true);
+				fAutoResizeTurnedOff = false;
+			}
 			break;
 
 		case BUTTON_REVERT_MSG:
@@ -1424,8 +1469,17 @@ ScreenWindow::MessageReceived(BMessage* message)
 			_Apply();
 			break;
 
+		case kMsgCheckApply:
+			_CheckApplyEnabled();
+			break;
+
+		case kMsgAutoResize:
+			_SetAutoResize(fAutoResizeCheckBox->Value() == B_CONTROL_ON);
+			break;
+
 		case MAKE_INITIAL_MSG:
 			// user pressed "keep" in confirmation dialog
+			fAutoResizeTurnedOff = false;
 			fModified = true;
 			_UpdateActiveMode();
 			break;
@@ -1474,20 +1528,10 @@ ScreenWindow::_WriteVesaModeFile(const screen_mode& mode) const
 		return status;
 
 	path.Append("vesa");
-	BFile file;
-	status = file.SetTo(path.Path(), B_CREATE_FILE | B_WRITE_ONLY | B_ERASE_FILE);
-	if (status < B_OK)
-		return status;
 
-	char buffer[256];
-	snprintf(buffer, sizeof(buffer), "mode %" B_PRId32 " %" B_PRId32 " %"
-		B_PRId32 "\n", mode.width, mode.height, mode.BitsPerPixel());
-
-	ssize_t bytesWritten = file.Write(buffer, strlen(buffer));
-	if (bytesWritten < B_OK)
-		return bytesWritten;
-
-	return B_OK;
+	// Only the mode line changes: the file can hold other settings.
+	return update_vesa_mode_settings(path.Path(), mode.width, mode.height,
+		mode.BitsPerPixel());
 }
 
 
@@ -1639,13 +1683,35 @@ ScreenWindow::_UpdateColorLabel()
 
 
 void
+ScreenWindow::_SetAutoResize(bool enabled)
+{
+	BMessage message(VDAGENT_SET_AUTO_RESIZE);
+	message.AddBool("enabled", enabled);
+	BMessage reply;
+	BMessenger(VDAGENT_SIGNATURE).SendMessage(&message, &reply, 1000000,
+		1000000);
+}
+
+
+void
 ScreenWindow::_Apply()
 {
 	// make checkpoint, so we can undo these changes
 	fUndoScreenMode.UpdateOriginalModes();
 
+	bool sizeChanged = fSelected.width != fActive.width
+		|| fSelected.height != fActive.height;
 	status_t status = fScreenMode.Set(fSelected);
 	if (status == B_OK) {
+		// A resolution the user picked stays until they let the desktop
+		// follow the viewer window again.
+		if (sizeChanged && fAutoResizeCheckBox != NULL
+			&& fAutoResizeCheckBox->Value() == B_CONTROL_ON) {
+			fAutoResizeCheckBox->SetValue(B_CONTROL_OFF);
+			_SetAutoResize(false);
+			fAutoResizeTurnedOff = true;
+		}
+
 		// use the mode that has eventually been set and
 		// thus we know to be working; it can differ from
 		// the mode selected by user due to hardware limitation

@@ -1,0 +1,13 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app hidden_floating_redraw ;
+
+UseHeaders [ FDirName os app ] ;
+UseHeaders [ FDirName os interface ] ;
+
+SimpleTest HiddenFloatingRedraw :
+	HiddenFloatingRedraw.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

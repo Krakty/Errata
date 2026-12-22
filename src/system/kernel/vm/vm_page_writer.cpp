@@ -626,12 +626,33 @@ ModifiedPageQueue::_PageWriter()
 
 		// pages we cannot write as long as their vnode is on its way out
 		page_num_t unwritablePages = 0;
-		VMCache* unwritableCache = NULL;
+
+		// Caches whose store we could not get a reference to in this run.
+		// That's a vnode on its way out, busy until its file system has
+		// deleted it: all its pages would fail the same way, and a big file
+		// has a lot of them. Comparing the cache ref doesn't need the cache
+		// locked; at worst, a page of a new cache with a reused ref waits for
+		// the next run.
+		static const int32 kMaxBusyStores = 4;
+		VMCacheRef* busyStores[kMaxBusyStores];
+		int32 busyStoreCount = 0;
 
 		while (numPages < kNumPages && maxPagesToSee > 0) {
 			vm_page *page = next_modified_page(queue, maxPagesToSee);
 			if (page == NULL)
 				break;
+
+			bool busyStore = false;
+			for (int32 i = 0; i < busyStoreCount; i++) {
+				if (page->CacheRef() == busyStores[i]) {
+					busyStore = true;
+					break;
+				}
+			}
+			if (busyStore) {
+				unwritablePages++;
+				continue;
+			}
 
 			PageCacheLocker cacheLocker(page, false);
 			if (!cacheLocker.IsLocked())
@@ -687,12 +708,12 @@ ModifiedPageQueue::_PageWriter()
 			// destroyed. Then the page stays where it is: whoever frees the
 			// vnode writes the page or drops it. That can take as long as a
 			// file system lock is waited for, so such pages are counted (and
-			// their vnode is asked for once only in a row of them).
-			if (cache == unwritableCache
-				|| cache->AcquireUnreferencedStoreRef() != B_OK) {
-				DEBUG_PAGE_ACCESS_END(page);
-				unwritableCache = cache;
+			// the other pages of their cache are skipped above).
+			if (cache->AcquireUnreferencedStoreRef() != B_OK) {
+				if (busyStoreCount < kMaxBusyStores)
+					busyStores[busyStoreCount++] = page->CacheRef();
 				unwritablePages++;
+				DEBUG_PAGE_ACCESS_END(page);
 				continue;
 			}
 

@@ -95,6 +95,11 @@ test_unflatten_link()
 	check(back.Unflatten(B_NETWORK_ADDRESS_TYPE, flat, good.FlattenedSize())
 			== B_OK && back == good,
 		"a valid AF_LINK address survives Flatten() and Unflatten()");
+
+	// Rejected data leaves the address as it was.
+	check(back.Unflatten(B_NETWORK_ADDRESS_TYPE, raw, sizeof(raw)) != B_OK
+			&& back == good,
+		"a rejected Unflatten() leaves the previous address");
 }
 
 

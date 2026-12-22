@@ -36,6 +36,7 @@ class FreezeTransformationCommand : public Command {
 	virtual void				GetName(BString& name);
 
  private:
+	static	bool				_CanFreeze(PathSourceShape* shape);
 			void				_ApplyTransformation(PathSourceShape* shape,
 									const Transformable& transform);
 

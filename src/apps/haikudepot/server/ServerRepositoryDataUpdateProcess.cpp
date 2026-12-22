@@ -136,7 +136,26 @@ DepotMatchingRepositoryListener::Handle(DumpExportRepositoryRef repository)
 void
 DepotMatchingRepositoryListener::Complete()
 {
-	fModel->SetDepots(fDepots);
+	// Only the depots that the server knows about were matched; keep the
+	// others (repositories added locally, which the server has no data for)
+	// as they are, otherwise they vanish from the model and from the
+	// Repositories menu.
+	std::vector<DepotInfoRef> depots = fDepots;
+	const std::vector<DepotInfoRef> existingDepots = fModel->Depots();
+	std::vector<DepotInfoRef>::const_iterator it;
+	for (it = existingDepots.begin(); it != existingDepots.end(); it++) {
+		bool matched = false;
+		std::vector<DepotInfoRef>::const_iterator matchedIt;
+		for (matchedIt = fDepots.begin(); matchedIt != fDepots.end(); matchedIt++) {
+			if ((*matchedIt)->Name() == (*it)->Name()) {
+				matched = true;
+				break;
+			}
+		}
+		if (!matched)
+			depots.push_back(*it);
+	}
+	fModel->SetDepots(depots);
 }
 
 

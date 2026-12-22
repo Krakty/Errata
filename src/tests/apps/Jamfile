@@ -1,12 +1,26 @@
 SubDir HAIKU_TOP src tests apps ;
 
+SubInclude HAIKU_TOP src tests apps autoraise ;
 SubInclude HAIKU_TOP src tests apps delay_shutdown ;
 SubInclude HAIKU_TOP src tests apps devices ;
 SubInclude HAIKU_TOP src tests apps fake_app_server ;
+SubInclude HAIKU_TOP src tests apps filetypes ;
 SubInclude HAIKU_TOP src tests apps haikudepot ;
+SubInclude HAIKU_TOP src tests apps hey ;
 SubInclude HAIKU_TOP src tests apps installer ;
+SubInclude HAIKU_TOP src tests apps magnify ;
 SubInclude HAIKU_TOP src tests apps mediaplayer ;
 SubInclude HAIKU_TOP src tests apps miniterminal ;
+SubInclude HAIKU_TOP src tests apps pairs ;
 SubInclude HAIKU_TOP src tests apps partitioner ;
 SubInclude HAIKU_TOP src tests apps powerstatus ;
+SubInclude HAIKU_TOP src tests apps terminal ;
+SubInclude HAIKU_TOP src tests apps stylededit ;
+SubInclude HAIKU_TOP src tests apps showimage ;
+SubInclude HAIKU_TOP src tests apps screen_blanker ;
 SubInclude HAIKU_TOP src tests apps terminal_replicant ;
+SubInclude HAIKU_TOP src tests apps text_search ;
+SubInclude HAIKU_TOP src tests apps webpositive ;
+SubInclude HAIKU_TOP src tests apps icon-o-matic ;
+SubInclude HAIKU_TOP src tests apps charactermap ;
+SubInclude HAIKU_TOP src tests apps screenshot ;

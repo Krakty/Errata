@@ -972,6 +972,9 @@ TFilePanel::RestoreWindowState(AttributeStreamNode* node)
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame) == sizeof(BRect)) {
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
+		// The frame was saved on another screen or resolution, or the
+		// panel was made larger than the screen: keep it reachable.
+		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	}
 	fStateNeedsSaving = false;
 }

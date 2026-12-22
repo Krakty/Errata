@@ -47,6 +47,11 @@ public:
 			void			LogResized();
 			bool			IsEmpty();
 
+			// for tests: see BFS_IOCTL_FAIL_NEXT_TRANSACTION
+			void			FailNextTransaction()
+								{ atomic_set(&fFailNextTransaction, 1); }
+			bool			TakeInjectedFailure();
+
 #ifdef BFS_DEBUGGER_COMMANDS
 			void			Dump();
 #endif
@@ -83,6 +88,7 @@ private:
 			int32			fTransactionID;
 			bool			fHasSubtransaction;
 			bool			fSeparateSubTransactions;
+			int32			fFailNextTransaction;
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;
@@ -149,6 +155,10 @@ public:
 	{
 		status_t status = B_OK;
 		if (fJournal != NULL) {
+			if (fJournal->TakeInjectedFailure()) {
+				// the destructor aborts the transaction
+				return B_IO_ERROR;
+			}
 			status = fJournal->Unlock(this, true);
 			if (status == B_OK)
 				fJournal = NULL;

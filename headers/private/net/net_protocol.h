@@ -129,6 +129,11 @@ struct net_protocol_module_info {
 					struct sockaddr* _address, socklen_t* _addressLength,
 					int flags);
 
+	bool		(*has_message)(net_protocol* self);
+					// Optional, for NET_PROTOCOL_ATOMIC_MESSAGES: whether a
+					// message can be read, even an empty one that read_avail
+					// does not count.
+
 	// Domain protocols only: the interface address that multicast datagrams
 	// to the given destination go out from (IP_MULTICAST_IF), referenced, or
 	// NULL to route them like any other datagram.

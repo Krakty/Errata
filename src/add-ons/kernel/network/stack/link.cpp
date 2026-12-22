@@ -616,6 +616,13 @@ link_read_avail(net_protocol* protocol)
 }
 
 
+static bool
+link_has_message(net_protocol* protocol)
+{
+	return ((LinkProtocol*)protocol)->HasMessage();
+}
+
+
 static struct net_domain*
 link_get_domain(net_protocol* protocol)
 {
@@ -726,5 +733,6 @@ net_protocol_module_info gLinkModule = {
 	NULL,		// process_ancillary_data()
 	NULL,		// process_ancillary_data_no_container()
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	link_has_message
 };

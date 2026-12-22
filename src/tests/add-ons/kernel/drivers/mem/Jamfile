@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers mem ;
+
+UsePrivateHeaders drivers ;
+
+SimpleTest mem_test : mem_test.c ;

@@ -52,6 +52,7 @@ private:
 	struct Redirect;
 	class Request;
 	class Impl;
+	class Http2Connection;
 			std::shared_ptr<Impl> fImpl;
 };
 

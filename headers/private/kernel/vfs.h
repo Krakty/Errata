@@ -52,6 +52,11 @@ typedef struct io_context {
 	struct vnode *cwd;
 	int32		ref_count;
 	uint32		table_size;
+		// allocated slots, grown on demand
+	uint32		fd_limit;
+		// soft RLIMIT_NOFILE
+	uint32		max_table_size;
+		// the hard limit of table_size (RLIMIT_NOFILE)
 	uint32		num_used_fds;
 	uint32		first_free_fd;
 		// all slots below it are in use; may be lower than the first free one
@@ -107,6 +112,7 @@ status_t	vfs_read_pages(struct vnode *vnode, void *cookie, off_t pos,
 status_t	vfs_write_pages(struct vnode *vnode, void *cookie, off_t pos,
 				const struct generic_io_vec *vecs, size_t count, uint32 flags,
 				generic_size_t *_numBytes);
+status_t	vfs_freeze_mapped_files(dev_t device, bool freeze);
 status_t	vfs_vnode_io(struct vnode* vnode, void* cookie,
 				io_request* request);
 status_t	vfs_synchronous_io(io_request* request,

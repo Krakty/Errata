@@ -2087,6 +2087,29 @@ file_system_module_info gDeviceFileSystem = {
 //	#pragma mark - kernel private API
 
 
+/*!	Returns in \a _count how many times the file device at \a path (and
+	its partitions) is open.
+*/
+extern "C" status_t
+devfs_get_file_device_open_count(const char* path, int32* _count)
+{
+	devfs_vnode* node;
+	status_t status = get_node_for_path(sDeviceFileSystem, path, &node);
+	if (status != B_OK)
+		return status;
+
+	FileDevice* device = S_ISCHR(node->stream.type)
+		? dynamic_cast<FileDevice*>(node->stream.u.dev.device) : NULL;
+	if (device != NULL)
+		*_count = device->OpenCount();
+	else
+		status = B_BAD_VALUE;
+
+	put_vnode(sDeviceFileSystem->volume, node->id);
+	return status;
+}
+
+
 extern "C" status_t
 devfs_unpublish_file_device(const char* path)
 {
@@ -2108,9 +2131,22 @@ devfs_unpublish_file_device(const char* path)
 		return B_BAD_VALUE;
 	}
 
-	status = unpublish_node(sDeviceFileSystem, node, S_IFCHR);
+	struct devfs* fs = sDeviceFileSystem;
+	RecursiveLocker locker(fs->lock);
+	devfs_vnode* directory = node->parent;
 
-	put_vnode(sDeviceFileSystem->volume, node->id);
+	status = unpublish_node(fs, node, S_IFCHR);
+
+	// The disk device manager publishes each file device in a directory of
+	// its own ("disk/virtual/files/<id>/raw"); take that along once it is
+	// empty, so that unregistering an image leaves nothing behind (#16042).
+	if (status == B_OK && directory != NULL && directory != fs->root_vnode
+		&& directory->parent != NULL) {
+		remove_empty_directory(fs, directory->parent, directory);
+	}
+	locker.Unlock();
+
+	put_vnode(fs->volume, node->id);
 	return status;
 }
 

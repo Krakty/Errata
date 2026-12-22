@@ -280,6 +280,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	signal_stack_enabled(false),
 	in_kernel(true),
 	has_yielded(false),
+	scheduler_data(NULL),
 	user_thread(NULL),
 	fault_handler(0),
 	page_faults_allowed(1),
@@ -290,6 +291,9 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	kernel_stack_base(0),
 	user_stack_area(-1),
 	user_stack_base(0),
+	user_static_tls_size(0),
+	user_tls_area(-1),
+	user_tls_area_top(0),
 	user_local_storage(0),
 	kernel_errno(0),
 	foreign_address_space_locks(0),
@@ -338,6 +342,8 @@ Thread::~Thread()
 
 	if (user_stack_area >= 0)
 		delete_area(user_stack_area);
+	if (user_tls_area >= 0)
+		delete_area(user_tls_area);
 
 	DeleteUserTimers(false);
 
@@ -355,13 +361,17 @@ Thread::~Thread()
 	if (msg.read_sem >= 0)
 		delete_sem(msg.read_sem);
 
+	// remove from thread table, before the scheduler data goes away:
+	// thread_map() hands the threads in the table to the scheduler (#18430)
+	{
+		InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
+		sThreadHash.Remove(this);
+	}
+
 	scheduler_on_thread_destroy(this);
+	scheduler_data = NULL;
 
 	mutex_destroy(&fLock);
-
-	// remove from thread table
-	InterruptsWriteSpinLocker threadHashLocker(sThreadHashLock);
-	sThreadHash.Remove(this);
 }
 
 
@@ -760,6 +770,18 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
 	if (args->forkArgs == NULL) {
 		if (user_memcpy((void*)thread->user_local_storage, tls, sizeof(tls)) != B_OK)
 			return B_BAD_ADDRESS;
+
+		// copy the initial static TLS block of the team
+		Team* team = thread->team;
+		TeamLocker teamLocker(team);
+		addr_t staticTLSImage = team->static_tls_image;
+		size_t staticTLSSize = team->static_tls_size;
+		teamLocker.Unlock();
+		if (staticTLSSize != 0 && staticTLSSize <= thread->user_static_tls_size
+			&& user_memcpy((void*)(thread->user_local_storage - staticTLSSize),
+				(const void*)staticTLSImage, staticTLSSize) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
 	} else {
 		// This is a fork()ed thread.
 
@@ -905,9 +927,23 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	area_id stackArea = -1;
 	uint8* stackBase = (uint8*)_stackBase;
 
+	// Room for static TLS between the stack and the TLS slots. A main thread
+	// exists before its runtime loader knows how much it needs.
+	size_t staticTLSSize;
+	if (thread->id == team->id)
+		staticTLSSize = USER_STATIC_TLS_MAX_SIZE;
+	else {
+		TeamLocker teamLocker(team);
+		staticTLSSize = team->static_tls_reserve;
+	}
+
+	area_id tlsArea = -1;
+	addr_t tlsAreaTop = 0;
+
 	if (stackBase != NULL) {
-		// A stack has been specified. It must be large enough to hold the
-		// TLS space at least. Guard pages are ignored for existing stacks.
+		// A stack has been specified. It holds the TLS slots and the static
+		// TLS at its top, if it is large enough. Guard pages are ignored for
+		// existing stacks.
 		STATIC_ASSERT(TLS_SIZE < MIN_USER_STACK_SIZE);
 		if (stackSize < MIN_USER_STACK_SIZE)
 			return B_BAD_VALUE;
@@ -919,7 +955,30 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 		}
 
 		guardSize = 0;
-		stackSize -= TLS_SIZE;
+
+		if (stackSize < MIN_USER_STACK_SIZE + staticTLSSize) {
+			// A stack of PTHREAD_STACK_MIN must work, but has no room for
+			// the static TLS of a team that uses it: put the TLS slots and
+			// the static TLS into an area of their own.
+			size_t tlsAreaSize = PAGE_ALIGN(staticTLSSize + TLS_SIZE);
+			snprintf(nameBuffer, B_OS_NAME_LENGTH, "%s_%" B_PRId32 "_tls",
+				thread->name, thread->id);
+
+			virtual_address_restrictions virtualRestrictions = {};
+			virtualRestrictions.address_specification
+				= B_RANDOMIZED_BASE_ADDRESS;
+			virtualRestrictions.address = (void*)USER_STACK_REGION;
+			physical_address_restrictions physicalRestrictions = {};
+
+			void* tlsAreaBase;
+			tlsArea = create_area_etc(team->id, nameBuffer, tlsAreaSize,
+				B_NO_LOCK, B_READ_AREA | B_WRITE_AREA, 0, 0,
+				&virtualRestrictions, &physicalRestrictions, &tlsAreaBase);
+			if (tlsArea < 0)
+				return tlsArea;
+			tlsAreaTop = (addr_t)tlsAreaBase + tlsAreaSize;
+		} else
+			stackSize -= TLS_SIZE;
 	} else {
 		// No user-defined stack -- allocate one. For non-main threads the stack
 		// will be between USER_STACK_REGION and the main thread stack area. For
@@ -938,6 +997,8 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 
 			stackSize = PAGE_ALIGN(stackSize);
 		}
+
+		stackSize += staticTLSSize;
 
 		size_t areaSize = PAGE_ALIGN(guardSize + stackSize + TLS_SIZE
 			+ additionalSize);
@@ -969,9 +1030,31 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 	thread->user_stack_base = (addr_t)stackBase;
 #endif
 	thread->user_stack_size = stackSize;
+	thread->user_static_tls_size = staticTLSSize;
 	thread->user_stack_area = stackArea;
+	thread->user_tls_area = tlsArea;
+	thread->user_tls_area_top = tlsAreaTop;
 
 	return B_OK;
+}
+
+
+addr_t
+thread_user_local_storage(Thread* thread)
+{
+	if (thread->user_tls_area >= 0)
+		return thread->user_tls_area_top - TLS_SIZE;
+	return thread->user_stack_base + thread->user_stack_size;
+}
+
+
+addr_t
+thread_user_stack_top(Thread* thread)
+{
+	addr_t top = thread->user_stack_base + thread->user_stack_size;
+	if (thread->user_tls_area < 0)
+		top -= thread->user_static_tls_size;
+	return top;
 }
 
 
@@ -2160,9 +2243,14 @@ thread_exit(void)
 
 	// remember the user stack area -- we will delete it below
 	area_id userStackArea = -1;
+	area_id userTLSArea = -1;
 	if (team->address_space != NULL && thread->user_stack_area >= 0) {
 		userStackArea = thread->user_stack_area;
 		thread->user_stack_area = -1;
+	}
+	if (team->address_space != NULL && thread->user_tls_area >= 0) {
+		userTLSArea = thread->user_tls_area;
+		thread->user_tls_area = -1;
 	}
 
 	struct job_control_entry *death = NULL;
@@ -2202,6 +2290,17 @@ thread_exit(void)
 		ThreadLocker threadLocker(thread);
 
 		state = disable_interrupts();
+
+		// Whether the parent may still wait for its children. Its signal
+		// actions are protected by its signal_lock, which must not be acquired
+		// with gThreadCreationLock held (cf. wait_for_child()).
+		bool parentReaps = false;
+		if (deleteTeam && team->parent != kernelTeam) {
+			SpinLocker parentSignalLocker(team->parent->signal_lock);
+			struct sigaction& handler = team->parent->SignalActionFor(SIGCHLD);
+			parentReaps = (handler.sa_flags & SA_NOCLDWAIT) == 0
+				&& handler.sa_handler != SIG_IGN;
+		}
 
 		// swap address spaces, to make sure we're running on the kernel's pgdir
 		vm_swap_address_space(team->address_space, VMAddressSpace::Kernel());
@@ -2263,9 +2362,14 @@ thread_exit(void)
 				death->InitDeadState();
 
 				// team_set_job_control_state() already moved our entry
-				// into the parent's list. We just check the soft limit of
-				// death entries.
-				if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
+				// into the parent's list. A parent that may still wait for
+				// its children keeps every entry (POSIX: a child that has
+				// not been waited for stays waitable). The soft limit only
+				// applies to the kernel team, which adopts orphans and never
+				// waits, and to parents that ignore SIGCHLD or set
+				// SA_NOCLDWAIT.
+				if (!parentReaps
+					&& parent->dead_children.count > MAX_DEAD_CHILDREN) {
 					death = parent->dead_children.entries.RemoveHead();
 					parent->dead_children.count--;
 				} else
@@ -2443,6 +2547,8 @@ thread_exit(void)
 		// need to do that explicitly in that case.
 		vm_delete_area(teamID, userStackArea, true);
 	}
+	if (!deleteTeam && userTLSArea >= 0)
+		vm_delete_area(teamID, userTLSArea, true);
 
 	// notify the debugger
 	if (teamID != kernelTeam->id)
@@ -2558,6 +2664,8 @@ thread_reset_for_exec(void)
 	thread->user_stack_area = -1;
 	thread->user_stack_base = 0;
 	thread->user_stack_size = 0;
+	thread->user_tls_area = -1;
+	thread->user_tls_area_top = 0;
 
 	// reset signals
 	thread->ResetSignalsOnExec();
@@ -2645,6 +2753,45 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 }
 
 
+/*!	Resumes the thread with the given ID, if it is suspended or about to
+	suspend itself: it is suspended, has dequeued a stop signal and is on its
+	way to suspend, or has a stop signal pending (suspend_thread() followed by
+	wait_for_thread() is a common idiom; the stop signal is usually still
+	pending then). Unlike resume_thread() this leaves a thread that is running
+	or waiting alone.
+*/
+static void
+resume_thread_if_suspended(thread_id id)
+{
+	static const sigset_t kStopSignals = SIGNAL_TO_MASK(SIGSTOP)
+		| SIGNAL_TO_MASK(SIGTSTP) | SIGNAL_TO_MASK(SIGTTIN)
+		| SIGNAL_TO_MASK(SIGTTOU);
+
+	Thread* thread = Thread::GetAndLock(id);
+	if (thread == NULL)
+		return;
+	ThreadLocker threadLocker(thread, true);
+	BReference<Thread> threadReference(thread, true);
+
+	bool suspended;
+	{
+		// handle_signals() dequeues a stop signal and marks the thread as
+		// going to suspend with the team's signal lock held, so that the
+		// thread is always seen in one of the states below on its way.
+		InterruptsSpinLocker signalLocker(thread->team->signal_lock);
+		SpinLocker schedulerLocker(thread->scheduler_lock);
+		suspended = thread->state == B_THREAD_SUSPENDED
+			|| thread->going_to_suspend
+			|| (thread->AllPendingSignals() & kStopSignals) != 0;
+	}
+
+	threadLocker.Unlock();
+
+	if (suspended)
+		resume_thread(id);
+}
+
+
 status_t
 wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode)
@@ -2716,8 +2863,12 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	// we need to wait for the death of the thread
 
-	resume_thread(id);
-		// make sure we don't wait forever on a suspended thread
+	// Make sure we don't wait forever on a suspended thread. Only resume it if
+	// it is suspended: resuming a running thread makes the next wait in its
+	// current syscall fail with B_INTERRUPTED, and the syscall is not
+	// restarted, so a thread writing to a pipe while another thread joined
+	// it got a short write or EINTR.
+	resume_thread_if_suspended(id);
 
 	status_t status = acquire_sem_etc(exitSem, 1, flags, timeout);
 
@@ -3737,6 +3888,91 @@ _user_resume_thread(thread_id thread)
 }
 
 
+/*!	Sets the initial contents of the static TLS block, which every thread
+	created from now on gets copied right below its TLS slots, and the room
+	(\a reserve) every such thread gets for it.
+	The runtime loader calls this first while the main thread is the team's
+	only thread and before any code of the program runs; it fills the main
+	thread's block itself. It calls it again when a library loaded later
+	takes static TLS from the reserve: \a size grows, the bytes added at the
+	start of \a userImage are also copied into the blocks of the existing
+	threads, and the rest of each block is left alone.
+*/
+status_t
+_user_set_static_tls(const void* userImage, size_t size, size_t reserve)
+{
+	if (reserve == 0 || reserve > USER_STATIC_TLS_MAX_SIZE || size > reserve)
+		return B_BAD_VALUE;
+	if (size != 0 && (userImage == NULL || !IS_USER_ADDRESS(userImage)
+			|| !IS_USER_ADDRESS((addr_t)userImage + size - 1)
+			|| (addr_t)userImage + size < (addr_t)userImage)) {
+		return B_BAD_ADDRESS;
+	}
+
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
+
+	TeamLocker teamLocker(team);
+	if (team->static_tls_reserve == 0) {
+		// No other thread of the team may run userland code yet. Kernel
+		// threads living in the team, like the debug nub thread a debugger
+		// (strace, Debugger) installs before the program starts, have no
+		// user_thread and never touch the static TLS.
+		for (Thread* teamThread = team->thread_list.First();
+				teamThread != NULL;
+				teamThread = team->thread_list.GetNext(teamThread)) {
+			if (teamThread != thread && teamThread->user_thread != NULL)
+				return B_NOT_ALLOWED;
+		}
+		if (thread->user_static_tls_size < reserve)
+			return B_NOT_ALLOWED;
+
+		team->static_tls_image = (addr_t)userImage;
+		team->static_tls_size = size;
+		team->static_tls_reserve = reserve;
+		return B_OK;
+	}
+
+	if (reserve != team->static_tls_reserve || size < team->static_tls_size)
+		return B_NOT_ALLOWED;
+
+	size_t oldSize = team->static_tls_size;
+	team->static_tls_image = (addr_t)userImage;
+	team->static_tls_size = size;
+	if (size == oldSize)
+		return B_OK;
+
+	// Threads created from now on copy the new contents. Give the existing
+	// ones the part that was added. They all share the caller's address
+	// space, so their blocks can be written directly, once the team is
+	// unlocked (writing may fault).
+	int32 count = team->num_threads;
+	addr_t* blocks = (addr_t*)malloc(count * sizeof(addr_t));
+	if (blocks == NULL)
+		return B_NO_MEMORY;
+
+	int32 index = 0;
+	for (Thread* teamThread = team->thread_list.First(); teamThread != NULL
+			&& index < count;
+			teamThread = team->thread_list.GetNext(teamThread)) {
+		ThreadLocker threadLocker(teamThread);
+		if (teamThread->user_local_storage != 0
+			&& teamThread->user_static_tls_size >= size) {
+			blocks[index++] = teamThread->user_local_storage - size;
+		}
+	}
+	teamLocker.Unlock();
+
+	for (int32 i = 0; i < index; i++) {
+		// A thread may have exited meanwhile, so ignore failures.
+		user_memcpy((void*)blocks[i], userImage, size - oldSize);
+	}
+
+	free(blocks);
+	return B_OK;
+}
+
+
 status_t
 _user_suspend_thread(thread_id thread)
 {
@@ -4169,11 +4405,10 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 	{
 		if (id == 0)
 			id = thread_get_current_thread_id();
-		Thread* thread = Thread::GetAndLock(id);
+		Thread* thread = Thread::Get(id);
 		if (thread == NULL)
 			return B_BAD_THREAD_ID;
 		BReference<Thread> threadReference(thread, true);
-		ThreadLocker threadLocker(thread, true);
 
 		if (thread->team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
@@ -4182,6 +4417,7 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 		if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 			return B_NOT_ALLOWED;
 
+		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
 		mask = thread->cpumask;
 	}
 
@@ -4222,11 +4458,10 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 	if (id == 0)
 		id = thread_get_current_thread_id();
 
-	Thread* thread = Thread::GetAndLock(id);
+	Thread* thread = Thread::Get(id);
 	if (thread == NULL)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
-	ThreadLocker threadLocker(thread, true);
 
 	if (thread->team == team_get_kernel_team())
 		return B_NOT_ALLOWED;
@@ -4235,23 +4470,6 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 
-	{
-		// The scheduler reads the mask more than once while it chooses a
-		// CPU for the thread (ChooseCoreAndCPU(), then _ChooseCPU()), with
-		// this lock held: a mask that changed in between left it with a core
-		// none of whose CPUs the thread may use, and a NULL CPU.
-		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
-		thread->cpumask = mask;
-	}
-	const bool self = thread == thread_get_current_thread();
-	threadLocker.Unlock();
-
-	// The caller itself moves at once if it runs on a CPU it has just
-	// excluded. Another thread is not looked at: it has no CPU while it does
-	// not run (thread->cpu is NULL then, and this used to read through it),
-	// and one that runs leaves a masked CPU when it is next rescheduled.
-	if (self && !mask.IsEmpty() && !mask.GetBit(thread->cpu->cpu_num))
-		thread_yield();
-
+	scheduler_set_thread_affinity(thread, mask);
 	return B_OK;
 }

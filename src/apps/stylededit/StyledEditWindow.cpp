@@ -836,14 +836,27 @@ StyledEditWindow::Save(BMessage* message)
 	BDirectory dir(&dirRef);
 	BEntry entry(&dir, name);
 
+	// The entry the user chose may be a symbolic link (the save panel asked
+	// whether to replace it). Replace the link itself: write a new file next
+	// to it and move that over the link. Opening the link would follow it
+	// and overwrite the file it points to.
+	BString tempName;
+	if (entry.InitCheck() == B_OK && entry.IsSymLink()) {
+		tempName.SetToFormat(".StyledEdit-save-%" B_PRId32,
+			find_thread(NULL));
+		entry.SetTo(&dir, tempName.String());
+	}
+
 	status_t status = B_ERROR;
 	if (dir.InitCheck() == B_OK && entry.InitCheck() == B_OK) {
 		struct stat st;
-		BFile file(&entry, B_READ_WRITE | B_CREATE_FILE);
+		BFile file(&entry, B_READ_WRITE | B_CREATE_FILE
+			| (tempName.IsEmpty() ? 0 : B_ERASE_FILE));
 		if (file.InitCheck() == B_OK
 			&& (status = file.GetStat(&st)) == B_OK) {
 			// check the file permissions
-			if (!((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
+			if (tempName.IsEmpty()
+				&& !((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
 				|| (getgid() == st.st_gid && (S_IWGRP & st.st_mode))
 				|| (S_IWOTH & st.st_mode))) {
 				BString alertText = B_TRANSLATE("This file is marked read-only."
@@ -862,6 +875,14 @@ StyledEditWindow::Save(BMessage* message)
 			}
 
 			status = fTextView->WriteStyledEditFile(&file);
+			if (status == B_OK)
+				fFilePermissions = st.st_mode & S_IUMSK;
+		}
+		if (!tempName.IsEmpty()) {
+			if (status == B_OK)
+				status = entry.Rename(name, true);
+			if (status != B_OK)
+				entry.Remove();
 		}
 	}
 
@@ -1163,6 +1184,7 @@ StyledEditWindow::_InitWindow(uint32 encoding)
 	fBackSearch = false;
 
 	fNagOnNodeChange = true;
+	fFilePermissions = 0;
 
 
 	// add textview and scrollview
@@ -1568,6 +1590,7 @@ StyledEditWindow::_LoadFile(entry_ref* ref, const char* forceEncoding)
 		BVolume volume(ref->device);
 		editable = editable && !volume.IsReadOnly();
 		_SetReadOnly(!editable);
+		fFilePermissions = st.st_mode & S_IUMSK;
 	}
 
 	// update alignment
@@ -2108,11 +2131,35 @@ StyledEditWindow::_ShowNodeChangeAlert(const char* name, bool removed)
 			BMessage msg(MENU_RELOAD);
 			_ReloadDocument(&msg);
 		} else
-			Save();
+			_RecoverFile();
 	} else
 		fNagOnNodeChange = false;
 
 	fSaveItem->SetEnabled(!fClean);
+}
+
+
+void
+StyledEditWindow::_RecoverFile()
+{
+	// Saving creates the file anew, with the default permissions: give it
+	// those of the removed file (e.g. the executable bit of a script).
+	mode_t permissions = fFilePermissions;
+	if (Save() != B_OK || permissions == 0 || fSaveMessage == NULL)
+		return;
+
+	entry_ref dirRef;
+	const char* name;
+	if (fSaveMessage->FindRef("directory", &dirRef) != B_OK
+		|| fSaveMessage->FindString("name", &name) != B_OK)
+		return;
+
+	_NodeMonitorSuspender nodeMonitorSuspender(this);
+
+	BDirectory dir(&dirRef);
+	BFile file(&dir, name, B_READ_WRITE);
+	if (file.InitCheck() == B_OK && file.SetPermissions(permissions) == B_OK)
+		fFilePermissions = permissions;
 }
 
 
@@ -2238,6 +2285,28 @@ StyledEditWindow::_HandleNodeMonitorEvent(BMessage *message)
 		default:
 			break;
 	}
+}
+
+
+/*!	The document's folder may have been renamed or moved since the document
+	was opened or saved: the node monitor only follows the file itself. Point
+	the save message's "directory" to where the watched folder is now.
+*/
+void
+StyledEditWindow::_UpdateFolderRef()
+{
+	if (fSaveMessage == NULL || fFolderNodeRef.device < 0
+		|| fFolderNodeRef.node < 0)
+		return;
+
+	BDirectory folder(&fFolderNodeRef);
+	BEntry folderEntry;
+	entry_ref folderRef;
+	if (folder.InitCheck() != B_OK || folder.GetEntry(&folderEntry) != B_OK
+		|| folderEntry.GetRef(&folderRef) != B_OK)
+		return;
+
+	fSaveMessage->ReplaceRef("directory", &folderRef);
 }
 
 

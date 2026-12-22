@@ -1128,7 +1128,13 @@ Controller::_FrameDuration() const
 	// in video frames if only playing audio. Here for example, it will
 	// return a duration of 0 if the audio clip happens to be shorter than
 	// one video frame at 25 fps.
-	return (int64)((double)fDuration * fVideoFrameRate / 1000000.0);
+	int64 frames = (int64)((double)fDuration * fVideoFrameRate / 1000000.0);
+	if (frames == 0 && fDuration > 0) {
+		// A clip shorter than one frame still has one frame; callers divide
+		// by this.
+		frames = 1;
+	}
+	return frames;
 }
 
 

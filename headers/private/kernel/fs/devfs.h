@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 status_t devfs_unpublish_file_device(const char* path);
+status_t devfs_get_file_device_open_count(const char* path, int32* _count);
 status_t devfs_publish_file_device(const char* path, const char* filePath);
 
 status_t devfs_unpublish_partition(const char* path);

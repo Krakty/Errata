@@ -1,0 +1,10 @@
+# Copyright 2026, RenkuOS.
+# All rights reserved. Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits media vulkan_video ;
+
+SimpleTest media_video_md5 :
+	media_video_md5.cpp
+	: be media
+;

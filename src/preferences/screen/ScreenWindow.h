@@ -20,6 +20,7 @@
 
 class BMessageRunner;
 class BBox;
+class BCheckBox;
 class BPopUpMenu;
 class BMenuField;
 class BSlider;
@@ -63,6 +64,7 @@ private:
 			void			_UpdateColorLabel();
 
 			void			_Apply();
+			void			_SetAutoResize(bool enabled);
 
 			status_t		_WriteVesaModeFile(const screen_mode& mode) const;
 			bool			_IsVesa() const { return fIsVesa; }
@@ -105,6 +107,10 @@ private:
 			BSlider*		fBrightnessSlider;
 			BMessageRunner*	fBrightnessRunner;
 				// follows brightness changes made elsewhere
+			BCheckBox*		fAutoResizeCheckBox;
+				// only when the SPICE agent runs
+			bool			fAutoResizeTurnedOff;
+				// by the last Apply, to undo with it
 
 			BButton*		fDefaultsButton;
 			BButton*		fApplyButton;

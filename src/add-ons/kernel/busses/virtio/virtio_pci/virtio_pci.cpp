@@ -35,6 +35,11 @@
 
 #define VIRTIO_PCI_CONTROLLER_TYPE_NAME "virtio pci controller"
 
+// How long a device may take to reset, after the driver writes 0 to its
+// status. QEMU resets at once; a device that does not answer (a BAR that is
+// not decoded reads all ones) must not hang the thread that attaches it.
+#define VIRTIO_PCI_RESET_TIMEOUT	1000000
+
 typedef enum {
 	VIRTIO_IRQ_LEGACY,
 	VIRTIO_IRQ_MSI_X_SHARED,
@@ -408,6 +413,8 @@ write_guest_features(void* cookie, uint64 features)
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
+		// The driver's features: device_feature is read-only, writing it
+		// would leave the device without any negotiated feature.
 		volatile uint32 *select = (uint32*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, driver_feature_select));
 		volatile uint32 *feature = (uint32*)(bus->commonCfgAddr
@@ -439,33 +446,61 @@ get_status(void* cookie)
 }
 
 
+/*!	Resets the device: writes 0 to its status, and waits until it reads
+	back 0, at most VIRTIO_PCI_RESET_TIMEOUT. Returns B_TIMED_OUT, with the
+	last status in \a _status, when it does not.
+*/
+static status_t
+reset_device(virtio_pci_sim_info* bus, uint8* _status)
+{
+	volatile uint8* addr = NULL;
+	if (bus->virtio1) {
+		addr = (uint8*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, device_status));
+		*addr = 0;
+	} else
+		legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, 0);
+
+	bigtime_t deadline = system_time() + VIRTIO_PCI_RESET_TIMEOUT;
+	for (int32 tries = 0; ; tries++) {
+		uint8 status = addr != NULL
+			? *addr : legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
+		if (status == 0)
+			return B_OK;
+		if (system_time() >= deadline) {
+			*_status = status;
+			return B_TIMED_OUT;
+		}
+		if (tries < 1000)
+			cpu_pause();
+		else
+			snooze(1000);
+	}
+}
+
+
 static void
 set_status(void* cookie, uint8 status)
 {
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+	if (status == 0) {
+		uint8 last;
+		if (reset_device(bus, &last) != B_OK) {
+			ERROR("%02x:%02x.%u did not reset within %d ms (status %#x)\n",
+				bus->info.bus, bus->info.device, bus->info.function,
+				VIRTIO_PCI_RESET_TIMEOUT / 1000, last);
+		}
+		return;
+	}
+
 	if (bus->virtio1) {
 		volatile uint8 *addr = (uint8*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, device_status));
-		if (status == 0) {
-			*addr = 0;
-			while (*addr != 0)
-				cpu_pause();
-		} else {
-			uint8 old = 0;
-			if (status != 0)
-				old = *addr;
-			*addr = status | old;
-		}
+		*addr = status | *addr;
 	} else {
-		if (status == 0) {
-			legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, 0);
-			while (legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS) != 0)
-				cpu_pause();
-		} else {
-			uint8 old = legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
-			legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, status | old);
-		}
+		uint8 old = legacy_read_8(bus, bus->base_addr + VIRTIO_PCI_STATUS);
+		legacy_write_8(bus, bus->base_addr + VIRTIO_PCI_STATUS, status | old);
 	}
 }
 
@@ -570,6 +605,26 @@ get_queue_ring_size(void* cookie, uint16 queue)
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
+		if (queue >= bus->queue_count) {
+			// A device may add queues for the negotiated features (like
+			// the queue pairs of virtio-net with VIRTIO_NET_F_MQ).
+			volatile uint16* queueCount = (uint16*)(bus->commonCfgAddr
+				+ offsetof(struct virtio_pci_common_cfg, num_queues));
+			uint16 count = *queueCount;
+			if (count > bus->queue_count) {
+				addr_t* offsets = new(std::nothrow) addr_t[count];
+				if (offsets == NULL)
+					return 0;
+				memcpy(offsets, bus->notifyOffsets,
+					sizeof(addr_t) * bus->queue_count);
+				delete[] bus->notifyOffsets;
+				bus->notifyOffsets = offsets;
+				bus->queue_count = count;
+			}
+			if (queue >= bus->queue_count)
+				return 0;
+		}
+
 		volatile uint16* queueSelect = (uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
@@ -655,25 +710,37 @@ setup_interrupt(void* cookie, uint16 queueCount)
 				virtio_pci_queue_cookie[queueCount];
 			if (bus->cookies != NULL
 				&& bus->pci->configure_msix(bus->device, vectorCount,
-					&vector) == B_OK
-				&& bus->pci->enable_msix(bus->device) == B_OK) {
-				TRACE_ALWAYS("using MSI-X count %" B_PRIu32 " starting at %" B_PRIu32 "\n",
-					vectorCount, vector);
-				bus->irq = vector;
-				bus->irq_type = VIRTIO_IRQ_MSI_X;
-			} else {
-				ERROR("couldn't use MSI-X\n");
+					&vector) == B_OK) {
+				if (bus->pci->enable_msix(bus->device) == B_OK) {
+					TRACE_ALWAYS("using MSI-X count %" B_PRIu32 " starting at %"
+						B_PRIu32 "\n", vectorCount, vector);
+					bus->irq = vector;
+					bus->irq_type = VIRTIO_IRQ_MSI_X;
+				} else
+					bus->pci->unconfigure_msi(bus->device);
 			}
-		} else {
+			if (bus->irq_type != VIRTIO_IRQ_MSI_X) {
+				// Too many vectors (one per queue): share one for the
+				// queues instead.
+				ERROR("couldn't use MSI-X with %" B_PRIu32 " vectors\n",
+					vectorCount);
+				delete[] bus->cookies;
+				bus->cookies = NULL;
+			}
+		}
+		if (bus->irq_type == VIRTIO_IRQ_LEGACY) {
 			uint32 vector;
-			if (bus->pci->configure_msix(bus->device, 2, &vector) == B_OK
-				&& bus->pci->enable_msix(bus->device) == B_OK) {
-				TRACE_ALWAYS("using MSI-X vector shared %" B_PRIu32 "\n", vector);
-				bus->irq = vector;
-				bus->irq_type = VIRTIO_IRQ_MSI_X_SHARED;
-			} else {
-				ERROR("couldn't use MSI-X SHARED\n");
+			if (bus->pci->configure_msix(bus->device, 2, &vector) == B_OK) {
+				if (bus->pci->enable_msix(bus->device) == B_OK) {
+					TRACE_ALWAYS("using MSI-X vector shared %" B_PRIu32 "\n",
+						vector);
+					bus->irq = vector;
+					bus->irq_type = VIRTIO_IRQ_MSI_X_SHARED;
+				} else
+					bus->pci->unconfigure_msi(bus->device);
 			}
+			if (bus->irq_type == VIRTIO_IRQ_LEGACY)
+				ERROR("couldn't use MSI-X SHARED\n");
 		}
 	}
 
@@ -684,8 +751,8 @@ setup_interrupt(void* cookie, uint16 queueCount)
 		TRACE_ALWAYS("using legacy interrupt %" B_PRIu32 "\n", bus->irq);
 	}
 	if (bus->irq == 0) {
+		// The bus belongs to the device node: uninit_bus() deletes it.
 		ERROR("PCI IRQ not assigned\n");
-		delete bus;
 		return B_ERROR;
 	}
 
@@ -778,18 +845,97 @@ notify_queue(void* cookie, uint16 queue)
 }
 
 
-static void
-virtio_pci_unmap_registers(virtio_pci_sim_info* bus)
+static status_t
+get_shared_memory_region(void* cookie, uint8 id, phys_addr_t* _address,
+	uint64* _size)
 {
-	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
-		if (bus->registersArea[i] >= 0) {
-			delete_area(bus->registersArea[i]);
-			bus->registersArea[i] = -1;
-		}
+	CALLED();
+	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+	if (!bus->virtio1)
+		return B_NOT_SUPPORTED;
+
+	// A device may have several shared memory capabilities, one per region,
+	// so walk the whole list instead of stopping at the first match.
+	uint8 offset;
+	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec,
+			&offset) != B_OK) {
+		return B_ENTRY_NOT_FOUND;
 	}
+
+	for (int32 guard = 0; offset != 0 && guard < 48; guard++) {
+		union {
+			uint32 reg[sizeof(virtio_pci_cap64) / sizeof(uint32)];
+			virtio_pci_cap64 cap64;
+		} v;
+		for (size_t i = 0; i < sizeof(virtio_pci_cap) / sizeof(uint32); i++)
+			v.reg[i] = bus->pci->read_pci_config(bus->device, offset + i * 4, 4);
+
+		virtio_pci_cap& cap = v.cap64.cap;
+		if (cap.cap_vndr != PCI_cap_id_vendspec
+			|| cap.cfg_type != VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+			|| cap.id != id || cap.cap_len < sizeof(virtio_pci_cap64)) {
+			offset = cap.cap_next;
+			continue;
+		}
+
+		for (size_t i = sizeof(virtio_pci_cap) / sizeof(uint32);
+				i < B_COUNT_OF(v.reg); i++) {
+			v.reg[i] = bus->pci->read_pci_config(bus->device, offset + i * 4,
+				4);
+		}
+
+		const uint8 bar = cap.bar;
+		if (bar >= 6) {
+			ERROR("shared memory region %u: invalid BAR %u\n", id, bar);
+			return B_BAD_DATA;
+		}
+
+		const pci_info& info = bus->info;
+		phys_addr_t barAddress = info.u.h0.base_registers[bar];
+		uint64 barSize = info.u.h0.base_register_sizes[bar];
+		if ((info.u.h0.base_register_flags[bar] & PCI_address_type)
+				== PCI_address_type_64 && bar < 5) {
+			barAddress |= (uint64)info.u.h0.base_registers[bar + 1] << 32;
+			barSize |= (uint64)info.u.h0.base_register_sizes[bar + 1] << 32;
+		}
+
+		const uint64 regionOffset = cap.offset
+			| ((uint64)v.cap64.offset_hi << 32);
+		const uint64 regionSize = cap.length
+			| ((uint64)v.cap64.length_hi << 32);
+		if (barAddress == 0 || regionSize == 0 || regionOffset > barSize
+			|| regionSize > barSize - regionOffset) {
+			ERROR("shared memory region %u does not fit BAR %u (offset %#"
+				B_PRIx64 ", size %#" B_PRIx64 ", BAR size %#" B_PRIx64 ")\n",
+				id, bar, regionOffset, regionSize, barSize);
+			return B_BAD_DATA;
+		}
+
+		*_address = barAddress + regionOffset;
+		*_size = regionSize;
+		return B_OK;
+	}
+
+	return B_ENTRY_NOT_FOUND;
 }
 
+
 //	#pragma mark -
+
+
+/*!	Unmaps the registers of \a bus, and deletes it. */
+static void
+free_bus(virtio_pci_sim_info* bus)
+{
+	// The registers are usually in a BAR other than the first one (BAR 4 on
+	// QEMU): an unused one does not end the list.
+	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
+		if (bus->registersArea[i] >= 0)
+			delete_area(bus->registersArea[i]);
+	}
+	delete[] bus->notifyOffsets;
+	delete bus;
+}
 
 
 static status_t
@@ -835,17 +981,17 @@ init_bus(device_node* node, void** bus_cookie)
 		bool deviceCfgFound = false;
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_COMMON_CFG, &common,
 			sizeof(common)) != B_OK) {
-			delete bus;
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_ISR_CFG, &isr,
 			sizeof(isr)) != B_OK) {
-			delete bus;
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_NOTIFY_CFG, &notify,
 			sizeof(notify)) != B_OK) {
-			delete bus;
+			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_DEVICE_CFG, &deviceCap,
@@ -870,7 +1016,7 @@ init_bus(device_node* node, void** bus_cookie)
 				"virtio device configuration");
 		}
 		if (error != B_OK) {
-			delete bus;
+			free_bus(bus);
 			return error;
 		}
 
@@ -901,8 +1047,7 @@ init_bus(device_node* node, void** bus_cookie)
 		}
 
 		if (error != B_OK) {
-			virtio_pci_unmap_registers(bus);
-			delete bus;
+			free_bus(bus);
 			return error;
 		}
 
@@ -927,8 +1072,7 @@ init_bus(device_node* node, void** bus_cookie)
 		bus->queue_count = *queueCount;
 		bus->notifyOffsets = new(std::nothrow) addr_t[bus->queue_count];
 		if (bus->notifyOffsets == NULL) {
-			virtio_pci_unmap_registers(bus);
-			delete bus;
+			free_bus(bus);
 			return B_NO_MEMORY;
 		}
 	} else {
@@ -947,7 +1091,7 @@ init_bus(device_node* node, void** bus_cookie)
 			}
 			if (barAddr == 0 || barSize == 0) {
 				ERROR("legacy registers BAR is not assigned\n");
-				delete bus;
+				free_bus(bus);
 				return B_DEVICE_NOT_FOUND;
 			}
 			bus->registersArea[0] = map_physical_memory(
@@ -956,7 +1100,8 @@ init_bus(device_node* node, void** bus_cookie)
 				(void**)&bus->base_addr);
 			if (bus->registersArea[0] < B_OK) {
 				status_t error = bus->registersArea[0];
-				delete bus;
+				bus->registersArea[0] = -1;
+				free_bus(bus);
 				return error;
 			}
 			decode = PCI_command_memory;
@@ -971,7 +1116,16 @@ init_bus(device_node* node, void** bus_cookie)
 	}
 
 
-	set_status(bus, VIRTIO_CONFIG_STATUS_RESET);
+	// A device that does not reset, such as one whose register BAR is not
+	// decoded, is left alone: it stays unattached, and can still be removed.
+	uint8 lastStatus;
+	if (reset_device(bus, &lastStatus) != B_OK) {
+		ERROR("%02x:%02x.%u did not reset within %d ms (status %#x), not "
+			"attaching\n", pciInfo->bus, pciInfo->device, pciInfo->function,
+			VIRTIO_PCI_RESET_TIMEOUT / 1000, lastStatus);
+		free_bus(bus);
+		return B_TIMED_OUT;
+	}
 	set_status(bus, VIRTIO_CONFIG_STATUS_ACK);
 
 	TRACE("init_bus() %p node %p pci %p device %p\n", bus, node,
@@ -1003,13 +1157,7 @@ uninit_bus(void* bus_cookie)
 	} else
 		remove_io_interrupt_handler(bus->irq, virtio_pci_interrupt, bus);
 
-	if (bus->virtio1) {
-		virtio_pci_unmap_registers(bus);
-		delete[] bus->notifyOffsets;
-	} else if (bus->legacyMmio)
-		delete_area(bus->registersArea[0]);
-
-	delete bus;
+	free_bus(bus);
 }
 
 
@@ -1175,7 +1323,8 @@ static virtio_sim_interface gVirtioPCIDeviceModule = {
 	setup_queue,
 	setup_interrupt,
 	free_interrupt,
-	notify_queue
+	notify_queue,
+	get_shared_memory_region
 };
 
 

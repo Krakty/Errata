@@ -1260,13 +1260,18 @@ public:
 };
 
 
-void
+/*!	Copies \a srcFile into \a destDir.
+	\return \c true if the file was copied, \c false if it was skipped, or
+		if copying it failed and the user chose to continue. A move must
+		only remove the source when this returns \c true.
+*/
+bool
 CopyFile(BEntry* srcFile, StatStruct* srcStat, BDirectory* destDir,
 	CopyLoopControl* loopControl, BPoint* loc, bool makeOriginalName,
 	Undo &undo)
 {
 	if (loopControl->SkipEntry(srcFile, true))
-		return;
+		return false;
 
 	node_ref node;
 	destDir->GetNodeRef(&node);
@@ -1297,8 +1302,8 @@ CopyFile(BEntry* srcFile, StatStruct* srcStat, BDirectory* destDir,
 	if (destDir->FindEntry(destName, &conflictingEntry) == B_OK) {
 		switch (loopControl->OverwriteOnConflict(srcFile, destName, destDir, false, false)) {
 			case TrackerCopyLoopControl::kSkip:
-				// we are about to ignore this entire directory
-				return;
+				// the file stays where it is
+				return false;
 
 			case TrackerCopyLoopControl::kReplace:
 				if (!conflictingEntry.IsDirectory()) {
@@ -1326,9 +1331,12 @@ CopyFile(BEntry* srcFile, StatStruct* srcStat, BDirectory* destDir,
 			} else {
 				// user selected continue in spite of error, update status bar
 				loopControl->UpdateStatus(NULL, ref, srcStat->st_size);
+				return false;
 			}
 		}
 	}
+
+	return true;
 }
 
 
@@ -1577,7 +1585,12 @@ CopyAttributes(CopyLoopControl* control, BNode* srcNode, BNode* destNode,
 }
 
 
-static void
+/*!	Copies the folder \a srcEntry with its contents into \a destDir. With
+	\a removeSource, every entry that was copied is removed from the source,
+	and the source folder itself only if all of its contents were copied.
+	\return \c true if the folder and all of its contents were copied.
+*/
+static bool
 CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 	CopyLoopControl* loopControl, BPoint* loc, bool makeOriginalName,
 	Undo &undo, bool removeSource = false)
@@ -1589,7 +1602,7 @@ CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 	BEntry existingEntry;
 
 	if (loopControl->SkipEntry(srcEntry, false))
-		return;
+		return false;
 
 	entry_ref ref;
 	srcEntry->GetRef(&ref);
@@ -1615,7 +1628,7 @@ CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 			true, isDirectory)) {
 			case TrackerCopyLoopControl::kSkip:
 				// we are about to ignore this entire directory
-				return;
+				return false;
 
 
 			case TrackerCopyLoopControl::kReplace:
@@ -1655,7 +1668,7 @@ CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 			}
 
 			// will allow rest of copy to continue
-			return;
+			return false;
 		}
 	}
 
@@ -1676,6 +1689,7 @@ CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 	destDir->GetNodeRef(&destNodeRef);
 	SetupPoseLocation(ref.directory, destNodeRef.node, &srcDir, &newDir, loc);
 
+	bool copiedAll = true;
 	while (srcDir.GetNextEntry(&entry) == B_OK) {
 		if (loopControl->CheckUserCanceled())
 			throw (status_t)kUserCanceled;
@@ -1687,25 +1701,35 @@ CopyFolder(BEntry* srcEntry, BDirectory* destDir,
 			if (statbuf.st_dev != sourceDeviceID) {
 				PRINT(("Avoiding mount point %" B_PRIdDEV ", %" B_PRIdDEV "\n",
 					statbuf.st_dev, sourceDeviceID));
+				copiedAll = false;
 				continue;
 			}
 
-			CopyFolder(&entry, &newDir, loopControl, 0, false, undo, removeSource);
-			if (removeSource)
-				FSDeleteFolder(&entry, loopControl, true, true, false);
+			// With removeSource, the subfolder removes what it copied, and
+			// itself if it copied everything.
+			if (!CopyFolder(&entry, &newDir, loopControl, 0, false, undo,
+					removeSource)) {
+				copiedAll = false;
+			}
 		} else if (S_ISREG(statbuf.st_mode) || S_ISLNK(statbuf.st_mode)) {
-			CopyFile(&entry, &statbuf, &newDir, loopControl, 0, false, undo);
-			if (removeSource)
-				entry.Remove();
+			if (CopyFile(&entry, &statbuf, &newDir, loopControl, 0, false,
+					undo)) {
+				if (removeSource)
+					entry.Remove();
+			} else
+				copiedAll = false;
 		} else {
 			// Ignore special files
+			copiedAll = false;
 		}
 	}
 
-	if (removeSource)
+	if (removeSource && copiedAll)
 		srcEntry->Remove();
 	else
 		srcEntry->Unset();
+
+	return copiedAll;
 }
 
 
@@ -1881,9 +1905,10 @@ MoveItem(BEntry* entry, BDirectory* destDir, BPoint* loc, uint32 moveMode,
 			if (S_ISDIR(statbuf.st_mode)) {
 				CopyFolder(entry, destDir, loopControl, loc, makeOriginalName, undo, removeSource);
 			} else {
-				CopyFile(entry, &statbuf, destDir, loopControl, loc, makeOriginalName, undo);
-				if (removeSource)
+				if (CopyFile(entry, &statbuf, destDir, loopControl, loc,
+						makeOriginalName, undo) && removeSource) {
 					entry->Remove();
+				}
 			}
 		}
 	} catch (status_t error) {
@@ -2969,7 +2994,9 @@ FSInTrashDir(const entry_ref* ref)
 void
 FSEmptyTrash()
 {
-	if (find_thread("_tracker_empty_trash_") != B_OK) {
+	// find_thread() returns the ID of a running thread, B_NAME_NOT_FOUND
+	// if there is none: empty the Trash only once at a time
+	if (find_thread("_tracker_empty_trash_") < 0) {
 		resume_thread(spawn_thread(empty_trash, "_tracker_empty_trash_",
 			B_NORMAL_PRIORITY, NULL));
 	}

@@ -1,0 +1,10 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons screen_savers ;
+
+SimpleTest NebulaClearTest :
+	NebulaClearTest.cpp
+	: be libscreensaver.so [ TargetLibsupc++ ]
+	;

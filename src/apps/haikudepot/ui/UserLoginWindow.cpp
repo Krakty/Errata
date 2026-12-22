@@ -35,6 +35,7 @@
 #include "Logger.h"
 #include "Model.h"
 #include "ServerHelper.h"
+#include "ServerSettings.h"
 #include "StringUtils.h"
 #include "TabView.h"
 #include "UserUsageConditions.h"
@@ -73,8 +74,14 @@ enum {
 	MSG_CREATE_ACCOUNT_SUCCESS			= 'csuc',
 	MSG_CREATE_ACCOUNT_FAILED			= 'cfai',
 	MSG_CREATE_ACCOUNT_ERROR			= 'cfae',
-	MSG_VIEW_PASSWORD_REQUIREMENTS		= 'vpar'
+	MSG_VIEW_PASSWORD_REQUIREMENTS		= 'vpar',
+	MSG_VIEW_PASSWORD_RESET				= 'vpre'
 };
+
+
+// The page of the HaikuDepotServer web application where a user can ask
+// for an email to reset a forgotten password.
+static const char* kPasswordResetUrlPath = "/#!/initiatepasswordreset";
 
 
 /*!	The creation of an account requires that some prerequisite data is first
@@ -182,6 +189,10 @@ UserLoginWindow::UserLoginWindow(BWindow* parent, BRect frame, Model& model)
 		= new LinkView("password requirements view", B_TRANSLATE("View the password requirements"),
 			new BMessage(MSG_VIEW_PASSWORD_REQUIREMENTS));
 	fPasswordRequirementsLink->SetTarget(this);
+	fPasswordResetLink
+		= new LinkView("password reset view", B_TRANSLATE("Forgot your password?"),
+			new BMessage(MSG_VIEW_PASSWORD_RESET));
+	fPasswordResetLink->SetTarget(this);
 
 	// Setup modification messages on all text fields to trigger validation
 	// of input
@@ -196,7 +207,8 @@ UserLoginWindow::UserLoginWindow(BWindow* parent, BRect frame, Model& model)
 	BLayoutBuilder::Grid<>(loginCard)
 		.AddTextControl(fNicknameField, 0, 0)
 		.AddTextControl(fPasswordField, 0, 1)
-		.AddGlue(0, 2)
+		.Add(fPasswordResetLink, 1, 2)
+		.AddGlue(0, 3)
 
 		.SetInsets(B_USE_DEFAULT_SPACING);
 	fTabView->AddTab(loginCard);
@@ -262,6 +274,10 @@ UserLoginWindow::MessageReceived(BMessage* message)
 
 		case MSG_VIEW_PASSWORD_REQUIREMENTS:
 			_ViewPasswordRequirements();
+			break;
+
+		case MSG_VIEW_PASSWORD_RESET:
+			_ViewPasswordReset();
 			break;
 
 		case MSG_SEND:
@@ -392,6 +408,7 @@ UserLoginWindow::_EnableMutableControls(bool enabled)
 	fConfirmUserUsageConditionsCheckBox->SetEnabled(enabled);
 	fUserUsageConditionsLink->SetEnabled(enabled);
 	fPasswordRequirementsLink->SetEnabled(enabled);
+	fPasswordResetLink->SetEnabled(enabled);
 	fSendButton->SetEnabled(enabled);
 }
 
@@ -1366,6 +1383,21 @@ UserLoginWindow::_ViewUserUsageConditions()
 	UserUsageConditionsWindow* window
 		= new UserUsageConditionsWindow(fModel, *fUserUsageConditions);
 	window->Show();
+}
+
+
+/*!	Opens the web page where a password reset can be started; the HaikuDepot
+	application has no API for this itself.
+*/
+void
+UserLoginWindow::_ViewPasswordReset()
+{
+	BUrl url = ServerSettings::CreateFullUrl(kPasswordResetUrlPath);
+	status_t result = url.OpenWithPreferredApplication(false);
+	if (result != B_OK) {
+		HDERROR("unable to open the password reset page [%s]; %s",
+			url.UrlString().String(), strerror(result));
+	}
 }
 
 

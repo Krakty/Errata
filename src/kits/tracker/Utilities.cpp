@@ -61,6 +61,7 @@ All rights reserved.
 
 #include "Attributes.h"
 #include "ContainerWindow.h"
+#include "LiveMenu.h"
 #include "MimeTypes.h"
 #include "Model.h"
 #include "PoseView.h"
@@ -1665,7 +1666,14 @@ PositionPassingMenuItem::Invoke(BMessage* message)
 	if (dynamic_cast<BContainerWindow*>(menu->Window()) == NULL) {
 		AutoLocker<BLooper> lock(menu->Looper());
 		if (lock.IsLocked()) {
+			// A pop-up menu remembers where it was opened: the click point.
+			// Its window is moved up or left when the menu would not fit on
+			// the screen below or right of that point, so its frame is only
+			// the fallback.
 			BPoint invokeOrigin(menu->Window()->Frame().LeftTop());
+			TLivePopUpMenu* popUp = dynamic_cast<TLivePopUpMenu*>(menu);
+			if (popUp != NULL)
+				invokeOrigin = popUp->ClickLocation();
 			clone.AddPoint("be:invoke_origin", invokeOrigin);
 		}
 	}

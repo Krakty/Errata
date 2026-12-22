@@ -143,7 +143,8 @@ struct BMenuField::LayoutData {
 		label_layout_item(NULL),
 		menu_bar_layout_item(NULL),
 		previous_height(-1),
-		valid(false)
+		valid(false),
+		menu_task_quit(0)
 	{
 	}
 
@@ -157,6 +158,8 @@ struct BMenuField::LayoutData {
 	BSize				min;
 	BSize				menu_bar_min;
 	bool				valid;
+	int32				menu_task_quit;
+		// set when the "_m_task_" thread must not wait for the window
 };
 
 
@@ -303,8 +306,13 @@ BMenuField::~BMenuField()
 	free(fLabel);
 
 	status_t dummy;
-	if (fMenuTaskID >= 0)
+	if (fMenuTaskID >= 0) {
+		// The thread may be waiting for the lock of the window, which may be
+		// held by this thread: as when the message of a menu item deletes
+		// the menu field (ticket #4846).
+		atomic_set(&fLayoutData->menu_task_quit, 1);
 		wait_for_thread(fMenuTaskID, &dummy);
+	}
 
 	delete fLayoutData;
 	delete fMouseDownFilter;
@@ -1152,10 +1160,28 @@ BMenuField::_thread_entry(void* arg)
 }
 
 
+/*!	Locks the looper for the "_m_task_" thread. Unlike LockLooper() it gives
+	up when the menu field is being deleted, possibly by the thread that holds
+	the lock, or when it is no longer attached.
+*/
+bool
+BMenuField::_LockLooperForMenuTask()
+{
+	while (atomic_get(&fLayoutData->menu_task_quit) == 0) {
+		status_t status = LockLooperWithTimeout(20000);
+		if (status == B_OK)
+			return true;
+		if (status != B_TIMED_OUT)
+			return false;
+	}
+	return false;
+}
+
+
 int32
 BMenuField::_MenuTask()
 {
-	if (!LockLooper())
+	if (!_LockLooperForMenuTask())
 		return 0;
 
 	Invalidate();
@@ -1164,7 +1190,7 @@ BMenuField::_MenuTask()
 	bool tracking;
 	do {
 		snooze(20000);
-		if (!LockLooper())
+		if (!_LockLooperForMenuTask())
 			return 0;
 
 		tracking = fMenuBar->fTracking;
@@ -1179,7 +1205,7 @@ BMenuField::_MenuTask()
 		UnlockLooper();
 	} while (tracking);
 
-	if (LockLooper()) {
+	if (_LockLooperForMenuTask()) {
 		Invalidate();
 		UnlockLooper();
 	}

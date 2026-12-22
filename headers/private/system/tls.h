@@ -12,6 +12,10 @@
 #define TLS_SIZE (TLS_MAX_KEYS * sizeof(void *))
 #define TLS_COMPAT_SIZE (TLS_MAX_KEYS * sizeof(uint32))
 
+// Marks a TLS module ID (as passed to __tls_get_addr()) that is not an ID,
+// but the offset of the module's static TLS block below the thread pointer.
+#define TLS_STATIC_MODULE_FLAG ((unsigned long)1 << (sizeof(long) * 8 - 1))
+
 enum {
 	TLS_BASE_ADDRESS_SLOT = 0,
 		// contains the address of the local storage space

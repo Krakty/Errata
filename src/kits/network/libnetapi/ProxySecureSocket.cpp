@@ -127,7 +127,12 @@ BProxySecureSocket::Connect(const BNetworkAddress& peer, bigtime_t timeout)
 	if (httpStatus < 200 || httpStatus > 299)
 		return B_BAD_VALUE;
 
-	return _SetupConnect(peer.HostName().String());
+	// Check the certificate against the server we tunnel to, not the proxy:
+	// without a host name, that is the server's address.
+	BString name = peer.HostName();
+	if (name.IsEmpty())
+		name = peer.ToString(false);
+	return _SetupConnect(name.String());
 }
 
 

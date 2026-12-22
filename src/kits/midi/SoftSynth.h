@@ -24,6 +24,7 @@
 #else
 #include "FluidliteStub.h"
 #endif
+#include <Locker.h>
 #include <Midi.h>
 #include <SoundPlayer.h>
 #include <Synth.h>
@@ -112,6 +113,8 @@ private:
 	fluid_settings_t* fSettings;
 
 	BSoundPlayer* fSoundPlayer;
+	mutable BLocker fSynthLock;
+		// serializes the fluidlite calls of the event and audio threads
 
 	float* fMonitor;
 	size_t fMonitorSize;

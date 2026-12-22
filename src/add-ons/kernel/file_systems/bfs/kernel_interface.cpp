@@ -598,9 +598,15 @@ bfs_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset, size_t size,
 			if ((uint64)offset + (uint64)vecs[index].length
 					> (uint64)inode->Size()) {
 				// make sure the extent ends with the last official file
-				// block (without taking any preallocations into account)
-				vecs[index].length = round_up(inode->Size() - offset,
-					volume->BlockSize());
+				// block (without taking any preallocations into account).
+				// The offset need not be at a block boundary: the file
+				// cache asks from where its map ends, which a truncation
+				// can leave inside a block. Rounding up from there would
+				// reach into the blocks after the file's last one, which
+				// are preallocated, or not the file's at all, and stay in
+				// the map when the file grows.
+				vecs[index].length = round_up(inode->Size(),
+					(off_t)volume->BlockSize()) - offset;
 			}
 			*_count = index + 1;
 			return B_OK;
@@ -714,11 +720,45 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		}
 #endif
 
+		case BFS_IOCTL_FAIL_NEXT_TRANSACTION:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
+			volume->GetJournal(0)->FailNextTransaction();
+			return B_OK;
+
 		case BFS_IOCTL_VERSION:
 		{
 			uint32 version = 0x10000;
 			return user_memcpy(buffer, &version, sizeof(uint32));
 		}
+#ifdef BFS_FREEZE_SUPPORT
+		case BFS_IOCTL_FREEZE:
+		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+
+			bfs_freeze freeze;
+			if (buffer == NULL
+				|| user_memcpy(&freeze, buffer, sizeof(freeze)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (freeze.timeout < 1 || freeze.timeout > 3600)
+				return B_BAD_VALUE;
+
+			return volume->Freeze(freeze.timeout * 1000000LL);
+		}
+		case BFS_IOCTL_THAW:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			return volume->Thaw();
+		case BFS_IOCTL_FREEZE_STATUS:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			return volume->IsFrozen() ? 1 : 0;
+#endif
 		case BFS_IOCTL_START_CHECKING:
 		{
 			// start checking
@@ -930,6 +970,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
 
+	// A size change keeps writers out until the file's new part, if any, is
+	// filled with zeros: they would land in it before, and be overwritten
+	// (see Inode::WriteAt()). As there, the gap lock comes first.
+	WriteLocker gapLocker;
+	if ((mask & B_STAT_SIZE) != 0)
+		gapLocker.SetTo(inode->GapLock(), false);
+
 	Transaction transaction(volume, inode->BlockNumber());
 	inode->WriteLockInTransaction(transaction);
 
@@ -948,16 +995,19 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		off_t oldSize = inode->Size();
 
-		status_t status = inode->SetFileSize(transaction, stat->st_size);
+		const bool fill = (mask & B_STAT_SIZE_INSECURE) == 0;
+		status_t status = inode->SetFileSize(transaction, stat->st_size,
+			fill);
 		if (status != B_OK)
 			return status;
 
 		// fill the new blocks (if any) with zeros
-		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
+		if (fill) {
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
 			inode->FillGapWithZeros(oldSize, inode->Size());
+			file_cache_clear_unwritten(inode->FileCache());
 			rw_lock_write_lock(&inode->Lock());
 		}
 
@@ -1028,9 +1078,45 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	status_t status = inode->WriteBack(transaction);
 	if (status == B_OK)
 		status = transaction.Done();
-	if (status == B_OK)
-		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(), mask);
+	if (status == B_OK) {
+		// Report the times this call changed as a side effect, too: a size
+		// change also sets the modification time, and the close of the file
+		// will not report it anymore, since the index is already up to date.
+		uint32 changed = mask;
+		if (updateModificationTime)
+			changed |= B_STAT_MODIFICATION_TIME;
+		if (updateChangeTime)
+			changed |= B_STAT_CHANGE_TIME;
+		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
+			changed);
+	}
 
+	return status;
+}
+
+
+/*!	Truncates the file for an open() with O_TRUNC. Like bfs_write_stat(),
+	it keeps writers out while it does (see Inode::WriteAt()): a write racing
+	the truncation could come back short, or land beyond the file's end.
+	The gap lock comes before the transaction, so that can't be done in
+	Inode::Create(), which runs in its caller's transaction.
+*/
+static status_t
+truncate_on_open(Volume* volume, Inode* inode)
+{
+	WriteLocker gapLocker(inode->GapLock());
+
+	Transaction transaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(transaction);
+
+	status_t status = inode->SetFileSize(transaction, 0);
+	if (status == B_OK) {
+		inode->Node().last_modified_time = HOST_ENDIAN_TO_BFS_INT64(
+			bfs_inode::ToInode(real_time_clock_usecs()));
+		status = inode->WriteBack(transaction);
+	}
+	if (status == B_OK)
+		status = transaction.Done();
 	return status;
 }
 
@@ -1064,10 +1150,13 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	Transaction transaction(volume, directory->BlockNumber());
 
+	// An existing file is truncated afterwards, outside of this transaction
+	// (see truncate_on_open()).
 	Inode* inode;
 	bool created;
 	status_t status = Inode::Create(transaction, directory, name,
-		S_FILE | (mode & S_IUMSK), openMode, 0, &created, _vnodeID, &inode);
+		S_FILE | (mode & S_IUMSK), openMode & ~O_TRUNC, 0, &created, _vnodeID,
+		&inode);
 	bool haveVnode = status == B_OK;
 		// the reference goes to the caller only if we succeed
 
@@ -1081,6 +1170,16 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if (status == B_OK)
 		status = transaction.Done();
+
+	if (status == B_OK && !created && (openMode & O_TRUNC) != 0
+		&& !inode->IsDirectory()) {
+		const off_t oldSize = inode->Size();
+		status = truncate_on_open(volume, inode);
+		if (status == B_OK && oldSize != 0) {
+			notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
+				B_STAT_SIZE);
+		}
+	}
 
 	if (status == B_OK) {
 		// register the cookie
@@ -1433,17 +1532,7 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
 
-		Transaction transaction(volume, inode->BlockNumber());
-		inode->WriteLockInTransaction(transaction);
-
-		status_t status = inode->SetFileSize(transaction, 0);
-		if (status == B_OK) {
-			inode->Node().last_modified_time = HOST_ENDIAN_TO_BFS_INT64(
-				bfs_inode::ToInode(real_time_clock_usecs()));
-			status = inode->WriteBack(transaction);
-		}
-		if (status == B_OK)
-			status = transaction.Done();
+		status_t status = truncate_on_open(volume, inode);
 		if (status != B_OK)
 			return status;
 
@@ -1494,6 +1583,11 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	file_cookie* cookie = (file_cookie*)_cookie;
 
+#ifdef BFS_FREEZE_SUPPORT
+	// no writes start while the volume is frozen
+	volume->EnterWrite();
+#endif
+
 	if (cookie->open_mode & O_APPEND)
 		pos = inode->Size();
 
@@ -1506,6 +1600,9 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		_length);
 	if (status == B_OK)
 		status = transaction.Done();
+#ifdef BFS_FREEZE_SUPPORT
+	volume->ExitWrite();
+#endif
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
 

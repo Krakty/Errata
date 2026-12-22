@@ -4,6 +4,23 @@ SimpleTest bfs_allocator_invalidate_largest :
 	bfs_allocator_invalidate_largest.cpp
 ;
 
+SimpleTest bfs_checkfs_concurrent_test :
+	bfs_checkfs_concurrent_test.c
+;
+
+SimpleTest bfs_fragmented_create_bench :
+	bfs_fragmented_create_bench.c
+;
+
+SimpleTest bfs_file_map_regrow_test :
+	bfs_file_map_regrow_test.c
+;
+
+SimpleTest bfs_rewrite_soak :
+	bfs_rewrite_soak.c
+	: be
+;
+
 SimpleTest bfs_concurrent_grow_test :
 	bfs_concurrent_grow_test.c
 ;
@@ -12,8 +29,25 @@ SimpleTest bfs_attribute_iterator_test :
 	bfs_attribute_iterator_test.cpp
 	: be ;
 
+SimpleTest bfs_small_data_write_position_test :
+	bfs_small_data_write_position_test.c
+;
+
 SimpleTest bfs_index_key_size_test :
 	bfs_index_key_size_test.cpp
+;
+
+SimpleTest bfs_corrupt :
+	bfs_corrupt.c
+;
+
+SimpleTest bfs_checkfs_repair_test :
+	bfs_checkfs_repair_test.c
+;
+
+SimpleTest bfs_stat_notify_test :
+	bfs_stat_notify_test.cpp
+	: be
 ;
 
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;

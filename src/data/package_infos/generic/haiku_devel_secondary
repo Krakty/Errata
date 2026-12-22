@@ -20,4 +20,7 @@ provides {
 requires {
 	haiku_%HAIKU_SECONDARY_PACKAGING_ARCH% == %HAIKU_VERSION% base
 	haiku_devel == %HAIKU_VERSION%
+#ifdef HAIKU_BUILD_FEATURE_%HAIKU_SECONDARY_PACKAGING_ARCH%_nghttp2_ENABLED
+	devel:libnghttp2_%HAIKU_SECONDARY_PACKAGING_ARCH% >= 14
+#endif
 }

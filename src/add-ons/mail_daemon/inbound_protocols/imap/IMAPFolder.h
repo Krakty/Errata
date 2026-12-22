@@ -14,6 +14,7 @@
 #include <Entry.h>
 #include <Node.h>
 #include <Handler.h>
+#include <Locker.h>
 #include <String.h>
 
 #include <locks.h>
@@ -110,9 +111,17 @@ private:
 									entry_ref& ref) const;
 			status_t			_DeleteLocalMessage(uint32 uid);
 
+			void				_AddMessageRef(uint32 uid,
+									const entry_ref& ref);
+			void				_AddMessageFlags(uint32 uid, uint32 flags);
+			void				_SetMessageFlags(uint32 uid, uint32 flags);
+			void				_RemoveMessage(uint32 uid);
+			void				_AssertLocked(const char* function) const;
+
 			void				_IMAPToMailFlags(uint32 flags,
 									BMessage& attributes);
 			status_t			_MailToIMAPFlags(BNode& node, uint32& flags);
+			bool				_HasCustomStatus(BNode& node);
 			void				_TestMessageFlags(uint32 previousFlags,
 									uint32 mailboxFlags, uint32 currentFlags,
 									uint32 testFlag, uint32& nextFlags);
@@ -153,7 +162,10 @@ private:
 			uint32				fUIDValidity;
 			uint32				fLastUID;
 			FolderListener*		fListener;
-			mutex				fLock;
+			BLocker				fLock;
+				// guards fRefMap, fFlagsMap, and fPendingBodies: the
+				// connection worker, the folder state thread, and the
+				// mail_daemon looper all use them
 			mutex				fFolderStateLock;
 			thread_id			fReadFolderStateThread;
 			bool				fFolderStateInitialized;

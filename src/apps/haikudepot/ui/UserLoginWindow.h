@@ -116,6 +116,7 @@ private:
 
 			void				_ViewUserUsageConditions();
 			void				_ViewPasswordRequirements();
+			void				_ViewPasswordReset();
 
 			void				_TakeUpCredentialsAndQuit(
 									const UserCredentials& credentials);
@@ -139,6 +140,7 @@ private:
 			BTextControl*		fNewPasswordField;
 			BTextControl*		fRepeatPasswordField;
 			LinkView*			fPasswordRequirementsLink;
+			LinkView*			fPasswordResetLink;
 			BTextControl*		fEmailField;
 			BMenuField*			fLanguageIdField;
 			BitmapView*			fCaptchaView;

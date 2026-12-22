@@ -420,11 +420,40 @@ GlyphLayoutEngine::PopulateFallbacks(
 	// symbol fonts, which have some emoji too, and is taken in any style:
 	// it has only one, and bold text would otherwise get the black and white
 	// "Noto Emoji" first.
+	// The fonts of living scripts other than Latin, Greek, Cyrillic, Thai and
+	// CJK come with the noto_regional package; the fonts of historical
+	// scripts in it are left out. Text is not shaped: joining scripts like
+	// Arabic show their isolated forms.
 	static const char* fallbacks[] = {
 		"Noto Sans",
 		"Noto Sans Thai",
 		"Noto Sans CJK JP",
 		"Noto Sans Cherokee",
+		"Noto Sans Arabic",
+		"Noto Sans Hebrew",
+		"Noto Sans Devanagari",
+		"Noto Sans Bengali",
+		"Noto Sans Gurmukhi",
+		"Noto Sans Gujarati",
+		"Noto Sans Oriya",
+		"Noto Sans Tamil",
+		"Noto Sans Telugu",
+		"Noto Sans Kannada",
+		"Noto Sans Malayalam",
+		"Noto Sans Sinhala",
+		"Noto Sans Georgian",
+		"Noto Sans Armenian",
+		"Noto Sans Ethiopic",
+		"Noto Sans Khmer",
+		"Noto Sans Lao",
+		"Noto Sans Myanmar",
+		"Noto Sans Mongolian",
+		"Noto Sans Syriac",
+		"Noto Sans Thaana",
+		"Noto Sans Tifinagh",
+		"Noto Sans Canadian Aboriginal",
+		"Noto Sans Yi",
+		"Noto Sans Runic",
 		"Noto Color Emoji",
 		"Noto Sans Symbols",
 		"Noto Sans Symbols 2",

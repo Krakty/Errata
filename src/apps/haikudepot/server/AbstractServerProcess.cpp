@@ -9,6 +9,7 @@
 #include <errno.h>
 
 #include <AutoDeleter.h>
+#include <AutoLocker.h>
 #include <BufferedDataIO.h>
 #include <File.h>
 #include <FileIO.h>
@@ -449,7 +450,8 @@ AbstractServerProcess::ParseJsonFromFileWithListener(BJsonEventListener* listene
 status_t
 AbstractServerProcess::DownloadToLocalFileAtomically(const BPath& targetFilePath, const BUrl& url)
 {
-	BPath temporaryFilePath(tmpnam(NULL), NULL, true);
+	BPath temporaryFilePath;
+	StorageUtils::TemporaryPath(temporaryFilePath);
 	status_t result = DownloadToLocalFile(temporaryFilePath, url, 0, 0);
 
 	// if the data is coming in as .gz, but is not stored as .gz then
@@ -489,7 +491,9 @@ AbstractServerProcess::DownloadToLocalFileAtomically(const BPath& targetFilePath
 /*static*/ status_t
 AbstractServerProcess::_DeGzipInSitu(const BPath& path)
 {
-	const char* tmpPath = tmpnam(NULL);
+	BPath temporaryPath;
+	StorageUtils::TemporaryPath(temporaryPath);
+	const char* tmpPath = temporaryPath.Path();
 	status_t result = B_OK;
 
 	{
@@ -599,27 +603,42 @@ AbstractServerProcess::DownloadToLocalFile(const BPath& targetFilePath, const BU
 	if (request == NULL)
 		return B_NO_MEMORY;
 
-	fRequest = dynamic_cast<BHttpRequest*>(request);
-	if (fRequest == NULL) {
+	BHttpRequest* httpRequest = dynamic_cast<BHttpRequest*>(request);
+	if (httpRequest == NULL) {
 		delete request;
 		return B_ERROR;
 	}
 
-	fRequest->SetHeaders(headers);
-	fRequest->SetMaxRedirections(0);
-	fRequest->SetTimeout(TIMEOUT_MICROSECONDS);
-	fRequest->SetStopOnError(false);
+	httpRequest->SetHeaders(headers);
+	httpRequest->SetMaxRedirections(0);
+	httpRequest->SetTimeout(TIMEOUT_MICROSECONDS);
+	httpRequest->SetStopOnError(false);
 		// without this we don't get headers on 5xx HTTP responses.
-	thread = fRequest->Run();
+
+	// StopInternal() stops fRequest from another thread, under fLock, so it
+	// must not see a request that isn't running yet or was deleted (#16314).
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		if (WasStopped()) {
+			delete httpRequest;
+			return B_CANCELED;
+		}
+		fRequest = httpRequest;
+		thread = fRequest->Run();
+	}
 
 	wait_for_thread(thread, NULL);
 
-	const BHttpResult& result = dynamic_cast<const BHttpResult&>(fRequest->Result());
+	{
+		AutoLocker<BLocker> locker(&fLock);
+		fRequest = NULL;
+	}
+
+	const BHttpResult& result = dynamic_cast<const BHttpResult&>(httpRequest->Result());
 	int32 statusCode = result.StatusCode();
 	const BHttpHeaders responseHeaders = result.Headers();
 
-	delete fRequest;
-	fRequest = NULL;
+	delete httpRequest;
 
 	if (BHttpRequest::IsSuccessStatusCode(statusCode)) {
 		HDINFO("[%s] did complete streaming data [%" B_PRIdSSIZE " bytes]", Name(),

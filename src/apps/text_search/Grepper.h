@@ -7,6 +7,9 @@
 
 #include <Messenger.h>
 
+#include <set>
+#include <string>
+
 class FileIterator;
 class Model;
 
@@ -55,6 +58,11 @@ private:
 	// xargs input pipe
 			int					fXargsInput;
 
+	// The files handed to grep during an update (when the iterator
+	// notifies negatives), so that those that no longer match can be
+	// reported. Written by the writer thread, read by the runner thread
+	// after the writer has quit.
+			std::set<std::string> fUpdatedFiles;
 	// Whether our thread must quit.
 	volatile bool				fMustQuit;
 };

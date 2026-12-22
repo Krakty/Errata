@@ -1184,18 +1184,33 @@ CommitTransactionHandler::_AddGlobalWritableFileRecurse(Package* package,
 	BString originalPackage;
 	if (BNode(&targetDirectory, targetName).ReadAttrString(
 			kPackageFileAttribute, &originalPackage) != B_OK) {
-		// Can't determine the original package. The user must handle this
-		// manually.
-		PRINT("Volume::CommitTransactionHandler::_AddGlobalWritableFile(): "
-			"failed to get SYS:PACKAGE attribute for \"%s\", can't tell if "
-			"file needs to be updated\n",
-			targetName);
-		if (updateType != B_WRITABLE_FILE_UPDATE_TYPE_KEEP_OLD) {
-			_AddIssue(TransactionIssueBuilder(
-					BTransactionIssue::B_WRITABLE_FILE_NO_PACKAGE_ATTRIBUTE)
-				.SetPath1(FSUtils::Entry(targetDirectory, targetName)));
+		// The file has no SYS:PACKAGE attribute. Files put in place by the
+		// image build (build_haiku_image extracts the packages' settings
+		// directly) or copied without attributes don't have one. Without it
+		// the file could never be updated again, so try to recover it.
+		if (_IdentifyUntaggedWritableFile(package, sourceDirectory,
+				relativeSourcePath, targetDirectory, targetName, sourceStat,
+				originalPackage)) {
+			if (originalPackage.IsEmpty()) {
+				// The file is the new package's version already: just tag it.
+				return;
+			}
+			// Otherwise it is the unchanged file of the package being
+			// replaced -- continue as if it had been tagged with it.
+		} else {
+			// Can't determine the original package. The user must handle
+			// this manually.
+			PRINT("Volume::CommitTransactionHandler::_AddGlobalWritableFile(): "
+				"failed to get SYS:PACKAGE attribute for \"%s\", can't tell "
+				"if file needs to be updated\n",
+				targetName);
+			if (updateType != B_WRITABLE_FILE_UPDATE_TYPE_KEEP_OLD) {
+				_AddIssue(TransactionIssueBuilder(
+						BTransactionIssue::B_WRITABLE_FILE_NO_PACKAGE_ATTRIBUTE)
+					.SetPath1(FSUtils::Entry(targetDirectory, targetName)));
+			}
+			return;
 		}
-		return;
 	}
 
 	// If that's our package, we're happy.
@@ -1370,6 +1385,108 @@ CommitTransactionHandler::_AddGlobalWritableFileRecurse(Package* package,
 
 	renameOperation.Finished();
 	copyOperation.Unregister();
+}
+
+
+/*!	Tries to find out where an existing global writable file without a
+	SYS:PACKAGE attribute came from.
+	If it is identical to the file of the package being activated, it is
+	tagged with that package and \c true is returned with an empty
+	\a _originalPackage.
+	If it is identical to the original file of a package of the same name that
+	is being deactivated (the package being updated), \a _originalPackage is
+	set to that package's revisioned name and \c true is returned; the caller
+	can then update the file as usual.
+	Otherwise (the file was changed by the user, or there is nothing to
+	compare it with) \c false is returned and the file is left alone.
+*/
+bool
+CommitTransactionHandler::_IdentifyUntaggedWritableFile(Package* package,
+	const BDirectory& sourceDirectory,
+	const FSUtils::Path& relativeSourcePath,
+	const BDirectory& targetDirectory, const char* targetName,
+	const struct stat& sourceStat, BString& _originalPackage)
+{
+	_originalPackage.Truncate(0);
+
+	if (!S_ISREG(sourceStat.st_mode) && !S_ISLNK(sourceStat.st_mode))
+		return false;
+
+	// Is it the new package's file already?
+	bool equal = false;
+	status_t error;
+	if (S_ISREG(sourceStat.st_mode)) {
+		error = FSUtils::CompareFileContent(
+			FSUtils::Entry(sourceDirectory, relativeSourcePath.Leaf()),
+			FSUtils::Entry(targetDirectory, targetName), equal);
+	} else {
+		error = FSUtils::CompareSymLinks(
+			FSUtils::Entry(sourceDirectory, relativeSourcePath.Leaf()),
+			FSUtils::Entry(targetDirectory, targetName), equal);
+	}
+	if (error == B_OK && equal) {
+		BString packageName = package->RevisionedNameThrows();
+		BNode targetNode(&targetDirectory, targetName);
+		error = targetNode.InitCheck();
+		if (error == B_OK) {
+			error = targetNode.WriteAttrString(kPackageFileAttribute,
+				&packageName);
+		}
+		if (error != B_OK) {
+			WARN("Failed to tag global writable file \"%s\" with package "
+				"%s: %s\n", targetName, packageName.String(),
+				strerror(error));
+			return false;
+		}
+		INFORM("Global writable file \"%s\" had no %s attribute, but is "
+			"identical to the one of %s: tagged it\n", targetName,
+			kPackageFileAttribute, packageName.String());
+		return true;
+	}
+
+	// Is it the unchanged file of the package this one replaces?
+	for (PackageSet::const_iterator it = fPackagesToDeactivate.begin();
+		it != fPackagesToDeactivate.end(); ++it) {
+		Package* oldPackage = *it;
+		if (oldPackage->Info().Name() != package->Info().Name())
+			continue;
+
+		BString oldPackageName = oldPackage->RevisionedNameThrows();
+		BString originalRelativeSourcePath = BString().SetToFormat("%s/%s",
+			oldPackageName.String(), relativeSourcePath.ToCString());
+		if (originalRelativeSourcePath.IsEmpty())
+			throw std::bad_alloc();
+
+		struct stat originalStat;
+		if (fWritableFilesDirectory.GetStatFor(originalRelativeSourcePath,
+				&originalStat) != B_OK
+			|| (originalStat.st_mode & S_IFMT)
+				!= (sourceStat.st_mode & S_IFMT)) {
+			continue;
+		}
+
+		equal = false;
+		if (S_ISREG(sourceStat.st_mode)) {
+			error = FSUtils::CompareFileContent(
+				FSUtils::Entry(fWritableFilesDirectory,
+					originalRelativeSourcePath),
+				FSUtils::Entry(targetDirectory, targetName), equal);
+		} else {
+			error = FSUtils::CompareSymLinks(
+				FSUtils::Entry(fWritableFilesDirectory,
+					originalRelativeSourcePath),
+				FSUtils::Entry(targetDirectory, targetName), equal);
+		}
+		if (error == B_OK && equal) {
+			INFORM("Global writable file \"%s\" had no %s attribute, but is "
+				"the unchanged file of %s: updating it\n", targetName,
+				kPackageFileAttribute, oldPackageName.String());
+			_originalPackage = oldPackageName;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 

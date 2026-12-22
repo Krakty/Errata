@@ -187,8 +187,11 @@ BLayout::AddItem(int32 index, BLayoutItem* item)
 	}
 
 	item->SetLayout(this);
-	if (!fAncestorsVisible)
-		item->AncestorVisibilityChanged(fAncestorsVisible);
+	// An item added to a hidden layout is hidden as well: the layout's
+	// ancestors may be hidden, or (without an owner view to hide) the
+	// layout itself, like the cards of a BCardLayout that aren't shown.
+	if (!fAncestorsVisible || (fOwner == NULL && !IsVisible()))
+		item->AncestorVisibilityChanged(false);
 	InvalidateLayout();
 	remover.Detach();
 	return true;

@@ -688,6 +688,13 @@ BrowserWindow::BrowserWindow(BRect frame, SettingsMessage* appSettings, const BS
 				AddShortcut(key, B_COMMAND_KEY,
 					new BMessage(ZOOM_FACTOR_INCREASE));
 			}
+			// What the user types as Command-'+' is Command-Shift with this
+			// key, and with Command down the keymap gives the unshifted
+			// character: the event is Command-Shift-<key>.
+			if (!HasShortcut(key, B_COMMAND_KEY | B_SHIFT_KEY)) {
+				AddShortcut(key, B_COMMAND_KEY | B_SHIFT_KEY,
+					new BMessage(ZOOM_FACTOR_INCREASE));
+			}
 		}
 	}
 	unmodified.MakeEmpty();
@@ -708,6 +715,26 @@ BrowserWindow::~BrowserWindow()
 void
 BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 {
+	if (_IsShutDown()) {
+		// QuitRequested() has already shut down all tabs, and the window only
+		// waits for its _QUIT_ message. Input events that were queued before
+		// that have no page to act on anymore: drop them.
+		switch (message->what) {
+			case B_KEY_DOWN:
+			case B_UNMAPPED_KEY_DOWN:
+			case B_KEY_UP:
+			case B_UNMAPPED_KEY_UP:
+			case B_MODIFIERS_CHANGED:
+			case B_MOUSE_DOWN:
+			case B_MOUSE_UP:
+			case B_MOUSE_MOVED:
+			case B_MOUSE_WHEEL_CHANGED:
+				return;
+		}
+		BWebWindow::DispatchMessage(message, target);
+		return;
+	}
+
 	const char* bytes;
 	int32 modifierKeys;
 	if ((message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
@@ -811,6 +838,13 @@ BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 void
 BrowserWindow::MessageReceived(BMessage* message)
 {
+	if (_IsShutDown()) {
+		// Commands posted before QuitRequested() shut down all tabs would act
+		// on a current web view that no longer exists.
+		BWebWindow::MessageReceived(message);
+		return;
+	}
+
 	switch (message->what) {
 		case OPEN_LOCATION:
 			_ShowInterface(true);
@@ -1248,8 +1282,17 @@ BrowserWindow::Archive(BMessage* archive, bool deep) const
 			continue;
 		}
 
+		// A page that failed to load (no network, unreachable server) leaves
+		// the main frame at about:blank: keep the URL that was asked for, so
+		// the session still has it.
+		BString url = view->MainFrameURL();
+		BString requestedURL = view->MainFrameRequestedURL();
+		if ((url.IsEmpty() || url == "about:blank")
+			&& !requestedURL.IsEmpty()) {
+			url = requestedURL;
+		}
 		if (status == B_OK)
-			status = archive->AddString("tab", view->MainFrameURL());
+			status = archive->AddString("tab", url);
 	}
 
 	return status;
@@ -1670,7 +1713,10 @@ BrowserWindow::TitleChanged(const BString& title, BWebView* view)
 	if (tabIndex < 0)
 		return;
 
-	fTabManager->SetTabLabel(tabIndex, title);
+	BString label = _PageTitle(title, view);
+	if (label.Length() == 0)
+		label = B_TRANSLATE("New tab");
+	fTabManager->SetTabLabel(tabIndex, label);
 
 	if (view != CurrentWebView())
 		return;
@@ -1862,24 +1908,35 @@ BrowserWindow::AuthenticationChallenge(BString message, BString& inOutUser,
 void
 BrowserWindow::_UpdateTitle(const BString& title)
 {
-	BString windowTitle;
-
-	if (title.Length() > 0)
-		windowTitle = title;
-	else {
-		BWebView* webView = CurrentWebView();
-		if (webView != NULL) {
-			BString url = webView->MainFrameURL();
-			int32 leafPos = url.FindLast('/');
-			url.Remove(0, leafPos + 1);
-			windowTitle = url;
-		}
-	}
-
+	BString windowTitle = _PageTitle(title, CurrentWebView());
 	if (windowTitle.Length() > 0)
 		windowTitle << " - ";
 	windowTitle << kApplicationName;
 	SetTitle(windowTitle.String());
+}
+
+
+/*!	Returns what to call the page of \a view in its tab and in the window
+	title: its \a title, or for a page without one (a plain text file, a
+	page whose <title> has not arrived yet) the last component of its URL,
+	or the whole URL when that component is empty. Returns an empty string
+	for a blank page.
+*/
+BString
+BrowserWindow::_PageTitle(const BString& title, BWebView* view) const
+{
+	if (title.Length() > 0 || view == NULL)
+		return title;
+
+	BString url = view->MainFrameURL();
+	if (url == "about:blank")
+		return BString();
+
+	BString leaf(url);
+	leaf.Remove(0, url.FindLast('/') + 1);
+	if (leaf.Length() > 0)
+		return leaf;
+	return url;
 }
 
 
@@ -1899,6 +1956,13 @@ BrowserWindow::_TabGroupShouldBeVisible() const
 {
 	return (fShowTabsIfSinglePageOpen || fTabManager->CountTabs() > 1)
 		&& (fVisibleInterfaceElements & INTERFACE_ELEMENT_TABS) != 0;
+}
+
+
+bool
+BrowserWindow::_IsShutDown() const
+{
+	return CurrentWebView() == NULL && fTabManager->CountTabs() == 0;
 }
 
 

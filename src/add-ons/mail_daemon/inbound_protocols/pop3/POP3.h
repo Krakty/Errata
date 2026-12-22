@@ -65,6 +65,8 @@ protected:
 			void				MD5Digest(unsigned char* in, char* out);
 
 private:
+			void				_ShowDestinationError(const char* directory,
+									status_t error);
 			status_t			_RetrieveUniqueIDs();
 			void				_ReadManifest();
 			void				_WriteManifest();

@@ -471,6 +471,7 @@ FadeView::MessageReceived(BMessage *message)
 		case kMsgTurnOffSliderChanged:
 		case kMsgPasswordSliderChanged:
 		case kMsgPasswordCheckBox:
+		case kMsgTurnOffCheckBox:
 		case kMsgEnableScreenSaverBox:
 		case kMsgFadeCornerChanged:
 		case kMsgNeverFadeCornerChanged:

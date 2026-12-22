@@ -494,6 +494,14 @@ TBarWindow::Expand(BMessage* message)
 		bool vertical = fBarView->Vertical();
 		bool left = fBarView->Left();
 		bool top = fBarView->Top();
+
+		// A Deskbar across the top or bottom of the screen is always
+		// expanded (see SetDeskbarLocation()). Collapsing it would turn it
+		// into the mini Deskbar in the top left corner, a different
+		// location.
+		if (!vertical && fBarView->ExpandoState())
+			return;
+
 		fBarView->ChangeState(vertical, left, top, expand ? kExpandoState : kMiniState);
 	}
 }

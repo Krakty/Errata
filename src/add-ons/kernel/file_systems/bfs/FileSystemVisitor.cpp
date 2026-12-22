@@ -74,8 +74,11 @@ FileSystemVisitor::Next()
 
 				// Return to the caller even if traversal goes on, so that it
 				// can report the error before the next inode is visited.
-				return OpenInodeFailed(status, fVolume->ToBlock(fCurrent),
+				status = OpenInodeFailed(status, fVolume->ToBlock(fCurrent),
 					NULL, NULL, NULL);
+				if (status == kReturnFailure)
+					return B_OK;
+				return status;
 			}
 
 			if (inode->IsContainer()) {
@@ -139,6 +142,8 @@ FileSystemVisitor::Next()
 					fIterator);
 				if (status == B_OK)
 					continue;
+				if (status == kReturnFailure)
+					return B_OK;
 				return status;
 			}
 
@@ -163,7 +168,8 @@ FileSystemVisitor::Next()
 		// If the inode has an attribute directory that we want to visit,
 		// push it on the stack
 		if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES)
-				&& !inode->Attributes().IsZero()) {
+				&& !inode->Attributes().IsZero()
+				&& ShouldVisitAttributes(inode)) {
 			_AcquireAndPush(inode->Attributes());
 		}
 
@@ -288,6 +294,17 @@ FileSystemVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 }
 
 
+/*!	Called before the attribute directory of \a inode is queued for a
+	visit. Return \c false to leave it out, when the inode will be visited
+	through another entry.
+*/
+bool
+FileSystemVisitor::ShouldVisitAttributes(Inode* inode)
+{
+	return true;
+}
+
+
 /*! Called for every inode, some time after VisitDirectoryEntry(). For
 	directories, all subdirectories will be traversed before this
 	function is called.
@@ -311,6 +328,8 @@ FileSystemVisitor::VisitInode(Inode* inode, const char* treeName)
 
 	\return
 	- \c B_OK : The traversal continues to the next inode
+	- \c kReturnFailure : Next() returns \c B_OK without visiting another
+	  inode; the next call continues the traversal
 	- Other : The traversal stops and the error code is propagated to the
 	  caller of Next().
 */

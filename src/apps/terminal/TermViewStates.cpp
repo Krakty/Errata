@@ -733,12 +733,20 @@ TermView::SelectState::_AutoScrollUpdate()
 // #pragma mark - HyperLinkState
 
 
+// Characters a shell escapes in the paths it prints (ls, query), e.g.
+// "/foo-\[bar\]/baz": they belong to a path, too.
+static const char* const kPathEscapeCharacters = "\\[]";
+
+
 TermView::HyperLinkState::HyperLinkState(TermView* view)
 	:
 	State(view),
 	fURLCharClassifier(kURLAdditionalWordCharacters),
+	fPathCharClassifier(BString(kDefaultAdditionalWordCharacters)
+		<< kPathEscapeCharacters),
 	fPathComponentCharClassifier(
-		BString(kDefaultAdditionalWordCharacters).RemoveFirst("/")),
+		BString(kDefaultAdditionalWordCharacters).RemoveFirst("/")
+			<< kPathEscapeCharacters),
 	fCurrentDirectory(),
 	fHighlight(),
 	fHighlightActive(false)
@@ -880,7 +888,7 @@ TermView::HyperLinkState::_GetHyperLinkAt(BPoint where, bool pathPrefixOnly,
 	}
 
 	// no obvious URL -- try file name
-	if (!textBuffer->FindWord(pos, fView->fCharClassifier, false, _start, _end))
+	if (!textBuffer->FindWord(pos, &fPathCharClassifier, false, _start, _end))
 		return false;
 
 	// In path-prefix-only mode we determine the end position anew by omitting
@@ -1042,7 +1050,27 @@ TermView::HyperLinkState::_EntryExists(const BString& path,
 	}
 
 	struct stat st;
-	return lstat(_actualPath, &st) == 0;
+	if (lstat(_actualPath, &st) == 0)
+		return true;
+
+	// The path may be escaped for the shell, as "ls" prints it: try again
+	// with the backslashes removed.
+	if (_actualPath.FindFirst('\\') < 0)
+		return false;
+
+	BString unescaped;
+	const char* source = _actualPath.String();
+	for (int32 i = 0; source[i] != '\0'; i++) {
+		if (source[i] == '\\' && source[i + 1] != '\0')
+			i++;
+		unescaped << source[i];
+	}
+
+	if (lstat(unescaped, &st) != 0)
+		return false;
+
+	_actualPath = unescaped;
+	return true;
 }
 
 

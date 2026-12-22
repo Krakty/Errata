@@ -38,6 +38,7 @@ public:
 
 	status_t AddFolders(BObjectList<IMAPFolder>& folders)
 	{
+		BAutolock locker(fWorker.fMailboxesLocker);
 		IMAPConnectionWorker::MailboxMap::iterator iterator
 			= fWorker.fMailboxes.begin();
 		for (; iterator != fWorker.fMailboxes.end(); iterator++) {
@@ -165,11 +166,10 @@ public:
 
 class FetchBodiesCommand : public SyncCommand, public IMAP::FetchListener {
 public:
-	FetchBodiesCommand(IMAPFolder& folder, IMAPMailbox& mailbox,
-		MessageUIDList& entries, const BMessenger* replyTo = NULL)
+	FetchBodiesCommand(IMAPFolder& folder, MessageUIDList& entries,
+		const BMessenger* replyTo = NULL)
 		:
 		fFolder(folder),
-		fMailbox(mailbox),
 		fEntries(entries)
 	{
 		folder.RegisterPendingBodies(entries, replyTo);
@@ -224,7 +224,6 @@ public:
 
 private:
 	IMAPFolder&				fFolder;
-	IMAPMailbox&			fMailbox;
 	MessageUIDList			fEntries;
 	uint32					fUID;
 	entry_ref				fRef;
@@ -239,7 +238,7 @@ public:
 		MessageUIDList& uids, int32 bodyFetchLimit)
 		:
 		fFolder(folder),
-		fMailbox(mailbox),
+		fMailbox(&mailbox),
 		fUIDs(uids),
 		fBodyFetchLimit(bodyFetchLimit)
 	{
@@ -266,7 +265,7 @@ public:
 		if (IsDone() && !fFetchBodies.empty()) {
 			// Enqueue command to fetch the message bodies
 			WorkerPrivate(worker).EnqueueCommand(new FetchBodiesCommand(fFolder,
-				fMailbox, fFetchBodies));
+				fFetchBodies));
 		}
 
 		return B_OK;
@@ -289,7 +288,7 @@ public:
 		if (fFetchStatus == B_OK) {
 			fFolder.MessageStored(fRef, fFile, fetchFlags, uid, flags);
 
-			uint32 size = fMailbox.MessageSize(uid);
+			uint32 size = fMailbox->MessageSize(uid);
 			if (fBodyFetchLimit < 0 || size < fBodyFetchLimit)
 				fFetchBodies.push_back(uid);
 		}
@@ -297,7 +296,9 @@ public:
 
 private:
 	IMAPFolder&				fFolder;
-	IMAPMailbox&			fMailbox;
+	BReference<IMAPMailbox>	fMailbox;
+		// The worker may give up its mailboxes before this command is done
+		// (RemoveAllMailboxes(), when the subscribed folders change).
 	MessageUIDList			fUIDs;
 	MessageUIDList			fFetchBodies;
 	uint32					fBodyFetchLimit;
@@ -314,8 +315,7 @@ public:
 		fWorker(worker),
 		fFolders(5),
 		fState(INIT),
-		fFolder(NULL),
-		fMailbox(NULL)
+		fFolder(NULL)
 	{
 	}
 
@@ -347,7 +347,11 @@ public:
 				return B_OK;
 			}
 
-			fMailbox = WorkerPrivate(worker).MailboxFor(*fFolder);
+			fMailbox.SetTo(WorkerPrivate(worker).MailboxFor(*fFolder));
+			if (!fMailbox.IsSet()) {
+				// The folder was taken from this worker since INIT
+				return B_OK;
+			}
 
 			status_t status = WorkerPrivate(worker).SelectMailbox(*fFolder);
 			if (status != B_OK)
@@ -436,7 +440,7 @@ private:
 	BObjectList<IMAPFolder>	fFolders;
 	State					fState;
 	IMAPFolder*				fFolder;
-	IMAPMailbox*			fMailbox;
+	BReference<IMAPMailbox>	fMailbox;
 	uint32					fFirstIndex;
 	uint32					fLastIndex;
 	uint64					fTotalEntries;
@@ -448,11 +452,10 @@ private:
 
 class UpdateFlagsCommand : public WorkerCommand {
 public:
-	UpdateFlagsCommand(IMAPFolder& folder, IMAPMailbox& mailbox,
-		MessageUIDList& entries, uint32 flags)
+	UpdateFlagsCommand(IMAPFolder& folder, MessageUIDList& entries,
+		uint32 flags)
 		:
 		fFolder(folder),
-		fMailbox(mailbox),
 		fEntries(entries),
 		fFlags(flags)
 	{
@@ -483,7 +486,6 @@ public:
 
 private:
 	IMAPFolder&				fFolder;
-	IMAPMailbox&			fMailbox;
 	MessageUIDList			fEntries;
 	uint32					fUID;
 	uint32					fFlags;
@@ -531,9 +533,15 @@ IMAPConnectionWorker::IMAPConnectionWorker(IMAPProtocol& owner,
 	fOwner(owner),
 	fSettings(settings),
 	fPendingCommandsSemaphore(-1),
+	fSyncPending(0),
 	fIdleBox(NULL),
+	fSelectedBox(NULL),
+	fMessagesExist(0),
+	fMailboxesLocker("imap mailboxes"),
+	fThread(-1),
 	fMain(main),
-	fStopped(false)
+	fStopped(false),
+	fIdle(false)
 {
 	fExistsHandler.SetListener(this);
 	fProtocol.AddHandler(fExistsHandler);
@@ -554,7 +562,8 @@ IMAPConnectionWorker::~IMAPConnectionWorker()
 bool
 IMAPConnectionWorker::HasMailboxes() const
 {
-	BAutolock locker(const_cast<IMAPConnectionWorker*>(this)->fLocker);
+	BAutolock locker(
+		const_cast<IMAPConnectionWorker*>(this)->fMailboxesLocker);
 	return !fMailboxes.empty();
 }
 
@@ -562,7 +571,8 @@ IMAPConnectionWorker::HasMailboxes() const
 uint32
 IMAPConnectionWorker::CountMailboxes() const
 {
-	BAutolock locker(const_cast<IMAPConnectionWorker*>(this)->fLocker);
+	BAutolock locker(
+		const_cast<IMAPConnectionWorker*>(this)->fMailboxesLocker);
 	return fMailboxes.size();
 }
 
@@ -571,6 +581,7 @@ void
 IMAPConnectionWorker::AddMailbox(IMAPFolder* folder)
 {
 	BAutolock locker(fLocker);
+	BAutolock mailboxesLocker(fMailboxesLocker);
 
 	fMailboxes.insert(std::make_pair(folder, (IMAPMailbox*)NULL));
 
@@ -584,12 +595,15 @@ void
 IMAPConnectionWorker::RemoveAllMailboxes()
 {
 	BAutolock locker(fLocker);
+	BAutolock mailboxesLocker(fMailboxesLocker);
 
-	// Reset listeners, and delete the mailboxes
+	// Reset listeners, and release the mailboxes: commands that are still
+	// queued keep the ones they use
 	MailboxMap::iterator iterator = fMailboxes.begin();
 	for (; iterator != fMailboxes.end(); iterator++) {
 		iterator->first->SetListener(NULL);
-		delete iterator->second;
+		if (iterator->second != NULL)
+			iterator->second->ReleaseReference();
 	}
 
 	fIdleBox = NULL;
@@ -650,15 +664,13 @@ status_t
 IMAPConnectionWorker::EnqueueFetchBody(IMAPFolder& folder, uint32 uid,
 	const BMessenger& replyTo)
 {
-	IMAPMailbox* mailbox = _MailboxFor(folder);
-	if (mailbox == NULL)
+	if (_MailboxFor(folder) == NULL)
 		return B_ENTRY_NOT_FOUND;
 
 	std::vector<uint32> uids;
 	uids.push_back(uid);
 
-	return _EnqueueCommand(new FetchBodiesCommand(folder, *mailbox, uids,
-		&replyTo));
+	return _EnqueueCommand(new FetchBodiesCommand(folder, uids, &replyTo));
 }
 
 
@@ -666,15 +678,13 @@ status_t
 IMAPConnectionWorker::EnqueueUpdateFlags(IMAPFolder& folder, uint32 uid,
 	uint32 flags)
 {
-	IMAPMailbox* mailbox = _MailboxFor(folder);
-	if (mailbox == NULL)
+	if (_MailboxFor(folder) == NULL)
 		return B_ENTRY_NOT_FOUND;
 
 	std::vector<uint32> uids;
 	uids.push_back(uid);
 
-	return _EnqueueCommand(new UpdateFlagsCommand(folder, *mailbox, uids,
-		flags));
+	return _EnqueueCommand(new UpdateFlagsCommand(folder, uids, flags));
 }
 
 
@@ -818,9 +828,17 @@ IMAPConnectionWorker::_SelectMailbox(IMAPFolder& folder, uint32* _nextUID)
 }
 
 
+/*!	Returns the mailbox of \a folder, and creates it when it is asked for
+	the first time after the folder was added. The mail_daemon looper calls
+	this, too.
+	The mailbox stays valid while the worker has the folder; to use it after
+	RemoveAllMailboxes() (in a command), acquire a reference.
+*/
 IMAPMailbox*
 IMAPConnectionWorker::_MailboxFor(IMAPFolder& folder)
 {
+	BAutolock locker(fMailboxesLocker);
+
 	MailboxMap::iterator found = fMailboxes.find(&folder);
 	if (found == fMailboxes.end())
 		return NULL;

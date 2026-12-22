@@ -88,6 +88,7 @@ private:
 				StyledEditWindow *fWindow;
 			public:
 				_NodeMonitorSuspender(StyledEditWindow *w) : fWindow(w) {
+					fWindow->_UpdateFolderRef();
 					fWindow->_SwitchNodeMonitor(false);
 				}
 
@@ -99,10 +100,12 @@ private:
 			friend class		_NodeMonitorSuspender;
 
 			void				_HandleNodeMonitorEvent(BMessage *message);
+			void				_RecoverFile();
 			void				_ShowNodeChangeAlert(const char* name,
 									bool removed);
 			void				_SwitchNodeMonitor(bool on,
 									entry_ref* ref = NULL);
+			void				_UpdateFolderRef();
 
 private:
 			BMessage*			fPrintSettings;
@@ -170,6 +173,8 @@ private:
 			node_ref			fNodeRef;
 			node_ref			fFolderNodeRef;
 			bool				fNagOnNodeChange;
+			mode_t				fFilePermissions;
+				// of the document's file, to recover them with it
 
 			BWindow*			fFindWindow;
 			BWindow*			fReplaceWindow;

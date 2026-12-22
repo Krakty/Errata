@@ -1,0 +1,12 @@
+SubDir HAIKU_TOP src servers vdagent ;
+
+UsePrivateHeaders input interface ;
+UsePrivateHeaders graphics [ FDirName graphics common ]
+	[ FDirName graphics virtio ] ;
+
+Application vdagent :
+	VDAgent.cpp
+	VDAgentTests.cpp
+	: be [ TargetLibstdc++ ]
+	: vdagent.rdef
+;

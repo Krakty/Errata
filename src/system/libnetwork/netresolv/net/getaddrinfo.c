@@ -121,9 +121,51 @@ static const char in6_loopback[] = {
 };
 #endif
 
+#if defined(INET6) && defined(__HAIKU__)
+/*
+ * Haiku has no kernel address selection policy table (the BSD
+ * IPV6CTL_ADDRCTLPOLICY sysctl), so getaddrinfo() uses the default
+ * policy table of RFC 6724 section 2.1 instead. The layout follows the
+ * BSD struct in6_addrpolicy (netinet6/in6_var.h) so that the KAME
+ * destination address selection code below works unchanged.
+ */
+struct in6_addrpolicy {
+	struct sockaddr_in6 addr;	/* prefix address */
+	struct sockaddr_in6 addrmask;	/* prefix mask */
+	int preced;			/* precedence */
+	int label;			/* matching label */
+};
+
+static const struct {
+	uint8_t prefix[16];
+	int prefixlen;
+	int preced;
+	int label;
+} gai_default_policy[] = {
+	/* ::1/128 */
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 128, 50, 0 },
+	/* ::/0 */
+	{ { 0 }, 0, 40, 1 },
+	/* ::ffff:0:0/96 (IPv4 destinations and sources) */
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff }, 96, 35, 4 },
+	/* 2002::/16 (6to4) */
+	{ { 0x20, 0x02 }, 16, 30, 2 },
+	/* 2001::/32 (Teredo) */
+	{ { 0x20, 0x01, 0, 0 }, 32, 5, 5 },
+	/* fc00::/7 (ULA) */
+	{ { 0xfc }, 7, 3, 13 },
+	/* ::/96 (IPv4-compatible, deprecated) */
+	{ { 0 }, 96, 1, 3 },
+	/* fec0::/10 (site-local, deprecated) */
+	{ { 0xfe, 0xc0 }, 10, 1, 11 },
+	/* 3ffe::/16 (6bone, returned) */
+	{ { 0x3f, 0xfe }, 16, 1, 12 },
+};
+#endif
+
 struct policyqueue {
 	TAILQ_ENTRY(policyqueue) pc_entry;
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	struct in6_addrpolicy pc_policy;
 #endif
 };
@@ -203,6 +245,7 @@ struct ai_order {
 	struct policyqueue *aio_dstpolicy;
 	struct addrinfo *aio_ai;
 	int aio_matchlen;
+	int aio_index;		/* position in the original list (rule 10) */
 };
 
 static const ns_src default_dns_files[] = {
@@ -237,6 +280,12 @@ static int gai_srvok(const char *);
 static int str2number(const char *);
 static int explore_fqdn(const struct addrinfo *, const char *,
     const char *, struct addrinfo **, struct servent_data *);
+#ifdef __HAIKU__
+static int is_localhost_name(const char *);
+static int is_own_hostname(const char *);
+static int explore_localhost(const struct addrinfo *, const char *,
+    const char *, struct addrinfo **, struct servent_data *);
+#endif
 static int explore_null(const struct addrinfo *,
     const char *, struct addrinfo **, struct servent_data *);
 static int explore_numeric(const struct addrinfo *, const char *,
@@ -764,6 +813,7 @@ reorder(struct addrinfo *sentinel, struct servent_data *svd)
 
 	for (i = 0, ai = sentinel->ai_next; i < n; ai = ai->ai_next, i++) {
 		aio[i].aio_ai = ai;
+		aio[i].aio_index = i;
 		aio[i].aio_dstscope = gai_addr2scopetype(ai->ai_addr);
 		aio[i].aio_dstpolicy = match_addrselectpolicy(ai->ai_addr,
 							      &policyhead);
@@ -822,6 +872,35 @@ get_addrselectpolicy(struct policyhead *head)
 
 	free(buf);
 	return 1;
+#elif defined(INET6)
+	size_t i;
+
+	for (i = 0; i < __arraycount(gai_default_policy); i++) {
+		struct policyqueue *new;
+		struct in6_addrpolicy *pol;
+		int bits = gai_default_policy[i].prefixlen;
+		int byte;
+
+		if ((new = malloc(sizeof(*new))) == NULL) {
+			free_addrselectpolicy(head); /* make the list empty */
+			return 0;
+		}
+		memset(new, 0, sizeof(*new));
+		pol = &new->pc_policy;
+		pol->addr.sin6_family = AF_INET6;
+		pol->addr.sin6_len = sizeof(pol->addr);
+		memcpy(&pol->addr.sin6_addr, gai_default_policy[i].prefix, 16);
+		pol->addrmask.sin6_family = AF_INET6;
+		pol->addrmask.sin6_len = sizeof(pol->addrmask);
+		for (byte = 0; bits > 0; byte++, bits -= 8) {
+			pol->addrmask.sin6_addr.s6_addr[byte]
+			    = bits >= 8 ? 0xff : (uint8_t)(0xff << (8 - bits));
+		}
+		pol->preced = gai_default_policy[i].preced;
+		pol->label = gai_default_policy[i].label;
+		TAILQ_INSERT_TAIL(head, new, pc_entry);
+	}
+	return 1;
 #else
 	return 0;
 #endif
@@ -842,7 +921,7 @@ free_addrselectpolicy(struct policyhead *head)
 static struct policyqueue *
 match_addrselectpolicy(struct sockaddr *addr, struct policyhead *head)
 {
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	struct policyqueue *ent, *bestent = NULL;
 	struct in6_addrpolicy *pol;
 	int curmatchlen, bestmatchlen = -1;
@@ -967,6 +1046,24 @@ set_source(struct ai_order *aio, struct policyhead *ph,
 		aio->aio_srcsa.sa_family = AF_UNSPEC;
 		goto cleanup;
 	}
+#ifdef __HAIKU__
+	/*
+	 * A stack that connects but leaves the socket without a source
+	 * address has no usable source for this destination (rule 1).
+	 */
+	if ((aio->aio_srcsa.sa_family == AF_INET
+		&& ((struct sockaddr_in *)(void *)&aio->aio_srcsa)->sin_addr.s_addr
+		    == INADDR_ANY)
+#ifdef INET6
+	    || (aio->aio_srcsa.sa_family == AF_INET6
+		&& IN6_IS_ADDR_UNSPECIFIED(
+		    &((struct sockaddr_in6 *)(void *)&aio->aio_srcsa)->sin6_addr))
+#endif
+	    ) {
+		aio->aio_srcsa.sa_family = AF_UNSPEC;
+		goto cleanup;
+	}
+#endif
 	aio->aio_srcscope = gai_addr2scopetype(&aio->aio_srcsa);
 	aio->aio_srcpolicy = match_addrselectpolicy(&aio->aio_srcsa, ph);
 	aio->aio_matchlen = matchlen(&aio->aio_srcsa, aio->aio_ai->ai_addr);
@@ -1074,7 +1171,7 @@ comp_dst(const void *arg1, const void *arg2)
 	/* XXX: not implemented yet */
 
 	/* Rule 5: Prefer matching label. */
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	if (dst1->aio_srcpolicy && dst1->aio_dstpolicy &&
 	    dst1->aio_srcpolicy->pc_policy.label ==
 	    dst1->aio_dstpolicy->pc_policy.label &&
@@ -1094,7 +1191,7 @@ comp_dst(const void *arg1, const void *arg2)
 #endif
 
 	/* Rule 6: Prefer higher precedence. */
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	if (dst1->aio_dstpolicy &&
 	    (dst2->aio_dstpolicy == NULL ||
 	     dst1->aio_dstpolicy->pc_policy.preced >
@@ -1137,8 +1234,13 @@ comp_dst(const void *arg1, const void *arg2)
 		}
 	}
 
-	/* Rule 10: Otherwise, leave the order unchanged. */
-	return -1;
+	/*
+	 * Rule 10: Otherwise, leave the order unchanged.
+	 * qsort() is not stable: compare the original positions, so that
+	 * equal entries keep their order and the comparison stays
+	 * consistent (comparing an entry with itself gives 0).
+	 */
+	return dst1->aio_index - dst2->aio_index;
 }
 
 /*
@@ -1172,8 +1274,7 @@ gai_addr2scopetype(struct sockaddr *sa)
 			return 1; /* node local scope */
 		if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr))
 			return 2; /* link-local scope */
-		if (IN6_IS_ADDR_SITELOCAL(&sa6->sin6_addr))
-			return 5; /* site-local scope */
+		/* RFC 3879: fec0::/10 is ordinary unicast. */
 		return 14;	/* global scope */
 #endif
 	case AF_INET:
@@ -1210,6 +1311,7 @@ explore_fqdn(const struct addrinfo *pai, const char *hostname,
 	struct addrinfo *result;
 	struct addrinfo *cur;
 	int error = 0;
+	int dispatchResult;
 	static const ns_dtab dtab[] = {
 		NS_FILES_CB(_files_getaddrinfo, NULL)
 		{ NSSRC_DNS, _dns_getaddrinfo, NULL },	/* force -DHESIOD */
@@ -1230,8 +1332,33 @@ explore_fqdn(const struct addrinfo *pai, const char *hostname,
 	if (get_portmatch(pai, servname, svd) != 0)
 		return 0;
 
-	switch (nsdispatch(&result, dtab, NSDB_HOSTS, "getaddrinfo",
-	    default_dns_files, hostname, pai, servname)) {
+	dispatchResult = nsdispatch(&result, dtab, NSDB_HOSTS, "getaddrinfo",
+	    default_dns_files, hostname, pai, servname);
+#ifdef __HAIKU__
+	/*
+	 * RFC 6761 6.3: "localhost" names are the loopback addresses, also
+	 * when the hosts file does not list them (as in a chroot without
+	 * network settings) and no DNS server can be asked.
+	 */
+	if (dispatchResult != NS_SUCCESS && is_localhost_name(hostname)) {
+		if (result)
+			freeaddrinfo(result);
+		return explore_localhost(pai, "localhost", servname, res, svd);
+	}
+	/*
+	 * The machine's own name is its loopback addresses as well, when
+	 * neither the hosts file nor DNS know it (as nss-myhostname does).
+	 * Programs look it up to learn their own address, like Java's
+	 * InetAddress.getLocalHost(), and failed on networks whose DNS does
+	 * not register the host name.
+	 */
+	if (dispatchResult != NS_SUCCESS && is_own_hostname(hostname)) {
+		if (result)
+			freeaddrinfo(result);
+		return explore_localhost(pai, hostname, servname, res, svd);
+	}
+#endif
+	switch (dispatchResult) {
 	case NS_TRYAGAIN:
 		error = EAI_AGAIN;
 		goto free;
@@ -1262,6 +1389,94 @@ free:
 		freeaddrinfo(result);
 	return error;
 }
+
+#ifdef __HAIKU__
+/*
+ * Whether the name is "localhost" or a name below it (RFC 6761 6.3), with
+ * or without the final dot.
+ */
+static int
+is_localhost_name(const char *hostname)
+{
+	size_t length;
+
+	if (hostname == NULL)
+		return 0;
+	length = strlen(hostname);
+	if (length > 0 && hostname[length - 1] == '.')
+		length--;
+	if (length < 9 || strncasecmp(hostname + length - 9, "localhost", 9) != 0)
+		return 0;
+	return length == 9 || hostname[length - 10] == '.';
+}
+
+/*
+ * Whether the name is the one gethostname() returns, ignoring case and a
+ * final dot.
+ */
+static int
+is_own_hostname(const char *hostname)
+{
+	char ownName[MAXHOSTNAMELEN + 1];
+	size_t length;
+
+	if (hostname == NULL || gethostname(ownName, sizeof(ownName)) != 0)
+		return 0;
+	ownName[sizeof(ownName) - 1] = '\0';
+	length = strlen(hostname);
+	if (length > 0 && hostname[length - 1] == '.')
+		length--;
+	return length > 0 && strlen(ownName) == length
+	    && strncasecmp(hostname, ownName, length) == 0;
+}
+
+/*
+ * The loopback addresses for a "localhost" name or the own host name
+ * (\a canonname): ::1 and 127.0.0.1 for PF_UNSPEC, as the hosts file lists
+ * them for "localhost".
+ */
+static int
+explore_localhost(const struct addrinfo *requested, const char *canonname,
+    const char *servname, struct addrinfo **res, struct servent_data *svd)
+{
+	static const int families[] = { AF_INET6, AF_INET };
+	struct addrinfo ai;
+	const struct addrinfo *pai = &ai;
+	struct addrinfo *cur;
+	struct addrinfo sentinel;
+	const struct afd *afd;
+	size_t i;
+	int error;
+
+	*res = NULL;
+	sentinel.ai_next = NULL;
+	cur = &sentinel;
+
+	for (i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+		if (requested->ai_family != PF_UNSPEC
+		    && requested->ai_family != families[i])
+			continue;
+		afd = find_afd(families[i]);
+		if (afd == NULL)
+			continue;
+		ai = *requested;
+		ai.ai_family = families[i];
+		GET_AI(cur->ai_next, afd, afd->a_loopback);
+		GET_PORT(cur->ai_next, servname, svd);
+		if (pai->ai_flags & AI_CANONNAME)
+			GET_CANONNAME(cur->ai_next, canonname);
+		cur = cur->ai_next;
+	}
+
+	*res = sentinel.ai_next;
+	return 0;
+
+free:
+	if (sentinel.ai_next)
+		freeaddrinfo(sentinel.ai_next);
+	return error;
+}
+#endif
 
 /*
  * hostname == NULL.
@@ -1693,6 +1908,19 @@ addrconfig(uint64_t *mask)
  		if (ifa->ifa_addr && (ifa->ifa_flags & IFF_UP)
  				&& !(ifa->ifa_flags & IFF_LOOPBACK)) {
 			assert(ifa->ifa_addr->sa_family < 64);
+#ifdef INET6
+			/*
+			 * Every interface with IPv6 has a link-local address,
+			 * which cannot reach anything beyond the link: it does
+			 * not make IPv6 a configured family (RFC 3493 6.1, as in
+			 * glibc). Otherwise a host without IPv6 connectivity is
+			 * handed AAAA records first and fails to connect.
+			 */
+			if (ifa->ifa_addr->sa_family == AF_INET6
+				&& IN6_IS_ADDR_LINKLOCAL(
+					&((struct sockaddr_in6*)ifa->ifa_addr)->sin6_addr))
+				continue;
+#endif
 #endif
 			*mask |= (uint64_t)1 << ifa->ifa_addr->sa_family;
 		}
@@ -1733,7 +1961,7 @@ ip6_str2scopeid(char *scope, struct sockaddr_in6 *sin6, u_int32_t *scopeid)
 	}
 
 	/* still unclear about literal, allow numeric only - placeholder */
-	if (IN6_IS_ADDR_SITELOCAL(a6) || IN6_IS_ADDR_MC_SITELOCAL(a6))
+	if (IN6_IS_ADDR_MC_SITELOCAL(a6))
 		goto trynumeric;
 	if (IN6_IS_ADDR_MC_ORGLOCAL(a6))
 		goto trynumeric;

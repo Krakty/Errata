@@ -79,7 +79,7 @@ BasicTerminalBuffer::_HistoryLineAt(int32 index, TerminalLine* lineBuffer) const
 		return fHistory->GetTerminalLineAt(-index - 1, lineBuffer);
 	}
 
-	return _LineAt(index + fHeight);
+	return _LineAt(index);
 }
 
 

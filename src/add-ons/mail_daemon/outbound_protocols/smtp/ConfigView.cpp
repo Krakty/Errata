@@ -47,6 +47,7 @@ SMTPConfigView::SMTPConfigView(const BMailAccountSettings& settings)
 {
 	AddFlavor(B_TRANSLATE("Unencrypted"));
 	AddFlavor(B_TRANSLATE("SSL"));
+	AddFlavor(B_TRANSLATE("STARTTLS"));
 
 	AddAuthMethod(B_TRANSLATE("None"), false);
 	AddAuthMethod(B_TRANSLATE("ESMTP"));

@@ -170,6 +170,14 @@ typedef struct image_t {
 	struct RuntimeLoaderSymbolPatcher	*defined_symbol_patchers;
 	struct RuntimeLoaderSymbolPatcher	*undefined_symbol_patchers;
 
+	// lazy binding of PLT relocations
+	addr_t				*plt_got;		// DT_PLTGOT, relocated
+	struct image_t		*lazy_root;		// lookup scope of the unbound PLT
+										// entries; NULL if all are bound
+	uint32				load_sequence;	// order in which images were loaded
+	uint32				lazy_epoch;		// load_sequence when relocated lazily
+	int32				lazy_pinned;	// a lazy binding made it unloadable
+
 	// describes the text and data regions
 	uint32				num_regions;
 	elf_region_t		regions[1];

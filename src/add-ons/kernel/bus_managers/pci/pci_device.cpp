@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "pci.h"
+#include "pci_hotplug.h"
 #include "pci_private.h"
 
 
@@ -38,7 +39,9 @@ pci_device_init_driver(device_node* node, void** _cookie)
 
 	PCIDev *dev = gPCI->FindDevice(domain, bus, deviceNumber, function);
 	if (dev == NULL) {
-		panic("device not found!\n");
+		// a hot unplugged device whose node is still around
+		dprintf("PCI: device %u:%02x:%02x.%u not found\n", domain, bus,
+			deviceNumber, function);
 		return ENODEV;
 	}
 
@@ -49,6 +52,8 @@ pci_device_init_driver(device_node* node, void** _cookie)
 	device->device = dev;
 	device->node = node;
 
+	pci_hotplug_driver_initialized(dev);
+
 	*_cookie = device;
 	return B_OK;
 }
@@ -58,7 +63,11 @@ static void
 pci_device_uninit_driver(void* cookie)
 {
 	pci_device* device = (pci_device*)cookie;
+	PCIDev* dev = device->device;
 	free(device);
+
+	// a removed device can leave the tree now
+	pci_hotplug_driver_uninitialized(dev);
 }
 
 

@@ -240,9 +240,63 @@ SplitChallengeIntoMap(BString str, map<BString,BString>& m)
 // #pragma mark -
 
 
+/*!	A socket that starts out in plain text, and switches to TLS on
+	StartTLS(), for the SMTP STARTTLS command (RFC 3207).
+*/
+class StartTLSSocket : public BSecureSocket {
+public:
+	StartTLSSocket()
+		:
+		fSecure(false)
+	{
+	}
+
+	status_t ConnectPlain(const BNetworkAddress& peer)
+	{
+		status_t status = InitCheck();
+		if (status != B_OK)
+			return status;
+		return BSocket::Connect(peer);
+	}
+
+	status_t StartTLS(const char* host)
+	{
+		status_t status = _SetupConnect(host);
+		if (status == B_OK)
+			fSecure = true;
+		return status;
+	}
+
+	virtual ssize_t Read(void* buffer, size_t size)
+	{
+		if (fSecure)
+			return BSecureSocket::Read(buffer, size);
+		return BSocket::Read(buffer, size);
+	}
+
+	virtual ssize_t Write(const void* buffer, size_t size)
+	{
+		if (fSecure)
+			return BSecureSocket::Write(buffer, size);
+		return BSocket::Write(buffer, size);
+	}
+
+	virtual status_t WaitForReadable(bigtime_t timeout) const
+	{
+		if (fSecure)
+			return BSecureSocket::WaitForReadable(timeout);
+		return BSocket::WaitForReadable(timeout);
+	}
+
+private:
+	bool fSecure;
+};
+
+
 SMTPProtocol::SMTPProtocol(const BMailAccountSettings& settings)
 	:
 	BOutboundMailProtocol("SMTP", settings),
+	fSocket(NULL),
 	fAuthType(0)
 {
 	fSettingsMessage = settings.OutboundSettings();
@@ -278,6 +332,9 @@ SMTPProtocol::Connect()
 	status = Open(fSettingsMessage.FindString("server"),
 		fSettingsMessage.FindInt32("port"), authMethod == 1);
 	if (status < B_OK) {
+		delete fSocket;
+		fSocket = NULL;
+
 		errorMessage << B_TRANSLATE("Error while opening connection to %serv");
 		errorMessage.ReplaceFirst("%serv",
 			fSettingsMessage.FindString("server"));
@@ -289,6 +346,18 @@ SMTPProtocol::Connect()
 			errorMessage << B_TRANSLATE(". The server says:\n") << fLog;
 		else {
 			errorMessage << ". " << strerror(status);
+			if (status == B_NOT_ALLOWED && use_ssl) {
+				// BSecureSocket gives this for an untrusted certificate, but
+				// also for a handshake that failed otherwise, as with a
+				// server that does not use SSL on this port
+				errorMessage << B_TRANSLATE(" (the server's certificate could "
+					"not be verified, or the server does not use SSL on this "
+					"port)");
+			} else if (use_ssl && (status == B_BAD_DATA
+					|| status == B_NOT_SUPPORTED || status == ECONNRESET)) {
+				errorMessage << B_TRANSLATE(" (no secure connection could be "
+					"established with the server on this port)");
+			}
 		}
 
 		ShowError(errorMessage.String());
@@ -366,10 +435,20 @@ SMTPProtocol::Open(const char *address, int port, bool esmtp)
 {
 	ReportProgress(0, 0, B_TRANSLATE("Connecting to server" B_UTF8_ELLIPSIS));
 
-	use_ssl = (fSettingsMessage.FindInt32("flavor") == 1);
+	int32 flavor = fSettingsMessage.FindInt32("flavor");
+	use_ssl = flavor == kFlavorSSL || flavor == kFlavorSTARTTLS;
 
-	if (port <= 0)
-		port = use_ssl ? 465 : 25;
+	if (port <= 0) {
+		if (flavor == kFlavorSTARTTLS)
+			port = 587;
+		else
+			port = use_ssl ? 465 : 25;
+	}
+
+	// The submission port 587 only uses STARTTLS; there is no SSL on it from
+	// the start (RFC 8314). Servers like iCloud's offer nothing else.
+	bool startTLS = flavor == kFlavorSTARTTLS
+		|| (flavor == kFlavorSSL && port == 587);
 
 	BNetworkAddress addr(address);
 	if (addr.InitCheck() != B_OK) {
@@ -383,7 +462,10 @@ SMTPProtocol::Open(const char *address, int port, bool esmtp)
 	if (addr.Port() == 0)
 		addr.SetPort(port);
 
-	if (use_ssl)
+	StartTLSSocket* startTLSSocket = NULL;
+	if (startTLS)
+		fSocket = startTLSSocket = new(std::nothrow) StartTLSSocket;
+	else if (use_ssl)
 		fSocket = new(std::nothrow) BSecureSocket;
 	else
 		fSocket = new(std::nothrow) BSocket;
@@ -391,18 +473,26 @@ SMTPProtocol::Open(const char *address, int port, bool esmtp)
 	if (!fSocket)
 		return B_NO_MEMORY;
 	
-	if (fSocket->Connect(addr) != B_OK) {
-		BString error;
-		error << "Could not connect to SMTP server "
-			<< fSettingsMessage.FindString("server");
-		error << ":" << addr.Port();
-		ShowError(error.String());
+	fLog = "";
+	status_t status = startTLSSocket != NULL
+		? startTLSSocket->ConnectPlain(addr) : fSocket->Connect(addr);
+	if (status != B_OK) {
+		// Connect() reports the error, with its cause
 		delete fSocket;
-		return B_ERROR;
+		fSocket = NULL;
+		return status;
 	}
 
 	BString line;
 	ReceiveResponse(line);
+	if (!line.StartsWith("220")) {
+		// The server refuses service (554), or is no SMTP server
+		fLog = line.Length() > 0 ? line : BString(B_TRANSLATE("No greeting "
+			"from the server"));
+		delete fSocket;
+		fSocket = NULL;
+		return B_ERROR;
+	}
 
 	char localhost[255];
 	gethostname(localhost, 255);
@@ -410,18 +500,34 @@ SMTPProtocol::Open(const char *address, int port, bool esmtp)
 	if (localhost[0] == 0)
 		strcpy(localhost, "namethisbebox");
 
-	char *cmd = new char[::strlen(localhost)+8];
-	if (!esmtp)
-		::sprintf(cmd,"HELO %s" CRLF, localhost);
-	else
-		::sprintf(cmd,"EHLO %s" CRLF, localhost);
+	// STARTTLS needs the extensions EHLO announces
+	if (startTLS)
+		esmtp = true;
 
-	if (SendCommand(cmd) != B_OK) {
-		delete[] cmd;
+	BString hello;
+	hello.SetToFormat("%s %s" CRLF, esmtp ? "EHLO" : "HELO", localhost);
+
+	if (SendCommand(hello.String()) != B_OK)
 		return B_ERROR;
-	}
 
-	delete[] cmd;
+	if (startTLS) {
+		if (fLog.FindFirst("STARTTLS") < 0) {
+			fLog.Prepend(B_TRANSLATE("The server does not offer STARTTLS:\n"));
+			return B_NOT_SUPPORTED;
+		}
+		if (SendCommand("STARTTLS" CRLF) != B_OK || !fLog.StartsWith("220"))
+			return B_ERROR;
+
+		fLog = "";
+		status = startTLSSocket->StartTLS(addr.HostName().String());
+		if (status != B_OK)
+			return status;
+
+		// Forget what the server said before; ask again, encrypted
+		// (RFC 3207, section 4.2)
+		if (SendCommand(hello.String()) != B_OK)
+			return B_ERROR;
+	}
 
 	// Check auth type
 	if (esmtp) {
@@ -702,6 +808,8 @@ SMTPProtocol::Login(const char *_login, const char *password)
 void
 SMTPProtocol::Close()
 {
+	if (fSocket == NULL)
+		return;
 
 	BString cmd = "QUIT";
 	cmd += CRLF;
@@ -711,6 +819,7 @@ SMTPProtocol::Close()
 	}
 
 	delete fSocket;
+	fSocket = NULL;
 }
 
 

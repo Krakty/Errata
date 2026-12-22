@@ -6,6 +6,7 @@
 
 
 #include <new>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -408,6 +409,39 @@ notify_queue(void* cookie, uint16 queue)
 }
 
 
+// Register offsets from the virtio 1.2 specification, 4.2.2.
+static_assert(offsetof(VirtioRegs, shmSel) == 0x0ac, "VirtioRegs layout");
+static_assert(offsetof(VirtioRegs, shmBaseHigh) == 0x0bc, "VirtioRegs layout");
+static_assert(offsetof(VirtioRegs, queueReset) == 0x0c0, "VirtioRegs layout");
+static_assert(offsetof(VirtioRegs, configGeneration) == 0x0fc,
+	"VirtioRegs layout");
+static_assert(offsetof(VirtioRegs, config) == 0x100, "VirtioRegs layout");
+
+
+static status_t
+get_shared_memory_region(void* cookie, uint8 id, phys_addr_t* _address,
+	uint64* _size)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+	if (bus->regs->version < 2)
+		return B_NOT_SUPPORTED;
+
+	bus->regs->shmSel = id;
+	memory_full_barrier();
+	const uint64 size = bus->regs->shmLenLow
+		| ((uint64)bus->regs->shmLenHigh << 32);
+	// A region that does not exist reads back with all length bits set.
+	if (size == ~(uint64)0 || size == 0)
+		return B_ENTRY_NOT_FOUND;
+
+	*_address = bus->regs->shmBaseLow
+		| ((uint64)bus->regs->shmBaseHigh << 32);
+	*_size = size;
+	return B_OK;
+}
+
+
 //	#pragma mark - driver module
 
 
@@ -681,7 +715,8 @@ static virtio_sim_interface gVirtioMMIOSimModule = {
 	setup_queue,
 	setup_interrupt,
 	free_interrupt,
-	notify_queue
+	notify_queue,
+	get_shared_memory_region
 };
 
 

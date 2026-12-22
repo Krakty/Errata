@@ -2082,6 +2082,10 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 			} else if (!strcmp(devicePath, "input")) {
 				matches = type == PCI_input
 					|| (type == PCI_data_acquisition && subType == PCI_data_acquisition_other);
+			} else if (!strcmp(devicePath, "ports")) {
+				// serial controllers, and the virtio console below its
+				// virtio_pci bus
+				matches = type == PCI_simple_communications;
 			}
 		} else {
 			// This driver does not support types, but still wants to its

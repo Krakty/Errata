@@ -186,7 +186,11 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 		: $(repositoriesDir) ;
 	# Use a locally created dummy repository if downloads have been disabled.
 	# This is useful when trying to build everything locally from source.
-	if $(HAIKU_NO_DOWNLOADS) = 1 {
+	# A "plain" repository (RenkuPorts) is a pinned set too: its server's
+	# index lists more packages, in other versions, than the definition, and
+	# the image would get those. Build its index from the listed packages,
+	# downloading each of them.
+	if $(HAIKU_NO_DOWNLOADS) = 1 || $(urlLayout) = plain {
 		# build repository file
 		local packageFileNames = [
 			on $(packageListFile) return $(HAIKU_REPOSITORY_PACKAGE_FILE_NAMES)
@@ -194,7 +198,12 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 		local packageFiles ;
 		local packageFile ;
 		for packageFile in $(packageFileNames) {
-			MakeLocate $(packageFile) : $(HAIKU_DOWNLOAD_DIR) ;
+			if $(HAIKU_NO_DOWNLOADS) = 1 {
+				MakeLocate $(packageFile) : $(HAIKU_DOWNLOAD_DIR) ;
+			} else {
+				packageFile = [ RemoteRepositoryFetchPackage $(repository)
+					: : $(packageFile) ] ;
+			}
 			packageFiles += $(packageFile) ;
 		}
 		RepositoryCache $(repositoryFile) : $(repositoryInfo)

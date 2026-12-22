@@ -14,6 +14,7 @@
 #include <GraphicsDefs.h>
 #include <Locker.h>
 #include <Messenger.h>
+#include <String.h>
 
 #include <HashMap.h>
 #include <HashString.h>
@@ -82,6 +83,8 @@ private:
 			// listener/dirty region management
 			BMessenger			fListener;
 			bool				fListenerValid;
+			BString				fPendingTitle;
+			bool				fHasPendingTitle;
 
 			uint32				fMode;
 			int					fCursorStyle;

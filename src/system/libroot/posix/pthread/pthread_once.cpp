@@ -11,6 +11,8 @@
 #include <Debug.h>
 
 
+// The heap's __heap_after_fork_child() sets the state of its
+// pthread_once_t directly: keep the values in sync with it.
 enum {
 	STATE_UNINITIALIZED	= -1,	// keep in sync with PTHREAD_ONCE_INIT
 	STATE_INITIALIZING	= -2,

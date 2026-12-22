@@ -58,6 +58,9 @@ BStreamingGameSound::BStreamingGameSound(BGameSoundDevice *device)
 
 BStreamingGameSound::~BStreamingGameSound()
 {
+	// Stop the producer before this object goes away: it calls our
+	// FillBuffer() until then, and ~BGameSound() runs too late for that.
+	BGameSound::StopPlaying();
 }
 
 

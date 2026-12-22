@@ -17,6 +17,8 @@
 
 #include "NotificationView.h"
 
+#include <algorithm>
+#include <math.h>
 
 #include <Bitmap.h>
 #include <Button.h>
@@ -82,7 +84,12 @@ NotificationView::NotificationView(BNotification* notification, bigtime_t timeou
 {
 	if (fNotification->Icon() != NULL) {
 		fBitmap = new BBitmap(fNotification->Icon());
-		fIconSize = fNotification->Icon()->Bounds().IntegerWidth();
+		// The icon is drawn at the size of a large icon at the current font
+		// size, whatever the size of the bitmap: some applications send the
+		// bitmap their translator gave them, at any size, and a 32 pixel
+		// icon is too small with a big font.
+		fIconSize = be_control_look->ComposeIconSize(kDefaultIconSize)
+			.IntegerWidth();
 	}
 
 	BGroupLayout* layout = new BGroupLayout(B_VERTICAL);
@@ -323,9 +330,15 @@ NotificationView::Draw(BRect updateRect)
 			iy -= (progRect.Height() + fGroupView->CloseButtonSize());
 		}
 
-		// stretch icon to composed size
-		BRect iconRect = fBitmap->Bounds().OffsetByCopy(BPoint(ix, iy));
-		DrawBitmapAsync(fBitmap, fBitmap->Bounds(), iconRect);
+		// scale the icon to fIconSize, keeping its aspect ratio
+		BRect bounds = fBitmap->Bounds();
+		float scale = (fIconSize + 1)
+			/ (std::max(bounds.Width(), bounds.Height()) + 1);
+		BRect iconRect(0, 0, roundf((bounds.Width() + 1) * scale) - 1,
+			roundf((bounds.Height() + 1) * scale) - 1);
+		iconRect.OffsetBy(ix, iy);
+		DrawBitmapAsync(fBitmap, bounds, iconRect,
+			B_FILTER_BITMAP_BILINEAR);
 	}
 
 	// Draw content

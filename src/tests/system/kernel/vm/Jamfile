@@ -10,13 +10,18 @@ SimpleTest mmap_resize_test : mmap_resize_test.cpp ;
 SimpleTest mmap_cut_tests : mmap_cut_tests.cpp ;
 SimpleTest mmap_cut_wired_test : mmap_cut_wired_test.c ;
 SimpleTest mmap_cut_busy_test : mmap_cut_busy_test.c ;
+SimpleTest anon_swap_commit_test : anon_swap_commit_test.c ;
 SimpleTest mmap_invalid_tests : mmap_invalid_tests.cpp ;
 SimpleTest mmap_fixed_test : mmap_fixed_test.cpp ;
 SimpleTest mmap_read_self_test : mmap_read_self_test.cpp ;
+SimpleTest mmap_eof_test : mmap_eof_test.cpp ;
 
 SimpleTest madvise_test : madvise_test.cpp ;
+SimpleTest mmap_private_fault_reserve_test
+	: mmap_private_fault_reserve_test.cpp ;
 
 SimpleTest reserved_areas_test : reserved_areas_test.cpp ;
+SimpleTest reserved_area_fallback_test : reserved_area_fallback_test.cpp ;
 SimpleTest resize_area_tests : resize_area_tests.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;

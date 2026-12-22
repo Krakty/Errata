@@ -18,6 +18,21 @@
 #define USER_MAIN_THREAD_STACK_SIZE	MAX_USER_STACK_SIZE
 #define USER_STACK_SIZE				(64 * B_PAGE_SIZE)		// 256 kB
 
+/** Static TLS (initial-exec and local-exec models) sits right below the TLS
+ * slots, between them and the stack. The main thread always has room for
+ * the maximum, as it exists before the runtime loader knows how much is
+ * needed; later threads get what the team asked for. */
+#if defined(__x86_64__) || defined(__i386__)
+#	define USER_STATIC_TLS_MAX_SIZE	(16 * B_PAGE_SIZE)		// 64 kB
+#else
+#	define USER_STATIC_TLS_MAX_SIZE	0
+#endif
+
+/** Static TLS every thread has room for beyond what the images loaded with
+ * the program use, for libraries loaded later (dlopen()) that use the
+ * initial-exec model. */
+#define USER_STATIC_TLS_SURPLUS		(B_PAGE_SIZE)
+
 
 // The type of object a thread blocks on (thread::wait::type, set by
 // thread_prepare_to_block()).

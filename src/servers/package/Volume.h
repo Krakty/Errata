@@ -1,5 +1,5 @@
 /*
- * Copyright 2013-2021, Haiku, Inc. All Rights Reserved.
+ * Copyright 2013-2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -158,6 +158,8 @@ private:
 			void				_HandleEntryMoved(const BMessage* message);
 			void				_QueueNodeMonitorEvent(const BString& name,
 									bool wasCreated);
+			void				_ScheduleNodeMonitorEventHandling(
+									bigtime_t delay);
 
 			void				_PackagesEntryCreated(const char* name);
 			void				_PackagesEntryRemoved(const char* name);
@@ -166,6 +168,13 @@ private:
 			status_t			_InitLatestState();
 			status_t			_InitLatestStateFromActivatedPackages();
 			status_t			_GetActivePackages(int fd);
+			bool				_DeactivatePackagesRemovedBeforeWatching(
+									int fd,
+									const PackageFSGetPackageInfosRequest*
+										request);
+			void				_HandlePackagesAddedBeforeWatching(
+									const PackageFSGetPackageInfosRequest*
+										request);
 			void				_RunQueuedScripts(); // TODO: Never called, fix?
 			bool				_CheckActivePackagesMatchLatestState(
 									PackageFSGetPackageInfosRequest* request);
@@ -204,10 +213,15 @@ private:
 			VolumeState*		fLatestState;
 			VolumeState*		fActiveState;
 			int64				fChangeCount;
+			bool				fAllPackagesAssumedActive;
+									// no activation file: packagefs
+									// activated what was there at mount
 			BLocker				fLock;
 			BLocker				fPendingNodeMonitorEventsLock;
 			NodeMonitorEventList fPendingNodeMonitorEvents;
 			bigtime_t			fNodeMonitorEventHandleTime;
+			int32				fNodeMonitorEventMessagesPending;
+									// only accessed in the looper thread
 			PackageSet			fPackagesToBeActivated;
 			PackageSet			fPackagesToBeDeactivated;
 			BMessage			fLocationInfoReply;

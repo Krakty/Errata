@@ -165,7 +165,7 @@ AddNewDriversToPackage disk scsi :
 	;
 AddNewDriversToPackage disk virtual :
 	ram_disk
-	virtio_block@x86_64,arm,arm64,riscv64
+	virtio_block@x86,x86_64,arm,arm64,riscv64
 	;
 AddNewDriversToPackage gpio :
 	baytrail_gpio@x86,x86_64
@@ -174,6 +174,9 @@ AddNewDriversToPackage gpio :
 AddNewDriversToPackage graphics :
 	hyperv_video@x86,x86_64,arm64
 	virtio_gpu
+	;
+AddNewDriversToPackage ports :
+	virtio_console
 	;
 AddNewDriversToPackage power
 	: $(SYSTEM_ADD_ONS_DRIVERS_POWER) ;
@@ -436,7 +439,7 @@ AddBootModuleSymlinksToPackage
 	<usb>uhci
 	<usb>xhci
 	virtio
-	virtio_block@x86_64,arm,arm64,riscv64
+	virtio_block@x86,x86_64,arm,arm64,riscv64
 	virtio_mmio@arm,arm64,riscv64
 	virtio_pci
 	virtio_scsi
@@ -500,6 +503,7 @@ AddFilesToPackage add-ons input_server devices :
 	<input>keyboard
 	<input>mouse
 	<input>tablet
+	<input>vdagent
 	<input>virtio
 	<input>wacom
 	;

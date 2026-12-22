@@ -1894,6 +1894,16 @@ free_cached_page(vm_page *page, bool dontWait)
 	if (page->busy || page->State() != PAGE_STATE_CACHED)
 		return false;
 
+	if (page->usage_count > 0) {
+		// The file cache read the page without locking the cache since it
+		// was queued, and couldn't requeue it then (see
+		// read_cached_unlocked() in file_cache.cpp). Requeue it now instead
+		// of freeing it.
+		page->usage_count = 0;
+		sCachedPageQueue.RequeueUnlocked(page, true);
+		return false;
+	}
+
 	DEBUG_PAGE_ACCESS_START(page);
 
 	PAGE_ASSERT(page, !page->IsMapped());

@@ -134,33 +134,38 @@ fd_set_close_on_fork(struct io_context* context, int fd, bool closeFD)
 }
 
 
+// The caller holds the context write lock and has checked the soft limit.
+static status_t
+grow_fd_table(io_context* context, uint32 fd)
+{
+	uint32 size = max_c(context->table_size * 2, fd + 1);
+	return vfs_resize_fd_table(context, min_c(size, context->fd_limit));
+}
+
+
 static int
 insert_fd(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex, bool duplicate)
 {
-	int fd = -1;
-	uint32 i;
-
-	if (firstIndex < 0 || (uint32)firstIndex >= context->table_size)
-		return B_BAD_VALUE;
-
 	WriteLocker locker(context->lock);
+
+	if (firstIndex < 0 || (uint32)firstIndex >= context->fd_limit)
+		return B_BAD_VALUE;
 
 	// the slots below first_free_fd are known to be in use
 	const bool fromFirstFree = (uint32)firstIndex <= context->first_free_fd;
+	uint32 fd = fromFirstFree ? context->first_free_fd : (uint32)firstIndex;
+	while (fd < context->table_size && context->fds[fd] != NULL)
+		fd++;
 	if (fromFirstFree)
-		firstIndex = context->first_free_fd;
-
-	for (i = firstIndex; i < context->table_size; i++) {
-		if (!context->fds[i]) {
-			fd = i;
-			break;
-		}
+		context->first_free_fd = fd;
+	if (fd >= context->table_size) {
+		if (fd >= context->fd_limit)
+			return B_NO_MORE_FDS;
+		status_t status = grow_fd_table(context, fd);
+		if (status != B_OK)
+			return status;
 	}
-	if (fromFirstFree)
-		context->first_free_fd = i;
-	if (fd < 0)
-		return B_NO_MORE_FDS;
 
 	if (duplicate) {
 		// The descriptor was looked up without holding the lock of its
@@ -460,7 +465,7 @@ dup2_fd(int oldfd, int newfd, int flags, bool kernel)
 	// Check if the fds are valid (mutex must be locked because
 	// the table size could be changed)
 	if ((uint32)oldfd >= context->table_size
-		|| (uint32)newfd >= context->table_size
+		|| (uint32)newfd >= context->fd_limit
 		|| context->fds[oldfd] == NULL
 		|| (context->fds[oldfd]->open_mode & O_DISCONNECTED) != 0) {
 		return B_FILE_ERROR;
@@ -470,6 +475,12 @@ dup2_fd(int oldfd, int newfd, int flags, bool kernel)
 	// because we always want to return an error on invalid
 	// handles
 	if (oldfd != newfd) {
+		if ((uint32)newfd >= context->table_size) {
+			status_t status = grow_fd_table(context, newfd);
+			if (status != B_OK)
+				return status;
+		}
+
 		// Now do the work
 		TFD(Dup2FD(context, oldfd, newfd));
 
@@ -587,8 +598,11 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 		select_sync* sync = info->sync;
 
 		// deselect the selected events
+		// A disconnected descriptor whose object has been closed has no ops
+		// left; its object can't be asked to deselect anymore.
 		uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-		if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
+		if (descriptor->ops != NULL && descriptor->ops->fd_deselect != NULL
+			&& eventsToDeselect != 0) {
 			for (uint16 event = 1; event < 16; event++) {
 				if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
 					descriptor->ops->fd_deselect(descriptor, event,
@@ -699,9 +713,21 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 	io_context* context = get_current_io_context(kernel);
 	WriteLocker locker(context->lock);
 
-	descriptor.SetTo(get_fd_locked(context, fd));
-	if (!descriptor.IsSet())
+	// Not get_fd_locked(): it refuses a descriptor that was disconnected
+	// (its device or volume went away) while the select was pending, and the
+	// info has to come out of the table all the same. It belongs to the
+	// caller, which frees it when it returns; left in the table, it would be
+	// used by the close() of this fd.
+	if (fd < 0 || (uint32)fd >= context->table_size)
 		return B_FILE_ERROR;
+
+	struct file_descriptor* slotDescriptor = context->fds[fd];
+	if (slotDescriptor == NULL) {
+		// closed meanwhile: remove_fd() has deselected the info already
+		return B_FILE_ERROR;
+	}
+	inc_fd_ref_count(slotDescriptor);
+	descriptor.SetTo(slotDescriptor);
 
 	// remove the info from the IO context
 
@@ -717,9 +743,11 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 
 	locker.Unlock();
 
-	// deselect the selected events
+	// deselect the selected events; we hold a reference, so a disconnected
+	// descriptor's ops can't go away meanwhile, but they may be gone already
 	uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-	if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
+	if (descriptor->ops != NULL && descriptor->ops->fd_deselect != NULL
+		&& eventsToDeselect != 0) {
 		for (uint16 event = 1; event < 16; event++) {
 			if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
 				descriptor->ops->fd_deselect(descriptor.Get(), event,

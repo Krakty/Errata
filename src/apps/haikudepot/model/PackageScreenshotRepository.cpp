@@ -50,7 +50,8 @@ PackageScreenshotRepository::LoadScreenshot(const ScreenshotCoordinate& coord,
 	if (!coord.IsValid())
 		return B_BAD_VALUE;
 
-	BPath temporaryFilePath(tmpnam(NULL), NULL, true);
+	BPath temporaryFilePath;
+	StorageUtils::TemporaryPath(temporaryFilePath);
 	status_t result = _DownloadToLocalFile(coord, temporaryFilePath);
 	const char* temporaryFilePathStr = temporaryFilePath.Path();
 

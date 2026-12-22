@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 # Usage: renkuports-fetch.sh <download-dir>
 # Downloads every package pinned in build/jam/repositories/RenkuPorts/arm64
-# into <download-dir>, for jam to build that repository with --no-downloads.
-# Each file must match its SHA-256 in RenkuPorts/arm64.sha256: the server is
+# (or the definition in $RENKUPORTS_DEF, such as RenkuPorts/x86_64) into
+# <download-dir>, for jam to build that repository without the server's index.
+# Each file must match its SHA-256 in <definition>.sha256: the server is
 # outside the tree, so the sums are what we trust. Exits non-zero on any
 # missing sum, failed download or mismatch.
 #
@@ -14,15 +15,16 @@ dir=$1
 [ -d "$dir" ] || { echo "usage: $0 <download-dir>" >&2; exit 1; }
 def=${RENKUPORTS_DEF:-build/jam/repositories/RenkuPorts/arm64}
 sums=$def.sha256
+arch=$(basename "$def")
 url=$(grep -o 'https://[^ ]*' "$def")
 
 # The definition's fields are separated by lines that start with ":". The 3rd
-# field lists the "any" packages, the 4th the arm64 ones.
-files=$(awk '
+# field lists the "any" packages, the 4th those of the architecture.
+files=$(awk -v arch="$arch" '
 	/^[ \t]*:/ { field++; next }
 	/^[ \t]*(#|$)/ { next }
 	field == 3 { print $1 "-any.hpkg" }
-	field == 4 { print $1 "-arm64.hpkg" }
+	field == 4 { print $1 "-" arch ".hpkg" }
 ' "$def")
 [ -n "$files" ] || { echo "no packages in $def" >&2; exit 1; }
 

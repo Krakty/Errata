@@ -533,8 +533,14 @@ Desktop::Init()
 		fWorkspaces[0].StoredScreenConfiguration(),
 		fWorkspaces[0].CurrentScreenConfiguration());
 	if (status != B_OK) {
-		debug_printf("app_server: Failed to initialize virtual screen configuration: %s\n",
-			strerror(status));
+		// Without a display this fails for every application that starts;
+		// say it once.
+		static bool sReported = false;
+		if (!sReported) {
+			debug_printf("app_server: Failed to initialize virtual screen "
+				"configuration: %s\n", strerror(status));
+			sReported = true;
+		}
 		return status;
 	}
 
@@ -3679,7 +3685,11 @@ Desktop::_UpdateFloating(int32 previousWorkspace, int32 nextWorkspace,
 					floating->Frontmost(_Windows(nextWorkspace).FirstWindow(),
 					nextWorkspace));
 				floating->SetCurrentWorkspace(nextWorkspace);
-				if (mouseEventWindow != fFront)
+				// A floating window its application has hidden stays off
+				// screen. Its visible region is stale (hidden windows are
+				// left out of the clipping), so showing it would only
+				// redraw what was below it the last time it was shown.
+				if (mouseEventWindow != fFront && !floating->IsHidden())
 					_ShowWindow(floating);
 
 				// TODO: put the floating last in the floating window list to
@@ -3691,7 +3701,8 @@ Desktop::_UpdateFloating(int32 previousWorkspace, int32 nextWorkspace,
 
 			_Windows(previousWorkspace).RemoveWindow(floating);
 			floating->SetCurrentWorkspace(-1);
-			_HideWindow(floating);
+			if (!floating->IsHidden())
+				_HideWindow(floating);
 			floating->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 			if (FocusWindow() == floating)

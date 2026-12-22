@@ -1,0 +1,39 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits tracker ;
+
+UsePrivateHeaders interface mount shared storage support tracker ;
+SubDirHdrs $(HAIKU_TOP) src kits tracker ;
+
+SimpleTest MoveFailedCopyTest :
+	MoveFailedCopyTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest SymlinkNameTest :
+	SymlinkNameTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest AttributeEditNarrowColumnTest :
+	AttributeEditNarrowColumnTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest FilePanelOnScreenTest :
+	FilePanelOnScreenTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest ReplaceSymlinkTest :
+	ReplaceSymlinkTest.cpp
+
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+

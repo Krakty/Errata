@@ -13,6 +13,7 @@
 
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/ip6.h>
 #include <netinet/tcp.h>
 #include <new>
 #include <signal.h>
@@ -25,6 +26,7 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_device.h>
 #include <net_policy.h>
 #include <net_stat.h>
 #include <NetBufferUtilities.h>
@@ -35,6 +37,7 @@
 #include <team.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
+#include <util/atomic.h>
 #include <util/list.h>
 
 #include "EndpointManager.h"
@@ -345,6 +348,14 @@ static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
 
 
 static const int kTimestampFactor = 1000;
+
+// _DeviceOffload()
+static const uint32 kOffloadChecksum = 0x01;
+static const uint32 kOffloadSegmentation = 0x02;
+
+// Payload of a segmentation buffer: the IP packet, with the largest IP and
+// TCP headers, must not exceed 64 KB.
+static const uint32 kMaxSegmentationSize = NET_DEVICE_TSO_MAX_SIZE - 60 - 60;
 	// conversion factor between usec system time and msec tcp time
 
 
@@ -430,6 +441,7 @@ state_needs_finish(int32 state)
 TCPEndpoint::TCPEndpoint(net_socket* socket)
 	:
 	ProtocolSocket(socket),
+	fPendingAck(NULL),
 	fManager(NULL),
 	fOptions(0),
 	fSendWindowShift(0),
@@ -454,6 +466,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fReceiveWindow(socket->receive.buffer_size),
 	fReceiveMaxSegmentSize(TCP_DEFAULT_MAX_SEGMENT_SIZE),
 	fReceiveQueue(socket->receive.buffer_size),
+	fFinishReceived(false),
 	fSmoothedRoundTripTime(-1),
 	fRoundTripVariation(0),
 	fSendTime(0),
@@ -462,6 +475,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fRetransmitInitialCount(0),
 	fPolicyTeam(-1),
 	fPolicyRecheck(0),
+	fLastTimestampTime(0),
 	fReceivedTimestamp(0),
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
@@ -887,6 +901,21 @@ TCPEndpoint::Shutdown(int direction)
 
 
 /*!	Puts data contained in \a buffer into send buffer */
+// Only the owner of fLock can open and close the slot. A receiver may
+// replace the marker with one checked, header-only ACK. The buffer itself
+// carries the options, so neither side needs to allocate or wait for a copy.
+static net_buffer sAcceptAck;
+
+
+bool
+TCPEndpoint::DeferAcknowledge(net_buffer* buffer)
+{
+	return atomic_pointer_get(&fPendingAck) == &sAcceptAck
+		&& atomic_pointer_test_and_set(&fPendingAck, buffer, &sAcceptAck)
+			== &sAcceptAck;
+}
+
+
 status_t
 TCPEndpoint::SendData(net_buffer *buffer)
 {
@@ -974,7 +1003,42 @@ TCPEndpoint::SendData(net_buffer *buffer)
 	if ((flags & MSG_EOF) != 0)
 		_Disconnect(false);
 
-	_SendQueued(force);
+	if (fState != ESTABLISHED || force) {
+		_SendQueued(force);
+		return B_OK;
+	}
+
+	if (IsLocal()) {
+		// The peer can send in the opposite direction at the same time.
+		// Enter IP input only after committing the send and dropping fLock.
+		// Sends from input, timers and before a wait still use the FIFO.
+		struct list packets;
+		list_init(&packets);
+		_SendQueued(false, &packets);
+		lock.Unlock();
+		while (net_buffer* packet = (net_buffer*)list_remove_head_item(&packets)) {
+			net_domain* domain = packet->interface_address->domain;
+			if (domain->module->receive_data(packet) != B_OK)
+				gBufferModule->free(packet);
+		}
+		return B_OK;
+	}
+
+	// Only publish for the final send, never across a condition wait.
+	// Process the ACK with the normal TCP state machine before dropping
+	// fLock. A second ACK takes the lock and therefore follows this one.
+	atomic_pointer_set(&fPendingAck, &sAcceptAck);
+	_SendQueued();
+	net_buffer* ack = atomic_pointer_get_and_set<net_buffer>(&fPendingAck, NULL);
+	if (ack != &sAcceptAck) {
+		NetBufferHeaderReader<tcp_header> header(ack);
+		tcp_segment_header segment(TCP_FLAG_ACKNOWLEDGE);
+		tcp_read_segment(segment, header.Data(), ack);
+		int32 action = _SegmentReceived(segment, ack);
+		ASSERT((action & (DROP | REDISPATCH | RESET)) == DROP);
+		(void)action;
+		gBufferModule->free(ack);
+	}
 
 	return B_OK;
 }
@@ -1030,7 +1094,13 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	if (fState == CLOSED || fState == LISTEN) {
 		if (socket->error != B_OK)
 			return socket->error;
-		return ENOTCONN;
+		if (fState == CLOSED && fFinishReceived
+			&& fReceiveQueue.Available() == 0) {
+			// the peer closed the connection in order: end of stream
+			return B_OK;
+		}
+		if (fState == LISTEN || fReceiveQueue.Available() == 0)
+			return ENOTCONN;
 	}
 
 	bigtime_t timeout = 0;
@@ -1067,6 +1137,10 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 				break;
 			if (socket->error != B_OK)
 				return socket->error;
+			if (fFinishReceived) {
+				// the peer closed the connection in order: end of stream
+				return B_OK;
+			}
 			return ENOTCONN;
 		}
 
@@ -1620,7 +1694,7 @@ TCPEndpoint::_AvailableData() const
 	ssize_t availableData = fReceiveQueue.Available();
 
 	// Reading was shut down: once the queue is empty, that is the end of
-	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
+	// the stream.
 	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
 		return ESHUTDOWN;
 	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
@@ -1771,9 +1845,20 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	fOptions = parent->fOptions;
 	fAcceptSemaphore = parent->fAcceptSemaphore;
-	// an SO_SNDBUF set on the listening socket applies to its connections
-	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
-		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
+
+	// socket_spawn_pending() copies the listener's limits after the
+	// endpoint constructor has initialized its queues.
+	fSendQueue.SetMaxBytes(socket->send.buffer_size);
+	fReceiveQueue.SetMaxBytes(socket->receive.buffer_size);
+	fReceiveWindow = socket->receive.buffer_size;
+	const uint32 autoFlags = FLAG_AUTO_SEND_BUFFER_SIZE
+		| FLAG_AUTO_RECEIVE_BUFFER_SIZE;
+	fFlags = (fFlags & ~autoFlags) | (parent->fFlags & autoFlags);
+
+	// A connection accepted is a connection like one connected: once it has
+	// ended, reading and writing fail at once, and select()/poll() have to
+	// report that, or they wait forever.
+	fFlags |= FLAG_CAN_NOTIFY;
 
 	_PrepareReceivePath(segment);
 
@@ -2016,12 +2101,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	}
 
 	if (fState == FINISH_ACKNOWLEDGED
+		&& (fFlags & FLAG_CLOSED) != 0
 		&& segment.AcknowledgeOnly()
 		&& (fReceiveMaxAdvertised - fReceiveNext).Number() == 0
 		&& segmentLength == 0
 		&& segment.acknowledge == fSendUnacknowledged) {
 		// reset the connection - received another ack packet
-		// while finish acknowledged and zero receive window
+		// while finish acknowledged and zero receive window; only if the
+		// socket was closed: one that only shut down its sending side still
+		// reads, and its window opens again
 		return DROP | RESET;
 	}
 
@@ -2193,6 +2281,16 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	// the size as we still need it later.
 	const uint32 bufferSize = buffer->size;
 
+	if (bufferSize > 0 && (fFlags & FLAG_CLOSED) != 0
+		&& (fState == FINISH_SENT || fState == FINISH_ACKNOWLEDGED)) {
+		// New data for a connection that was closed (not only shut down):
+		// no one will ever read it. Reset the connection, so that the
+		// sender learns of it instead of filling our window ("should send
+		// a RST if ... any new data is received", RFC 2525 2.17, as
+		// _Disconnect() does for data that was unread at the close).
+		return DROP | RESET;
+	}
+
 	if ((bufferSize > 0 || (segment.flags & TCP_FLAG_FINISH) != 0)
 		&& _ShouldReceive())
 		notify = _AddData(segment, buffer);
@@ -2298,6 +2396,25 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 {
 	MutexLocker locker(fLock);
 
+	int32 segmentAction = _SegmentReceived(segment, buffer);
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more segments
+		// can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSED;
+
+		locker.Unlock();
+		if (gSocketModule->release_socket(socket))
+			segmentAction |= DELETED_ENDPOINT;
+	}
+
+	return segmentAction;
+}
+
+
+int32
+TCPEndpoint::_SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
+{
 	TRACE("SegmentReceived(): buffer %p (%" B_PRIu32 " bytes) address %s "
 		"to %s flags %#" B_PRIx8 ", seq %" B_PRIu32 ", ack %" B_PRIu32
 		", wnd %" B_PRIu32, buffer, buffer->size, PrintAddress(buffer->source),
@@ -2352,17 +2469,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
-	}
-
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-		// release the reference Free() acquired, but only once: more segments
-		// can arrive before the endpoint is gone
-		fFlags &= ~FLAG_CLOSED;
-
-		locker.Unlock();
-		if (gSocketModule->release_socket(socket))
-			segmentAction |= DELETED_ENDPOINT;
 	}
 
 	return segmentAction;
@@ -2431,7 +2537,12 @@ TCPEndpoint::_PrepareSendSegment()
 		if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0) {
 			segment.options |= TCP_HAS_TIMESTAMPS;
 			segment.timestamp_reply = fReceivedTimestamp;
-			segment.timestamp_value = tcp_now();
+
+			// The SYN and its final ACK may run on different CPUs. A clock
+			// that steps back even one tick makes PAWS reject the ACK. Clamp
+			// before narrowing so the wire timestamp can still wrap normally.
+			fLastTimestampTime = max_c(fLastTimestampTime, system_time());
+			segment.timestamp_value = fLastTimestampTime / kTimestampFactor;
 		}
 
 		if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
@@ -2482,7 +2593,7 @@ TCPEndpoint::_PrepareSendSegment()
 
 status_t
 TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
-	bool isRetransmit)
+	bool isRetransmit, uint32 offload, uint32 segmentSize, struct list* localQueue)
 {
 	LocalAddress().CopyTo(buffer->source);
 	PeerAddress().CopyTo(buffer->destination);
@@ -2505,7 +2616,30 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	PROBE(buffer, sendWindow);
 
-	status_t status = add_tcp_header(AddressModule(), segment, buffer);
+	// A buffer larger than one segment is split by the device.
+	uint32 segmentCount = 1;
+	if (segmentSize != 0 && segmentLength > segmentSize) {
+		buffer->buffer_flags |= NET_BUFFER_TCP_SEGMENTATION;
+		buffer->segment_size = segmentSize;
+		segmentCount = (segmentLength + segmentSize - 1) / segmentSize;
+	}
+
+	bool local = false;
+	if ((fRoute->flags & RTF_LOCAL) != 0) {
+		uint32 mtu = fRoute->mtu != 0 ? fRoute->mtu
+			: fRoute->interface_address->interface->device->mtu;
+		size_t ipSize = Domain()->family == AF_INET
+			? sizeof(struct ip) : sizeof(ip6_hdr);
+		local = size + ipSize + sizeof(tcp_header) + tcp_options_length(segment) <= mtu;
+		if (local && localQueue != NULL) {
+			buffer->buffer_flags |= NET_BUFFER_LOCAL_DELIVERY;
+			buffer->local_queue = localQueue;
+		}
+	}
+
+	status_t status = add_tcp_header(AddressModule(), segment, buffer,
+		(offload & kOffloadChecksum) != 0
+			|| (buffer->buffer_flags & NET_BUFFER_TCP_SEGMENTATION) != 0, local);
 	if (status != B_OK) {
 		gBufferModule->free(buffer);
 		return status;
@@ -2533,7 +2667,7 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 	fReceiveMaxAdvertised = fReceiveNext + segment.AdvertisedWindow(fReceiveWindowShift);
 
 	if (segmentLength != 0 && fState == ESTABLISHED)
-		--fSendMaxSegments;
+		fSendMaxSegments -= min_c(segmentCount, fSendMaxSegments);
 
 	if (fSendTime == 0 && !isRetransmit
 			&& (segmentLength != 0 || (segment.flags & TCP_FLAG_SYNCHRONIZE) != 0)) {
@@ -2765,7 +2899,7 @@ TCPEndpoint::_EnsureSendIsRetried()
 
 
 status_t
-TCPEndpoint::_SendQueued(bool force)
+TCPEndpoint::_SendQueued(bool force, struct list* localQueue)
 {
 	if (fRoute == NULL || fState < ESTABLISHED)
 		return B_ERROR;
@@ -2816,10 +2950,34 @@ TCPEndpoint::_SendQueued(bool force)
 		length = min_c(length, fSendMaxSegmentSize);
 	}
 
+	const uint32 offload = _DeviceOffload();
+
 	do {
 		uint32 segmentMaxSize = fSendMaxSegmentSize
 			- tcp_options_length(segment);
 		uint32 segmentLength = min_c(length, segmentMaxSize);
+
+		// With segmentation offload, send up to 64 KB at once; the device
+		// splits it into segments of segmentMaxSize. Retransmits, urgent
+		// data, and recovery stay at one segment.
+		uint32 tsoSegmentSize = 0;
+		if ((offload & kOffloadSegmentation) != 0 && length > segmentMaxSize
+			&& !retransmit && fState == ESTABLISHED
+			&& fDuplicateAcknowledgeCount == 0
+			&& (fFlags & FLAG_RECOVERY) == 0
+			&& fSendUrgentOffset <= fSendNext
+			&& fSendMaxSegments > 1) {
+			uint32 maxSegments = min_c(fSendMaxSegments,
+				kMaxSegmentationSize / segmentMaxSize);
+			uint32 tsoLength = min_c(length, maxSegments * segmentMaxSize);
+			if (tsoLength > segmentMaxSize) {
+				// only the last segment of the queue may be short
+				if ((fSendNext + tsoLength) != fSendQueue.LastSequence())
+					tsoLength -= tsoLength % segmentMaxSize;
+				segmentLength = tsoLength;
+				tsoSegmentSize = segmentMaxSize;
+			}
+		}
 
 		if ((fSendNext + segmentLength) == fSendQueue.LastSequence() && !force) {
 			if (state_needs_finish(fState))
@@ -2829,8 +2987,9 @@ TCPEndpoint::_SendQueued(bool force)
 		}
 
 		// Determine if we should really send this segment
-		if (!force && !retransmit && !_ShouldSendSegment(segment, segmentLength,
-				segmentMaxSize, flightSize)) {
+		if (!force && !retransmit && !_ShouldSendSegment(segment,
+				min_c(segmentLength, segmentMaxSize), segmentMaxSize,
+				flightSize)) {
 			if (fSendQueue.Available()
 				&& !gStackModule->is_timer_active(&fPersistTimer)
 				&& !gStackModule->is_timer_active(&fRetransmitTimer))
@@ -2855,7 +3014,8 @@ TCPEndpoint::_SendQueued(bool force)
 
 		sendWindow -= buffer->size;
 
-		status = _PrepareAndSend(segment, buffer, retransmit);
+		status = _PrepareAndSend(segment, buffer, retransmit, offload,
+			tsoSegmentSize, localQueue);
 		if (status != B_OK) {
 			_EnsureSendIsRetried();
 			return status;
@@ -2879,6 +3039,45 @@ TCPEndpoint::_SendQueued(bool force)
 	} while (length > 0);
 
 	return B_OK;
+}
+
+
+/*!	What the device of the route can do for outgoing segments:
+	kOffloadChecksum and kOffloadSegmentation.
+*/
+uint32
+TCPEndpoint::_DeviceOffload() const
+{
+	if (fRoute == NULL || fRoute->interface_address == NULL
+		|| fRoute->interface_address->interface == NULL
+		|| fRoute->interface_address->interface->device == NULL
+		|| (fRoute->flags & RTF_LOCAL) != 0) {
+		return 0;
+	}
+
+	const uint32 deviceOffload
+		= fRoute->interface_address->interface->device->offload;
+	uint32 checksum, segmentation;
+	switch (Domain()->family) {
+		case AF_INET:
+			checksum = NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4;
+			segmentation = NET_DEVICE_OFFLOAD_TSO_IPV4;
+			break;
+		case AF_INET6:
+			checksum = NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV6;
+			segmentation = NET_DEVICE_OFFLOAD_TSO_IPV6;
+			break;
+		default:
+			return 0;
+	}
+
+	uint32 offload = 0;
+	if ((deviceOffload & checksum) != 0) {
+		offload |= kOffloadChecksum;
+		if ((deviceOffload & segmentation) != 0)
+			offload |= kOffloadSegmentation;
+	}
+	return offload;
 }
 
 

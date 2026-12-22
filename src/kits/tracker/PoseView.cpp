@@ -247,6 +247,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fRealPivotPose(NULL),
 	fKeyRunner(NULL),
 	fDragMessage(NULL),
+	fPendingSelectMessage(NULL),
 	fCachedTypesList(NULL),
 	fFilterStrings(4),
 	fLastFilterStringCount(1),
@@ -302,6 +303,7 @@ BPoseView::~BPoseView()
 	delete fKeyRunner;
 	delete fBrokenLinks;
 	delete fDragMessage;
+	delete fPendingSelectMessage;
 	delete fCachedTypesList;
 
 	IconCache::sIconCache->Deleting(this);
@@ -1188,8 +1190,13 @@ BPoseView::ScrollView(int32 type)
 			fVScrollBar->SetValue(0);
 			break;
 		case B_END:
-			fVScrollBar->SetValue(max);
+		{
+			// max is the page step: go to the end of the range
+			float minValue, maxValue;
+			fVScrollBar->GetRange(&minValue, &maxValue);
+			fVScrollBar->SetValue(maxValue);
 			break;
+		}
 		case B_PAGE_UP:
 			fVScrollBar->SetValue(fVScrollBar->Value() - max);
 			break;
@@ -1672,6 +1679,14 @@ BPoseView::AddPosesTask(void* castToParams)
 	if (lock.Lock()) {
 		view->ReturnDirentIterator(container);
 		view->fAddPosesThreads.erase(threadID);
+		if (view->fAddPosesThreads.empty()
+			&& view->fPendingSelectMessage != NULL) {
+			// All poses have been sent: select now. The message is queued
+			// behind the kAddNewPoses and kAddPosesCompleted messages.
+			lock.Target().SendMessage(view->fPendingSelectMessage);
+			delete view->fPendingSelectMessage;
+			view->fPendingSelectMessage = NULL;
+		}
 	} else
 		delete container;
 
@@ -2482,12 +2497,28 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_PASTE:
-			FSClipboardPaste(TargetModel());
-			break;
-
 		case kPasteLinksFromClipboard:
-			FSClipboardPaste(TargetModel(), kCreateLink);
+		{
+			// Paste from a folder's context menu goes into that folder
+			// ("refs", see BContainerWindow::ShowContextMenu()).
+			Model* target = TargetModel();
+			Model* folder = NULL;
+			entry_ref ref;
+			if (message->FindRef("refs", &ref) == B_OK) {
+				folder = new(std::nothrow) Model(&ref, true);
+				if (folder != NULL && folder->InitCheck() == B_OK
+					&& folder->IsDirectory()) {
+					target = folder;
+				}
+			}
+
+			if (target != NULL) {
+				FSClipboardPaste(target, message->what == B_PASTE
+					? 0 : kCreateLink);
+			}
+			delete folder;
 			break;
+		}
 
 		case B_CANCEL:
 			if (FSClipboardHasRefs())
@@ -4817,6 +4848,16 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 				return true;
 			}
 
+			entry_ref firstRef;
+			if (moveMode == kMoveSelectionTo
+				&& message->FindRef("refs", &firstRef) == B_OK
+				&& !CheckDevicesEqual(&firstRef, targetModel)) {
+				// As for poses dragged between windows, moving to another
+				// volume copies (the draggable folder icon of a window asks
+				// for a move).
+				moveMode = kCopySelectionTo;
+			}
+
 			// handle refs by performing a copy
 			BObjectList<entry_ref, true>* entryList = new BObjectList<entry_ref, true>(10);
 			for (int32 index = 0; ; index++) {
@@ -5765,7 +5806,12 @@ BPoseView::CreateSymlinkPoseTarget(Model* symlink)
 					| B_WATCH_INTERIM_STAT, this);
 			newResolvedModel = new Model(&entry, true);
 		} else {
-			fBrokenLinks->AddItem(symlink);
+			// This is called again for a link that is still broken (see
+			// TryUpdatingBrokenLinks()): list it once only. DeletePose()
+			// removes one entry, and another one would be left pointing to
+			// the deleted model.
+			if (!fBrokenLinks->HasItem(symlink))
+				fBrokenLinks->AddItem(symlink);
 			WatchParentOf(symlink->EntryRef());
 			return true;
 		}
@@ -6224,8 +6270,13 @@ BPoseView::GetDropPointList(BPoint dropStart, BPoint dropEnd, const PoseList* po
 			poseLoc = dropEnd + BPoint(0, index * fListElemHeight);
 		} else {
 			if (sourcePoseView->ViewMode() != kListMode && pose->HasLocation()) {
-				// keep the poses where they are relative to the mouse
-				poseLoc = dropEnd + (pose->Location(sourcePoseView) - dropStart);
+				// keep the poses where they are relative to the mouse, scaled
+				// from the source's icon size to ours, so that the point of
+				// the icon that was grabbed stays under the mouse
+				BPoint offset = pose->Location(sourcePoseView) - dropStart;
+				float scale = (float)IconSizeInt()
+					/ (float)sourcePoseView->IconSizeInt();
+				poseLoc = dropEnd + BPoint(offset.x * scale, offset.y * scale);
 			} else {
 				// A list view has no icon positions (a location a pose may
 				// have is from an icon view of its folder, unrelated to
@@ -6797,6 +6848,23 @@ BPoseView::SelectMatchingEntries(const BMessage* message)
 		// for the Desktop window.
 
 	return matchCount;
+}
+
+
+void
+BPoseView::SelectMatchingEntriesWhenAdded(const BMessage* message)
+{
+	if (!fAddPosesThreads.empty()) {
+		// The directory is still being read: the entries may not have a pose
+		// yet, and the list is sorted again when all poses are in, which
+		// would move the selection out of view. Select when the last
+		// add_poses thread is done.
+		delete fPendingSelectMessage;
+		fPendingSelectMessage = new BMessage(*message);
+		return;
+	}
+
+	SelectMatchingEntries(message);
 }
 
 
@@ -7447,6 +7515,10 @@ BPoseView::_EndSelectionRect()
 		fSelectionPivotPose = NULL;
 	if (fRealPivotPose && !fSelectionList->HasItem(fRealPivotPose))
 		fRealPivotPose = NULL;
+
+	// tell the window (a file panel enables its default button)
+	if (fSelectionChangedHook && ContainerWindow() != NULL)
+		ContainerWindow()->SelectionChanged();
 }
 
 
@@ -7769,8 +7841,17 @@ AddPoseRefToMessage(Model* model, BMessage* message)
 		type[0] = '\0';
 		if (info.GetType(type) != B_OK) {
 			BPath path(model->EntryRef());
-			if (path.InitCheck() == B_OK)
-				update_mime_info(path.Path(), false, false, false);
+			if (path.InitCheck() == B_OK
+				&& update_mime_info(path.Path(), false, true, false) == B_OK) {
+				// Identified now, so that the drag bitmap made next shows
+				// the file's icon, not the generic one: the node monitor
+				// would tell the model only once the drag has started.
+				ModelNodeLazyOpener opener(model);
+				if (opener.OpenNode() == B_OK
+					&& model->AttrChanged(kAttrMIMEType)) {
+					IconCache::sIconCache->IconChanged(model);
+				}
+			}
 		}
 	}
 	message->AddRef("refs", model->EntryRef());
@@ -8067,9 +8148,7 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 		if (selectionRect.Intersects(poseRect)) {
 			bool selected = pose->IsSelected();
 			pose->Select(!fSelectionList->HasItem(pose));
-			newList->AddItem((void*)(addr_t)index);
-				// this sucks, need to clean up using a vector class instead
-				// of BList
+			newList->AddItem(pose);
 
 			if (selected != pose->IsSelected())
 				Invalidate(poseRect);
@@ -8091,12 +8170,17 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 
 	// take the old set of enclosed poses and invert selection state
 	// on those which are no longer enclosed
+	// The old set holds poses, not indices: poses may have been added or
+	// removed since the last call (DeletePose() drops deleted ones).
 	int32 count = (*oldList)->CountItems();
 	for (int32 index = 0; index < count; index++) {
-		int32 oldIndex = (addr_t)(*oldList)->ItemAt(index);
+		BPose* pose = (BPose*)(*oldList)->ItemAt(index);
 
-		if (!newList->HasItem((void*)(addr_t)oldIndex)) {
-			BPose* pose = poseList->ItemAt(oldIndex);
+		if (!newList->HasItem(pose)) {
+			int32 oldIndex = poseList->IndexOf(pose);
+			if (oldIndex < 0)
+				continue;
+
 			pose->Select(!pose->IsSelected());
 
 			BRect poseRect;
@@ -8267,6 +8351,8 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 			fSelectionPivotPose = NULL;
 		if (fRealPivotPose == pose)
 			fRealPivotPose = NULL;
+		if (fSelectionRectInfo.selection != NULL)
+			fSelectionRectInfo.selection->RemoveItem(pose);
 
 		if (pose->IsSelected() && fSelectionChangedHook)
 			ContainerWindow()->SelectionChanged();
@@ -8595,6 +8681,8 @@ BPoseView::ClearPoses()
 	fVSPoseList->MakeEmpty();
 	fZombieList->MakeEmpty();
 	fSelectionList->MakeEmpty();
+	if (fSelectionRectInfo.selection != NULL)
+		fSelectionRectInfo.selection->MakeEmpty();
 	fSelectionPivotPose = NULL;
 	fRealPivotPose = NULL;
 	fMimeTypesInSelectionCache.MakeEmpty();
@@ -8635,6 +8723,8 @@ BPoseView::SwitchDir(const entry_ref* newDirRef, AttributeStreamNode* node)
 	// will be allowed to add icons
 	fAddPosesThreads.clear();
 	fInsertedNodes.Clear();
+	delete fPendingSelectMessage;
+	fPendingSelectMessage = NULL;
 
 	delete fModel;
 	fModel = model;
@@ -10369,18 +10459,21 @@ BPoseView::CheckAutoScroll(BPoint mouseLoc, bool shouldScroll)
 void
 BPoseView::HandleAutoScroll()
 {
-	if (!fShouldAutoScroll)
-		return;
-
 	uint32 buttons;
 	BPoint mouseLoc;
 	GetMouse(&mouseLoc, &buttons);
 
 	if (buttons == 0) {
+		// The drag or the selection is over: back to the normal pulse
+		// rate, also in a view that does not scroll (the Desktop), whose
+		// window would otherwise keep pulsing every 20 ms.
 		fAutoScrollState = kAutoScrollOff;
 		Window()->SetPulseRate(500000);
 		return;
 	}
+
+	if (!fShouldAutoScroll)
+		return;
 
 	switch (fAutoScrollState) {
 		case kWaitForTransition:

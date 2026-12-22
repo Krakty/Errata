@@ -101,6 +101,7 @@ protected:
 private:
 
 	friend status_t _run_thread(void* data);
+	friend class BMidiSynth;
 
 	virtual void _ReservedMidi1();
 	virtual void _ReservedMidi2();

@@ -62,11 +62,16 @@ private:
 			void				_SetDownloadProgress(
 									const BString& simplePackageName,
 									float progress);
+			void				_UpdateDescription();
 
 private:
 			std::map<BString, DownloadProgress>
 								fDownloadProgresses;
-			BString				fDescription;
+			BString				fPackageDescription;
+			char				fDescription[256];
+				// read by other threads through Description(), so it is
+				// a buffer that stays valid rather than a BString
+			int32				fPackagesToDownloadCount;
 			bigtime_t			fLastDownloadUpdate;
 			std::set<BString>	fDownloadedPackageNames;
 };

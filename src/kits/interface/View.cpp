@@ -4583,8 +4583,10 @@ BView::BeginLineArray(int32 count)
 	if (fOwner == NULL)
 		return;
 
-	if (count <= 0)
-		debugger("Calling BeginLineArray with a count <= 0");
+	// BeOS accepted a count of zero (or less), and applications like the
+	// Sphere screen saver rely on it: the array then just stays empty.
+	if (count < 0)
+		count = 0;
 
 	_CheckLock();
 
@@ -4609,7 +4611,8 @@ BView::BeginLineArray(int32 count)
 	fCommArray->array = NULL;
 	fCommArray->maxCount = 0;
 
-	fCommArray->array = new ViewLineArrayInfo[count];
+	if (count > 0)
+		fCommArray->array = new ViewLineArrayInfo[count];
 	fCommArray->maxCount = count;
 }
 
@@ -4647,12 +4650,14 @@ BView::EndLineArray()
 
 	_CheckLockAndSwitchCurrent();
 
-	fOwner->fLink->StartMessage(AS_STROKE_LINEARRAY);
-	fOwner->fLink->Attach<int32>(fCommArray->count);
-	fOwner->fLink->Attach(fCommArray->array,
-		fCommArray->count * sizeof(ViewLineArrayInfo));
+	if (fCommArray->count > 0) {
+		fOwner->fLink->StartMessage(AS_STROKE_LINEARRAY);
+		fOwner->fLink->Attach<int32>(fCommArray->count);
+		fOwner->fLink->Attach(fCommArray->array,
+			fCommArray->count * sizeof(ViewLineArrayInfo));
 
-	_FlushIfNotInTransaction();
+		_FlushIfNotInTransaction();
+	}
 
 	_RemoveCommArray();
 }

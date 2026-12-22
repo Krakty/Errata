@@ -54,6 +54,7 @@ public:
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 	virtual void	DownloadProgress(BUrlRequest*,
 						off_t bytesReceived, off_t bytesTotal);
+	virtual void	HeadersReceived(BUrlRequest* request);
 	virtual void 	RequestCompleted(BUrlRequest* request,
 						bool success);
 #endif
@@ -61,6 +62,9 @@ public:
 protected:
 	virtual	status_t			Execute();
 	virtual	void				Cleanup(status_t jobResult);
+
+private:
+			status_t			_CheckFreeSpace(off_t bytesNeeded);
 
 private:
 			BString				fFileURL;
@@ -73,6 +77,8 @@ private:
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 			BUrlRequest*			fUrlRequest;
+			off_t				fResumeOffset;
+			bool				fNoSpace;
 #endif
 };
 

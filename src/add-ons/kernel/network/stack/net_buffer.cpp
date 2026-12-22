@@ -12,6 +12,7 @@
 
 #include <net_buffer.h>
 #include <slab/Slab.h>
+#include <smp.h>
 #include <tracing.h>
 
 #include <ByteOrder.h>
@@ -40,6 +41,7 @@
 #endif
 
 #define BUFFER_SIZE 2048
+#define LARGE_BUFFER_SIZE 16384
 	// maximum implementation derived buffer size is 65536
 
 #define ENABLE_DEBUGGER_COMMANDS	1
@@ -64,7 +66,8 @@ struct free_data {
 
 struct data_header {
 	int32			ref_count;
-	addr_t			physical_address;
+	int32			cpu;
+	object_cache*	cache;
 	free_data*		first_free;
 	uint8*			data_end;
 	header_space	space;
@@ -151,6 +154,7 @@ struct net_buffer_private : net_buffer {
 
 static object_cache* sNetBufferCache;
 static object_cache* sDataNodeCache;
+static object_cache* sLargeDataNodeCache;
 
 
 static status_t append_data(net_buffer* buffer, const void* data, size_t size);
@@ -745,9 +749,62 @@ check_buffer_contents(net_buffer* buffer, size_t offset, net_buffer* source,
 #endif	// !PARANOID_BUFFER_CHECK
 
 
+// Retain a short burst of unused storage on each CPU. Unlike a return to
+// the slab this need not write the entire payload twice between packets.
+// Migration or preemption can put two callers on the same magazine. Never
+// wait for one of them: the slab remains the fallback in that case.
+template<size_t Capacity>
+struct header_magazine {
+	void* Take()
+	{
+		if (atomic_test_and_set(&busy, 1, 0) != 0)
+			return NULL;
+		void* object = count != 0 ? objects[--count] : NULL;
+		atomic_set(&busy, 0);
+		return object;
+	}
+
+	bool Put(void* object)
+	{
+		if (atomic_test_and_set(&busy, 1, 0) != 0)
+			return false;
+		bool stored = count < Capacity;
+		if (stored)
+			objects[count++] = object;
+		atomic_set(&busy, 0);
+		return stored;
+	}
+
+	void Drain(object_cache* cache)
+	{
+		while (count > 0)
+			object_cache_free(cache, objects[--count], 0);
+	}
+
+	int32 busy;
+	uint32 count;
+	void* objects[Capacity];
+};
+
+
+static struct {
+	header_magazine<32> buffers;
+	header_magazine<32> small;
+	header_magazine<8> large;
+} sHeaders[SMP_MAX_CPUS];
+
+
 static inline data_header*
-allocate_data_header()
+allocate_data_header(object_cache* cache)
 {
+	int cpu = smp_get_current_cpu();
+	data_header* header = (data_header*)(cache == sDataNodeCache
+		? sHeaders[cpu].small.Take() : sHeaders[cpu].large.Take());
+	if (header == NULL)
+		header = (data_header*)object_cache_alloc(cache, 0);
+	if (header == NULL)
+		return NULL;
+
 #if ENABLE_STATS
 	int32 current = atomic_add(&sAllocatedDataHeaderCount, 1) + 1;
 	int32 max = atomic_get(&sMaxAllocatedDataHeaderCount);
@@ -756,7 +813,11 @@ allocate_data_header()
 
 	atomic_add(&sEverAllocatedDataHeaderCount, 1);
 #endif
-	return (data_header*)object_cache_alloc(sDataNodeCache, 0);
+	// The last reference often belongs to a different CPU (for example,
+	// the reader processing a TCP ACK). Refill the allocating CPU's
+	// magazine so a unidirectional flow can reuse its own storage.
+	header->cpu = cpu;
+	return header;
 }
 
 
@@ -771,7 +832,10 @@ allocate_net_buffer()
 
 	atomic_add(&sEverAllocatedNetBufferCount, 1);
 #endif
-	return (net_buffer_private*)object_cache_alloc(sNetBufferCache, 0);
+	void* buffer = sHeaders[smp_get_current_cpu()].buffers.Take();
+	if (buffer == NULL)
+		buffer = object_cache_alloc(sNetBufferCache, 0);
+	return (net_buffer_private*)buffer;
 }
 
 
@@ -782,7 +846,12 @@ free_data_header(data_header* header)
 	if (header != NULL)
 		atomic_add(&sAllocatedDataHeaderCount, -1);
 #endif
-	object_cache_free(sDataNodeCache, header, 0);
+	object_cache* cache = header->cache;
+	int cpu = header->cpu;
+	bool stored = cache == sDataNodeCache
+		? sHeaders[cpu].small.Put(header) : sHeaders[cpu].large.Put(header);
+	if (!stored)
+		object_cache_free(cache, header, 0);
 }
 
 
@@ -793,24 +862,26 @@ free_net_buffer(net_buffer_private* buffer)
 	if (buffer != NULL)
 		atomic_add(&sAllocatedNetBufferCount, -1);
 #endif
-	object_cache_free(sNetBufferCache, buffer, 0);
+	if (!sHeaders[smp_get_current_cpu()].buffers.Put(buffer))
+		object_cache_free(sNetBufferCache, buffer, 0);
 }
 
 
 static data_header*
-create_data_header(size_t headerSpace)
+create_data_header(size_t headerSpace, size_t capacity = BUFFER_SIZE)
 {
-	data_header* header = allocate_data_header();
+	object_cache* cache = capacity == BUFFER_SIZE
+		? sDataNodeCache : sLargeDataNodeCache;
+	data_header* header = allocate_data_header(cache);
 	if (header == NULL)
 		return NULL;
 
 	header->ref_count = 1;
-	header->physical_address = 0;
-		// TODO: initialize this correctly
+	header->cache = cache;
 	header->space.size = headerSpace;
 	header->space.free = headerSpace;
 	header->data_end = (uint8*)header + DATA_HEADER_SIZE;
-	header->tail_space = (uint8*)header + BUFFER_SIZE - header->data_end
+	header->tail_space = (uint8*)header + capacity - header->data_end
 		- headerSpace;
 	header->first_free = NULL;
 
@@ -1074,7 +1145,9 @@ copy_metadata(net_buffer* destination, const net_buffer* source)
 		min_c(source->destination->sa_len, sizeof(sockaddr_storage)));
 
 	destination->msg_flags = source->msg_flags;
-	destination->buffer_flags = source->buffer_flags;
+	// The local delivery list belongs to the original send call only.
+	destination->buffer_flags = source->buffer_flags & ~NET_BUFFER_LOCAL_DELIVERY;
+	destination->segment_size = source->segment_size;
 	destination->interface_address = source->interface_address;
 	if (destination->interface_address != NULL)
 		((InterfaceAddress*)destination->interface_address)->AcquireReference();
@@ -1129,6 +1202,7 @@ create_buffer(size_t headerSpace)
 	buffer->offset = 0;
 	buffer->msg_flags = 0;
 	buffer->buffer_flags = 0;
+	buffer->segment_size = 0;
 	buffer->size = 0;
 
 	CHECK_BUFFER(buffer);
@@ -1411,8 +1485,7 @@ merge_buffer(net_buffer* _buffer, net_buffer* _with, bool after)
 		if (node == NULL)
 			break;
 
-		if ((uint8*)node > (uint8*)node->header
-			&& (uint8*)node < (uint8*)node->header + BUFFER_SIZE) {
+		if (node->located == node->header) {
 			// The node is already in the buffer, we can just move it
 			// over to the new owner
 			with->buffers.Remove(node);
@@ -1426,7 +1499,12 @@ merge_buffer(net_buffer* _buffer, net_buffer* _with, bool after)
 			}
 
 			last = node;
-			*newNode = *node;
+			// add_data_node() owns a reference to the header that stores
+			// newNode. Do not overwrite it with the old node's location.
+			newNode->offset = node->offset;
+			newNode->start = node->start;
+			newNode->flags = node->flags;
+			newNode->used = node->used;
 			node = newNode;
 				// the old node will get freed with its buffer
 		}
@@ -1665,7 +1743,7 @@ prepend_data(net_buffer* buffer, const void* data, size_t size)
 		} else
 			memcpy(contiguousBuffer, data, size);
 	} else
-		write_data(buffer, 0, data, size);
+		return write_data(buffer, 0, data, size);
 
 	//dprintf(" prepend result:\n");
 	//dump_buffer(buffer);
@@ -1697,7 +1775,6 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 		// we need to append at least one new buffer
 		uint32 previousTailSpace = node->TailSpace();
 		uint32 headerSpace = DATA_NODE_SIZE;
-		uint32 sizeUsed = MAX_FREE_BUFFER_SIZE - headerSpace;
 
 		// allocate space left in the node
 		node->SetTailSpace(0);
@@ -1710,12 +1787,14 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 		// allocate all buffers
 
 		while (sizeAdded < size) {
-			if (sizeAdded + sizeUsed > size) {
-				// last data_header and not all available space is used
-				sizeUsed = size - sizeAdded;
-			}
-
-			data_header* header = create_data_header(headerSpace);
+			// Keep small packets compact. Large socket writes need only a
+			// handful of nodes to describe a full segmentation-offload burst.
+			size_t remaining = size - sizeAdded;
+			size_t capacity = remaining >= LARGE_BUFFER_SIZE / 2
+				? LARGE_BUFFER_SIZE : BUFFER_SIZE;
+			data_header* header = create_data_header(headerSpace, capacity);
+			if (header == NULL && capacity == LARGE_BUFFER_SIZE)
+				header = create_data_header(headerSpace);
 			if (header == NULL) {
 				remove_trailer(buffer, sizeAdded);
 				return B_NO_MEMORY;
@@ -1727,6 +1806,7 @@ append_size(net_buffer* _buffer, size_t size, void** _contiguousBuffer)
 				return B_NO_MEMORY;
 			}
 
+			size_t sizeUsed = min_c(remaining, node->TailSpace());
 			node->SetTailSpace(node->TailSpace() - sizeUsed);
 			node->used = sizeUsed;
 			node->offset = buffer->size;
@@ -1789,7 +1869,7 @@ append_data(net_buffer* buffer, const void* data, size_t size)
 		} else
 			memcpy(contiguousBuffer, data, size);
 	} else
-		write_data(buffer, used, data, size);
+		return write_data(buffer, used, data, size);
 
 	return B_OK;
 }
@@ -2331,9 +2411,19 @@ std_ops(int32 op, ...)
 			if (sNetBufferCache == NULL)
 				return B_NO_MEMORY;
 
-			sDataNodeCache = create_object_cache("data node cache",
-				BUFFER_SIZE, 0);
+			// Size the slab's per-CPU magazines for a 64 KiB packet, with
+			// room to exchange full magazines between readers and senders.
+			sDataNodeCache = create_object_cache_etc("data node cache",
+				BUFFER_SIZE, 0, 0, 40, 20, 0, NULL, NULL, NULL, NULL);
 			if (sDataNodeCache == NULL) {
+				delete_object_cache(sNetBufferCache);
+				return B_NO_MEMORY;
+			}
+
+			sLargeDataNodeCache = create_object_cache("large data node cache",
+				LARGE_BUFFER_SIZE, 0);
+			if (sLargeDataNodeCache == NULL) {
+				delete_object_cache(sDataNodeCache);
 				delete_object_cache(sNetBufferCache);
 				return B_NO_MEMORY;
 			}
@@ -2357,8 +2447,14 @@ std_ops(int32 op, ...)
 #if ENABLE_DEBUGGER_COMMANDS
 			remove_debugger_command("net_buffer", &dump_net_buffer);
 #endif
+			for (int i = 0; i < SMP_MAX_CPUS; i++) {
+				sHeaders[i].buffers.Drain(sNetBufferCache);
+				sHeaders[i].small.Drain(sDataNodeCache);
+				sHeaders[i].large.Drain(sLargeDataNodeCache);
+			}
 			delete_object_cache(sNetBufferCache);
 			delete_object_cache(sDataNodeCache);
+			delete_object_cache(sLargeDataNodeCache);
 			return B_OK;
 
 		default:

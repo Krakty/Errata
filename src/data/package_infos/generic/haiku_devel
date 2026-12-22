@@ -19,4 +19,7 @@ provides {
 
 requires {
 	haiku == %HAIKU_VERSION% base
+#ifdef HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_nghttp2_ENABLED
+	devel:libnghttp2 >= 14
+#endif
 }

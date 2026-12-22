@@ -9,6 +9,7 @@
 
 #include "BlockAllocator.h"
 
+#include "CheckVisitor.h"
 #include "Debug.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -530,6 +531,8 @@ BlockAllocator::BlockAllocator(Volume* volume)
 	:
 	fVolume(volume),
 	fGroups(NULL),
+	fChangedGroupCount(0),
+	fTooManyChangedGroups(false),
 	fAllowedBeginBlock(0),
 	fAllowedEndBlock(0)
 {
@@ -667,6 +670,29 @@ BlockAllocator::Reinitialize()
 	}
 
 	return _Initialize(this);
+}
+
+
+/*!	Recomputes the free block counters and hints of all allocation groups
+	from the block bitmap as the block cache has it, after it was written
+	without the allocator (as checkfs does when it repairs it).
+	The allocator lock must be held.
+*/
+status_t
+BlockAllocator::RescanGroups()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	status_t result = B_OK;
+	for (int32 i = 0; i < fNumGroups; i++) {
+		status_t status = _RescanGroup(i);
+		if (status != B_OK) {
+			FATAL(("could not reread allocation group %" B_PRId32 ": %s\n",
+				i, strerror(status)));
+			result = status;
+		}
+	}
+	return result;
 }
 
 
@@ -926,6 +952,14 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		// The wanted maximum is smaller than the largest free block in the
 		// group or already smaller than the minimum
 
+		// All bits before fFirstFree are in use: a scan that starts at or
+		// before it sees all of the group's free space, and so can tell the
+		// group's largest free range. (Requiring a start at bit 0 meant the
+		// largest range was almost never known after the first allocations,
+		// and every allocation scanned the bitmap of the group again.)
+		bool scansWholeGroup = start <= group.fFirstFree
+			&& end == group.NumBits();
+
 		if (start < group.fFirstFree)
 			start = group.fFirstFree;
 
@@ -959,7 +993,7 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		int32 groupLargestStart = -1;
 		int32 groupLargestLength = -1;
 		int32 currentBit = start;
-		bool canFindGroupLargest = start == 0 && end == group.NumBits();
+		bool canFindGroupLargest = scansWholeGroup;
 
 		// If end is the first bit in a block, the last block considered is the
 		// previous one, and the end bit is bitsPerFullBlock.
@@ -983,6 +1017,17 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 			// find a block large enough to hold the allocation
 			for (uint32 bit = start % bitsPerFullBlock; bit < endBit; bit++) {
+				if ((bit & 31) == 0 && bit + 32 <= endBit
+					&& cached.Chunk(bit >> 5) == 0
+					&& currentLength + 32 < maximum) {
+					// 32 free bits at once
+					if (currentLength == 0)
+						currentStart = currentBit;
+					currentLength += 32;
+					bit += 31;
+					currentBit += 32;
+					continue;
+				}
 				if (!cached.IsUsed(bit)) {
 					if (currentLength == 0) {
 						// start new range
@@ -1074,8 +1119,10 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		bestLength = round_down(bestLength, minimum);
 	}
 
+	_GroupChanged(bestGroup);
 	if (fGroups[bestGroup].Allocate(transaction, bestStart, bestLength) != B_OK)
 		RETURN_ERROR(B_IO_ERROR);
+	_BlocksChanged(bestGroup, bestStart, bestLength);
 
 	CHECK_ALLOCATION_GROUP(bestGroup);
 
@@ -1211,9 +1258,11 @@ BlockAllocator::AllocateBlockRun(Transaction& transaction, block_run run)
 			return B_DEVICE_FULL;
 	}
 
+	_GroupChanged(run.AllocationGroup());
 	status_t status = group.Allocate(transaction, run.Start(), run.Length());
 	if (status != B_OK)
 		return status;
+	_BlocksChanged(run.AllocationGroup(), run.Start(), run.Length());
 
 	fVolume->SuperBlock().used_blocks
 		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + run.Length());
@@ -1265,8 +1314,10 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 
 	CHECK_ALLOCATION_GROUP(group);
 
+	_GroupChanged(group);
 	if (fGroups[group].Free(transaction, start, length) != B_OK)
 		RETURN_ERROR(B_IO_ERROR);
+	_BlocksChanged(group, start, length);
 
 	CHECK_ALLOCATION_GROUP(group);
 
@@ -1279,6 +1330,113 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 
 	fVolume->SuperBlock().used_blocks =
 		HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() - run.Length());
+	return B_OK;
+}
+
+
+/*!	Called by the journal when a transaction is done. If it was aborted, the
+	block cache has reverted the block bitmap, but not the counters of the
+	allocation groups and the volume's used blocks count: recompute them for
+	the groups the transaction changed.
+*/
+void
+BlockAllocator::TransactionDone(bool success)
+{
+	RecursiveLocker lock(fLock);
+
+	if (!success && (fChangedGroupCount > 0 || fTooManyChangedGroups)) {
+		int32 count = fTooManyChangedGroups ? fNumGroups : fChangedGroupCount;
+		off_t freeBefore = 0;
+		off_t freeAfter = 0;
+		for (int32 i = 0; i < count; i++) {
+			int32 group = fTooManyChangedGroups ? i : fChangedGroups[i];
+			freeBefore += fGroups[group].fFreeBits;
+			if (_RescanGroup(group) != B_OK) {
+				FATAL(("could not reread allocation group %" B_PRId32
+					" after an aborted transaction\n", group));
+			}
+			freeAfter += fGroups[group].fFreeBits;
+		}
+
+		fVolume->SuperBlock().used_blocks = HOST_ENDIAN_TO_BFS_INT64(
+			fVolume->UsedBlocks() - (freeAfter - freeBefore));
+	}
+
+	fChangedGroupCount = 0;
+	fTooManyChangedGroups = false;
+}
+
+
+/*!	Remembers that the running transaction changes allocation group
+	\a group. The allocator lock must be held.
+*/
+void
+BlockAllocator::_GroupChanged(int32 group)
+{
+	if (fTooManyChangedGroups)
+		return;
+
+	for (int32 i = 0; i < fChangedGroupCount; i++) {
+		if (fChangedGroups[i] == group)
+			return;
+	}
+
+	if (fChangedGroupCount == kMaxChangedGroups)
+		fTooManyChangedGroups = true;
+	else
+		fChangedGroups[fChangedGroupCount++] = group;
+}
+
+
+/*!	Recomputes the free block counters and hints of allocation group \a group
+	from its block bitmap, as the block cache has it.
+	The allocator lock must be held.
+*/
+/*!	Tells a running check that the blocks changed, so that it does not
+	write back what it found before the change.
+*/
+void
+BlockAllocator::_BlocksChanged(int32 group, uint16 start, uint16 length)
+{
+	if (fVolume->CheckVisitor() == NULL)
+		return;
+
+	fVolume->CheckVisitor()->BlocksChanged(
+		((off_t)group << fVolume->AllocationGroupShift()) + start, length);
+}
+
+
+status_t
+BlockAllocator::_RescanGroup(int32 index)
+{
+	AllocationGroup& group = fGroups[index];
+	uint32 bitsPerBlock = fVolume->BlockSize() << 3;
+	AllocationBlock cached(fVolume);
+
+	group.fFirstFree = -1;
+	group.fFreeBits = 0;
+	group.fLargestValid = false;
+
+	int32 start = -1;
+	int32 range = 0;
+	for (uint32 bit = 0; bit < group.NumBits(); bit++) {
+		if (bit % bitsPerBlock == 0
+			&& cached.SetTo(group, bit / bitsPerBlock) != B_OK) {
+			// be conservative: what could not be read is not free
+			return B_IO_ERROR;
+		}
+
+		if (cached.IsUsed(bit % bitsPerBlock)) {
+			if (range > 0) {
+				group.AddFreeRange(start, range);
+				range = 0;
+			}
+		} else if (range++ == 0)
+			start = bit;
+	}
+	if (range > 0)
+		group.AddFreeRange(start, range);
+
 	return B_OK;
 }
 

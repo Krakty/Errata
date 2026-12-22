@@ -1,0 +1,13 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests system kernel messaging ;
+
+UsePrivateHeaders app ;
+UsePrivateSystemHeaders ;
+
+SimpleTest messaging_service_takeover_test :
+	messaging_service_takeover_test.cpp
+	: be [ TargetLibsupc++ ]
+;

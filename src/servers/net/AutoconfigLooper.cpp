@@ -50,6 +50,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
 	fConfigured(false),
+	fWasSetDown(false),
 	fJoinStarted(0),
 	fJoinTimeout(kMinAutoJoinTimeout),
 	fAutoIPv4(autoIPv4),
@@ -228,8 +229,8 @@ AutoconfigLooper::_IsConfiguring(int family) const
 void
 AutoconfigLooper::_ReadyToRun()
 {
-	start_watching_network(
-		B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
+	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
+		| B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
@@ -245,10 +246,65 @@ AutoconfigLooper::_ReadyToRun()
 }
 
 
+/*!	An interface that is set down loses its routes, the default route the
+	DHCP client added included, and its clients keep running as if nothing
+	happened. Stop them as for a lost link, and when the interface is set up
+	again (ifconfig <device> down, then up), configure it again as for a
+	link that came back.
+	Only a set up that follows a set down seen here counts, so that the
+	net_server setting up the interface when it configures it does not.
+*/
+void
+AutoconfigLooper::_InterfaceChanged(BMessage* message)
+{
+	const char* name;
+	int32 oldFlags;
+	int32 newFlags;
+	if (message->FindString("interface", &name) != B_OK
+		|| fDevice != name
+		|| message->FindInt32("old flags", &oldFlags) != B_OK
+		|| message->FindInt32("new flags", &newFlags) != B_OK)
+		return;
+
+	if ((oldFlags & IFF_UP) != 0 && (newFlags & IFF_UP) == 0) {
+		fWasSetDown = true;
+		_RemoveClient();
+		_RemoveSLAAC();
+		_RemoveDHCPv6();
+		fConfigured = false;
+		return;
+	}
+
+	if ((oldFlags & IFF_UP) == 0 && (newFlags & IFF_UP) != 0
+		&& fWasSetDown) {
+		fWasSetDown = false;
+
+		BNetworkInterface interface(fDevice.String());
+		if (!interface.HasLink()) {
+			// configured when the link comes back
+			fLastMediaStatus &= ~IFM_ACTIVE;
+			return;
+		}
+
+		if (fAutoIPv4)
+			_ConfigureIPv4();
+		if (fAutoIPv6)
+			_ConfigureIPv6();
+		fLastMediaStatus |= IFM_ACTIVE;
+	}
+}
+
+
 void
 AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 {
 	int32 opcode;
+	if (message->FindInt32("opcode", &opcode) == B_OK
+		&& opcode == B_NETWORK_INTERFACE_CHANGED) {
+		_InterfaceChanged(message);
+		return;
+	}
+
 	BString device;
 	if (message->FindString("device", &device) != B_OK) {
 		if (message->FindString("interface", &device) != B_OK)

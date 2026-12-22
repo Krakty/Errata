@@ -546,8 +546,17 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 
 	// update the cached flavor count, get oldflavorcount and newflavorcount
 
+	// An add-on whose file was removed is no longer in the map, but may still
+	// be loaded -- its nodes put it back with a delay -- and ask for a rescan.
+	// With the ASSERT compiled out, found->second of end() wrote the flavor
+	// count into the map's header, inside this object: the low half of
+	// fMonitorHandler, and the server crashed deleting it as it quit.
 	InfoMap::iterator found = fInfoMap.find(addonID);
-	ASSERT(found != fInfoMap.end());
+	if (found == fInfoMap.end()) {
+		ERROR("MediaAddonServer::_ScanAddOnFlavors: add-on %" B_PRId32
+			" is not known (removed?)\n", addonID);
+		return;
+	}
 
 	AddOnInfo& info = found->second;
 	int32 oldFlavorCount = info.flavor_count;
@@ -611,6 +620,23 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 			purged = true;
 
 		free(message);
+	}
+
+	// Without any flavor registered, the add-on's old ones still have to go:
+	// a camera that was unplugged stayed listed. The command carries no
+	// flavor, so the server only purges.
+	if (!purged && oldFlavorCount > 0) {
+		server_register_dormant_node_command command;
+		memset(&command, 0, sizeof(command));
+		command.purge_id = addonID;
+		command.flattened_size = 0;
+		status_t status = SendToServer(SERVER_REGISTER_DORMANT_NODE, &command,
+			sizeof(command));
+		if (status != B_OK) {
+			ERROR("MediaAddonServer::_ScanAddOnFlavors: couldn't purge the "
+				"flavors of add-on %" B_PRId32 ": %s\n", addonID,
+				strerror(status));
+		}
 	}
 
 	// TODO: we currently pretend that all old flavors have been removed, this
@@ -850,6 +876,13 @@ MediaAddonServer::_ReleaseWithdrawnFlavors(AddOnInfo& info)
 void
 MediaAddonServer::_PutAddonIfPossible(AddOnInfo& info)
 {
+	// An add-on without any flavor can only become useful through hot
+	// plugging, as usb_webcam without a camera: it watches for its devices
+	// itself and announces them with BMediaAddOn::NotifyFlavorChange(),
+	// which it cannot do once it is unloaded, so a camera plugged in later
+	// was never seen. Keep such an add-on loaded.
+	if (info.addon && info.addon->CountFlavors() == 0)
+		return;
 	if (info.addon && info.active_flavors.empty()) {
 		gDormantNodeManager->PutAddOn(info.id);
 		info.addon = NULL;
@@ -969,7 +1002,12 @@ MediaAddonServer::_AddOnRemoved(ino_t fileNode)
 		oldFlavorCount = info.flavor_count;
 
 		_DestroyInstantiatedFlavors(info);
-		_PutAddonIfPossible(info);
+		// Not _PutAddonIfPossible(): it keeps an add-on without flavors
+		// loaded, and this one is gone.
+		if (info.addon != NULL && info.active_flavors.empty()) {
+			gDormantNodeManager->PutAddOn(info.id);
+			info.addon = NULL;
+		}
 
 		if (info.addon) {
 			ERROR("MediaAddonServer::_AddOnRemoved: couldn't unload addon "

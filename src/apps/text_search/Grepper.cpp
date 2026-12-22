@@ -193,6 +193,8 @@ Grepper::_WriterThread()
 		write(fXargsInput, fileName, strlen(fileName));
 		write(fXargsInput, "\0", 1);
 		count++;
+		if (fIterator->NotifyNegatives())
+			fUpdatedFiles.insert(fileName);
 
 		now = system_time();
 		// to avoid message flood,
@@ -245,6 +247,9 @@ Grepper::_RunnerThread()
 	argv[argc++] = "grep";
 	argv[argc++] = "-n"; // need matching line(s) number(s)
 	argv[argc++] = "-H"; // need filename prefix
+	// Several grep processes write to the same pipe: have each write whole
+	// lines, or their output gets cut and mixed at their buffer boundaries.
+	argv[argc++] = "--line-buffered";
 	if (fTextOnly) {
 		// assume all files are already checked as text files by Files Iterator
 		// so don't let grep consider any of them as binary file
@@ -372,6 +377,7 @@ Grepper::_RunnerThread()
 	char fileName[B_PATH_NAME_LENGTH];
 	char currentFileName[B_PATH_NAME_LENGTH];
 	currentFileName[0] = '\0';
+	std::set<std::string> matchedFiles;
 	char line[B_PATH_NAME_LENGTH * 2];
 	char lineScanFormat[32];
 	snprintf(lineScanFormat, sizeof(lineScanFormat), "%%%" B_PRIuSIZE "[^\n:]:%%d:%%n",
@@ -420,6 +426,7 @@ Grepper::_RunnerThread()
 
 						strncpy(currentFileName, fileName,
 							sizeof(currentFileName));
+						matchedFiles.insert(fileName);
 
 						message.MakeEmpty();
 						message.what = MSG_REPORT_RESULT;
@@ -475,10 +482,30 @@ Grepper::_RunnerThread()
 	close(out);
 	close(err);
 
+	bool canceled = fMustQuit;
 	fMustQuit = true;
 	int32 exitValue;
 	wait_for_thread(xargsThread, &exitValue);
 	wait_for_thread(writerThread, &exitValue);
+
+	if (!canceled) {
+		// During an update, a changed file that grep found nothing in no
+		// longer matches: report it without text, as a removed one.
+		std::set<std::string>::const_iterator it = fUpdatedFiles.begin();
+		for (; it != fUpdatedFiles.end(); it++) {
+			if (matchedFiles.find(*it) != matchedFiles.end())
+				continue;
+			BEntry entry(it->c_str());
+			entry_ref ref;
+			entry.GetRef(&ref);
+			message.MakeEmpty();
+			message.what = MSG_REPORT_RESULT;
+			message.AddString("filename", it->c_str());
+			message.AddRef("ref", &ref);
+			fTarget.SendMessage(&message);
+		}
+	}
+	fUpdatedFiles.clear();
 
 	message.MakeEmpty();
 	message.what = MSG_SEARCH_FINISHED;

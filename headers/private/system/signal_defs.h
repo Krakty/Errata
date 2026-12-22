@@ -28,6 +28,9 @@
 #define SIGNAL_FLAG_SEND_TO_THREAD			(0x20000)
 	// interpret the the given ID as a thread_id rather than a team_id (syscall
 	// use only)
+#define SIGNAL_FLAG_ASYNC_IO				(0x40000)
+	// the signal reports the completion of asynchronous I/O: its si_code is
+	// SI_ASYNCIO (syscall use only)
 
 // additional sigaction::sa_flags flag
 #define SA_BEOS_COMPATIBLE_HANDLER		0x80000000

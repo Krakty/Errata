@@ -85,7 +85,9 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	fCompressed(false),
 	fJPEGTranslatorChecked(false),
 	fHasJPEGTranslator(false),
-	fJPEGTranslator(0)
+	fJPEGTranslator(0),
+	fCameraTerminalID(0),
+	fHasAutoExposurePriority(false)
 {
 	fDeframer = new UVCDeframer(this);
 	SetDataInput(fDeframer);
@@ -447,6 +449,9 @@ UVCCamDevice::_ParseVideoControl(const usbvc_class_descriptor* _descriptor,
 					desc->objective_focal_length_max);
 				printf("\tOcularFocalLength %d\n", desc->ocular_focal_length);
 				printf("\tControlSize %d\n", desc->control_size);
+				fCameraTerminalID = descriptor->terminalID;
+				fHasAutoExposurePriority = desc->control_size > 0
+					&& desc->_controls._control_a.auto_exposure_priority;
 			}
 			break;
 		}
@@ -575,7 +580,31 @@ UVCCamDevice::StartTransfer()
 {
 	if (_ProbeCommitFormat() != B_OK || _SelectBestAlternate() != B_OK)
 		return B_ERROR;
+	_KeepFrameRate();
 	return CamDevice::StartTransfer();
+}
+
+
+/*!	With auto-exposure priority on, a camera may lower its frame rate to
+	expose longer in dim light: a Logitech C920 then sends 15 instead of 30
+	frames per second. The control keeps its value across connections and
+	applications, so it is turned off here, and the camera keeps the frame
+	rate that was committed, which the producer announced. As on Linux, where
+	the device default (off) applies unless an application changes it.
+*/
+void
+UVCCamDevice::_KeepFrameRate()
+{
+	if (!fHasAutoExposurePriority || fDevice == NULL)
+		return;
+	uint8 priority = 0;
+	if (fDevice->ControlTransfer(USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT,
+			USB_VIDEO_RC_SET_CUR, USB_VIDEO_CT_AE_PRIORITY_CONTROL << 8,
+			(fCameraTerminalID << 8) | fControlIndex, sizeof(priority),
+			&priority) != sizeof(priority)) {
+		fprintf(stderr, "UVCCamDevice: cannot turn auto-exposure priority "
+			"off\n");
+	}
 }
 
 
@@ -607,9 +636,9 @@ find_frame(const BList& frames, uint32 width, uint32 height)
 // from the first parameter id). Its values are width << 16 | height.
 static const int32 kResolutionParameter = 32;
 
-// The time between the frames the producer sends, in the 100 ns units of
-// UVC: 5 frames per second (FIELD_RATE in Producer.cpp).
-static const uint32 kProducerFrameInterval = 2000000;
+// Uncompressed frames are taken when the camera sends them at least this
+// often, in the 100 ns units of UVC: 15 frames per second.
+static const uint32 kSmoothFrameInterval = 666667;
 
 
 static int32
@@ -742,13 +771,14 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 	if (_CanDecodeMJPEG())
 		mjpeg = find_frame(fMJPEGFrames, width, height);
 
-	// Uncompressed frames need no decoding: they are taken unless the camera
-	// sends this size as MJPEG only, or as uncompressed frames too slowly for
-	// the producer, which sends at most kProducerFrameInterval apart. A
-	// faster MJPEG stream gives it nothing more.
+	// Uncompressed frames need no decoding, and survive a lost payload
+	// better: they are taken unless the camera sends this size as MJPEG
+	// only, or sends the uncompressed frames less often than
+	// kSmoothFrameInterval and the MJPEG frames more often. The producer
+	// sends the frames at the rate of the camera (FrameRate()).
 	const usb_video_frame_descriptor* descriptor = uncompressed;
 	if (mjpeg != NULL && (uncompressed == NULL
-			|| (uncompressed->default_frame_interval > kProducerFrameInterval
+			|| (uncompressed->default_frame_interval > kSmoothFrameInterval
 				&& mjpeg->default_frame_interval
 					< uncompressed->default_frame_interval))) {
 		descriptor = mjpeg;
@@ -767,6 +797,18 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 	fFrameInterval = descriptor->default_frame_interval;
 	SetVideoFrame(BRect(0, 0, width - 1, height - 1));
 	return B_OK;
+}
+
+
+/*!	The frame rate of the frame size, and format, that AcceptVideoFrame()
+	selected last.
+*/
+float
+UVCCamDevice::FrameRate() const
+{
+	if (fFrameInterval == 0)
+		return CamDevice::FrameRate();
+	return 10000000.f / fFrameInterval;
 }
 
 

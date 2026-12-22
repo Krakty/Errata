@@ -2,9 +2,19 @@ SubDir HAIKU_TOP src tests servers app ;
 
 UsePrivateHeaders app graphics input interface shared storage ;
 
+SimpleTest headless_app_server_cpu_test :
+	headless_app_server_cpu_test.cpp
+	: root
+	;
+
 SimpleTest app_server_debug :
 	app_server_debug.cpp
 	: be
+;
+
+SimpleTest port_exhaustion_window_test :
+	port_exhaustion_window_test.cpp
+	: be [ TargetLibsupc++ ]
 ;
 
 SetSubDirSupportedPlatforms libbe_test ;
@@ -261,6 +271,7 @@ SubInclude HAIKU_TOP src tests servers app find_view ;
 SubInclude HAIKU_TOP src tests servers app following ;
 SubInclude HAIKU_TOP src tests servers app font_spacing ;
 SubInclude HAIKU_TOP src tests servers app gradients ;
+SubInclude HAIKU_TOP src tests servers app hidden_floating_redraw ;
 SubInclude HAIKU_TOP src tests servers app hide_and_show ;
 SubInclude HAIKU_TOP src tests servers app idle_test ;
 SubInclude HAIKU_TOP src tests servers app inverse_clipping ;

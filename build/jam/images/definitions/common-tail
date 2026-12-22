@@ -64,6 +64,12 @@ AddUserToHaikuImage $(HAIKU_ROOT_USER_NAME:E=baron) : 0 : 0 : /boot/home
 AddGroupToHaikuImage root : 0 : ;
 AddGroupToHaikuImage users : 100 : ;
 
+# the unprivileged user and group of other systems, which programs (and
+# their test suites) drop their privileges to
+AddUserToHaikuImage nobody : 65534 : 65534 : / : /bin/false
+	: "Unprivileged user" ;
+AddGroupToHaikuImage nogroup : 65534 : ;
+
 
 #pragma mark - Host Name
 

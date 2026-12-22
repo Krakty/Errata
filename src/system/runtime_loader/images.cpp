@@ -10,6 +10,7 @@
 
 #include "images.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,18 @@ bool gInvalidImageIDs;
 static image_queue_t sLoadedImages = {0, 0};
 static image_queue_t sDisposableImages = {0, 0};
 static uint32 sLoadedImageCount = 0;
+static uint32 sLoadSequence = 0;
+
+// The bind lock keeps the loaded image list, the needed lists and the
+// RTLD_GLOBAL flags stable for the lazy PLT resolver, which does not take the
+// runtime loader lock: that lock is held while initializers run, and an
+// initializer may wait for a thread that calls a not yet bound function.
+// Readers only wait for an active writer; writers (already serialized by the
+// runtime loader lock) wait until there are no readers. Writers block all
+// signals, so that a signal handler binding a function cannot deadlock on its
+// own thread's write lock. -1 = write locked, otherwise the reader count.
+static int32 sBindLockState = 0;
+static sigset_t sBindLockSavedSignals;
 
 
 //! Remaps the image ID of \a image after fork.
@@ -597,16 +610,83 @@ count_loaded_images()
 void
 enqueue_loaded_image(image_t* image)
 {
+	bind_lock_write_lock();
+	image->load_sequence = ++sLoadSequence;
 	enqueue_image(&sLoadedImages, image);
 	sLoadedImageCount++;
+	bind_lock_write_unlock();
 }
 
 
 void
 dequeue_loaded_image(image_t* image)
 {
+	bind_lock_write_lock();
 	dequeue_image(&sLoadedImages, image);
 	sLoadedImageCount--;
+	bind_lock_write_unlock();
+}
+
+
+uint32
+current_load_sequence()
+{
+	return sLoadSequence;
+}
+
+
+void
+bind_lock_read_lock()
+{
+	while (true) {
+		int32 state = atomic_get(&sBindLockState);
+		if (state >= 0) {
+			if (atomic_test_and_set(&sBindLockState, state + 1, state)
+					== state) {
+				return;
+			}
+			continue;
+		}
+		_kern_thread_yield();
+	}
+}
+
+
+void
+bind_lock_read_unlock()
+{
+	atomic_add(&sBindLockState, -1);
+}
+
+
+void
+bind_lock_write_lock()
+{
+	sigset_t allSignals = ~(sigset_t)0;
+	sigset_t savedSignals;
+	_kern_set_signal_mask(SIG_BLOCK, &allSignals, &savedSignals);
+
+	while (atomic_test_and_set(&sBindLockState, -1, 0) != 0)
+		_kern_thread_yield();
+
+	sBindLockSavedSignals = savedSignals;
+}
+
+
+void
+bind_lock_write_unlock()
+{
+	sigset_t savedSignals = sBindLockSavedSignals;
+	atomic_set(&sBindLockState, 0);
+	_kern_set_signal_mask(SIG_SETMASK, &savedSignals, NULL);
+}
+
+
+//! Resets the bind lock in a child after fork().
+void
+bind_lock_reinit()
+{
+	sBindLockState = 0;
 }
 
 

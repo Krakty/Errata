@@ -27,11 +27,13 @@ AbstractProcess::AbstractProcess()
 	fDurationSeconds(0.0),
 	fLastProgressUpdate(0)
 {
+	fStateChanged = create_sem(0, "process state changed");
 }
 
 
 AbstractProcess::~AbstractProcess()
 {
+	delete_sem(fStateChanged);
 }
 
 
@@ -63,7 +65,7 @@ AbstractProcess::Run()
 			return B_CANCELED;
 		}
 
-		fProcessState = PROCESS_RUNNING;
+		_SetProcessState(PROCESS_RUNNING);
 		listener = fListener;
 	}
 
@@ -79,8 +81,8 @@ AbstractProcess::Run()
 
 	{
 		AutoLocker<BLocker> locker(&fLock);
-		fProcessState = PROCESS_COMPLETE;
 		fErrorStatus = runResult;
+		_SetProcessState(PROCESS_COMPLETE);
 	}
 
 	// this process may be part of a larger bulk-load process and
@@ -131,7 +133,7 @@ AbstractProcess::Stop()
 
 			if (fProcessState == PROCESS_INITIAL) {
 				listener = fListener;
-				fProcessState = PROCESS_COMPLETE;
+				_SetProcessState(PROCESS_COMPLETE);
 			}
 		}
 	}
@@ -169,6 +171,34 @@ float
 AbstractProcess::Progress()
 {
 	return kProgressIndeterminate;
+}
+
+
+/*!	Waits until the process is in one of the states in \a statesMask, or until
+	\a timeout (microseconds; 0 waits without limit) has passed. Each change of
+	state releases fStateChanged; the state is checked again after every wake,
+	so a release meant for another waiter does no harm.
+*/
+status_t
+AbstractProcess::WaitForProcessState(uint32 statesMask, bigtime_t timeout)
+{
+	bigtime_t deadline = timeout > 0 ? system_time() + timeout : B_INFINITE_TIMEOUT;
+	while ((ProcessState() & statesMask) == 0) {
+		status_t result = acquire_sem_etc(fStateChanged, 1, B_ABSOLUTE_TIMEOUT,
+			deadline);
+		if (result == B_TIMED_OUT || result == B_BAD_SEM_ID)
+			return (ProcessState() & statesMask) != 0 ? B_OK : result;
+	}
+	return B_OK;
+}
+
+
+/*!	Called with fLock held. */
+void
+AbstractProcess::_SetProcessState(process_state value)
+{
+	fProcessState = value;
+	release_sem_etc(fStateChanged, 1, B_DO_NOT_RESCHEDULE);
 }
 
 

@@ -1,0 +1,39 @@
+SubDir HAIKU_TOP src system libroot posix malloc mimalloc ;
+
+# mimalloc 2.5.5 (https://github.com/microsoft/mimalloc, MIT), with the
+# changes marked "RenkuOS" (MI_LIBROOT): the default heap in libroot's
+# TLS_MALLOC_SLOT, no thread-local variables, libroot's thread exit hook
+# instead of a pthread key, getentropy() and areas without the mmap() name
+# lookup. libroot_malloc.c builds it as one unit.
+
+UsePrivateHeaders libroot shared ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		local architecture = $(TARGET_PACKAGING_ARCH) ;
+
+		if $(TARGET_ARCH) = x86_64 {
+			UsePrivateSystemHeaders ;
+			SubDirSysHdrs [ FDirName $(SUBDIR) include ] ;
+			SubDirHdrs [ FDirName $(SUBDIR) src ] ;
+
+			local defines =
+				MI_LIBROOT=1
+				MI_TLS_SLOT=6
+					# TLS_MALLOC_SLOT, checked at compile time
+				MI_DEBUG=0
+				MI_SECURE=0
+				MI_STAT=0
+				MI_PRIM_HAS_PROCESS_ATTACH
+					# libroot's __init_heap() calls _mi_auto_process_init()
+				;
+			ObjectDefines libroot_malloc.c : $(defines) ;
+			ObjectCcFlags libroot_malloc.c : -std=gnu11 ;
+
+			MergeObject <$(architecture)>posix_malloc.o :
+				libroot_malloc.c
+				;
+		}
+	}
+}

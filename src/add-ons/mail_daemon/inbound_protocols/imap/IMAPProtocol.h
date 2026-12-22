@@ -61,6 +61,8 @@ private:
 			IMAPFolder*			_CreateFolder(const BString& mailbox,
 									const BString& separator);
 			IMAPFolder*			_FolderFor(ino_t directory);
+			void				_ShowDestinationError(const char* directory,
+									status_t error);
 			status_t			_EnqueueCheckMailboxes();
 
 protected:

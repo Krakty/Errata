@@ -79,6 +79,8 @@ public:
 								AddressPopUpMenu();
 	virtual						~AddressPopUpMenu();
 
+			void				Update();
+
 protected:
 	virtual	void				EntryCreated(QueryList& source,
 									const entry_ref& ref, ino_t node);
@@ -94,6 +96,9 @@ private:
 									bool addSeparator = false);
 			bool				_MatchesGroup(const Person& person,
 									const char* group);
+
+private:
+			bool				fNeedsRebuild;
 };
 
 
@@ -415,6 +420,8 @@ AddressTextControl::PopUpButton::MouseDown(BPoint where)
 	if (fPopUpMenu->Parent() != NULL)
 		return;
 
+	fPopUpMenu->Update();
+
 	float width;
 	fPopUpMenu->GetPreferredSize(&width, NULL);
 	fPopUpMenu->SetTargetForItems(Parent());
@@ -446,7 +453,8 @@ AddressTextControl::PopUpButton::Draw(BRect updateRect)
 
 AddressPopUpMenu::AddressPopUpMenu()
 	:
-	BPopUpMenu("", true)
+	BPopUpMenu("", true),
+	fNeedsRebuild(true)
 {
 	static_cast<TMailApp*>(be_app)->PeopleQueryList().AddListener(this);
 }
@@ -459,10 +467,29 @@ AddressPopUpMenu::~AddressPopUpMenu()
 
 
 void
+AddressPopUpMenu::Update()
+{
+	// The menu is only rebuilt when it is about to be shown: the people
+	// query reports every person on its own (AddListener() replays all of
+	// them), and rebuilding the whole menu for each of them made opening a
+	// Mail window take seconds to minutes with many people files.
+	QueryList& queryList = static_cast<TMailApp*>(be_app)->PeopleQueryList();
+	BAutolock locker(queryList);
+
+	if (!fNeedsRebuild)
+		return;
+
+	fNeedsRebuild = false;
+	_RebuildMenu();
+}
+
+
+void
 AddressPopUpMenu::EntryCreated(QueryList& source,
 	const entry_ref& ref, ino_t node)
 {
-	_RebuildMenu();
+	// called with the query list locked
+	fNeedsRebuild = true;
 }
 
 
@@ -470,7 +497,8 @@ void
 AddressPopUpMenu::EntryRemoved(QueryList& source,
 	const node_ref& nodeRef)
 {
-	_RebuildMenu();
+	// called with the query list locked
+	fNeedsRebuild = true;
 }
 
 

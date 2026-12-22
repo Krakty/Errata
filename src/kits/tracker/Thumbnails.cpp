@@ -354,7 +354,9 @@ GetThumbnailFromAttr(Model* model, BBitmap* icon, BSize size)
 	if (node->GetModificationTime(&modtime) == B_OK
 		&& node->ReadAttr(kAttrThumbnailCreationTime, B_TIME_TYPE, 0,
 			&thumbnailCreated, sizeof(int64_t)) == sizeof(int64_t)) {
-		if (thumbnailCreated > modtime) {
+		if (thumbnailCreated >= modtime) {
+			// both are in seconds: a thumbnail made in the second the file
+			// was written is still current
 			// file has not changed, try to return an existing thumbnail
 			attr_info attrInfo;
 			if (node->GetAttrInfo(kAttrThumbnail, &attrInfo) == B_OK) {

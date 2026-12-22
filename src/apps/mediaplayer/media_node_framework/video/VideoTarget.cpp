@@ -4,10 +4,13 @@
  */
 #include "VideoTarget.h"
 
+#include <OS.h>
+
 
 VideoTarget::VideoTarget()
 	: fBitmapLock(),
-	  fBitmap(NULL)
+	  fBitmap(NULL),
+	  fPresentedFrames(0)
 {
 }
 
@@ -46,3 +49,17 @@ VideoTarget::GetBitmap() const
 	return fBitmap;
 }
 
+
+
+int64
+VideoTarget::PresentedFrames() const
+{
+	return atomic_get64((int64*)&fPresentedFrames);
+}
+
+
+void
+VideoTarget::FramePresented()
+{
+	atomic_add64(&fPresentedFrames, 1);
+}

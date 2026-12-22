@@ -38,6 +38,7 @@ public:
 
 protected:
 	virtual	status_t			RunInternal();
+	virtual	status_t			StopInternal();
 
 private:
 			status_t			_TryFetchUserDetail(UserDetail& userDetail);
@@ -47,6 +48,7 @@ private:
 			Model*				fModel;
 			UserDetailVerifierListener*
 								fListener;
+			thread_id			fRunThread;
 };
 
 

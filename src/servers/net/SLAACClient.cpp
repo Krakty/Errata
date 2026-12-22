@@ -38,6 +38,9 @@
 static const int kMaxSolicits = 3;
 static const bigtime_t kSolicitInterval = 4000000;
 static const bigtime_t kRetryInterval = 60000000;
+// RFC 7559: without an answer, keep soliciting, each time after twice the
+// previous interval, up to MAX_RTR_SOLICITATION_INTERVAL.
+static const bigtime_t kMaxRetryInterval = 3600000000LL;
 static const uint8 kRdnsOption = 25;
 
 
@@ -811,6 +814,21 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 	if (bytes < (ssize_t)sizeof(struct nd_router_advert))
 		return B_BAD_VALUE;
 
+	const uint8* data = buffer;
+	ssize_t length = bytes;
+	bool haveHeader = length >= 40 && (data[0] >> 4) == 6;
+	if (haveHeader)
+		hopLimit = data[7];
+
+	// The raw socket gets every ICMPv6 message for this host (echo replies,
+	// errors, the solicitations of others), not only router advertisements:
+	// skip the others before checking them as one.
+	const uint8* message = haveHeader ? data + 40 : data;
+	ssize_t messageLength = haveHeader ? length - 40 : length;
+	if (messageLength < (ssize_t)sizeof(struct nd_router_advert)
+		|| message[0] != ND_ROUTER_ADVERT)
+		return B_BAD_VALUE;
+
 	// RFC 4861 section 6.1.2: a router advertisement comes from a link-local
 	// address with hop limit 255, so it cannot have been routed here.
 	if (!IN6_IS_ADDR_LINKLOCAL(&from.sin6_addr)) {
@@ -819,11 +837,6 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 		return B_BAD_VALUE;
 	}
 
-	const uint8* data = buffer;
-	ssize_t length = bytes;
-	bool haveHeader = length >= 40 && (data[0] >> 4) == 6;
-	if (haveHeader)
-		hopLimit = data[7];
 	if (hopLimit != 255) {
 		if (hopLimit >= 0) {
 			syslog(LOG_INFO, "slaac %s: RA ignored: hop limit %d\n", Device(),
@@ -1001,6 +1014,7 @@ SLAACClient::_Run()
 
 	int32 solicits = 0;
 	bigtime_t nextSolicit = 0;
+	bigtime_t retryInterval = kRetryInterval;
 	bool configured = false;
 
 	while (!_Stopped()) {
@@ -1012,8 +1026,10 @@ SLAACClient::_Run()
 			solicits++;
 			if (solicits < kMaxSolicits)
 				nextSolicit = now + kSolicitInterval;
-			else
-				nextSolicit = now + kRetryInterval;
+			else {
+				nextSolicit = now + retryInterval;
+				retryInterval = min_c(retryInterval * 2, kMaxRetryInterval);
+			}
 		}
 
 		fd_set readSet;

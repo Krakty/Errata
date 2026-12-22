@@ -19,6 +19,10 @@ SimpleTest block_cache_test :
 	block_cache_test.cpp
 	: libkernelland_emu.so [ TargetLibsupc++ ] ;
 
+SimpleTest file_map_regrow_test :
+	file_map_regrow_test.c
+;
+
 SimpleTest file_map_test :
 	file_map_test.cpp
 	file_map.cpp
@@ -31,3 +35,24 @@ SimpleTest pages_io_test :
 SimpleTest file_cache_busy_test :
 	file_cache_busy_test.cpp
 ;
+
+SimpleTest file_cache_read_scaling_test :
+	file_cache_read_scaling_test.cpp ;
+
+SimpleTest file_cache_busy_fault_test :
+	file_cache_busy_fault_test.cpp ;
+
+SimpleTest file_cache_read_race_test :
+	file_cache_read_race_test.cpp ;
+
+
+SimpleTest file_cache_unlink_dirty_test :
+	file_cache_unlink_dirty_test.cpp ;
+
+
+SimpleTest file_cache_signal_write_test :
+	file_cache_signal_write_test.cpp ;
+
+
+SimpleTest file_cache_fault_read_ahead_test :
+	file_cache_fault_read_ahead_test.cpp ;

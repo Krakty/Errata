@@ -237,7 +237,7 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	int32			state;			// protected by scheduler lock
 	struct cpu_ent	*cpu;			// protected by scheduler lock
 	struct cpu_ent	*previous_cpu;	// protected by scheduler lock
-	CPUSet			cpumask;
+	CPUSet			cpumask;		// protected by scheduler lock
 	int32			pinned_to_cpu;	// only accessed by this thread or in the
 									// scheduler, when thread is not running
 	spinlock		scheduler_lock;
@@ -317,6 +317,13 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	area_id			user_stack_area;	// protected by thread lock
 	addr_t			user_stack_base;	// protected by thread lock
 	size_t			user_stack_size;	// protected by thread lock
+	size_t			user_static_tls_size;
+		// room for static TLS right below user_local_storage, on the user
+		// stack or in user_tls_area; protected by thread lock
+	area_id			user_tls_area;
+		// the TLS slots and static TLS of a thread whose own stack is too
+		// small for them, or -1; protected by thread lock
+	addr_t			user_tls_area_top;	// protected by thread lock
 
 	addr_t			user_local_storage;
 		// usually allocated at the safe side of the stack
@@ -508,6 +515,14 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	size_t			user_data_size;
 	size_t			used_user_data;
 	struct free_user_thread* free_user_threads;
+
+	addr_t			static_tls_image;	// protected by fLock
+	size_t			static_tls_size;	// protected by fLock
+		// initial contents of the static TLS block of every new thread,
+		// copied below its TLS slots; set by the runtime loader
+	size_t			static_tls_reserve;	// protected by fLock
+		// room for static TLS every new thread gets, at least
+		// static_tls_size, so that libraries loaded later can still use it
 
 	void*			commpage_address;
 

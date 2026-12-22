@@ -46,6 +46,7 @@ All rights reserved.
 #include <Region.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <SpaceLayoutItem.h>
 #include <StringFormat.h>
 #include <SymLink.h>
 #include <Volume.h>
@@ -282,6 +283,12 @@ GeneralInfoView::GeneralInfoView(Model* model)
 			AddChild(fPreferredAppMenu);
 		}
 	}
+
+	// The info window's tabs share one height: let this tab grow with the
+	// window (when the attributes tab needs more room), keeping its contents
+	// at the top.
+	GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+	SetExplicitMaxSize(BSize(B_SIZE_UNSET, B_SIZE_UNLIMITED));
 }
 
 

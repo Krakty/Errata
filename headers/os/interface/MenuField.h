@@ -126,6 +126,7 @@ private:
 	static	void				InitMenu(BMenu* menu);
 
 			int32				_MenuTask();
+			bool				_LockLooperForMenuTask();
 	static	int32				_thread_entry(void *arg);
 
 			void				_UpdateFrame();

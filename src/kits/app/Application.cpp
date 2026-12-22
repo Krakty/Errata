@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <Alert.h>
@@ -570,6 +571,11 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 			guiFailed ? "could not connect to the app_server"
 				: "could not initialize the application",
 			strerror(fInitError));
+		if (guiFailed) {
+			// stderr of a service the launch_daemon started goes nowhere
+			syslog(LOG_ERR, "%s: cannot connect to the app_server: %s\n",
+				signature, strerror(fInitError));
+		}
 		exit(1);
 	}
 DBG(OUT("BApplication::InitData() done\n"));
@@ -763,6 +769,55 @@ BApplication::AboutRequested()
 }
 
 
+/*!	The registrar was restarted, and its roster is empty: find it, and
+	register this application (and its roster watchers) with it again.
+*/
+static void
+register_with_restarted_registrar(const char* signature, port_id port,
+	thread_id thread)
+{
+	BRoster::Private roster;
+	if (roster.IsWithoutRegistrar() || signature == NULL)
+		return;
+
+	roster.Reconnect();
+
+	entry_ref ref;
+	if (BPrivate::get_app_ref(&ref) != B_OK)
+		return;
+
+	uint32 appFlags = B_REG_DEFAULT_APP_FLAGS;
+	BFile file(&ref, B_READ_ONLY);
+	BAppFileInfo fileInfo;
+	if (fileInfo.SetTo(&file) == B_OK)
+		fileInfo.GetAppFlags(&appFlags);
+
+	status_t status = roster.AddApplication(signature, &ref, appFlags,
+		current_team(), thread, port, true, NULL, NULL);
+	if (status != B_OK && status != B_ALREADY_RUNNING) {
+		syslog(LOG_ERR, "%s: cannot register with the restarted registrar: "
+			"%s\n", signature, strerror(status));
+	}
+}
+
+
+/*!	Forwards a scripting message to \a looper. A looper whose message loop
+	never started (a window that was never shown, for example) would never
+	answer it, and the sender would wait forever, so such a looper is
+	refused instead.
+*/
+static status_t
+forward_scripting_message(BLooper* looper, BMessage* message)
+{
+	if (looper->Thread() < 0)
+		return B_NOT_ALLOWED;
+
+	message->PopSpecifier();
+	BMessenger(looper).SendMessage(message);
+	return B_OK;
+}
+
+
 BHandler*
 BApplication::ResolveSpecifier(BMessage* message, int32 index,
 	BMessage* specifier, int32 what, const char* property)
@@ -784,10 +839,9 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					index = CountWindows() - index;
 
 				BWindow* window = WindowAt(index);
-				if (window != NULL) {
-					message->PopSpecifier();
-					BMessenger(window).SendMessage(message);
-				} else
+				if (window != NULL)
+					err = forward_scripting_message(window, message);
+				else
 					err = B_BAD_INDEX;
 				break;
 			}
@@ -807,8 +861,7 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					}
 					if (window->Title() != NULL && !strcmp(window->Title(),
 							name)) {
-						message->PopSpecifier();
-						BMessenger(window).SendMessage(message);
+						err = forward_scripting_message(window, message);
 						break;
 					}
 				}
@@ -826,10 +879,9 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					index = CountLoopers() - index;
 
 				BLooper* looper = LooperAt(index);
-				if (looper != NULL) {
-					message->PopSpecifier();
-					BMessenger(looper).SendMessage(message);
-				} else
+				if (looper != NULL)
+					err = forward_scripting_message(looper, message);
+				else
 					err = B_BAD_INDEX;
 
 				break;
@@ -854,8 +906,7 @@ BApplication::ResolveSpecifier(BMessage* message, int32 index,
 					}
 					if (looper->Name() != NULL
 						&& strcmp(looper->Name(), name) == 0) {
-						message->PopSpecifier();
-						BMessenger(looper).SendMessage(message);
+						err = forward_scripting_message(looper, message);
 						break;
 					}
 				}
@@ -1065,6 +1116,10 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 	switch (message->what) {
 		case B_ARGV_RECEIVED:
 			_ArgvReceived(message);
+			break;
+
+		case B_REG_REGISTRAR_RESTARTED:
+			register_with_restarted_registrar(fAppName, fMsgPort, Thread());
 			break;
 
 		case B_REFS_RECEIVED:
@@ -1473,7 +1528,6 @@ BApplication::_ConnectToServer()
 		fServerLink->Read<team_id>(&serverTeam);
 	} else {
 		fServerLink->SetSenderPort(-1);
-		debugger("BApplication: couldn't obtain new app_server comm port");
 		return B_ERROR;
 	}
 	fServerLink->SetTargetTeam(serverTeam);
@@ -1507,8 +1561,15 @@ BApplication::_ReconnectToServer()
 	// the sender port belongs to the app_server
 	delete_port(fServerLink->ReceiverPort());
 
-	if (_ConnectToServer() != B_OK)
-		debugger("Can't reconnect to app server!");
+	status_t status = _ConnectToServer();
+	if (status != B_OK) {
+		// Log it instead of dropping into the debugger. Don't quit: the
+		// system servers (BServer) also get here when an app_server
+		// without a desktop starts, and they have to keep running.
+		syslog(LOG_ERR, "%s: cannot reconnect to the app_server: %s\n",
+			Name(), strerror(status));
+		return;
+	}
 
 	AutoLocker<BLooperList> listLock(gLooperList);
 	if (!listLock.IsLocked())

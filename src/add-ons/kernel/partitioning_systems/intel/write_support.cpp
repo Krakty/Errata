@@ -516,8 +516,16 @@ validate_create_child_partition(partition_data* partition, off_t* start,
 
 	if (nextSibling && (nextOffset < *start + *size))
 		*size = nextOffset - *start;
+
+	// moving the start past the previous sibling may have moved the end out
+	// of the parent partition
+	if (*start >= partition->offset + partition->size)
+		return false;
+	if (*start + *size > partition->offset + partition->size)
+		*size = partition->offset + partition->size - *start;
+
 	*size = sector_align(*size, partition->block_size);
-	if (*size == 0)
+	if (*size <= 0)
 		return false;
 
 	return true;

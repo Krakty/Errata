@@ -43,6 +43,7 @@ public:
 									{ return fVolume->VnodeToBlock(fID); }
 
 			rw_lock&			Lock() { return fLock; }
+			rw_lock&			GapLock() { return fGapLock; }
 			ReadLocker			ReadLock() { return ReadLocker(fLock); }
 			void				WriteLockInTransaction(Transaction& transaction);
 
@@ -151,7 +152,7 @@ public:
 			status_t			FillGapWithZeros(off_t oldSize, off_t newSize);
 
 			status_t			SetFileSize(Transaction& transaction,
-									off_t size);
+									off_t size, bool fillLater = false);
 			status_t			Append(Transaction& transaction, off_t bytes);
 			status_t			TrimPreallocation(Transaction& transaction);
 			bool				NeedsTrimming() const;

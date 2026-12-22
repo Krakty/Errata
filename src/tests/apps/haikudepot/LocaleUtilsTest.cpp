@@ -8,6 +8,8 @@
 #include <String.h>
 #include <string.h>
 
+#include <FormattingConventions.h>
+#include <Locale.h>
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
@@ -24,9 +26,30 @@ class LocaleUtilsTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestDeriveDefaultLanguageCodeOnly);
 	CPPUNIT_TEST(TestDeriveDefaultLanguageSystemDefaultMoreSpecific);
 	CPPUNIT_TEST(TestDeriveDefaultLanguageSystemDefaultLessSpecific);
+	CPPUNIT_TEST(TestFormatRatingUsesLocaleDecimalSeparator);
 	CPPUNIT_TEST_SUITE_END();
 
+private:
+	static BString _FormatRating(float rating, const char* conventionsID)
+	{
+		BFormattingConventions conventions(conventionsID);
+		BLocale locale;
+		locale.SetFormattingConventions(conventions);
+		return LocaleUtils::FormatRating(rating, &locale);
+	}
+
 public:
+	/*!	The average rating is shown with the decimal separator of the user's
+		formatting conventions (#16312), not always with a dot.
+	*/
+	void TestFormatRatingUsesLocaleDecimalSeparator()
+	{
+		CPPUNIT_ASSERT_EQUAL(BString("4,5"), _FormatRating(4.5f, "tr_TR"));
+		CPPUNIT_ASSERT_EQUAL(BString("3,0"), _FormatRating(3.0f, "de_DE"));
+		CPPUNIT_ASSERT_EQUAL(BString("4.5"), _FormatRating(4.5f, "en_US"));
+		CPPUNIT_ASSERT_EQUAL(BString("2.3"), _FormatRating(2.26f, "en_US"));
+	}
+
 	void TestDeriveDefaultLanguageSystemDefaultLessSpecific()
 	{
 		std::vector<LanguageRef> languages;

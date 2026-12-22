@@ -91,7 +91,8 @@ enum {
 	SHOW_DOWNLOAD_WINDOW			= 'sdwd',
 	SHOW_SETTINGS_WINDOW			= 'sswd',
 	SHOW_CONSOLE_WINDOW				= 'scwd',
-	SHOW_COOKIE_WINDOW				= 'skwd'
+	SHOW_COOKIE_WINDOW				= 'skwd',
+	RESTART_DOWNLOAD_URL			= 'rsdu'
 };
 
 
@@ -171,8 +172,11 @@ private:
 
 private:
 			void				_UpdateTitle(const BString &title);
+			BString				_PageTitle(const BString& title,
+									BWebView* view) const;
 			void				_UpdateTabGroupVisibility();
 			bool				_TabGroupShouldBeVisible() const;
+			bool				_IsShutDown() const;
 			void				_ShutdownTab(int32 index);
 			void				_TabChanged(int32 index);
 			void				_UpdateStopReloadButton(bool canStop);

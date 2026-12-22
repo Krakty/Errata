@@ -457,6 +457,10 @@ PaletteConverter::GrayColorForIndex(uint8 index) const
 
 static pthread_once_t sPaletteConverterInitOnce = PTHREAD_ONCE_INIT;
 static PaletteConverter	sPaletteConverter;
+static color_map		sSystemColorMap;
+	// A copy: system_colors() points into the application's app_server
+	// memory, which goes away with the BApplication, while the converter
+	// stays for the whole process.
 
 
 /*!	\brief Initialize the global instance of PaletteConverter using the system color palette.
@@ -479,7 +483,13 @@ PaletteConverter::InitializeDefault(bool useServer)
 /*static*/ void
 PaletteConverter::_InitializeDefaultAppServer()
 {
-	sPaletteConverter.SetTo(system_colors());
+	const color_map* colorMap = system_colors();
+	if (colorMap == NULL) {
+		sPaletteConverter.SetTo(kSystemPalette);
+		return;
+	}
+	sSystemColorMap = *colorMap;
+	sPaletteConverter.SetTo(&sSystemColorMap);
 }
 
 

@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,9 +14,32 @@
 #include <unistd.h>
 
 
+static void
+signal_handler(int signal, siginfo_t* info, void*)
+{
+	// POSIX wants SIGBUS for an access to a whole page past the end of the
+	// mapped file.
+	if (signal == SIGBUS && info->si_code == BUS_ADRERR) {
+		printf("PASS: SIGBUS\n");
+		_exit(0);
+	}
+	printf("FAIL: got signal %d (code %d) instead of SIGBUS\n", signal,
+		info->si_code);
+	_exit(1);
+}
+
+
 int
 main()
 {
+	setvbuf(stdout, NULL, _IONBF, 0);
+
+	struct sigaction action = {};
+	action.sa_sigaction = signal_handler;
+	action.sa_flags = SA_SIGINFO;
+	sigaction(SIGBUS, &action, NULL);
+	sigaction(SIGSEGV, &action, NULL);
+
 	const char* fileName = "/tmp/mmap-resize-test-file";
 
 	// create file
@@ -55,7 +79,6 @@ main()
 	printf("touching no longer mapped data (should fail with SIGBUS)...\n");
 	*(int*)address = 42;
 
-	printf("Shouldn't get here!!!\n");
-
-	return 0;
+	printf("FAIL: the access past the end of the file did not fault\n");
+	return 1;
 }

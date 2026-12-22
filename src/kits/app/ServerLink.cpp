@@ -17,6 +17,12 @@
 #include <string.h>
 #include <new>
 
+#include <Application.h>
+#include <OS.h>
+
+#include <ApplicationPrivate.h>
+#include <PortLink.h>
+
 #include <ServerProtocol.h>
 
 
@@ -41,6 +47,35 @@ ServerLink::SetTo(port_id sender, port_id receiver)
 }
 
 
+/*!	Whether the team that should answer on \a port still exists. A port
+	of a team that died is deleted with it, except for the port of the
+	app_server's ServerApp: the app_server hands that one over to the
+	application, so its owner is our own team. For that one, check the
+	app_server team of the application's link instead.
+*/
+static bool
+_PeerIsAlive(port_id port)
+{
+	port_info portInfo;
+	if (get_port_info(port, &portInfo) != B_OK)
+		return false;
+
+	thread_info threadInfo;
+	get_thread_info(find_thread(NULL), &threadInfo);
+	if (portInfo.team != threadInfo.team)
+		return true;
+
+	if (be_app == NULL)
+		return true;
+	team_id serverTeam = BApplication::Private::ServerLink()->TargetTeam();
+	if (serverTeam < 0 || serverTeam == threadInfo.team)
+		return true;
+
+	team_info teamInfo;
+	return get_team_info(serverTeam, &teamInfo) == B_OK;
+}
+
+
 status_t
 ServerLink::FlushWithReply(int32& code)
 {
@@ -48,7 +83,18 @@ ServerLink::FlushWithReply(int32& code)
 	if (status < B_OK)
 		return status;
 
-	return GetNextMessage(code);
+	// Don't wait forever: if the other side dies before it replies (the
+	// app_server crashing, for example), the reply never comes. Check once
+	// a second that it is still there.
+	port_id senderPort = SenderPort();
+	while (true) {
+		status = GetNextMessage(code, 1000000);
+		if (status != B_TIMED_OUT && status != B_WOULD_BLOCK)
+			return status;
+
+		if (!_PeerIsAlive(senderPort))
+			return B_BAD_PORT_ID;
+	}
 }
 
 

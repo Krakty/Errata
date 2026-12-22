@@ -12,7 +12,6 @@
 #include <net_datalink.h>
 #include <net_stack.h>
 
-#include <condition_variable.h>
 #include <util/DoublyLinkedList.h>
 
 
@@ -20,8 +19,13 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	net_receive_func	func;
 	int32				type;
 	void*				cookie;
+	int32				calls;
+		// calls in progress; the receive threads make them without
+		// handler_lock
 	bool				removed;
-		// unregistered while it was running, the consumer thread deletes it
+		// unregistered during a call: no longer in the list
+	bool				awaited;
+		// and the unregistering thread waits to delete it
 };
 
 typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;
@@ -29,9 +33,17 @@ typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;
 typedef DoublyLinkedList<net_device_monitor,
 	DoublyLinkedListCLink<net_device_monitor> > DeviceMonitorList;
 
+struct device_reader {
+	struct net_device_interface* interface;
+	thread_id			thread;
+	uint32				index;
+};
+
+
 struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	struct net_device*	device;
-	thread_id			reader_thread;
+	device_reader*		readers;
+	uint32				reader_count;
 	uint32				up_count;
 		// a device can be brought up by more than one interface
 	int32				ref_count;
@@ -45,10 +57,8 @@ struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 	DeviceMonitorList	monitor_funcs;
 
 	DeviceHandlerList	receive_funcs;
+	rw_lock				handler_lock;
 	recursive_lock		receive_lock;
-		// not held while a handler is running
-	net_device_handler*	running_handler;
-	ConditionVariable	handler_done;
 
 	thread_id			consumer_thread;
 	net_fifo			receive_queue;

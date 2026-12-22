@@ -1,0 +1,22 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits app bapplication ;
+
+UsePrivateHeaders interface ;
+
+SimpleTest ScriptingUnstartedWindowTest
+	: ScriptingUnstartedWindowTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest NoAppServerExitTest
+	: NoAppServerExitTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest AppServerRestartClientTest
+	: AppServerRestartClientTest.cpp
+	: be [ TargetLibsupc++ ]
+;

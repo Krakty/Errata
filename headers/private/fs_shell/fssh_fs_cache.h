@@ -106,6 +106,9 @@ extern fssh_status_t	fssh_file_cache_disable(void *_cacheRef);
 extern bool				fssh_file_cache_is_enabled(void *_cacheRef);
 extern fssh_status_t	fssh_file_cache_set_size(void *_cacheRef,
 							fssh_off_t size);
+extern fssh_status_t	fssh_file_cache_set_size_unwritten(void *_cacheRef,
+							fssh_off_t size);
+extern void				fssh_file_cache_clear_unwritten(void *_cacheRef);
 extern fssh_status_t	fssh_file_cache_sync(void *_cache);
 
 extern fssh_status_t	fssh_file_cache_read(void *_cacheRef, void *cookie,

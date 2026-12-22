@@ -14,6 +14,7 @@
 
 #include <MidiRoster.h>
 #include <MidiConsumer.h>
+#include <Autolock.h>
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
@@ -22,6 +23,8 @@
 #include <Path.h>
 #include <PathFinder.h>
 
+#include <algorithm>
+#include <new>
 #include <string.h>
 #include <stdlib.h>
 
@@ -74,8 +77,9 @@ BSoftSynth::~BSoftSynth()
 	// a big deal, but the Midi Kit will complain (on stdout) that we 
 	// didn't release our endpoints.
 
-	delete[] fMonitor;
+	// Stop the sound player first: its thread writes into fMonitor.
 	Unload();
+	delete[] fMonitor;
 }
 
 
@@ -224,6 +228,7 @@ BSoftSynth::SetVolume(double volume)
 {
 	if (InitCheck())
 		if (volume >= 0.0) {
+			BAutolock _(fSynthLock);
 			fluid_synth_set_gain(fSynth, volume);
 		}
 }
@@ -232,6 +237,7 @@ BSoftSynth::SetVolume(double volume)
 double 
 BSoftSynth::Volume(void) const
 {
+	BAutolock _(fSynthLock);
 	return fluid_synth_get_gain(fSynth);
 }
 
@@ -275,6 +281,7 @@ status_t
 BSoftSynth::EnableReverb(bool enabled)
 {
 	fReverbEnabled = enabled;
+	BAutolock _(fSynthLock);
 	fluid_synth_set_reverb_on(fSynth, enabled);
 	return B_OK;
 }
@@ -297,6 +304,7 @@ BSoftSynth::SetReverb(reverb_mode mode)
 	if (fSynth) {
 		// We access the table using "mode - 1" because B_REVERB_NONE == 1
 		ReverbSettings *rvb = &gReverbSettings[mode - 1];
+		BAutolock _(fSynthLock);
 		fluid_synth_set_reverb(fSynth, rvb->room, rvb->damp, rvb->width,
 				rvb->level);
 	}
@@ -369,6 +377,7 @@ BSoftSynth::NoteOff(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		fluid_synth_noteoff(fSynth, channel - 1, note);	// velocity isn't used in FS
 	}
 }
@@ -380,6 +389,7 @@ BSoftSynth::NoteOn(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		fluid_synth_noteon(fSynth, channel - 1, note, velocity);
 	}
 }
@@ -391,6 +401,7 @@ BSoftSynth::KeyPressure(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// unavailable
 	}
 }
@@ -402,6 +413,7 @@ BSoftSynth::ControlChange(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		fluid_synth_cc(fSynth, channel - 1, controlNumber, controlValue);
 	}
 }
@@ -413,6 +425,7 @@ BSoftSynth::ProgramChange(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		fluid_synth_program_change(fSynth, channel - 1, programNumber);
 	}
 }
@@ -423,6 +436,7 @@ BSoftSynth::ChannelPressure(uchar channel, uchar pressure, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		//unavailable
 	}
 }
@@ -433,6 +447,7 @@ BSoftSynth::PitchBend(uchar channel, uchar lsb, uchar msb, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// fluid_synth only accepts an int
 		fluid_synth_pitch_bend(fSynth, channel - 1,
 			((uint32)(msb & 0x7f) << 7) | (lsb & 0x7f));
@@ -445,6 +460,7 @@ BSoftSynth::SystemExclusive(void* data, size_t length, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// unsupported
 	}
 }
@@ -456,6 +472,7 @@ BSoftSynth::SystemCommon(
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// unsupported
 	}
 }
@@ -466,6 +483,7 @@ BSoftSynth::SystemRealTime(uchar status, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// unsupported
 	}
 }
@@ -476,6 +494,7 @@ BSoftSynth::TempoChange(int32 beatsPerMinute, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 		// unsupported
 	}
 }
@@ -486,6 +505,7 @@ BSoftSynth::AllNotesOff(bool justChannel, uint32 time)
 {
 	if (InitCheck()) {
 		snooze_until(MAKE_BIGTIME(time), B_SYSTEM_TIMEBASE);
+		BAutolock _(fSynthLock);
 
 		// from BMidi::AllNotesOff
 		for (uchar channel = 1; channel <= 16; ++channel) {
@@ -553,6 +573,7 @@ BSoftSynth::_Done()
 		delete fSoundPlayer;
 		fSoundPlayer = NULL;
 	}
+	BAutolock _(fSynthLock);
 	if (fSynth) {
 		delete_fluid_synth(fSynth);
 		fSynth = NULL;
@@ -571,19 +592,24 @@ BSoftSynth::PlayBuffer(void* cookie, void* data, size_t size,
 	BSoftSynth* synth = (BSoftSynth*)cookie;
 
 	if (synth->fMonitorSize == 0) {
-		synth->fMonitor = (float*)new void*[size];
+		// Allocated once: BSynth::GetAudio() reads it from other threads
+		synth->fMonitor = new(std::nothrow) float[size / sizeof(float)];
+		if (synth->fMonitor == NULL)
+			return;
 		synth->fMonitorSize = size;
 		synth->fMonitorChans = format.channel_count;
 	}
 
 	// we use float samples
+	// fluidlite is not thread safe: the MIDI events come from other threads
+	BAutolock _(synth->fSynthLock);
 	if (synth->fSynth) {
 		fluid_synth_write_float(
 			synth->fSynth, size / sizeof(float) / format.channel_count,
 			data, 0, format.channel_count,
 			data, 1, format.channel_count);
 
-		memcpy(synth->fMonitor, data, size);
+		memcpy(synth->fMonitor, data, std::min(size, synth->fMonitorSize));
 	}
 }
 

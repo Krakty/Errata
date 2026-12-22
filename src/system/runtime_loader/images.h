@@ -29,8 +29,15 @@ enum {
 	RFLAG_REMAPPED				= 0x8000,
 
 	RFLAG_VISITED				= 0x10000,
-	RFLAG_USE_FOR_RESOLVING		= 0x20000
+	RFLAG_USE_FOR_RESOLVING		= 0x20000,
 		// temporarily set in the symbol resolution code
+	RFLAG_STATIC_TLS			= 0x40000,
+		// the image's TLS must be static (initial-exec, local-exec)
+	RFLAG_BIND_NOW				= 0x80000,
+		// the image asks for its PLT to be bound at load time
+		// (DT_BIND_NOW, DF_BIND_NOW, DF_1_NOW)
+	RFLAG_BIND_LAZILY			= 0x100000
+		// set while relocating: PLT entries may be bound on first call
 };
 
 
@@ -68,6 +75,14 @@ void		dequeue_disposable_image(image_t* image);
 image_t*	find_loaded_image_by_name(char const* name, uint32 typeMask);
 image_t*	find_loaded_image_by_id(image_id id, bool ignoreDisposable);
 image_t*	find_loaded_image_by_address(addr_t address);
+
+uint32		current_load_sequence();
+
+void		bind_lock_read_lock();
+void		bind_lock_read_unlock();
+void		bind_lock_write_lock();
+void		bind_lock_write_unlock();
+void		bind_lock_reinit();
 
 void		set_image_flags_recursively(image_t* image, uint32 flags);
 void		clear_image_flags_recursively(image_t* image, uint32 flags);

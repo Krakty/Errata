@@ -471,8 +471,12 @@ BMailAddOnSettings::Load(const BMessage& message)
 status_t
 BMailAddOnSettings::Save(BMessage& message)
 {
+	// An account without an inbound or outbound add-on has no path to
+	// save; BPath::Path() is NULL then.
 	BPath path(&fRef);
-	status_t status = message.AddString("add-on path", _RelativizePath(path));
+	status_t status = B_OK;
+	if (path.InitCheck() == B_OK)
+		status = message.AddString("add-on path", _RelativizePath(path));
 	if (status == B_OK)
 		status = message.AddMessage("settings", this);
 	if (status != B_OK)

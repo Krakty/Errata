@@ -112,6 +112,9 @@ public:
 	uint32					protection;
 	uint32					protection_max;
 	uint16					wiring;
+	uint8					fault_advice;
+		// MADV_NORMAL, MADV_SEQUENTIAL or MADV_RANDOM: how page faults on
+		// file pages read ahead; protected by the address space lock
 
 private:
 	uint16					memory_type;	// >> shifted by MEMORY_TYPE_SHIFT

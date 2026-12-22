@@ -1496,7 +1496,7 @@ BContainerWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kSelectMatchingEntries:
-			PoseView()->SelectMatchingEntries(message);
+			PoseView()->SelectMatchingEntriesWhenAdded(message);
 			break;
 
 		case kFindButton:
@@ -1517,7 +1517,18 @@ BContainerWindow::MessageReceived(BMessage* message)
 			if (message->FindRef("refs", &ref) != B_OK)
 				break;
 
-			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()) {
+			// A virtual directory (the parent of one of Deskbar's
+			// automatic folders, for example) has a window of its own and
+			// cannot be switched to in place: open it in a new window also
+			// in single window mode.
+			bool newWindow = !TrackerSettings().SingleWindowBrowse();
+			if (!newWindow) {
+				Model model(&ref, true);
+				newWindow = model.InitCheck() == B_OK
+					&& model.IsVirtualDirectory();
+			}
+
+			if (!PoseView()->IsFilePanel() && newWindow) {
 				message->what = B_REFS_RECEIVED;
 				const node_ref* nodeRef = TargetModel()->NodeRef();
 
@@ -2528,6 +2539,24 @@ BContainerWindow::ShowContextMenu(BPoint where, const entry_ref* ref)
 
 		// update the rest
 		UpdateMenu(fContextMenu, kPosePopUpContext, ref);
+
+		// Paste in the context menu of a folder pastes into that folder
+		BEntry folder(ref, true);
+		entry_ref folderRef;
+		bool intoFolder = folder.IsDirectory() && folder.GetRef(&folderRef) == B_OK;
+		int32 itemCount = fContextMenu->CountItems();
+		for (int32 index = 0; index < itemCount; index++) {
+			BMessage* itemMessage = fContextMenu->ItemAt(index)->Message();
+			if (itemMessage == NULL
+				|| (itemMessage->what != B_PASTE
+					&& itemMessage->what != kPasteLinksFromClipboard)) {
+				continue;
+			}
+
+			itemMessage->RemoveName("refs");
+			if (intoFolder)
+				itemMessage->AddRef("refs", &folderRef);
+		}
 	} else if (fWindowContextMenu != NULL) {
 		// clicked on a window, show window context menu
 		fContextMenu = fWindowContextMenu;

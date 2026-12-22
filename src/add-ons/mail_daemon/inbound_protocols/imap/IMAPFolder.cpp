@@ -8,6 +8,7 @@
 
 #include <set>
 
+#include <Autolock.h>
 #include <ByteOrder.h>
 #include <Debug.h>
 #include <Directory.h>
@@ -28,6 +29,21 @@ static const char* kLastUIDAttribute = "IMAP:lastuid";
 static const char* kStateAttribute = "IMAP:state";
 static const char* kFlagsAttribute = "IMAP:flags";
 static const char* kUIDAttribute = "MAIL:unique_id";
+
+
+// With IMAP_FOLDER_CHECK_LOCKING, every change of the folder maps checks that
+// its thread holds the folder lock, and stops in the debugger if not.
+#ifndef IMAP_FOLDER_CHECK_LOCKING
+#	if DEBUG
+#		define IMAP_FOLDER_CHECK_LOCKING 1
+#	else
+#		define IMAP_FOLDER_CHECK_LOCKING 0
+#	endif
+#endif
+#ifndef IMAP_FOLDER_LOCK_VIOLATION
+#	define IMAP_FOLDER_LOCK_VIOLATION(function) \
+		debugger("IMAPFolder: folder maps changed without the folder lock")
+#endif
 
 
 class TemporaryFile : public BFile {
@@ -94,22 +110,25 @@ IMAPFolder::IMAPFolder(IMAPProtocol& protocol, const BString& mailboxName,
 	fUIDValidity(UINT32_MAX),
 	fLastUID(0),
 	fListener(NULL),
+	fLock("imap folder lock"),
+	fReadFolderStateThread(-1),
 	fFolderStateInitialized(false),
 	fQuitFolderState(false)
 {
-	mutex_init(&fLock, "imap folder lock");
 	mutex_init(&fFolderStateLock, "imap folder state lock");
 }
 
 
 IMAPFolder::~IMAPFolder()
 {
-	MutexLocker locker(fLock);
-	if (!fFolderStateInitialized && fListener != NULL) {
-		fQuitFolderState = true;
-		locker.Unlock();
+	// Stop the folder state thread if it still runs, and wait for it, also
+	// when the folder has no listener anymore.
+	BAutolock locker(fLock);
+	fQuitFolderState = true;
+	locker.Unlock();
+
+	if (fReadFolderStateThread >= 0)
 		wait_for_thread(fReadFolderStateThread, NULL);
-	}
 }
 
 
@@ -156,11 +175,12 @@ IMAPFolder::Init()
 		if (bytesRead != info.size)
 			return B_BAD_DATA;
 
+		BAutolock locker(fLock);
 		for (size_t i = 0; i < info.size / sizeof(entry); i++) {
 			uint32 uid = B_BENDIAN_TO_HOST_INT32(entries[i].uid);
 			uint32 flags = B_BENDIAN_TO_HOST_INT32(entries[i].flags);
 
-			fFlagsMap.insert(std::make_pair(uid, flags));
+			_AddMessageFlags(uid, flags);
 		}
 	}
 
@@ -171,13 +191,17 @@ IMAPFolder::Init()
 void
 IMAPFolder::SetListener(FolderListener* listener)
 {
-	ASSERT(fListener == NULL);
+	ASSERT(fListener == NULL || listener == NULL);
 
 	fListener = listener;
 
-	// Initialize current state from actual folder
-	// TODO: this should be done in another thread
-	_InitializeFolderState();
+	// Initialize the current state from the actual folder, once: afterwards,
+	// the connection worker keeps it up to date. The worker resets and sets
+	// the listener again whenever it redistributes its mailboxes, and goes on
+	// storing and deleting messages; reading the folder again then added
+	// entries for files it had just deleted.
+	if (fReadFolderStateThread < 0)
+		_InitializeFolderState();
 }
 
 
@@ -198,7 +222,7 @@ IMAPFolder::SetUIDValidity(uint32 uidValidity)
 status_t
 IMAPFolder::GetMessageEntryRef(uint32 uid, entry_ref& ref)
 {
-	MutexLocker locker(fLock);
+	BAutolock locker(fLock);
 	return _GetMessageEntryRef(uid, ref);
 }
 
@@ -222,7 +246,7 @@ IMAPFolder::GetMessageUID(const entry_ref& ref, uint32& uid) const
 uint32
 IMAPFolder::MessageFlags(uint32 uid)
 {
-	MutexLocker locker(fLock);
+	BAutolock locker(fLock);
 	UIDToFlagsMap::const_iterator found = fFlagsMap.find(uid);
 	if (found == fFlagsMap.end())
 		return 0;
@@ -286,9 +310,18 @@ IMAPFolder::SyncMessageFlags(uint32 uid, uint32 mailboxFlags)
 		// Update mail message attributes
 		BMessage attributes;
 		_IMAPToMailFlags(nextFlags, attributes);
+		if (_HasCustomStatus(node)) {
+			// A status of the user's own, like "Later", has no IMAP flag:
+			// leave it alone.
+			attributes.RemoveName(B_MAIL_ATTR_STATUS);
+		}
 		node << attributes;
-
-		fFlagsMap[uid] = nextFlags;
+	}
+	if (nextFlags != previousFlags) {
+		// The next synchronization compares against these flags; when they
+		// were stale, it took a local change for a conflict and undid it.
+		BAutolock locker(fLock);
+		_SetMessageFlags(uid, nextFlags);
 	}
 	if (mailboxFlags != nextFlags) {
 		// Update server flags
@@ -311,7 +344,7 @@ IMAPFolder::MessageEntriesFetched()
 
 	// Delete all local messages that are no longer found on the server
 
-	MutexLocker locker(fLock);
+	BAutolock locker(fLock);
 	UIDSet deleteUIDs;
 	UIDToRefMap::const_iterator iterator = fRefMap.begin();
 	for (; iterator != fRefMap.end(); iterator++) {
@@ -368,8 +401,14 @@ IMAPFolder::MessageStored(entry_ref& ref, BFile& file, uint32 fetchFlags,
 {
 	_WriteUniqueIDValidity(file);
 	_WriteUniqueID(file, uid);
-	if ((fetchFlags & IMAP::kFetchFlags) != 0)
+	if ((fetchFlags & IMAP::kFetchFlags) != 0) {
 		_WriteFlags(file, flags);
+
+		// SyncMessageFlags() compares against these flags; without them, the
+		// next check took every local change for a change on the server.
+		BAutolock locker(fLock);
+		_SetMessageFlags(uid, flags);
+	}
 
 	BMessage attributes;
 	_IMAPToMailFlags(flags, attributes);
@@ -377,7 +416,9 @@ IMAPFolder::MessageStored(entry_ref& ref, BFile& file, uint32 fetchFlags,
 	fProtocol.MessageStored(*this, ref, file, fetchFlags, attributes);
 	file.Unset();
 
-	fRefMap.insert(std::make_pair(uid, ref));
+	BAutolock locker(fLock);
+	_AddMessageRef(uid, ref);
+	locker.Unlock();
 
 	if (uid > fLastUID) {
 		// Update last known UID
@@ -400,27 +441,15 @@ void
 IMAPFolder::RegisterPendingBodies(IMAP::MessageUIDList& uids,
 	const BMessenger* replyTo)
 {
-	MutexLocker locker(fLock);
-
-	MessengerList messengers;
-	if (replyTo != NULL)
-		messengers.push_back(*replyTo);
+	BAutolock locker(fLock);
 
 	IMAP::MessageUIDList::const_iterator iterator = uids.begin();
 	for (; iterator != uids.end(); iterator++) {
 		if (replyTo != NULL) {
 			fPendingBodies[*iterator].push_back(*replyTo);
 		} else {
-			// Note: GCC 13 or later warns about the unused result of the statement below.
-			//       This code should be reviewed as part of #18478.
-			#if __GNUC__ >= 13
-			#  pragma GCC diagnostic push
-			#  pragma GCC diagnostic warning "-Wunused-result"
-			#endif
-			fPendingBodies[*iterator].begin();
-			#if __GNUC__ >= 13
-			#  pragma GCC diagnostic pop
-			#endif
+			// Pending without anyone to notify: only creates the entry
+			fPendingBodies[*iterator];
 		}
 	}
 }
@@ -538,12 +567,12 @@ IMAPFolder::_ReadFolderState()
 		uint32 uid = _ReadUniqueID(node);
 		uint32 flags = _ReadFlags(node);
 
-		MutexLocker locker(fLock);
+		BAutolock locker(fLock);
 		if (fQuitFolderState)
 			return;
 
-		fRefMap.insert(std::make_pair(uid, ref));
-		fFlagsMap.insert(std::make_pair(uid, flags));
+		_AddMessageRef(uid, ref);
+		_AddMessageFlags(uid, flags);
 
 //		// TODO: make sure a listener exists at this point!
 //		std::set<uint32>::iterator found = lastUIDs.find(uid);
@@ -594,7 +623,7 @@ IMAPFolder::_Token(uint32 uid) const
 void
 IMAPFolder::_NotifyStoredBody(const entry_ref& ref, uint32 uid, status_t status)
 {
-	MutexLocker locker(fLock);
+	BAutolock locker(fLock);
 	MessengerMap::iterator found = fPendingBodies.find(uid);
 	if (found != fPendingBodies.end()) {
 		MessengerList messengers = found->second;
@@ -623,16 +652,70 @@ IMAPFolder::_GetMessageEntryRef(uint32 uid, entry_ref& ref) const
 status_t
 IMAPFolder::_DeleteLocalMessage(uint32 uid)
 {
+	BAutolock locker(fLock);
 	entry_ref ref;
-	status_t status = GetMessageEntryRef(uid, ref);
+	status_t status = _GetMessageEntryRef(uid, ref);
 	if (status != B_OK)
 		return status;
 
-	fRefMap.erase(uid);
-	fFlagsMap.erase(uid);
+	_RemoveMessage(uid);
+	locker.Unlock();
 
 	BEntry entry(&ref);
 	return entry.Remove();
+}
+
+
+/*!	The folder maps are changed by the connection worker (messages stored and
+	deleted), and by the folder state thread (messages found on disk), and
+	read by the mail_daemon looper. The following methods are the only ones
+	to change them, and the caller must hold fLock.
+*/
+void
+IMAPFolder::_AddMessageRef(uint32 uid, const entry_ref& ref)
+{
+	_AssertLocked(__func__);
+	fRefMap.insert(std::make_pair(uid, ref));
+}
+
+
+void
+IMAPFolder::_AddMessageFlags(uint32 uid, uint32 flags)
+{
+	_AssertLocked(__func__);
+	fFlagsMap.insert(std::make_pair(uid, flags));
+}
+
+
+void
+IMAPFolder::_SetMessageFlags(uint32 uid, uint32 flags)
+{
+	_AssertLocked(__func__);
+	fFlagsMap[uid] = flags;
+}
+
+
+void
+IMAPFolder::_RemoveMessage(uint32 uid)
+{
+	_AssertLocked(__func__);
+	fRefMap.erase(uid);
+	fFlagsMap.erase(uid);
+}
+
+
+void
+IMAPFolder::_AssertLocked(const char* function) const
+{
+#if IMAP_FOLDER_CHECK_LOCKING
+	if (!fLock.IsLocked()) {
+		debug_printf("IMAP: %s() changed the maps of folder %s without the "
+			"folder lock\n", function, fMailboxName.String());
+		IMAP_FOLDER_LOCK_VIOLATION(function);
+	}
+#else
+	(void)function;
+#endif
 }
 
 
@@ -646,6 +729,24 @@ IMAPFolder::_IMAPToMailFlags(uint32 flags, BMessage& attributes)
 		attributes.AddString(B_MAIL_ATTR_STATUS, "Starred");
 	else if ((flags & IMAP::kSeen) != 0)
 		attributes.AddString(B_MAIL_ATTR_STATUS, "Read");
+	else
+		attributes.AddString(B_MAIL_ATTR_STATUS, "New");
+}
+
+
+/*!	Returns whether the status of the message at \a node is one the user
+	chose (like "Later"), rather than one that follows from IMAP flags.
+*/
+bool
+IMAPFolder::_HasCustomStatus(BNode& node)
+{
+	BString mailStatus;
+	if (node.ReadAttrString(B_MAIL_ATTR_STATUS, &mailStatus) != B_OK)
+		return false;
+
+	return mailStatus != "" && mailStatus != "New" && mailStatus != "Seen"
+		&& mailStatus != "Read" && mailStatus != "Answered"
+		&& mailStatus != "Replied" && mailStatus != "Starred";
 }
 
 
@@ -660,12 +761,15 @@ IMAPFolder::_MailToIMAPFlags(BNode& node, uint32& flags)
 	flags &= ~(IMAP::kAnswered | IMAP::kSeen);
 
 	// TODO: add some utility function for this in libmail.so
-	if (mailStatus == "Answered")
+	if (mailStatus == "Answered" || mailStatus == "Replied")
 		flags |= IMAP::kAnswered | IMAP::kSeen;
-	else if (mailStatus == "Read")
-		flags |= IMAP::kSeen;
 	else if (mailStatus == "Starred")
 		flags |= IMAP::kFlagged | IMAP::kSeen;
+	else if (mailStatus != "New" && mailStatus != "Seen") {
+		// "Read", and any status of the user's own like "Later": the user
+		// has read the message.
+		flags |= IMAP::kSeen;
+	}
 
 	return B_OK;
 }

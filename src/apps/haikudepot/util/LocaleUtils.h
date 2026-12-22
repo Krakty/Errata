@@ -14,6 +14,7 @@
 
 
 class BCollator;
+class BLocale;
 
 
 class LocaleUtils {
@@ -25,6 +26,9 @@ public:
 	static	BString			TimestampToDateString(uint64 millis);
 
 	static	BString			CreateTranslatedIAmMinimumAgeSlug(int minimumAge);
+
+	static	BString			FormatRating(float rating,
+								const BLocale* locale = NULL);
 
 	static	LanguageRef		DeriveDefaultLanguage(const std::vector<LanguageRef>& languages);
 	static	std::vector<LanguageRef>

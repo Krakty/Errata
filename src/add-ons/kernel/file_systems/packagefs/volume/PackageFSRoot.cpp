@@ -209,6 +209,15 @@ PackageFSRoot::_AddVolume(Volume* volume)
 {
 	PackageFSRootWriteLocker writeLocker(this);
 
+	// A root has one system volume. Another one would be mounted on top of
+	// the first, on the same mount point: refuse it before it publishes
+	// anything. As a second system volume, it would use the first one
+	// without a reference, which can be unmounted and freed meanwhile.
+	if (fSystemVolume != NULL
+		&& volume->MountType() == PACKAGE_FS_MOUNT_TYPE_SYSTEM) {
+		RETURN_ERROR(B_BUSY);
+	}
+
 	volume->SetPackageFSRoot(this);
 
 	fVolumes.Add(volume);

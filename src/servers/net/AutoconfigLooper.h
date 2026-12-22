@@ -50,6 +50,7 @@ private:
 			bool				_IsConfiguring(int family) const;
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
+			void				_InterfaceChanged(BMessage* message);
 
 			BMessenger			fTarget;
 			BString				fDevice;
@@ -59,6 +60,7 @@ private:
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
 			bool				fConfigured;
+			bool				fWasSetDown;
 			bigtime_t			fJoinStarted;
 			bigtime_t			fJoinTimeout;
 			bool				fAutoIPv4;

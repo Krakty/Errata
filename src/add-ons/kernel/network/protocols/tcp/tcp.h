@@ -318,7 +318,10 @@ EndpointManager* get_endpoint_manager(net_domain* domain);
 void put_endpoint_manager(EndpointManager* manager);
 
 status_t add_tcp_header(net_address_module_info* addressModule,
-	tcp_segment_header& segment, net_buffer* buffer);
+	tcp_segment_header& segment, net_buffer* buffer,
+	bool partialChecksum = false, bool local = false);
+void tcp_read_segment(tcp_segment_header& segment, tcp_header& header,
+	net_buffer* buffer);
 size_t tcp_options_length(tcp_segment_header& segment);
 
 const char* name_for_state(tcp_state state);

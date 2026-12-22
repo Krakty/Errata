@@ -22,9 +22,12 @@ public:
 			void		ReadyToRun();
 			void		ArgvReceived(int32 argc, char** argv);
 
+			status_t	Status() const { return fStatus; }
+
 private:
 			void		_ShowHelp();
-			void		_New(bigtime_t delay);
+			status_t	_New(bigtime_t delay);
+			void		_WakeScreen();
 			status_t	_GetActiveWindowFrame();
 			int32		_ImageType(const char* name) const;
 
@@ -32,6 +35,7 @@ private:
 			Utility*	fUtility;
 			bool		fLaunchGui;
 			bool		fSelectArea;
+			status_t	fStatus;
 };
 
 

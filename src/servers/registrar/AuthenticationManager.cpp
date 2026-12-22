@@ -38,6 +38,20 @@ using namespace BPrivate;
 typedef std::set<std::string> StringSet;
 
 
+/*!	Returns whether \a value can be stored as a field of the passwd, shadow
+	or group file: those files separate fields with ':' and entries with a
+	new line, and the group file separates members with ','. A value with
+	one of them would be split into wrong fields (or a separate entry) the
+	next time the file is read.
+*/
+static bool
+is_valid_db_field(const std::string& value, bool allowComma)
+{
+	return value.find_first_of(allowComma ? ":\n" : ":,\n")
+		== std::string::npos;
+}
+
+
 class AuthenticationManager::FlatStore {
 public:
 	FlatStore()
@@ -167,6 +181,17 @@ public:
 
 	const string& Name() const	{ return fName; }
 	const uid_t UID() const		{ return fUID; }
+
+	bool IsValid() const
+	{
+		return !fName.empty()
+			&& is_valid_db_field(fName, false)
+			&& is_valid_db_field(fPassword, true)
+			&& is_valid_db_field(fHome, true)
+			&& is_valid_db_field(fShell, true)
+			&& is_valid_db_field(fRealName, true)
+			&& is_valid_db_field(fShadowPassword, true);
+	}
 
 	void SetShadowInfo(const char* password, int lastChanged, int min, int max,
 		int warn, int inactive, int expiration, int flags)
@@ -372,6 +397,21 @@ public:
 
 	const string& Name() const	{ return fName; }
 	const gid_t GID() const		{ return fGID; }
+
+	bool IsValid() const
+	{
+		if (fName.empty() || !is_valid_db_field(fName, false)
+			|| !is_valid_db_field(fPassword, true)) {
+			return false;
+		}
+
+		for (StringSet::const_iterator it = fMembers.begin();
+				it != fMembers.end(); ++it) {
+			if (!is_valid_db_field(*it, false))
+				return false;
+		}
+		return true;
+	}
 
 	bool HasMember(const char* name)
 	{
@@ -1040,8 +1080,12 @@ AuthenticationManager::_RequestThread()
 							: new User);
 						user->UpdateFromMessage(message);
 
+						// the user must fit into the passwd and shadow files
+						if (!user->IsValid())
+							error = B_BAD_VALUE;
+
 						// uid and name should remain the same
-						if (oldUser != NULL) {
+						if (error == B_OK && oldUser != NULL) {
 							if (oldUser->UID() != user->UID()
 								|| oldUser->Name() != user->Name()) {
 								error = B_BAD_VALUE;
@@ -1157,8 +1201,12 @@ AuthenticationManager::_RequestThread()
 							: new Group);
 						group->UpdateFromMessage(message);
 
+						// the group must fit into the group file
+						if (!group->IsValid())
+							error = B_BAD_VALUE;
+
 						// gid and name should remain the same
-						if (oldGroup != NULL) {
+						if (error == B_OK && oldGroup != NULL) {
 							if (oldGroup->GID() != group->GID()
 								|| oldGroup->Name() != group->Name()) {
 								error = B_BAD_VALUE;

@@ -54,8 +54,12 @@ main()
 	int* areaAddresses[kAreaCount];
 
 	areas[0] = create_test_area("area0", &areaAddresses[0], B_READ_AREA);
-	areas[1] = create_test_area("area1", &areaAddresses[1], B_READ_AREA);
-	areas[2] = create_test_area("area2", &areaAddresses[2], B_READ_AREA);
+	// The child clones areas 1 and 2: another team may only clone an area
+	// that is marked cloneable.
+	areas[1] = create_test_area("area1", &areaAddresses[1],
+		B_READ_AREA | B_CLONEABLE_AREA);
+	areas[2] = create_test_area("area2", &areaAddresses[2],
+		B_READ_AREA | B_CLONEABLE_AREA);
 	areaAddresses[3] = (int*)test_function;
 	areas[3] = area_for(areaAddresses[3]);
 
@@ -116,10 +120,15 @@ main()
 
 		snooze(400000);
 
+		int failures = 0;
 		for (int i = 0; i < kAreaCount; i++) {
-			printf("child: area[%d] contains: 0x%08x (expected: 0x%08x)\n", i,
-				*areaAddresses[i], expectedValues[i]);
+			bool ok = *areaAddresses[i] == expectedValues[i];
+			printf("child: %s area[%d] contains: 0x%08x (expected: 0x%08x)\n",
+				ok ? "PASS" : "FAIL", i, *areaAddresses[i], expectedValues[i]);
+			if (!ok)
+				failures++;
 		}
+		exit(failures == 0 ? 0 : 1);
 
 	} else {
 		// parent
@@ -127,8 +136,14 @@ main()
 		snooze(200000);
 
 		for (int i = 0; i < kAreaCount; i++) {
-			status_t error = set_area_protection(areas[i],
-				B_READ_AREA | B_WRITE_AREA);
+			// Area 3 holds this program's code, which must stay executable;
+			// areas 1 and 2 stay cloneable.
+			uint32 protection = B_READ_AREA | B_WRITE_AREA;
+			if (i == 3)
+				protection |= B_EXECUTE_AREA;
+			else if (i != 0)
+				protection |= B_CLONEABLE_AREA;
+			status_t error = set_area_protection(areas[i], protection);
 			if (error == B_OK) {
 				*areaAddresses[i] = pid;
 			} else {
@@ -139,6 +154,8 @@ main()
 
 		status_t result;
 		wait_for_thread(pid, &result);
+		printf("%s\n", result == 0 ? "PASS" : "FAIL");
+		return result == 0 ? 0 : 1;
 	}
 
 	return 0;

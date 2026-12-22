@@ -361,17 +361,19 @@ ColorField::PositionMarkerAt(BPoint where)
 }
 
 // Width
+//! The largest marker x position, which stands for the maximum value.
 float
 ColorField::Width() const
 {
-	return _BitmapRect().IntegerWidth() + 1;
+	return max_c(_BitmapRect().IntegerWidth(), 1);
 }
 
 // Height
+//! The largest marker y position, which stands for the minimum value.
 float
 ColorField::Height() const
 {
-	return _BitmapRect().IntegerHeight() + 1;
+	return max_c(_BitmapRect().IntegerHeight(), 1);
 }
 
 // set_bits

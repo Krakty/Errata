@@ -217,7 +217,11 @@ ServerWindow::~ServerWindow()
 
 	BPrivate::gDefaultTokens.RemoveToken(fServerToken);
 
-	if (!fWindow->IsOffscreenWindow()) {
+	// Init() may have failed before there was a Window, for example when
+	// the system ran out of ports.
+	if (!fWindow.IsSet()) {
+		// nothing was added to the Desktop
+	} else if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
 	} else {

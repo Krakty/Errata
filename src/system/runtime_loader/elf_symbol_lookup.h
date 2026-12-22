@@ -44,10 +44,39 @@ struct SymbolLookupInfo {
 };
 
 
+/*!	Returns the number of entries of \a image's dynamic symbol table, from
+	its DT_HASH table, or, for an image that has only DT_GNU_HASH, from the
+	end of the last hash chain.
+*/
+static inline uint32
+image_symbol_count(const image_t* image)
+{
+	if (image->symhash != NULL)
+		return image->symhash[1];
+	if (image->gnuhash.buckets == NULL)
+		return 0;
+
+	// the symbols before the first hashed one are not in the table
+	uint32 count = image->gnuhash.buckets + image->gnuhash.bucket_count
+		- image->gnuhash.chain0;
+	uint32 lastChain = 0;
+	for (uint32 i = 0; i < image->gnuhash.bucket_count; i++) {
+		if (image->gnuhash.buckets[i] > lastChain)
+			lastChain = image->gnuhash.buckets[i];
+	}
+	if (lastChain == 0)
+		return count;
+
+	while ((image->gnuhash.chain0[lastChain] & 1) == 0)
+		lastChain++;
+	return lastChain + 1;
+}
+
+
 struct SymbolLookupCache {
 	SymbolLookupCache(image_t* image)
 		:
-		fTableSize(image->symhash != NULL ? image->symhash[1] : 0),
+		fTableSize(image_symbol_count(image)),
 		fValues(NULL),
 		fDSOs(NULL),
 		fValuesResolved(NULL)
@@ -133,6 +162,10 @@ elf_sym*	find_undefined_symbol_global(image_t* rootImage, image_t* image,
 				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
 elf_sym*	find_undefined_symbol_add_on(image_t* rootImage, image_t* image,
 				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
+elf_sym*	find_undefined_symbol_lazy(image_t* rootImage, image_t* image,
+				const SymbolLookupInfo& lookupInfo, image_t** foundInImage);
+
+addr_t		resolve_lazy_symbol(image_t* image, uint32 symbolIndex);
 
 
 #endif	// ELF_SYMBOL_LOOKUP_H

@@ -25,6 +25,7 @@ namespace BPrivate {
 class BLooperList {
 public:
 								BLooperList();
+								~BLooperList();
 
 			bool				Lock();
 			void				Unlock();
@@ -76,9 +77,20 @@ private:
 	static	bool				EmptySlotPred(LooperData& Data);
 			void				AssertLocked();
 
+	typedef std::vector<LooperData> LooperDataList;
+
+			LooperDataList&		_Data()
+									{ return *(LooperDataList*)fDataStorage.data; }
+
 private:
 			rw_lock					fLock;
-			std::vector<LooperData>	fData;
+			// The looper vector lives in raw storage of the same size and
+			// alignment, so that gLooperList keeps its layout but its
+			// destructor can leave the vector alone (see ~BLooperList()).
+			union {
+				char				data[sizeof(LooperDataList)];
+				void*				alignPointer;
+			}						fDataStorage;
 };
 
 

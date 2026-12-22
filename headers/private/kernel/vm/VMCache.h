@@ -10,9 +10,11 @@
 #define _KERNEL_VM_VM_CACHE_H
 
 
+#include <arch/atomic.h>
 #include <debug.h>
 #include <kernel.h>
 #include <util/DoublyLinkedList.h>
+#include <util/IteratableTreap.h>
 #include <vm/vm.h>
 #include <vm/vm_types.h>
 #include <vm/VMArea.h>
@@ -72,7 +74,7 @@ struct VMCachePagesTreeDefinition {
 	}
 };
 
-typedef IteratableSplayTree<VMCachePagesTreeDefinition> VMCachePagesTree;
+typedef IteratableTreap<VMCachePagesTreeDefinition> VMCachePagesTree;
 
 
 struct VMCache : public DoublyLinkedListLinkImpl<VMCache> {
@@ -132,6 +134,15 @@ public:
 
 			vm_page*			LookupPage(off_t offset);
 			void				InsertPage(vm_page* page, off_t offset);
+
+								// Lookups without the cache lock: the result
+								// is only valid if PagesChangedSince() then
+								// returns false for the sequence returned by
+								// PagesSequence() before the lookup.
+	inline	uint32				PagesSequence() const;
+	inline	bool				PagesChangedSince(uint32 sequence) const;
+			vm_page*			LookupPageUnlocked(off_t offset) const;
+	inline	void				PageContentsChanging(vm_page* page);
 			void				RemovePage(vm_page* page);
 			void				MovePage(vm_page* page, off_t offset);
 			void				MovePage(vm_page* page);
@@ -246,6 +257,9 @@ private:
 			bool				_FreePageRange(VMCachePagesTree::Iterator it,
 									page_num_t* toPage, page_num_t* freedPages);
 
+	inline	void				_PagesChangeBegin();
+	inline	void				_PagesChangeEnd();
+
 private:
 	typedef DoublyLinkedQueue<vm_page, DoublyLinkedListCLink<vm_page,
 		SplayTreeLink<vm_page>, &vm_page::cache_link> > RemovedPagesQueue;
@@ -262,6 +276,11 @@ private:
 			page_num_t			fWiredPagesCount;
 			uint64				fFaultCount;
 			uint64				fCopiedPagesCount;
+
+			int32				fPagesSequence;
+				// Odd while the pages tree, the identity of its pages or
+				// virtual_end change, and bumped when the contents of a page
+				// change. Only changed with the lock held.
 };
 
 
@@ -361,6 +380,62 @@ VMCache::ReleaseRefAndUnlock(bool consumerLocked)
 {
 	ReleaseRefLocked();
 	Unlock(consumerLocked);
+}
+
+
+/*!	Returns the sequence count to validate a lookup without the cache lock
+	with. An odd count means a change is in progress: the caller must not
+	use the cache unlocked then.
+*/
+uint32
+VMCache::PagesSequence() const
+{
+	uint32 sequence = (uint32)atomic_get((int32*)&fPagesSequence);
+	memory_read_barrier();
+	return sequence;
+}
+
+
+/*!	Returns whether the pages tree, the identity or contents of a page, or
+	virtual_end may have changed since PagesSequence() returned \a sequence.
+	Everything read without the lock after PagesSequence() is only valid if
+	this returns \c false.
+*/
+bool
+VMCache::PagesChangedSince(uint32 sequence) const
+{
+	memory_read_barrier();
+	return (sequence & 1) != 0
+		|| (uint32)atomic_get((int32*)&fPagesSequence) != sequence;
+}
+
+
+/*!	Must be called with the cache locked and \a page marked busy, before
+	the contents of the page are changed. Readers that look the page up
+	without the lock see the page busy afterwards, and those that looked it
+	up before see the sequence changed.
+*/
+void
+VMCache::PageContentsChanging(vm_page* page)
+{
+	AssertLocked();
+	ASSERT(page->busy);
+
+	atomic_add(&fPagesSequence, 2);
+}
+
+
+void
+VMCache::_PagesChangeBegin()
+{
+	atomic_add(&fPagesSequence, 1);
+}
+
+
+void
+VMCache::_PagesChangeEnd()
+{
+	atomic_add(&fPagesSequence, 1);
 }
 
 

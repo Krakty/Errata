@@ -138,6 +138,14 @@ rule DefineDefaultBuildProfiles
 				gcc2 @{ nano_x86@secondary_x86 p7zip_x86@secondary_x86
 					python3.14_x86@secondary_x86 xz_utils_x86@secondary_x86 }@
 				;
+			# Fonts for the scripts and the emoji the fallback list of the
+			# app_server names, if the package repository has them.
+			local fontPackage ;
+			for fontPackage in noto_regional noto_emoji_color {
+				if [ IsPackageAvailable $(fontPackage) ] {
+					AddHaikuImageSystemPackages $(fontPackage) ;
+				}
+			}
 			AddHaikuImageSourcePackages
 				bepdf
 				nano
@@ -200,6 +208,14 @@ rule DefineDefaultBuildProfiles
 					xz_utils_x86@secondary_x86
 				}@
 				;
+			# Fonts for the scripts and the emoji the fallback list of the
+			# app_server names, if the package repository has them.
+			local fontPackage ;
+			for fontPackage in noto_regional noto_emoji_color {
+				if [ IsPackageAvailable $(fontPackage) ] {
+					AddHaikuImageSystemPackages $(fontPackage) ;
+				}
+			}
 			AddHaikuImageSourcePackages
 				nano
 				p7zip

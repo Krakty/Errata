@@ -98,6 +98,7 @@ private:
 									bigtime_t performanceTime);
 			void				_HandleBuffer(BBuffer* buffer);
 			void				_UnsetTargetBuffer();
+			void				_ReportFrameStatistics(bool final);
 
 private:
 			int32				fInternalID;
@@ -119,6 +120,17 @@ private:
 			int32				fLastBufferIndex;
 
 			bool				fTryOverlay;
+
+			// frame statistics (MEDIAPLAYER_FRAME_STATS)
+			bool				fReportFrameStatistics;
+			int64				fDeliveredFrames;
+			int64				fPresentedFrames;
+			int64				fLateFrames;
+			bigtime_t			fStatisticsStart;
+			bigtime_t			fLastReport;
+			int64				fLastReportDelivered;
+			int64				fLastReportLate;
+			int64				fLastReportPresented;
 };
 
 #endif // VIDEO_CONSUMER_H

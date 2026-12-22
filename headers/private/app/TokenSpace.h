@@ -60,8 +60,20 @@ private:
 	};
 	typedef std::map<int32, token_info> TokenMap;
 
+			TokenMap&			_Map()
+									{ return *(TokenMap*)fTokenMapStorage.data; }
+			const TokenMap&		_Map() const
+									{ return *(const TokenMap*)
+										fTokenMapStorage.data; }
+
 	mutable	pthread_mutex_t		fLock;
-			TokenMap			fTokenMap;
+			// The token map lives in raw storage of the same size and
+			// alignment, so that gDefaultTokens keeps its layout but its
+			// destructor can leave the map alone (see ~BTokenSpace()).
+			union {
+				char			data[sizeof(TokenMap)];
+				void*			alignPointer;
+			}					fTokenMapStorage;
 			int32				fNextToken;
 };
 

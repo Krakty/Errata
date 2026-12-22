@@ -151,6 +151,7 @@ private:
 
 private:
 			DefaultCharClassifier fURLCharClassifier;
+			DefaultCharClassifier fPathCharClassifier;
 			DefaultCharClassifier fPathComponentCharClassifier;
 			BString				fCurrentDirectory;
 			TermViewHighlight	fHighlight;

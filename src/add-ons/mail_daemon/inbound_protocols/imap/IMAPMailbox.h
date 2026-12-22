@@ -6,6 +6,8 @@
 #define IMAP_MAILBOX_H
 
 
+#include <Referenceable.h>
+
 #include "Commands.h"
 #include "IMAPFolder.h"
 
@@ -15,7 +17,10 @@ namespace IMAP {
 };
 
 
-class IMAPMailbox : public FolderListener {
+/*!	The connection worker owns one reference; commands that use the mailbox
+	later, after the worker has given it up, hold their own.
+*/
+class IMAPMailbox : public FolderListener, public BReferenceable {
 public:
 								IMAPMailbox(IMAP::Protocol& protocol,
 									const BString& mailboxName);

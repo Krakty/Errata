@@ -93,6 +93,41 @@ private:
 };
 
 
+// #pragma mark - OldDirectoryAttributes
+
+
+/*!	The attributes of a directory before its modification time changed: only
+	the time is different.
+*/
+struct Volume::OldDirectoryAttributes : public OldNodeAttributes {
+	OldDirectoryAttributes(Node* node)
+		:
+		fNode(node),
+		fModifiedTime(node->ModifiedTime())
+	{
+	}
+
+	virtual timespec ModifiedTime() const
+	{
+		return fModifiedTime;
+	}
+
+	virtual off_t FileSize() const
+	{
+		return fNode->FileSize();
+	}
+
+	virtual void* IndexCookieForAttribute(const StringKey& name) const
+	{
+		return fNode->IndexCookieForAttribute(name);
+	}
+
+private:
+	Node*		fNode;
+	timespec	fModifiedTime;
+};
+
+
 // #pragma mark - ActivationChangeRequest
 
 
@@ -1136,7 +1171,23 @@ Volume::_RemovePackageContentRootNode(Package* package,
 
 	do {
 		if (packageNode == endPackageNode) {
-			// unlock all directories
+			// Adding stopped at endPackageNode: neither it nor anything
+			// after it (in pre-order) was added, but its ancestors were,
+			// since adding is pre-order. Remove those while going back up
+			// the tree, or the directories keep package nodes of a package
+			// that is about to be deleted.
+			PackageNode* ancestor = packageNode->Parent();
+			directory->WriteUnlock();
+			directory = directory->GetParentUnchecked();
+			while (ancestor != NULL) {
+				_RemovePackageNode(directory, ancestor,
+					directory->FindChild(ancestor->Name()), notify);
+				ancestor = ancestor->Parent();
+				directory->WriteUnlock();
+				directory = directory->GetParentUnchecked();
+			}
+
+			// unlock the remaining directories (none, normally)
 			while (directory != NULL) {
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
@@ -1251,6 +1302,9 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 		newNode = true;
 	}
 
+	// what the indices have the node under, before the head may change
+	timespec oldModifiedTime = node->ModifiedTime();
+
 	status_t error = unpackingNode->AddPackageNode(packageNode, ID());
 	if (error != B_OK) {
 		dprintf("packagefs: Failed to add node \"%s\" of package \"%s\": %s\n",
@@ -1267,6 +1321,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 						oldNode->ID());
 					notify_entry_created(ID(), directory->ID(), node->Name(),
 						node->ID());
+					_DirectoryEntriesChanged(directory);
 				}
 			} else
 				_RemoveNode(node);
@@ -1278,7 +1333,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 		_NotifyNodeAdded(node);
 	} else if (packageNode == unpackingNode->GetPackageNode()) {
 		_NotifyNodeChanged(node, kAllStatFields,
-			OldUnpackingNodeAttributes(oldPackageNode));
+			OldUnpackingNodeAttributes(oldPackageNode, oldModifiedTime));
 	}
 
 	if (notify) {
@@ -1289,6 +1344,7 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 			}
 			notify_entry_created(ID(), directory->ID(), node->Name(),
 				node->ID());
+			_DirectoryEntriesChanged(directory);
 		} else if (packageNode == unpackingNode->GetPackageNode()) {
 			// The new package node has become the one representing the node.
 			// Send stat changed notification for directories and entry
@@ -1340,9 +1396,10 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 		// with a completely new one and let the old one die. This is necessary
 		// to avoid surprises for clients that have opened/mapped the node.
 		if (S_ISDIR(packageNode->Mode())) {
+			timespec oldModifiedTime = node->ModifiedTime();
 			unpackingNode->RemovePackageNode(packageNode, ID());
 			_NotifyNodeChanged(node, kAllStatFields,
-				OldUnpackingNodeAttributes(headPackageNode));
+				OldUnpackingNodeAttributes(headPackageNode, oldModifiedTime));
 		} else {
 			// create a new node and transfer the package nodes to it
 			UnpackingNode* newUnpackingNode;
@@ -1387,6 +1444,7 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 	// send notifications
 	if (nodeRemoved) {
 		notify_entry_removed(ID(), directory->ID(), node->Name(), node->ID());
+		_DirectoryEntriesChanged(directory);
 	} else if (packageNode == headPackageNode) {
 		// The removed package node was the one representing the node.
 		// Send stat changed notification for directories and entry
@@ -1400,8 +1458,38 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 				node->ID());
 			notify_entry_created(ID(), directory->ID(), newNode->Name(),
 				newNode->ID());
+			_DirectoryEntriesChanged(directory);
 		}
 	}
+}
+
+
+/*!	Entries of \a directory were added or removed while the volume is
+	mounted: give it a new modification time, as any file system would.
+	Caches that are validated by the modification time of a directory (like
+	fontconfig's for the font directories) would otherwise not notice that
+	a package was activated or deactivated. The caller must hold the
+	directory's write lock.
+*/
+void
+Volume::_DirectoryEntriesChanged(Directory* directory)
+{
+	UnpackingDirectory* unpackingDirectory
+		= dynamic_cast<UnpackingDirectory*>(directory);
+	if (unpackingDirectory == NULL)
+		return;
+
+	OldDirectoryAttributes oldAttributes(directory);
+
+	timespec now;
+	get_real_time(now);
+	unpackingDirectory->EntriesChanged(now);
+
+	_NotifyNodeChanged(directory, B_STAT_MODIFICATION_TIME, oldAttributes);
+
+	Directory* parent = directory->GetParentUnchecked();
+	notify_stat_changed(ID(), parent != NULL ? parent->ID() : -1,
+		directory->ID(), B_STAT_MODIFICATION_TIME);
 }
 
 
@@ -1854,21 +1942,38 @@ Volume::_PublishShineThroughDirectories()
 		directory->AcquireReference();
 		error = PublishVNode(directory);
 		if (error != B_OK) {
+			// As below, the mount must not fail after the root is published.
+			dprintf("packagefs: Failed to publish shine-through directory "
+				"\"%s\": %s\n", directoryName, strerror(error));
 			directory->ReleaseReference();
 			_RemoveNode(directory);
-			RETURN_ERROR(error);
+			continue;
 		}
 
 		// bind the directory
+		ino_t directoryID = directory->ID();
 		error = vfs_bind_mount_directory(st.st_dev, st.st_ino, fFSVolume->id,
-			directory->ID());
+			directoryID);
+		if (error != B_OK) {
+			// The mount point directory is bound already, which happens when
+			// this volume is mounted on top of another packagefs on the same
+			// mount point (like two haikuporter runs setting up the same
+			// chroot did, before a second system volume was refused).
+			// Do without the directory: failing the mount here would leave
+			// the VFS with vnodes of a volume that no longer exists (our
+			// published root and this directory), which fs_mount() can't
+			// clean up. Make the VFS discard this directory's vnode now.
+			dprintf("packagefs: Failed to bind shine-through directory "
+				"\"%s\": %s\n", directoryName, strerror(error));
+			_RemoveNode(directory);
+			RemoveVNode(directoryID);
+			PutVNode(directoryID);
+			continue;
+		}
 
-		PutVNode(directory->ID());
-			// release our reference again -- on success
-			// vfs_bind_mount_directory() got one
-
-		if (error != B_OK)
-			RETURN_ERROR(error);
+		PutVNode(directoryID);
+			// release our reference again -- vfs_bind_mount_directory() got
+			// one
 	}
 
 	return B_OK;

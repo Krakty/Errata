@@ -137,6 +137,29 @@ poke_free(void* cookie)
 }
 
 
+/*!	Returns the first physical address the CPU cannot address. Mapping one
+	beyond it would set reserved bits in the page tables.
+*/
+static uint64
+physical_address_end()
+{
+#if defined(__i386__) || defined(__x86_64__)
+	cpuid_info info;
+	uint32 bits = 36;
+	if (get_cpuid(&info, 0x80000000, 0) == B_OK
+		&& info.eax_0.max_eax >= 0x80000008
+		&& get_cpuid(&info, 0x80000008, 0) == B_OK) {
+		bits = info.regs.eax & 0xff;
+	}
+	if (bits < 32 || bits > 63)
+		bits = 36;
+	return (uint64)1 << bits;
+#else
+	return ~(uint64)0;
+#endif
+}
+
+
 status_t
 poke_control(void* cookie, uint32 op, void* arg, size_t length)
 {
@@ -285,6 +308,11 @@ poke_control(void* cookie, uint32 op, void* arg, size_t length)
 
 			if (ioctl.signature != POKE_SIGNATURE)
 				return B_BAD_VALUE;
+			if (!IS_USER_ADDRESS(ioctl.address)
+				|| !IS_USER_ADDRESS((addr_t)ioctl.address + ioctl.size)) {
+				// only the caller's own memory
+				return B_BAD_ADDRESS;
+			}
 
 			result = get_memory_map(ioctl.address, ioctl.size, &table, 1);
 			ioctl.physical_address = table.address;
@@ -305,6 +333,33 @@ poke_control(void* cookie, uint32 op, void* arg, size_t length)
 			char name[B_OS_NAME_LENGTH];
 			if (user_strlcpy(name, ioctl.name, B_OS_NAME_LENGTH) < B_OK)
 				return B_BAD_ADDRESS;
+
+			// The memory is mapped into the caller's team, for it to access:
+			// only user protection, and only user address specifications.
+			if ((ioctl.protection & ~(B_READ_AREA | B_WRITE_AREA)) != 0)
+				return B_BAD_VALUE;
+			switch (ioctl.flags) {
+				case B_ANY_ADDRESS:
+				case B_EXACT_ADDRESS:
+				case B_BASE_ADDRESS:
+				case B_RANDOMIZED_ANY_ADDRESS:
+				case B_RANDOMIZED_BASE_ADDRESS:
+					break;
+				default:
+					return B_BAD_VALUE;
+			}
+			if (ioctl.flags != B_ANY_ADDRESS
+				&& ioctl.flags != B_RANDOMIZED_ANY_ADDRESS
+				&& !IS_USER_ADDRESS(ioctl.address)) {
+				return B_BAD_ADDRESS;
+			}
+
+			// the whole range must be addressable by the CPU
+			uint64 addressEnd = physical_address_end();
+			if (ioctl.size == 0 || ioctl.physical_address >= addressEnd
+				|| ioctl.size > addressEnd - ioctl.physical_address) {
+				return B_BAD_VALUE;
+			}
 
 			ioctl.area = vm_map_physical_memory(team_get_current_team_id(), name,
 				(void**)&ioctl.address, ioctl.flags, ioctl.size, ioctl.protection,

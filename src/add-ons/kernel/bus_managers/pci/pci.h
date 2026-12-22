@@ -10,6 +10,7 @@
 #include <bus/PCI.h>
 
 #include <VectorMap.h>
+#include <lock.h>
 
 #include "pci_msi.h"
 
@@ -22,6 +23,7 @@
 #endif
 
 struct PCIDev;
+struct hotplug_slot;
 
 
 class PCIResourceWindow {
@@ -45,6 +47,9 @@ struct PCIBus {
 
 	PCIResourceWindow	io_window;
 	PCIResourceWindow	memory_window;
+
+	PCIBus *			next_root;
+		// the next root bus of the domain; root busses only
 };
 
 
@@ -63,6 +68,55 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+
+	// hot plug state, protected by the hot plug lock (pci_hotplug.cpp)
+	bool				driver_initialized;
+		// the device node of this function has its driver initialized
+	bool				removing;
+		// its device node was unregistered; waiting for the driver to go
+	void*				eject_handle;
+		// ACPI slot object to eject once all functions of the slot are gone
+	hotplug_slot*		native_slot;
+		// native hot plug slot (PCIe port or SHPC) to turn off once it is
+		// empty
+
+	// The address space a bridge forwards to its secondary bus (I/O,
+	// memory, prefetchable memory), taken from the windows of its own bus.
+	// Hot plug gives it back when the bridge goes away.
+	pci_resource_range	bridge_window[3];
+};
+
+
+/*!	What a hot added bridge gets beyond what is behind it when it is added,
+	if devices can be hot plugged behind it; the firmware can say more
+	through the resource reserve capability of the bridge.
+	Set from the driver settings (pci_hotplug.cpp).
+*/
+struct hotplug_reserve {
+	uint32	busses;			// spare bus numbers behind it
+	uint32	busses_max;		// at most, also when the bridge asks for more
+	uint64	memory;
+	uint64	io;
+};
+
+
+// a range of bus numbers, as from the _CRS of a host bridge
+struct pci_bus_range {
+	uint8	first;
+	uint8	last;
+};
+
+
+/*!	QEMU's resource reserve capability (a vendor specific capability of
+	Red Hat bridges); fields that are not set are 0.
+*/
+struct bridge_resource_reserve {
+	uint32	busses;
+	uint64	io;
+	uint64	memory;
+	uint64	prefetchable;
+	bool	prefetchable_32bit;
+		// the prefetchable memory must be below 4 GB
 };
 
 
@@ -82,6 +136,8 @@ struct domain_data {
 	void *				controller_cookie;
 	device_node *		root_node;
 	PCIBus *			bus;
+		// the root bus of the controller, followed by those of other host
+		// bridges in the domain (next_root)
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
@@ -173,6 +229,28 @@ public:
 			status_t		ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector);
 			status_t		EnableMSIX(PCIDev *device);
 
+			// hot plug (pci_hotplug.cpp)
+			const hotplug_reserve &	HotplugReserve() const
+								{ return fHotplugReserve; }
+			void			SetHotplugReserve(const hotplug_reserve &reserve)
+								{ fHotplugReserve = reserve; }
+			PCIDev *		HotplugCreateDevice(PCIBus *bus, uint8 device,
+								uint8 function);
+			status_t		HotplugConfigureBridge(PCIDev *bridge,
+								uint8 secondaryBus, uint8 lastBus,
+								uint8 *_subordinateBus);
+			status_t		HotplugRenumberBus(PCIBus *bus,
+								const pci_bus_range *excluded,
+								int32 excludedCount, uint8 limit,
+								uint8 *_first, uint8 *_last);
+			void			HotplugDeleteDevice(PCIDev *device);
+			void			HotplugLinkDevice(PCIDev *device);
+			void			HotplugUnlinkDevice(PCIDev *device);
+			PCIBus *		FindBus(uint8 domain, uint8 bus);
+			uint8			DomainCount() const { return fDomainCount; }
+
+	static	PCIBus *		RootBusOf(PCIBus *bus);
+
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL, uint8 depth = 0,
@@ -181,6 +259,9 @@ private:
 								bool assignInvalid, bridge_bus_windows *windows);
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
+
+			void			_AddHostBridgeWindows(uint8 domain);
+			void			_AddHostBridgeRootBusses(uint8 domain);
 
 			void			_DiscoverBus(PCIBus *bus);
 			void			_DiscoverDevice(PCIBus *bus, uint8 dev,
@@ -198,7 +279,29 @@ private:
 
 			void			_ConfigureBridges(PCIBus *bus);
 			void			_ReserveBARs(PCIBus *bus);
+			void			_ReserveDeviceBARs(PCIBus *bus, PCIDev *dev);
 			void			_AssignBARs(PCIBus *bus);
+			void			_AssignDeviceBARs(PCIBus *bus, PCIDev *dev);
+			void			_ReserveBridgeWindows(PCIDev *dev);
+			status_t		_AllocateBridgeWindows(PCIDev *bridge);
+			void			_FreeBridgeWindows(PCIDev *bridge);
+			void			_DisableBridgeWindows(PCIDev *bridge);
+			bool			_IsHotplugBridge(PCIDev *bridge);
+			bool			_ReadResourceReserve(PCIDev *bridge,
+								bridge_resource_reserve &reserve);
+			uint8			_BusReserve(PCIDev *bridge);
+			void			_BridgeWindowsNeeded(PCIDev *bridge,
+								uint64 &memory, uint64 &prefetchable,
+								uint64 &io, uint64 *_minimumMemory = NULL,
+								uint64 *_minimumIO = NULL);
+
+			PCIDev *		_HotplugProbeDevice(PCIBus *bus, uint8 device,
+								uint8 function);
+			void			_HotplugEnableDevice(PCIDev *dev);
+			status_t		_HotplugScanBridge(PCIDev *bridge,
+								uint8 secondaryBus, uint8 lastBus,
+								uint8 *_subordinateBus);
+			status_t		_HotplugSetUpBridge(PCIDev *bridge);
 			void			_RefreshDeviceInfo(PCIBus *bus);
 
 			uint64			_BarSize(uint64 bits);
@@ -223,12 +326,15 @@ private:
 								uint8 device);
 			PCIDev *		_FindDevice(PCIBus *current, uint8 domain,
 								uint8 bus, uint8 device, uint8 function);
+			PCIBus *		_FindBus(PCIBus *current, uint8 bus);
+			uint8			_HighestBusNumber(PCIBus *current);
 
 			void			_HtMSIMap(PCIDev *device, uint64 address);
 			void			_ReadMSIInfo(PCIDev *device);
 			void			_ReadMSIXInfo(PCIDev *device);
 			void			_ReadHtMappingInfo(PCIDev *device);
 			status_t		_UnconfigureMSIX(PCIDev *device);
+			phys_addr_t		_BarAddress(PCIDev *device, uint8 bar);
 			status_t		_DisableMSIX(PCIDev *device);
 
 			void			_EnableBusMasterOnBridges(PCIDev *device);
@@ -244,6 +350,12 @@ private:
 
 	VirtualBusMap			fVirtualBusMap;
 	int						fNextVirtualBus;
+
+	rw_lock					fTreeLock;
+	hotplug_reserve			fHotplugReserve;
+		// protects the bus and device lists against hot plug; they do not
+		// change otherwise once a domain has been added. Only the hot plug
+		// thread changes them, so it can walk them without the lock.
 };
 
 extern PCI *gPCI;

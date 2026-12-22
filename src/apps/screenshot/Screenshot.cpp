@@ -15,16 +15,19 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 
 #include <AppDefs.h>
 #include <Bitmap.h>
 #include <Catalog.h>
 #include <Locale.h>
+#include <Messenger.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <TranslatorFormats.h>
 
+#include <ScreenSaverSettings.h>
 #include <WindowInfo.h>
 #include <WindowPrivate.h>
 
@@ -39,7 +42,9 @@ Screenshot::Screenshot()
 	:
 	BApplication("application/x-vnd.haiku-screenshot-cli"),
 	fUtility(new Utility()),
-	fLaunchGui(true)
+	fLaunchGui(true),
+	fSelectArea(false),
+	fStatus(B_OK)
 {
 }
 
@@ -93,6 +98,7 @@ Screenshot::ArgvReceived(int32 argc, char** argv)
 				printf("Screenshot: option requires an argument -- %s\n",
 					argv[i]);
 				fLaunchGui = false;
+				fStatus = B_BAD_VALUE;
 				return;
 			}
 		} else if (strcmp(argv[i], "-c") == 0
@@ -105,22 +111,31 @@ Screenshot::ArgvReceived(int32 argc, char** argv)
 			outputFilename = argv[i];
 	}
 
-	_New(delay);
+	fStatus = _New(delay);
 
 	if (copyToClipboard || saveScreenshotSilent) {
 		fLaunchGui = false;
+		if (fStatus != B_OK) {
+			fprintf(stderr, "screenshot: could not read the screen: %s\n",
+				strerror(fStatus));
+			return;
+		}
 
 		BBitmap* screenshot = fUtility->MakeScreenshot(includeCursor, includeBorder,
 			grabActiveWindow ? kActiveWindow : kWholeScreen);
 
-		if (screenshot == NULL)
+		if (screenshot == NULL) {
+			fStatus = B_ERROR;
 			return;
+		}
 
 		if (copyToClipboard)
 			fUtility->CopyToClipboard(*screenshot);
 
-		if (saveScreenshotSilent)
-			fUtility->Save(screenshot, outputFilename, imageFileType);
+		if (saveScreenshotSilent) {
+			fStatus = fUtility->Save(screenshot, outputFilename,
+				imageFileType);
+		}
 
 		delete screenshot;
 	}
@@ -133,7 +148,11 @@ Screenshot::ReadyToRun()
 	if (fLaunchGui) {
 		// Get a screenshot if we don't have one
 		if (fUtility->wholeScreen == NULL)
-			_New(0);
+			fStatus = _New(0);
+		if (fUtility->wholeScreen == NULL) {
+			be_app->PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
 
 		// Send the screenshot data to the GUI
 		BMessage message;
@@ -199,7 +218,7 @@ Screenshot::_ShowHelp()
 }
 
 
-void
+status_t
 Screenshot::_New(bigtime_t delay)
 {
 	delete fUtility->wholeScreen;
@@ -209,6 +228,8 @@ Screenshot::_New(bigtime_t delay)
 	if (delay > 0)
 		snooze(delay);
 
+	_WakeScreen();
+
 	_GetActiveWindowFrame();
 
 	// There is a bug in the drawEngine code that prevents the drawCursor
@@ -217,10 +238,15 @@ Screenshot::_New(bigtime_t delay)
 	bool cursorIsHidden = IsCursorHidden();
 	if (!cursorIsHidden)
 		HideCursor();
-	if (BScreen().GetBitmap(&fUtility->wholeScreen, false) != B_OK)
-		return;
+	status_t status = BScreen().GetBitmap(&fUtility->wholeScreen, false);
 	if (!cursorIsHidden)
 		ShowCursor();
+	if (status != B_OK) {
+		fUtility->wholeScreen = NULL;
+		fUtility->cursorBitmap = NULL;
+		fUtility->cursorAreaBitmap = NULL;
+		return status;
+	}
 
 	// Get the current cursor position, bitmap, and hotspot
 	BPoint cursorHotSpot;
@@ -251,6 +277,31 @@ Screenshot::_New(bigtime_t delay)
 			bits += 4;
 		}
 	}
+
+	return B_OK;
+}
+
+
+/*!	Taking a screenshot counts as activity: a running screen saver is asked
+	to quit, as it is on any input. Otherwise a screen nobody has touched for
+	a while, such as that of a virtual machine used over the network, is
+	captured as the blank screen saver: all black. A locked screen shows its
+	password window instead, as on input.
+*/
+void
+Screenshot::_WakeScreen()
+{
+	if (!be_roster->IsRunning(SCREEN_BLANKER_SIG))
+		return;
+
+	BMessenger blanker(SCREEN_BLANKER_SIG);
+	if (blanker.SendMessage(B_QUIT_REQUESTED) != B_OK)
+		return;
+
+	// Wait for it to quit, and for the windows below it to be redrawn.
+	for (int32 i = 0; i < 40 && be_roster->IsRunning(SCREEN_BLANKER_SIG); i++)
+		snooze(50000);
+	snooze(300000);
 }
 
 
@@ -305,19 +356,44 @@ Screenshot::_GetActiveWindowFrame()
 			foundActiveWindow = false;
 
 		if (foundActiveWindow) {
+			// The window list is sorted front to back, but the active window
+			// need not be in front (focus follows mouse, for one): find it by
+			// its frame.
+			BRect activeFrame;
+			bool haveActiveFrame = false;
+			if (!modalWindow) {
+				message.MakeEmpty();
+				message.what = B_GET_PROPERTY;
+				message.AddSpecifier("Frame");
+				message.AddSpecifier("Window", index);
+				reply.MakeEmpty();
+				haveActiveFrame = messenger.SendMessage(&message, &reply,
+						B_INFINITE_TIMEOUT, 50000) == B_OK
+					&& reply.FindRect("result", &activeFrame) == B_OK;
+			}
+
 			// Get the client_window_info of the active window
 			foundActiveWindow = false;
-			for (int i = 0; i < tokenCount; i++) {
-				token = tokens[i];
-				windowInfo = get_window_info(token);
-				if (windowInfo != NULL
-					&& windowInfo->feel != kMenuWindowFeel
-					&& !windowInfo->is_mini
-					&& !(windowInfo->show_hide_level > 0)) {
-					foundActiveWindow = true;
-					break;
+			for (int pass = haveActiveFrame ? 0 : 1; pass < 2; pass++) {
+				for (int i = 0; i < tokenCount; i++) {
+					token = tokens[i];
+					windowInfo = get_window_info(token);
+					if (windowInfo != NULL
+						&& windowInfo->feel != kMenuWindowFeel
+						&& !windowInfo->is_mini
+						&& !(windowInfo->show_hide_level > 0)
+						&& (pass == 1 || BRect(windowInfo->window_left,
+								windowInfo->window_top,
+								windowInfo->window_right,
+								windowInfo->window_bottom) == activeFrame)) {
+						foundActiveWindow = true;
+						break;
+					}
+					free(windowInfo);
 				}
-				free(windowInfo);
+				// without a match, fall back to the frontmost window
+				if (foundActiveWindow)
+					break;
 			}
 			if (foundActiveWindow)
 				break;
@@ -393,6 +469,8 @@ Screenshot::_ImageType(const char* name) const
 int
 main()
 {
+	// Run() returns the thread ID of the application, not a status.
 	Screenshot screenshot;
-	return screenshot.Run();
+	screenshot.Run();
+	return screenshot.Status() == B_OK ? 0 : 1;
 }

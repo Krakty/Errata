@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <OS.h>
 #include <sys/param.h> // for MAX() and MIN() macros
@@ -64,6 +65,15 @@
 //
 // But that's too complicated. And slow. So we use a simple piecewise linear
 // approach here, by a simple rescaling of the values.
+
+// The nice value last set for this team, and the BeOS priority it was
+// mapped to. There are fewer BeOS priorities than nice values, so the
+// mapping alone cannot give back each value that was set; as long as the
+// team's threads still have that priority, getpriority() returns the
+// remembered value instead. A forked child inherits it with the priority.
+static int sNiceValue = 0;
+static int32 sNicePriority = -1;
+
 
 // returns an equivalent UNIX priority for a given BeOS priority.
 static int32
@@ -170,25 +180,89 @@ getpriority(int which, id_t who)
 	}
 	if (!found)
 		RETURN_AND_SET_ERRNO(ESRCH);
+	if (which == PRIO_PROCESS && (who == 0 || who == getpid())
+		&& sNicePriority >= 0 && out == sNicePriority) {
+		return sNiceValue;
+	}
 	return prio_be_to_unix(out) - NZERO;
+}
+
+
+static bool
+set_team_priority(team_id team, int32 priority)
+{
+	int32 cookie = 0;
+	thread_info thread;
+	bool found = false;
+
+	if (team == getpid())
+		team = B_CURRENT_TEAM;
+	if (team == B_CURRENT_TEAM)
+		__pthread_set_default_priority(priority);
+
+	while (get_next_thread_info(team, &cookie, &thread) == B_OK) {
+		found = true;
+		set_thread_priority(thread.thread, priority);
+	}
+	return found;
 }
 
 
 int
 setpriority(int which, id_t who, int value)
 {
-	int32 th_cookie = 0;
-	thread_info thread;
+	bool found = false;
+	bool includesSelf = false;
+	int nice;
+	int32 priority;
 
-	// TODO: implement for other processes
-	if (who != 0 && which != PRIO_PROCESS)
+	if (who < 0)
 		RETURN_AND_SET_ERRNO(EINVAL);
-	value = value > NMIN ? NMIN : CLIP_TO_UNIX(value + NZERO);
-	value = prio_unix_to_be(value);
 
-	__pthread_set_default_priority(value);
-	while (get_next_thread_info(B_CURRENT_TEAM, &th_cookie, &thread) == B_OK)
-		set_thread_priority(thread.thread, value);
+	nice = CLIP(value, NZERO - 1, -NZERO);
+	priority = prio_unix_to_be(nice + NZERO);
 
+	switch (which) {
+		case PRIO_PROCESS:
+			if (who == 0)
+				who = getpid();
+			includesSelf = who == getpid();
+			found = set_team_priority(who, priority);
+			break;
+
+		case PRIO_PGRP:
+		case PRIO_USER:
+		{
+			int32 cookie = 0;
+			team_info team;
+			uid_t euid = who == 0 ? geteuid() : (uid_t)who;
+
+			if (which == PRIO_PGRP && who == 0)
+				who = getpgrp();
+
+			while (get_next_team_info(&cookie, &team) == B_OK) {
+				if (which == PRIO_PGRP ? getpgid(team.team) != who
+						: team.uid != euid) {
+					continue;
+				}
+				if (set_team_priority(team.team, priority))
+					found = true;
+				if (team.team == getpid())
+					includesSelf = true;
+			}
+			break;
+		}
+
+		default:
+			RETURN_AND_SET_ERRNO(EINVAL);
+	}
+
+	if (!found)
+		RETURN_AND_SET_ERRNO(ESRCH);
+
+	if (includesSelf) {
+		sNiceValue = nice;
+		sNicePriority = priority;
+	}
 	return 0;
 }

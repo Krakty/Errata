@@ -28,6 +28,7 @@
 #include <String.h>
 
 #include "Utilities.h"
+#include "VulkanVideo.h"
 
 extern "C" {
 	#include <libavutil/opt.h>
@@ -100,6 +101,8 @@ AVCodecDecoder::AVCodecDecoder()
 	fDecodedDataSizeInBytes(0),
 	fConvertTarget(NULL),
 	fConvertedToTarget(false),
+	fPaddedRowsBuffer(NULL),
+	fPaddedRowsBufferSize(0),
 	fPostProcessedDecodedPicture(av_frame_alloc()),
 	fRawDecodedPicture(av_frame_alloc()),
 	fRawDecodedAudio(av_frame_alloc()),
@@ -138,8 +141,17 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSinkContext(NULL),
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
-	fFilterFrame(NULL)
+	fFilterFrame(NULL),
+	fVulkanDevice(NULL),
+	fVulkanChosen(false),
+	fVulkanFailed(false),
+	fVulkanErrors(0),
+	fDownloadedFrame(NULL)
 {
+	for (int i = 0; i < 2; i++) {
+		fVulkanFramePools[i] = NULL;
+		fVulkanFramePoolSizes[i] = 0;
+	}
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
 
@@ -159,6 +171,7 @@ AVCodecDecoder::~AVCodecDecoder()
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
 	free(fDecodedData);
+	free(fPaddedRowsBuffer);
 
 	av_frame_free(&fPostProcessedDecodedPicture);
 	av_frame_free(&fRawDecodedPicture);
@@ -173,6 +186,11 @@ AVCodecDecoder::~AVCodecDecoder()
 
 	av_frame_free(&fFilterFrame);
 	avfilter_graph_free(&fFilterGraph);
+
+	av_frame_free(&fDownloadedFrame);
+	for (int i = 0; i < 2; i++)
+		av_buffer_pool_uninit(&fVulkanFramePools[i]);
+	release_vulkan_video_device(&fVulkanDevice);
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	if (fSwsContext != NULL)
@@ -367,15 +385,18 @@ AVCodecDecoder::Decode(void* outBuffer, int64* outFrameCount,
 	falls back to fCodec. WAVE511_DISABLE=1 in the environment skips it.
 */
 const AVCodec*
-AVCodecDecoder::_VideoCodec() const
+AVCodecDecoder::_VideoCodec()
 {
-	if (fCodec->id != AV_CODEC_ID_H264)
-		return fCodec;
-	const char* disable = getenv("WAVE511_DISABLE");
-	if (disable != NULL && strcmp(disable, "0") != 0)
-		return fCodec;
-	const AVCodec* hardware = avcodec_find_decoder_by_name("h264_wave511");
-	return hardware != NULL ? hardware : fCodec;
+	if (fCodec->id == AV_CODEC_ID_H264) {
+		const char* disable = getenv("WAVE511_DISABLE");
+		if (disable == NULL || strcmp(disable, "0") == 0) {
+			const AVCodec* hardware
+				= avcodec_find_decoder_by_name("h264_wave511");
+			if (hardware != NULL)
+				return hardware;
+		}
+	}
+	return _VulkanVideoCodec();
 }
 
 
@@ -396,6 +417,8 @@ AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
 	fCodecContext->err_recognition = AV_EF_CAREFUL;
 	fCodecContext->error_concealment = 3;
 	fCodecContext->thread_count = info.cpu_count;
+	if (!fIsAudio)
+		_SetUpVulkanVideoContext();
 	return B_OK;
 }
 
@@ -1519,9 +1542,19 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 				timestamp);
 
 			send_error = avcodec_send_packet(fCodecContext, fTempPacket);
+			if (fVulkanFailed && fCodecContext->hw_device_ctx != NULL) {
+				// the hardware session could not be set up for this stream
+				// (see _GetVulkanFormat()): decode it, from this packet on,
+				// in software
+				if (_FallBackToSoftwareDecoding("no Vulkan Video session")
+						!= B_OK)
+					return B_ERROR;
+				send_error = avcodec_send_packet(fCodecContext, fTempPacket);
+			}
 			if (send_error < 0 && send_error != AVERROR(EAGAIN)) {
 				TRACE("[v] AVCodecDecoder: ignoring error in decoding frame %" B_PRId64 ": %d\n",
 					fFrame, error);
+				_CountVulkanDecodeResult(false);
 			}
 
 			// Packet is consumed, clear it
@@ -1532,7 +1565,9 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 			if (error != 0 && error != AVERROR(EAGAIN)) {
 				TRACE("[v] frame %" B_PRId64 " decoding error: error code: %d, chunk size: %ld\n",
 					fFrame, error, fChunkBufferSize);
-			}
+				_CountVulkanDecodeResult(false);
+			} else if (error == 0)
+				_CountVulkanDecodeResult(true);
 
 		} while (error != 0);
 	}
@@ -1542,8 +1577,17 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 #endif
 
 	status_t handleStatus = _HandleNewVideoFrameAndUpdateSystemState();
-	if (handleStatus != B_OK)
+	if (handleStatus != B_OK) {
+		if (fVulkanFailed && fCodecContext->hw_device_ctx != NULL) {
+			// the frame could not be read back: continue in software, the
+			// stream recovers at its next key frame
+			if (_FallBackToSoftwareDecoding("Vulkan frame download failed")
+					!= B_OK)
+				return B_ERROR;
+			return _DecodeNextVideoFrame();
+		}
 		return handleStatus;
+	}
 
 #if DO_PROFILING
 	bigtime_t doneTime = system_time();
@@ -1738,6 +1782,12 @@ AVCodecDecoder::_CopyChunkToChunkBufferAndAddPadding(const void* chunk,
 status_t
 AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 {
+	// A Vulkan Video frame is read back first: the checks below are on the
+	// frame as it is converted.
+	status_t downloadStatus = _DownloadVulkanFrame();
+	if (downloadStatus != B_OK)
+		return downloadStatus;
+
 	// TODO: we should support size changes
 	// fDecodedData, the color conversion and the caller's buffer are all
 	// sized for the first frame: a later frame must have its size and format.
@@ -1756,6 +1806,11 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 			(int)fOutputHeight, fRawDecodedPicture->width,
 			fRawDecodedPicture->height);
 		return B_LAST_BUFFER_ERROR;
+	} else if (fDecodedPixelFormat == AV_PIX_FMT_NONE) {
+		// The first frame since _FallBackToSoftwareDecoding(), which also
+		// dropped the color conversion made for the Vulkan frames' format.
+		fDecodedPixelFormat
+			= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
 	} else if (fRawDecodedPicture->format != fDecodedPixelFormat) {
 		fprintf(stderr, "AVCodecDecoder: video pixel format changed "
 			"mid-stream, not supported\n");
@@ -1893,6 +1948,9 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 {
 	int displayWidth = fRawDecodedPicture->width;
 	int displayHeight = fRawDecodedPicture->height;
+	// fDecodedPixelFormat is the frame's format rather than the context's:
+	// a Vulkan Video context reports AV_PIX_FMT_VULKAN, its frames arrive
+	// here downloaded.
 	AVFrame deinterlacedPicture;
 	bool useDeinterlacedPicture = false;
 
@@ -1961,8 +2019,37 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		target = fConvertTarget;
 	}
 
-	fPostProcessedDecodedPicture->data[0] = target;
-	fPostProcessedDecodedPicture->linesize[0] = bytesPerRow;
+	// Rows that are not whole blocks are converted into a buffer with
+	// padded rows, and copied: the converters do not write the last pixels
+	// of a row that is not a multiple of their block (libswscale's x86
+	// YUV to RGB code leaves width % 8 pixels of each row out when the
+	// stride has no room for a whole block), which would leave whatever
+	// the buffer held there.
+	uint32 convertBytesPerRow = bytesPerRow;
+	uint8_t* convertTarget = target;
+	if (!wholeBlockRows) {
+		convertBytesPerRow = (bytesPerRow + 64 + 63) & ~(uint32)63;
+		size_t size = (size_t)convertBytesPerRow * displayHeight + 64;
+		if (fPaddedRowsBufferSize < size) {
+			free(fPaddedRowsBuffer);
+			fPaddedRowsBuffer = NULL;
+			fPaddedRowsBufferSize = 0;
+			if (posix_memalign(reinterpret_cast<void**>(&fPaddedRowsBuffer),
+					64, size) != 0) {
+				fPaddedRowsBuffer = NULL;
+			} else
+				fPaddedRowsBufferSize = size;
+		}
+		if (fPaddedRowsBuffer == NULL) {
+			if (useDeinterlacedPicture)
+				av_freep(&deinterlacedPicture.data[0]);
+			return B_NO_MEMORY;
+		}
+		convertTarget = fPaddedRowsBuffer;
+	}
+
+	fPostProcessedDecodedPicture->data[0] = convertTarget;
+	fPostProcessedDecodedPicture->linesize[0] = convertBytesPerRow;
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	if (fSwsContext != NULL) {
@@ -2011,6 +2098,13 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 
 	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED)
 		av_freep(&deinterlacedPicture.data[0]);
+
+	if (convertTarget != target) {
+		for (int y = 0; y < displayHeight; y++) {
+			memcpy(target + (size_t)y * bytesPerRow,
+				convertTarget + (size_t)y * convertBytesPerRow, bytesPerRow);
+		}
+	}
 
 	fConvertedToTarget = target != fDecodedData;
 	return B_OK;

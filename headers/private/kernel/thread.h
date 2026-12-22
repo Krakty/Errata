@@ -121,6 +121,8 @@ status_t thread_enter_userspace_new_team(Thread* thread, addr_t entryFunction,
 	void* argument1, void* argument2);
 status_t thread_create_user_stack(Team* team, Thread* thread, void* stackBase,
 	size_t stackSize, size_t additionalSize);
+addr_t thread_user_local_storage(Thread* thread);
+addr_t thread_user_stack_top(Thread* thread);
 thread_id thread_create_thread(const ThreadCreationAttributes& attributes,
 	bool kernel);
 
@@ -142,6 +144,8 @@ status_t _user_rename_thread(thread_id thread, const char *name);
 status_t _user_suspend_thread(thread_id thread);
 status_t _user_resume_thread(thread_id thread);
 thread_id _user_spawn_thread(struct thread_creation_attributes* attributes);
+status_t _user_set_static_tls(const void* image, size_t size,
+	size_t reserve);
 status_t _user_wait_for_thread(thread_id id, status_t *_returnCode);
 status_t _user_wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode);

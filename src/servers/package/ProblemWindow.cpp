@@ -141,11 +141,13 @@ ProblemWindow::Go(BSolver* solver, const SolverPackageSet& packagesAddedByUser,
 	while (acquire_sem(fDoneSemaphore) == B_INTERRUPTED) {
 	}
 
-	locker.Lock();
+	if (!locker.Lock())
+		return false;
 
-	Hide();
+	if (!IsHidden())
+		Hide();
 
-	if (!locker.IsLocked() || !fAccepted || !_AnySolutionSelected())
+	if (!fAccepted || !_AnySolutionSelected())
 		return false;
 
 	// set the solutions
@@ -169,8 +171,15 @@ bool
 ProblemWindow::QuitRequested()
 {
 	if (fClientWaiting) {
+		// The user closed the window while a client waits in Go(): treat it
+		// like Cancel. The window must stay alive, Go() still uses it after
+		// it wakes up and the owner keeps it for the next set of problems;
+		// quitting here left both with a deleted window.
+		if (!IsHidden())
+			Hide();
 		fClientWaiting = false;
 		release_sem(fDoneSemaphore);
+		return false;
 	}
 	return true;
 }
@@ -181,7 +190,8 @@ ProblemWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_CANCEL:
-			Hide();
+			if (!IsHidden())
+				Hide();
 			fClientWaiting = false;
 			release_sem(fDoneSemaphore);
 			break;

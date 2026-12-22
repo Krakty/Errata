@@ -158,14 +158,12 @@ rule ArchitectureSetup architecture
 	# the SysV one. runtime_loader prefers DT_GNU_HASH, whose Bloom filter
 	# rejects most lookups in images that don't define the symbol, so
 	# relocation at launch is faster. DT_HASH stays for consumers that only
-	# read it (libdebug). Kernel add-ons append --hash-style=sysv after these
-	# flags, and the kernel, runtime_loader and boot loaders are linked with
-	# ld directly, so they are not affected.
-	# arm64 only for now: on x86_64, programs that use only libroot and have
-	# only a SysV table themselves (the toolchain default for natively built
-	# programs) started ~5 % slower when measured. x86 (the x86_gcc2h
-	# hybrid, gcc2 and its old binutils included) stays unchanged.
-	if $(cpu) = arm64 {
+	# read it (libdebug, core dumps, older tools). Kernel add-ons append
+	# --hash-style=sysv after these flags, and the kernel, runtime_loader and
+	# boot loaders are linked with ld directly, so they are not affected.
+	# The cross binutils default to it as well (build_cross_tools_gcc4). The
+	# legacy gcc 2 binutils do not know the option.
+	if $(HAIKU_CC_IS_LEGACY_GCC_$(architecture)) != 1 {
 		HAIKU_LINKFLAGS_$(architecture) += -Xlinker --hash-style=both ;
 	}
 

@@ -39,6 +39,7 @@ All rights reserved.
 #include <fs_info.h>
 #include <image.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -760,9 +761,14 @@ TTracker::SelectRefs(const BMessage* message)
 		if (entry.GetName(name) != B_OK)
 			continue;
 
-		BString expression;
-		expression << "^";
-		expression << name;
+		// match the name literally: escape the regular expression
+		// metacharacters it may contain
+		BString expression("^");
+		for (const char* c = name; *c != '\0'; c++) {
+			if (strchr("\\^$.|?*+()[]{}", *c) != NULL)
+				expression << '\\';
+			expression << *c;
+		}
 		expression << "$";
 
 		BMessage* selectMessage = new BMessage(kSelectMatchingEntries);
