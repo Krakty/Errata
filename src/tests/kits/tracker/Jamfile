@@ -37,3 +37,9 @@ SimpleTest ReplaceSymlinkTest :
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+
+SimpleTest TrashSameNameFolderTest :
+	TrashSameNameFolderTest.cpp
+
+	: be [ TargetLibsupc++ ]
+;
