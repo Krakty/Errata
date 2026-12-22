@@ -193,9 +193,9 @@ do_io(void* cookie, IOOperation* operation)
 {
 	virtio_block_driver_info* info = (virtio_block_driver_info*)cookie;
 
-	MutexTryLocker locker(&info->lock);
-	if (!locker.IsLocked())
-		return B_BUSY;
+	// A flush can own the command buffer while the scheduler submits I/O.
+	// The scheduler expects every operation to be completed, so wait here.
+	MutexLocker locker(&info->lock);
 
 	BStackOrHeapArray<physical_entry, 16> entries(operation->VecCount() + 2);
 	if (!entries.IsValid()) {
