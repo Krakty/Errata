@@ -421,17 +421,18 @@ acquire_slot(request_queue* queue)
 
 /*!	Queues one virtio request: header, data vectors, and status byte. The
 	device is not notified unless \a notify is true.
+	\a entries has \a vecCount + 2 elements: the data vectors are
+	entries[1] to entries[vecCount], the first and the last element are set
+	here to the header and the status byte. The caller provides the room for
+	them, so that the vectors need no copy on this stack: the file systems,
+	the VM and interrupts are stacked below and on top of it.
 */
 static status_t
 submit_request(request_queue* queue, block_request* request, uint32 type,
-	uint64 sector, const physical_entry* vecs, uint32 vecCount,
+	uint64 sector, physical_entry* entries, uint32 vecCount,
 	bool deviceReads, bool notify)
 {
 	virtio_block_driver_info* info = queue->info;
-
-	BStackOrHeapArray<physical_entry, 18> entries(vecCount + 2);
-	if (!entries.IsValid())
-		return B_NO_MEMORY;
 
 	request_slot* slot = acquire_slot(queue);
 
@@ -443,8 +444,6 @@ submit_request(request_queue* queue, block_request* request, uint32 type,
 
 	entries[0].address = slot->headerPhysical;
 	entries[0].size = sizeof(virtio_blk_outhdr);
-	if (vecCount > 0)
-		memcpy(&entries[1], vecs, vecCount * sizeof(physical_entry));
 	entries[vecCount + 1].address = slot->statusPhysical;
 	entries[vecCount + 1].size = sizeof(uint8);
 
@@ -501,15 +500,17 @@ do_physical_io(virtio_block_driver_info* info, bool write, off_t offset,
 
 	// A chunk has at most a segment per vec, plus one per split of a vec
 	// larger than the segment size. Sized to that, small requests do not
-	// allocate.
+	// allocate. The array has room for the header in front of the chunk and
+	// the status byte behind it (see submit_request()).
 	phys_size_t totalLength = 0;
 	for (uint32 i = 0; i < vecCount; i++)
 		totalLength += vecs[i].size;
 	const size_t chunkSize = std::min((phys_size_t)info->max_segments,
 		vecCount + totalLength / info->max_segment_size + 1);
-	BStackOrHeapArray<physical_entry, 16> chunk(chunkSize);
-	if (!chunk.IsValid())
+	BStackOrHeapArray<physical_entry, 18> entries(chunkSize + 2);
+	if (!entries.IsValid())
 		return B_NO_MEMORY;
+	physical_entry* chunk = &entries[1];
 
 	const uint32 blockSize = info->block_size;
 	const uint32 type = write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
@@ -573,7 +574,7 @@ do_physical_io(virtio_block_driver_info* info, bool write, off_t offset,
 
 		const bool last = vecIndex >= vecCount;
 		status = submit_request(queue, &request, type,
-			offset / VIRTIO_SECTOR_SIZE, chunk, count, write, last);
+			offset / VIRTIO_SECTOR_SIZE, entries, count, write, last);
 		if (status != B_OK)
 			break;
 
@@ -591,14 +592,20 @@ do_physical_io(virtio_block_driver_info* info, bool write, off_t offset,
 }
 
 
+/*!	Does a request with at most one data vector, which the device reads. */
 static status_t
 do_simple_request(virtio_block_driver_info* info, uint32 type, uint64 sector,
-	const physical_entry* vecs, uint32 vecCount)
+	const physical_entry* vec)
 {
 	request_queue* queue = get_queue(info);
 	block_request request;
 
-	status_t status = submit_request(queue, &request, type, sector, vecs,
+	physical_entry entries[3];
+	const uint32 vecCount = vec != NULL ? 1 : 0;
+	if (vec != NULL)
+		entries[1] = *vec;
+
+	status_t status = submit_request(queue, &request, type, sector, entries,
 		vecCount, true, true);
 	wait_for_request(queue, &request);
 
@@ -825,7 +832,7 @@ virtio_block_flush(virtio_block_driver_info* info)
 	if ((info->features & VIRTIO_BLK_F_FLUSH) == 0)
 		return B_OK;
 
-	return do_simple_request(info, VIRTIO_BLK_T_FLUSH, 0, NULL, 0);
+	return do_simple_request(info, VIRTIO_BLK_T_FLUSH, 0, NULL);
 }
 
 
@@ -913,7 +920,7 @@ virtio_block_trim(virtio_block_driver_info* info, fs_trim_data* trimData)
 			physical_entry entry;
 			entry.address = info->trim_segments_physical;
 			entry.size = segmentCount * sizeof(virtio_blk_discard_write_zeroes);
-			status = do_simple_request(info, type, 0, &entry, 1);
+			status = do_simple_request(info, type, 0, &entry);
 			if (status != B_OK)
 				return status;
 
