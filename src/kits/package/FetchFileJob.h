@@ -52,9 +52,9 @@ public:
 			status_t			Stop();
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
+	virtual void	HeadersReceived(BUrlRequest* request);
 	virtual void	DownloadProgress(BUrlRequest*,
 						off_t bytesReceived, off_t bytesTotal);
-	virtual void	HeadersReceived(BUrlRequest* request);
 	virtual void 	RequestCompleted(BUrlRequest* request,
 						bool success);
 #endif
@@ -76,6 +76,9 @@ private:
 			off_t				fTotalBytes;
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
+			off_t				fResumePosition;
+			bool				fHttpError;
+			bool				fBadRange;
 			BUrlRequest*			fUrlRequest;
 			bool				fNoSpace;
 #endif
