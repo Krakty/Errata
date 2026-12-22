@@ -22,9 +22,8 @@ class KernelMemoryBarMenuItem : public BMenuItem {
 		int64	fCachedMemory;
 		int64	fPhysicalMemory;
 		int64	fCommittedMemory;
-		double	fLastSum;
-		double	fGrenze1;
-		double	fGrenze2;
+		int64	fLastCommitted;
+		int64	fLastCached;
 };
 
 #endif // _KERNEL_MEMORY_BAR_MENU_ITEM_H_
