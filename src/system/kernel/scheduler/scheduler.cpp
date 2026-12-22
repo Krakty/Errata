@@ -281,6 +281,18 @@ scheduler_set_thread_affinity(Thread *thread, const CPUSet& mask)
 			// The thread isn't running or queued, but still has a core set.
 			threadData->UnassignCore();
 		}
+	} else if (thread->state == B_THREAD_RUNNING && thread->cpu != NULL
+		&& !threadData->MayRunOn(thread->cpu->cpu_num)) {
+		// The mask has CPUs of the thread's core, but not the one it is
+		// running on (another hardware thread of the core): it has to leave
+		// that one, too. reschedule() moves it.
+		if (thread == thread_get_current_thread()) {
+			rescheduleSelf = true;
+		} else if (atomic_get_and_set(&thread->cpu->invoke_scheduler, true)
+				!= true) {
+			smp_send_ici(thread->cpu->cpu_num, SMP_MSG_RESCHEDULE, 0, 0, 0,
+				NULL, SMP_MSG_FLAG_ASYNC);
+		}
 	}
 
 	if (rescheduleSelf) {
@@ -509,8 +521,9 @@ reschedule(int32 nextState)
 		// put into a run queue: it would be run again before anything woke
 		// it up, and return from thread_block() with its wait still pending
 		// (#137). It is placed according to its mask when it wakes up.
-		// (A core's threads run on any of its CPUs, so with SMT a thread
-		// that may only use one of them runs on the others, too.)
+		// (It may go to another CPU of this core: the CPUs of a core share
+		// its run queue, and each leaves the threads it must not run to the
+		// others, see CoreEntry::PeekThread().)
 		bool oldThreadShouldMigrate = enqueueOldThread && useOldThreadMask
 			&& !oldThreadMask.GetBit(thisCPU);
 		if (oldThreadShouldMigrate)
@@ -761,6 +774,19 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 
 		ThreadEnqueuer enqueuer;
 		core->RemoveCPU(cpu, enqueuer);
+
+		// The threads in the run queue of the core stay there for its other
+		// CPUs. Those have to look: a thread may have been put there for
+		// this CPU, which no longer takes any, while the others are idle.
+		const CPUSet otherCPUs = core->CPUMask();
+		for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+			if (otherCPUs.GetBit(i)
+				&& atomic_get_and_set(&gCPU[i].invoke_scheduler, true)
+					!= true) {
+				smp_send_ici(i, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
+					SMP_MSG_FLAG_ASYNC);
+			}
+		}
 		cpu->Stop();
 		gCPU[cpuID].disabled = true;
 

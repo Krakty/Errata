@@ -163,8 +163,9 @@ public:
 											int32 priority);
 						void			Remove(ThreadData* thread);
 						ThreadData*		PeekThread() const;
-						ThreadData*		PeekStarvingThread(bigtime_t now)
-											const;
+						ThreadData*		PeekThread(int32 cpu) const;
+						ThreadData*		PeekStarvingThread(bigtime_t now,
+											int32 cpu) const;
 
 	inline				bigtime_t		GetActiveTime() const;
 	inline				void			IncreaseActiveTime(

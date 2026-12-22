@@ -216,19 +216,48 @@ is_starving(const ThreadData* thread, bigtime_t now)
 }
 
 
-/*!	Returns the thread that has been waiting in the run queue of the core
-	for longest, if that is too long, \c NULL otherwise.
+/*!	Returns the thread of the highest priority in the run queue of the core
+	that may run on \a cpu. The core's threads may run on all of its CPUs,
+	except those with a CPU mask that has only some of them, which the
+	other CPUs of the core have to leave alone.
 	The run queue must be locked.
 */
 ThreadData*
-CoreEntry::PeekStarvingThread(bigtime_t now) const
+CoreEntry::PeekThread(int32 cpu) const
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	ThreadData* thread = fRunQueue.PeekMaximum();
+	if (thread == NULL || fCPUCount <= 1 || thread->MayRunOn(cpu))
+		return thread;
+
+	ThreadRunQueue::ConstIterator iterator = fRunQueue.GetConstIterator();
+	while (iterator.HasNext()) {
+		thread = iterator.Next();
+		if (thread->MayRunOn(cpu))
+			return thread;
+	}
+	return NULL;
+}
+
+
+/*!	Returns the thread that has been waiting in the run queue of the core
+	for longest and may run on \a cpu, if that is too long, \c NULL
+	otherwise.
+	The run queue must be locked.
+*/
+ThreadData*
+CoreEntry::PeekStarvingThread(bigtime_t now, int32 cpu) const
 {
 	SCHEDULER_ENTER_FUNCTION();
 
 	ThreadData* thread = fWaitingThreads.Head();
-	if (thread == NULL || !is_starving(thread, now))
-		return NULL;
-	return thread;
+	while (thread != NULL && is_starving(thread, now)) {
+		if (fCPUCount <= 1 || thread->MayRunOn(cpu))
+			return thread;
+		thread = fWaitingThreads.GetNext(thread);
+	}
+	return NULL;
 }
 
 
@@ -317,7 +346,7 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 
 	CoreRunQueueLocker coreLocker(fCore);
 
-	ThreadData* sharedThread = fCore->PeekThread();
+	ThreadData* sharedThread = fCore->PeekThread(fCPUNumber);
 	if (sharedThread == NULL && pinnedThread == NULL && oldThread == NULL)
 		return NULL;
 
@@ -344,7 +373,8 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 		&& std::max(oldPriority, rest) < B_FIRST_REAL_TIME_PRIORITY) {
 		const bigtime_t now = system_time();
 		ThreadData* pinnedStarving = PeekStarvingThread(now);
-		ThreadData* starving = fCore->PeekStarvingThread(now);
+		ThreadData* starving = fCore->PeekStarvingThread(now,
+			fCPUNumber);
 		if (pinnedStarving != NULL && (starving == NULL
 				|| pinnedStarving->WaitingSince()
 					< starving->WaitingSince())) {
@@ -686,6 +716,12 @@ CoreEntry::_UpdateLoad(bool forceUpdate)
 		return;
 
 	WriteSpinLocker coreLocker(gCoreHeapsLock);
+
+	// The last CPU of the core may have been disabled while we waited for
+	// the lock (a CPU disabled before can still get here, from its load
+	// update timer): the core is in no heap then.
+	if (fCPUCount <= 0)
+		return;
 
 	int32 newKey;
 	if (intervalEnded) {
