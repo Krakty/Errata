@@ -898,6 +898,23 @@ BrowserWindow::MessageReceived(BMessage* message)
 				BDirectory dir(&ref);
 				BFile output(&dir, name,
 					B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+				status_t status = output.InitCheck();
+				if (status != B_OK) {
+					// Tell the user, and let them pick another place
+					BString text(B_TRANSLATE_COMMENT("The page could not be "
+						"saved as \"%name\".\n\nError: %error",
+						"Don't translate variables %name and %error"));
+					text.ReplaceFirst("%name", name);
+					text.ReplaceFirst("%error", strerror(status));
+					BAlert* alert = new BAlert(B_TRANSLATE("Save error"),
+						text.String(), B_TRANSLATE("OK"), NULL, NULL,
+						B_WIDTH_AS_USUAL, B_STOP_ALERT);
+					alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+					alert->Go();
+					if (fSavePanel != NULL)
+						fSavePanel->Show();
+					break;
+				}
 				CurrentWebView()->WebPage()->GetContentsAsMHTML(output);
 			}
 
