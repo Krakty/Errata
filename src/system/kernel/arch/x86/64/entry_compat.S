@@ -120,7 +120,12 @@
 	call	x86_exit_user_debug_at_kernel_entry;				\
   1:
 
+// As in interrupts.S: patched to VZEROALL or an XRSTOR of the initial state
+// on CPUs with AVX or AVX-512, so that the registers a syscall does not
+// preserve hold nothing of another thread when it returns. The replacements
+// change RAX, RDX and RDI: use it before RESTORE_IFRAME() only.
 #define CLEAR_FPU_STATE() \
+	CODEPATCH_START \
 	pxor %xmm0, %xmm0; \
 	pxor %xmm1, %xmm1; \
 	pxor %xmm2, %xmm2; \
@@ -136,7 +141,8 @@
 	pxor %xmm12, %xmm12; \
 	pxor %xmm13, %xmm13; \
 	pxor %xmm14, %xmm14; \
-	pxor %xmm15, %xmm15
+	pxor %xmm15, %xmm15; \
+	CODEPATCH_END(ALTCODEPATCH_TAG_CLEAR_FPU)
 
 
 // SYSCALL entry point.
@@ -423,8 +429,15 @@ FUNCTION(x86_64_sysenter32_entry):
 	jmp .Liret
 
 .Lrestore_fpu:
-	movq	IFRAME_fpu(%rbp), %rax
-	fxrstorq	(%rax)
+	// all of the state arch_restore_signal_frame() put there, as in
+	// x86_64_syscall_entry
+	movq	IFRAME_fpu(%rbp), %rdi
+
+	movl	(gXsaveMask), %eax
+	movl	(gXsaveMask+4), %edx
+	CODEPATCH_START
+	fxrstorq	(%rdi)
+	CODEPATCH_END(ALTCODEPATCH_TAG_XRSTOR)
 .Liret:
 	// Restore the saved registers.
 	RESTORE_IFRAME()
