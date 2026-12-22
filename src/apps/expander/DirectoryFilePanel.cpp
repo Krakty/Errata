@@ -11,6 +11,8 @@
 
 #include <Catalog.h>
 #include <Locale.h>
+#include <LocaleRoster.h>
+#include <String.h>
 #include <Window.h>
 
 #include <stdio.h>
@@ -122,8 +124,16 @@ DirectoryFilePanel::SelectionChanged()
 		char* label;
 		entry_ref ref;
 		GetPanelDirectory(&ref);
+		// Use the folder's name as the file panel shows it
+		BString name(ref.name);
+		BLocaleRoster* roster = BLocaleRoster::Default();
+		if (roster->IsFilesystemTranslationPreferred()) {
+			BString localizedName;
+			if (roster->GetLocalizedFileName(localizedName, ref) == B_OK)
+				name = localizedName;
+		}
 		if (asprintf(&label, B_TRANSLATE("Select '%s'" B_UTF8_ELLIPSIS),
-				ref.name) != -1) {
+				name.String()) != -1) {
 			fCurrentButton->SetLabel(label);
 			free(label);
 		}
