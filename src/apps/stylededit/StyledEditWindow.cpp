@@ -2368,6 +2368,8 @@ StyledEditWindow::_SwitchNodeMonitor(bool on, entry_ref* ref)
 	entry.GetNodeRef(&fNodeRef);
 	folderEntry.GetNodeRef(&fFolderNodeRef);
 
-	watch_node(&fNodeRef, B_WATCH_STAT, this);
+	// A program that keeps the file open while it writes to it, like
+	// syslog_daemon, only causes interim stat notifications.
+	watch_node(&fNodeRef, B_WATCH_STAT | B_WATCH_INTERIM_STAT, this);
 	watch_node(&fFolderNodeRef, B_WATCH_DIRECTORY, this);
 }
