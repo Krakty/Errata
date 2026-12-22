@@ -71,6 +71,12 @@ static const char* kLaunchDirectory = "launch";
 static const char* kUserLaunchDirectory = "user_launch";
 #endif
 
+// How long the system launch_daemon waits for a user launch_daemon to
+// answer a query it passes on (targets, jobs, log). It waits on its
+// looper thread, which every team needs to find its servers: a user
+// launch_daemon that doesn't answer must not hold it up for good.
+static const bigtime_t kSessionDaemonTimeout = 5000000;
+
 
 enum launch_options {
 	FORCE_NOW		= 0x01,
@@ -1399,7 +1405,7 @@ LaunchDaemon::_HandleGetLaunchTargets(BMessage* message)
 			status = request.AddInt32("user", 0);
 			if (status == B_OK) {
 				status = session->Daemon().SendMessage(&request,
-					&reply);
+					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
 			}
 			if (status == B_OK)
 				status = reply.what;
@@ -1469,7 +1475,7 @@ LaunchDaemon::_HandleGetLaunchJobs(BMessage* message)
 				status = request.AddString("target", targetName);
 			if (status == B_OK) {
 				status = session->Daemon().SendMessage(&request,
-					&reply);
+					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
 			}
 			if (status == B_OK)
 				status = reply.what;
@@ -1613,8 +1619,10 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			if (status == B_OK)
 				status = request.AddMessage("filter", &filter);
 		}
-		if (status == B_OK)
-			status = session->Daemon().SendMessage(&request, &reply);
+		if (status == B_OK) {
+			status = session->Daemon().SendMessage(&request, &reply,
+				kSessionDaemonTimeout, kSessionDaemonTimeout);
+		}
 		if (status == B_OK)
 			info.AddMessage("user", &reply);
 	}
