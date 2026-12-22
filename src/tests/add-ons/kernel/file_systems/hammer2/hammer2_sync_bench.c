@@ -28,13 +28,14 @@ static void*
 worker(void* data)
 {
 	char path[64];
-	snprintf(path, sizeof(path), "sync-%ld", (long)data);
-	int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-	assert(fd >= 0);
 	char buffer[4096];
+	int fd, i;
+	snprintf(path, sizeof(path), "sync-%ld", (long)data);
+	fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+	assert(fd >= 0);
 	memset(buffer, 'f', sizeof(buffer));
 	pthread_barrier_wait(&sStart);
-	for (int i = 0; i < sOperations; i++) {
+	for (i = 0; i < sOperations; i++) {
 		memcpy(buffer, &i, sizeof(i));
 		assert(write(fd, buffer, sizeof(buffer)) == sizeof(buffer));
 		assert(fsync(fd) == 0);
@@ -47,32 +48,34 @@ worker(void* data)
 int
 main(int argc, char** argv)
 {
+	int count, i, j, fd;
+	long workerIndex;
+	int64_t start, elapsed;
+	pthread_t threads[32];
+	char path[64], buffer[4096];
 	if (argc != 3)
 		return 2;
-	int count = atoi(argv[1]);
+	count = atoi(argv[1]);
 	sOperations = atoi(argv[2]);
 	if (count < 1 || count > 32 || sOperations <= 0)
 		return 2;
-	pthread_t threads[32];
 	assert(pthread_barrier_init(&sStart, NULL, count + 1) == 0);
-	for (long i = 0; i < count; i++)
-		assert(pthread_create(&threads[i], NULL, worker, (void*)i) == 0);
-	int64_t start = now();
+	for (workerIndex = 0; workerIndex < count; workerIndex++)
+		assert(pthread_create(&threads[workerIndex], NULL, worker, (void*)workerIndex) == 0);
+	start = now();
 	pthread_barrier_wait(&sStart);
-	for (int i = 0; i < count; i++)
+	for (i = 0; i < count; i++)
 		assert(pthread_join(threads[i], NULL) == 0);
-	int64_t elapsed = now() - start;
+	elapsed = now() - start;
 	assert(pthread_barrier_destroy(&sStart) == 0);
 	printf("threads %d, operations %d, %.2f us/op, %.2f ops/s\n", count,
 		sOperations * count, (double)elapsed / count / sOperations,
 		1000000.0 * count * sOperations / elapsed);
-	for (int i = 0; i < count; i++) {
-		char path[64];
+	for (i = 0; i < count; i++) {
 		snprintf(path, sizeof(path), "sync-%d", i);
-		int fd = open(path, O_RDONLY);
+		fd = open(path, O_RDONLY);
 		assert(fd >= 0);
-		for (int j = 0; j < sOperations; j++) {
-			char buffer[4096];
+		for (j = 0; j < sOperations; j++) {
 			assert(read(fd, buffer, sizeof(buffer)) == sizeof(buffer));
 			assert(memcmp(buffer, &j, sizeof(j)) == 0);
 		}

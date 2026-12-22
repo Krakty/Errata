@@ -20,11 +20,13 @@ static void
 write_record(const char* name, uint32_t value, size_t blocks)
 {
 	uint32_t buffer[16384];
-	for (size_t i = 0; i < 16384; i++)
+	size_t i;
+	int fd;
+	for (i = 0; i < 16384; i++)
 		buffer[i] = value ^ ((uint32_t)i * 2654435761U);
-	int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	REQUIRE(fd >= 0);
-	for (size_t i = 0; i < blocks; i++)
+	for (i = 0; i < blocks; i++)
 		REQUIRE(write(fd, buffer, sizeof(buffer)) == sizeof(buffer));
 	REQUIRE(fsync(fd) == 0);
 	REQUIRE(close(fd) == 0);
@@ -35,11 +37,12 @@ static void
 verify_record(const char* name, uint32_t value, size_t blocks)
 {
 	int fd = open(name, O_RDONLY);
-	REQUIRE(fd >= 0);
 	uint32_t buffer[16384];
-	for (size_t block = 0; block < blocks; block++) {
+	size_t block, i;
+	REQUIRE(fd >= 0);
+	for (block = 0; block < blocks; block++) {
 		REQUIRE(read(fd, buffer, sizeof(buffer)) == sizeof(buffer));
-		for (size_t i = 0; i < 16384; i++)
+		for (i = 0; i < 16384; i++)
 			REQUIRE(buffer[i] == (value ^ ((uint32_t)i * 2654435761U)));
 	}
 	REQUIRE(read(fd, buffer, 1) == 0);
@@ -50,22 +53,26 @@ verify_record(const char* name, uint32_t value, size_t blocks)
 int
 main(int argc, char** argv)
 {
+	uint32_t values[64] = {0};
+	uint32_t i;
+	int index;
 	if (argc != 2)
 		return 2;
 	if (!strcmp(argv[1], "crash") || !strcmp(argv[1], "crash-sync")) {
 		write_record("stable", 159, 32);
 		puts("stable fsynced");
 		fflush(stdout);
-		for (unsigned i = 1; ; i++) {
+		for (i = 1; ; i++) {
 			write_record("staging", i, 16);
 			REQUIRE(rename("staging", "latest") == 0);
 			if (!strcmp(argv[1], "crash-sync")) {
 				// Publish the rename along with a small fsync. An external
 				// observer records the last acknowledged generation.
+				uint32_t words[1024];
+				size_t j;
 				int fd = open("counter", O_CREAT | O_RDWR, 0644);
 				REQUIRE(fd >= 0);
-				uint32_t words[1024];
-				for (size_t j = 0; j < 1024; j++)
+				for (j = 0; j < 1024; j++)
 					words[j] = i;
 				REQUIRE(write(fd, words, sizeof(words)) == sizeof(words));
 				REQUIRE(fsync(fd) == 0);
@@ -77,18 +84,20 @@ main(int argc, char** argv)
 		}
 	}
 	if (strcmp(argv[1], "verify") == 0) {
-		verify_record("stable", 159, 32);
 		uint32_t generation = 0;
-		int fd = open("latest", O_RDONLY);
+		int fd;
+		verify_record("stable", 159, 32);
+		fd = open("latest", O_RDONLY);
 		REQUIRE(fd >= 0 && read(fd, &generation, 4) == 4);
 		REQUIRE(close(fd) == 0);
 		verify_record("latest", generation, 16);
 		if (access("counter", F_OK) == 0) {
 			uint32_t words[1024];
+			size_t j;
 			fd = open("counter", O_RDONLY);
 			REQUIRE(fd >= 0 && read(fd, words, sizeof(words)) == sizeof(words));
 			REQUIRE(close(fd) == 0);
-			for (size_t j = 1; j < 1024; j++)
+			for (j = 1; j < 1024; j++)
 				REQUIRE(words[j] == words[0]);
 			REQUIRE(words[0] <= generation);
 			printf("counter %u verified\n", words[0]);
@@ -99,9 +108,8 @@ main(int argc, char** argv)
 	if (strcmp(argv[1], "namespace") != 0)
 		return 2;
 
-	uint32_t values[64] = {0};
 	srand(159);
-	for (uint32_t i = 1; i <= 2000; i++) {
+	for (i = 1; i <= 2000; i++) {
 		int a = rand() % 64;
 		int b = rand() % 64;
 		char from[64], to[64];
@@ -135,11 +143,11 @@ main(int argc, char** argv)
 			}
 		}
 	}
-	for (int i = 0; i < 64; i++) {
+	for (index = 0; index < 64; index++) {
 		char name[64];
-		snprintf(name, sizeof(name), "item-%d", i);
-		if (values[i])
-			verify_record(name, values[i], 1);
+		snprintf(name, sizeof(name), "item-%d", index);
+		if (values[index])
+			verify_record(name, values[index], 1);
 		else
 			REQUIRE(access(name, F_OK) != 0 && errno == ENOENT);
 	}
