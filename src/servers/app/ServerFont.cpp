@@ -1104,11 +1104,13 @@ ServerFont::StringWidth(const char *string, int32 numBytes,
 BRect
 ServerFont::BoundingBox()
 {
-	FT_Face face = fStyle->FreeTypeFace();
-
 	if (fBounds.IsValid() &&
 		fBounds.IntegerWidth() > 0 &&
 		fBounds.IntegerHeight() > 0)
+		return fBounds;
+
+	FT_Face face = fStyle->FreeTypeFace();
+	if (face == NULL)
 		return fBounds;
 
 	// if font has vector outlines, get the bounding box

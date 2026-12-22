@@ -11,3 +11,8 @@ SimpleTest messaging_service_takeover_test :
 	messaging_service_takeover_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest messaging_service_impostor_test :
+	messaging_service_impostor_test.cpp
+	: be [ TargetLibsupc++ ]
+;

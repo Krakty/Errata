@@ -862,13 +862,14 @@ Decorator::GetSettings(BMessage* settings) const
 {
 	AutoReadLocker _(fLocker);
 
-	if (!fTitleBarRect.IsValid())
+	if (settings->AddFloat("border width", fBorderWidth) != B_OK)
 		return false;
+
+	// a window without a tab (a modal window, an alert) still has a border
+	if (!fTitleBarRect.IsValid())
+		return true;
 
 	if (settings->AddRect("tab frame", fTitleBarRect) != B_OK)
-		return false;
-
-	if (settings->AddFloat("border width", fBorderWidth) != B_OK)
 		return false;
 
 	// TODO only add the location of the tab of the window who requested the

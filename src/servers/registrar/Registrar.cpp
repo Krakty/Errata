@@ -12,14 +12,18 @@
 #include <string.h>
 #include <strings.h>
 #include <syslog.h>
+#include <unistd.h>
 
 #include <exception>
 
 #include <Application.h>
 #include <Clipboard.h>
+#include <FindDirectory.h>
+#include <LaunchDaemonDefs.h>
 #include <Message.h>
 #include <MessengerPrivate.h>
 #include <OS.h>
+#include <Path.h>
 #include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include <system_info.h>
@@ -182,6 +186,7 @@ Registrar::ReadyToRun()
 		// Clean up any teams that exited before we started watching
 
 	_AskApplicationsToRegister();
+	_ResumeShutdown();
 
 	FUNCTION_END();
 }
@@ -213,6 +218,11 @@ Registrar::_AskApplicationsToRegister()
 		while (get_next_port_info(teamInfo.team, &portCookie, &portInfo)
 				== B_OK) {
 			if (strcmp(portInfo.name, "AppLooperPort") != 0
+				&& strcmp(portInfo.name, "AppPort") != 0
+					// the user launch_daemon's
+				&& strcmp(portInfo.name, B_LAUNCH_DAEMON_PORT_NAME) != 0
+					// the system launch_daemon's: it doesn't register, but
+					// checks for the jobs that ended without a registrar
 				&& strcmp(portInfo.name, kRAppLooperPortName) != 0
 				&& strncasecmp(portInfo.name, "x-vnd.", 6) != 0) {
 				continue;
@@ -427,6 +437,8 @@ Registrar::_MessageReceived(BMessage *message)
 			break;
 		}
 		case B_REG_SHUTDOWN_FINISHED:
+			// the shutdown was cancelled (or failed)
+			_RemoveShutdownState();
 			if (fShutdownProcess) {
 				fShutdownProcess->PostMessage(B_QUIT_REQUESTED,
 					fShutdownProcess);
@@ -468,6 +480,8 @@ Registrar::_HandleShutDown(BMessage *request)
 		if (fShutdownProcess) {
 			error = fShutdownProcess->Init(request);
 			if (error == B_OK) {
+				// (the request belongs to the shutdown process once it runs)
+				_SaveShutdownState(request->GetBool("reboot", false));
 				DetachCurrentMessage();
 				fShutdownProcess->Run();
 				needsReply = false;
@@ -548,3 +562,103 @@ main()
 	return 0;
 }
 
+
+// #pragma mark - shutdown state
+
+
+/*!	The file that says that a shutdown is in progress, so that a registrar
+	restarted after a crash during the shutdown can resume it. It holds the
+	boot time of the system (a file from an earlier boot is stale) and
+	whether to reboot.
+*/
+static status_t
+get_shutdown_state_path(BPath& path)
+{
+	status_t error = find_directory(B_SYSTEM_VAR_DIRECTORY, &path, true);
+	if (error == B_OK)
+		error = path.Append("registrar_shutdown_state");
+	return error;
+}
+
+
+void
+Registrar::_SaveShutdownState(bool reboot)
+{
+	BPath path;
+	if (get_shutdown_state_path(path) != B_OK)
+		return;
+
+	system_info info;
+	get_system_info(&info);
+
+	FILE* file = fopen(path.Path(), "w");
+	if (file == NULL)
+		return;
+	fprintf(file, "%" B_PRId64 " %d\n", info.boot_time, reboot ? 1 : 0);
+	fclose(file);
+}
+
+
+void
+Registrar::_RemoveShutdownState()
+{
+	BPath path;
+	if (get_shutdown_state_path(path) == B_OK)
+		unlink(path.Path());
+}
+
+
+/*!	If the previous registrar died during a shutdown of this boot, finish
+	the shutdown, without asking the user again: otherwise the system is
+	left half shut down, with no way to finish or cancel it.
+*/
+void
+Registrar::_ResumeShutdown()
+{
+	BPath path;
+	if (get_shutdown_state_path(path) != B_OK)
+		return;
+
+	FILE* file = fopen(path.Path(), "r");
+	if (file == NULL)
+		return;
+	int64 bootTime = -1;
+	int reboot = 0;
+	int count = fscanf(file, "%" B_SCNd64 " %d", &bootTime, &reboot);
+	fclose(file);
+
+	system_info info;
+	get_system_info(&info);
+	if (count != 2 || bootTime != info.boot_time) {
+		// left behind by an earlier boot
+		unlink(path.Path());
+		return;
+	}
+
+	syslog(LOG_NOTICE, "registrar: resuming the %s that was in progress\n",
+		reboot != 0 ? "reboot" : "shutdown");
+
+	// Give the running applications time to register with us again, so
+	// that they are asked to quit, instead of being killed.
+	BMessage* request = new(std::nothrow) BMessage(B_REG_SHUT_DOWN);
+	if (request == NULL)
+		return;
+	request->AddBool("reboot", reboot != 0);
+	request->AddBool("confirm", false);
+	request->AddBool("synchronous", false);
+	thread_id thread = spawn_thread(&_ResumeShutdownThread, "resume shutdown",
+		B_NORMAL_PRIORITY, request);
+	if (thread < 0 || resume_thread(thread) != B_OK)
+		delete request;
+}
+
+
+/*static*/ status_t
+Registrar::_ResumeShutdownThread(void* data)
+{
+	BMessage* request = (BMessage*)data;
+	snooze(3000000);
+	App()->PostMessage(request);
+	delete request;
+	return B_OK;
+}

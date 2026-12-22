@@ -26,7 +26,7 @@ selected=
 for _ in 1 2 3 4 5 6 7 8 9 10; do
 	sleep 1
 	hey Tracker set Selection of Poses of Window Trash \
-		to "$trash/$trashName" > /dev/null 2>&1
+		to "file($trash/$trashName)" > /dev/null 2>&1
 	hey Tracker get Selection of Poses of Window Trash 2> /dev/null \
 		| grep -q "$trashName" && { selected=1; break; }
 done

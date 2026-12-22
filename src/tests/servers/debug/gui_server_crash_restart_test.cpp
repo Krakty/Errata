@@ -37,6 +37,9 @@
 #include <unistd.h>
 
 
+extern char** environ;
+
+
 static team_id
 find_team(const char* name)
 {

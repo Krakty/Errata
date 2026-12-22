@@ -2,6 +2,7 @@ SubDir HAIKU_TOP src tests servers registrar ;
 
 UsePublicHeaders [ FDirName add-ons registrar ] ;
 UseArchHeaders $(TARGET_KERNEL_ARCH_DIR) ;
+UsePrivateHeaders app ;
 
 # some test programs
 
@@ -26,6 +27,21 @@ SimpleTest crash_on_quit
 
 SimpleTest RosterAfterRegistrarRestartTest
 	: RosterAfterRegistrarRestartTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest RegistrarStateAfterRestartTest
+	: RegistrarStateAfterRestartTest.cpp
+	: be package [ TargetLibsupc++ ]
+;
+
+SimpleTest ShutdownAfterRegistrarRestartTest
+	: ShutdownAfterRegistrarRestartTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest RelaunchAfterRegistrarRestartTest
+	: RelaunchAfterRegistrarRestartTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
 

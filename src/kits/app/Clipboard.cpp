@@ -28,6 +28,38 @@
 using namespace BPrivate;
 
 
+/*!	Looks up the registrar's clipboard handler, and makes sure that the
+	clipboard \a name exists there.
+*/
+static void
+init_clip_handler(BMessenger& handler, const char* name)
+{
+	BMessage message(B_REG_GET_CLIPBOARD_MESSENGER), reply;
+	if (BRoster::Private().SendTo(&message, &reply, false) == B_OK
+		&& reply.what == B_REG_SUCCESS
+		&& reply.FindMessenger("messenger", &handler) == B_OK) {
+		BMessage handlerMessage(B_REG_ADD_CLIPBOARD), handlerReply;
+		int32 result;
+		if (handlerMessage.AddString("name", name) == B_OK
+			&& handler.SendMessage(&handlerMessage, &handlerReply) == B_OK)
+			handlerReply.FindInt32("result", &result);
+	}
+}
+
+
+/*!	Returns the clipboard handler, looking it up again if the registrar
+	was restarted since.
+*/
+static BMessenger&
+clip_handler(const BMessenger& cachedHandler, const char* name)
+{
+	BMessenger& handler = const_cast<BMessenger&>(cachedHandler);
+	if (!handler.IsValid())
+		init_clip_handler(handler, name);
+	return handler;
+}
+
+
 BClipboard::BClipboard(const char *name, bool transient)
 	:
 	fLock("clipboard")
@@ -40,16 +72,7 @@ BClipboard::BClipboard(const char *name, bool transient)
 	fData = new BMessage();
 	fCount = 0;
 
-	BMessage message(B_REG_GET_CLIPBOARD_MESSENGER), reply;
-	if (BRoster::Private().SendTo(&message, &reply, false) == B_OK
-		&& reply.what == B_REG_SUCCESS
-		&& reply.FindMessenger("messenger", &fClipHandler) == B_OK) {
-		BMessage handlerMessage(B_REG_ADD_CLIPBOARD), handlerReply;
-		int32 result;
-		if (handlerMessage.AddString("name", fName) == B_OK
-			&& fClipHandler.SendMessage(&handlerMessage, &handlerReply) == B_OK)
-			handlerReply.FindInt32("result", &result);
-	}
+	init_clip_handler(fClipHandler, fName);
 }
 
 
@@ -101,7 +124,7 @@ BClipboard::SystemCount() const
 	int32 value;
 	BMessage message(B_REG_GET_CLIPBOARD_COUNT), reply;
 	if (message.AddString("name", fName) == B_OK
-		&& fClipHandler.SendMessage(&message, &reply) == B_OK
+		&& clip_handler(fClipHandler, fName).SendMessage(&message, &reply) == B_OK
 		&& reply.FindInt32("count", &value) == B_OK)
 		return (uint32)value;
 
@@ -118,9 +141,14 @@ BClipboard::StartWatching(BMessenger target)
 	BMessage message(B_REG_CLIPBOARD_START_WATCHING), reply;
 	if (message.AddString("name", fName) == B_OK
 		&& message.AddMessenger("target", target) == B_OK
-		&& fClipHandler.SendMessage(&message, &reply) == B_OK) {
+		&& clip_handler(fClipHandler, fName).SendMessage(&message, &reply)
+			== B_OK) {
 		int32 result;
 		reply.FindInt32("result", &result);
+		if (result == B_OK) {
+			BRoster::Private::RememberSubscription(
+				BRoster::Private::kClipboardHandler, message);
+		}
 		return result;
 	}
 	return B_ERROR;
@@ -133,10 +161,13 @@ BClipboard::StopWatching(BMessenger target)
 	if (!target.IsValid())
 		return B_BAD_VALUE;
 
+	BRoster::Private::ForgetSubscription(B_REG_CLIPBOARD_START_WATCHING,
+		target, fName);
+
 	BMessage message(B_REG_CLIPBOARD_STOP_WATCHING), reply;
 	if (message.AddString("name", fName) == B_OK
 		&& message.AddMessenger("target", target) == B_OK
-		&& fClipHandler.SendMessage(&message, &reply) == B_OK) {
+		&& clip_handler(fClipHandler, fName).SendMessage(&message, &reply) == B_OK) {
 		int32 result;
 		if (reply.FindInt32("result", &result) == B_OK)
 			return result;
@@ -207,7 +238,7 @@ BClipboard::Commit(bool failIfChanged)
 		&& message.AddMessenger("data source", be_app_messenger) == B_OK
 		&& message.AddInt32("count", fCount) == B_OK
 		&& message.AddBool("fail if changed", failIfChanged) == B_OK)
-		status = fClipHandler.SendMessage(&message, &reply);
+		status = clip_handler(fClipHandler, fName).SendMessage(&message, &reply);
 
 	if (status == B_OK) {
 		int32 count;
@@ -290,7 +321,7 @@ BClipboard::_DownloadFromSystem(bool force)
 	// optimization in R5. Currently, we ignore it.
 	BMessage message(B_REG_DOWNLOAD_CLIPBOARD), reply;
 	if (message.AddString("name", fName) == B_OK
-		&& fClipHandler.SendMessage(&message, &reply, 10000000, 10000000) == B_OK
+		&& clip_handler(fClipHandler, fName).SendMessage(&message, &reply, 10000000, 10000000) == B_OK
 		&& reply.FindMessage("data", fData) == B_OK
 		&& reply.FindMessenger("data source", &fDataSource) == B_OK
 		&& reply.FindInt32("count", (int32 *)&fCount) == B_OK)

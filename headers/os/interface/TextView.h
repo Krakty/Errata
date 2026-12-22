@@ -297,6 +297,7 @@ private:
 			void				_HandleBackspace(int32 modifiers = -1);
 			void				_HandleArrowKey(uint32 arrowKey,
 									int32 modifiers = -1);
+			float				_GoalX(float caretX);
 			void				_HandleDelete(int32 modifiers = -1);
 			void				_HandlePageKey(uint32 pageKey,
 									int32 modifiers = -1);

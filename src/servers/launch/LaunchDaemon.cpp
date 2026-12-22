@@ -33,6 +33,7 @@
 #include <LaunchRosterPrivate.h>
 #include <locks.h>
 #include <MessengerPrivate.h>
+#include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include <syscalls.h>
 #include <system_info.h>
@@ -70,6 +71,12 @@ using BSupportKit::BPrivate::JobQueue;
 static const char* kLaunchDirectory = "launch";
 static const char* kUserLaunchDirectory = "user_launch";
 #endif
+
+// How long the system launch_daemon waits for a user launch_daemon to
+// answer a query it passes on (targets, jobs, log). It waits on its
+// looper thread, which every team needs to find its servers: a user
+// launch_daemon that doesn't answer must not hold it up for good.
+static const bigtime_t kSessionDaemonTimeout = 5000000;
 
 
 enum launch_options {
@@ -171,8 +178,11 @@ public:
 
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
+	virtual	void				DispatchMessage(BMessage* message,
+									BHandler* handler);
 
 private:
+			void				_CheckTeams();
 			void				_HandleGetLaunchData(BMessage* message);
 			void				_HandleLaunchTarget(BMessage* message);
 			void				_HandleStopLaunchTarget(BMessage* message);
@@ -655,6 +665,45 @@ deferred_restart_thread(void* data)
 
 
 void
+LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
+{
+	BServer::DispatchMessage(message, handler);
+
+	// (BApplication handles this message itself)
+	if (message->what == B_REG_REGISTRAR_RESTARTED && handler == this)
+		_CheckTeams();
+}
+
+
+/*!	The kernel reports the end of a team through the registrar. What it
+	had to report while there was no registrar is lost: a job that ended
+	between the end of the registrar and the start of its successor would
+	never be noticed, and a service never be restarted. The new registrar
+	tells us when it has taken over; look for those jobs then.
+*/
+void
+LaunchDaemon::_CheckTeams()
+{
+	MutexLocker locker(fTeamsLock);
+
+	for (TeamMap::iterator iterator = fTeams.begin();
+			iterator != fTeams.end(); iterator++) {
+		team_id team = iterator->first;
+		team_info info;
+		if (iterator->second->Team() != team
+			|| get_team_info(team, &info) == B_OK) {
+			continue;
+		}
+
+		BMessage message(B_SYSTEM_OBJECT_UPDATE);
+		message.AddInt32("opcode", B_TEAM_DELETED);
+		message.AddInt32("team", team);
+		PostMessage(&message);
+	}
+}
+
+
+void
 LaunchDaemon::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
@@ -670,6 +719,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				Job* job = found->second;
+				fTeams.erase(found);
+				if (job->Team() != team) {
+					// The end of this team has been handled already: it
+					// can be reported twice, by the kernel and by
+					// _CheckTeams().
+					break;
+				}
 				TRACE("Job %s ended!\n", job->Name());
 
 				// Get the exit status, and pass it on to the log (the
@@ -1399,7 +1455,7 @@ LaunchDaemon::_HandleGetLaunchTargets(BMessage* message)
 			status = request.AddInt32("user", 0);
 			if (status == B_OK) {
 				status = session->Daemon().SendMessage(&request,
-					&reply);
+					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
 			}
 			if (status == B_OK)
 				status = reply.what;
@@ -1469,7 +1525,7 @@ LaunchDaemon::_HandleGetLaunchJobs(BMessage* message)
 				status = request.AddString("target", targetName);
 			if (status == B_OK) {
 				status = session->Daemon().SendMessage(&request,
-					&reply);
+					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
 			}
 			if (status == B_OK)
 				status = reply.what;
@@ -1613,8 +1669,10 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			if (status == B_OK)
 				status = request.AddMessage("filter", &filter);
 		}
-		if (status == B_OK)
-			status = session->Daemon().SendMessage(&request, &reply);
+		if (status == B_OK) {
+			status = session->Daemon().SendMessage(&request, &reply,
+				kSessionDaemonTimeout, kSessionDaemonTimeout);
+		}
 		if (status == B_OK)
 			info.AddMessage("user", &reply);
 	}

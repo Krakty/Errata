@@ -876,6 +876,7 @@
 #define file_cache_set_size				fssh_file_cache_set_size
 #define file_cache_set_size_unwritten	fssh_file_cache_set_size_unwritten
 #define file_cache_clear_unwritten		fssh_file_cache_clear_unwritten
+#define file_cache_set_write_throttled	fssh_file_cache_set_write_throttled
 #define file_cache_sync					fssh_file_cache_sync
 
 #define file_cache_read					fssh_file_cache_read

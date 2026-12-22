@@ -15,3 +15,12 @@ SimpleTest [ MultiArchDefaultGristFiles linprog_test ] :
 ;
 	}
 }
+
+UsePrivateHeaders shared ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src libs linprog ] ;
+
+SimpleTest LayoutOptimizerSizeTest :
+	LayoutOptimizerSizeTest.cpp
+	:
+	be libalm.so [ TargetLibsupc++ ] [ TargetLibstdc++ ]
+;

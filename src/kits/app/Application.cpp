@@ -782,6 +782,17 @@ register_with_restarted_registrar(const char* signature, port_id port,
 
 	roster.Reconnect();
 
+	// The launch_daemon and the registrar are not in the roster (see
+	// _InitData()), and must not get into it now: the registrar tells
+	// every application in the roster when the app_server has started,
+	// and a user launch_daemon that reconnects to the app_server asks the
+	// system launch_daemon for one of its own jobs, on the very thread
+	// that has to answer that request.
+	if (strcasecmp(signature, B_REGISTRAR_SIGNATURE) == 0
+		|| strcasecmp(signature, kLaunchDaemonSignature) == 0) {
+		return;
+	}
+
 	entry_ref ref;
 	if (BPrivate::get_app_ref(&ref) != B_OK)
 		return;
@@ -792,8 +803,8 @@ register_with_restarted_registrar(const char* signature, port_id port,
 	if (fileInfo.SetTo(&file) == B_OK)
 		fileInfo.GetAppFlags(&appFlags);
 
-	status_t status = roster.AddApplication(signature, &ref, appFlags,
-		current_team(), thread, port, true, NULL, NULL);
+	status_t status = roster.ReAddApplication(signature, &ref, appFlags,
+		current_team(), thread, port);
 	if (status != B_OK && status != B_ALREADY_RUNNING) {
 		syslog(LOG_ERR, "%s: cannot register with the restarted registrar: "
 			"%s\n", signature, strerror(status));

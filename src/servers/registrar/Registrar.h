@@ -58,6 +58,10 @@ public:
 private:
 	void _MessageReceived(BMessage *message);
 	void _AskApplicationsToRegister();
+	void _SaveShutdownState(bool reboot);
+	void _RemoveShutdownState();
+	void _ResumeShutdown();
+	static status_t _ResumeShutdownThread(void* data);
 	void _HandleShutDown(BMessage *message);
 	void _HandleIsShutDownInProgress(BMessage *message);
 

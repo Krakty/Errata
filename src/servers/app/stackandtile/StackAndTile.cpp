@@ -441,6 +441,30 @@ StackAndTile::WindowMinimized(Window* window, bool minimize)
 	if (desktop == NULL)
 		return;
 
+	if (!minimize) {
+		SATWindow* restoring = group->RestoringWindow();
+		if (restoring != NULL && restoring != satWindow) {
+			// This window follows the restore of another one, which is to
+			// end up in front (the one picked in Deskbar, for example).
+			// Restoring activates each window, so bring that one to the
+			// front again after the last of them.
+			if (group->WindowRestored())
+				_ActivateWindow(restoring);
+			return;
+		}
+
+		int32 pending = 0;
+		for (int i = 0; i < group->CountItems(); i++) {
+			SATWindow* listWindow = group->WindowAt(i);
+			if (listWindow != satWindow
+				&& listWindow->GetWindow()->IsMinimized()) {
+				pending++;
+			}
+		}
+		group->StartRestore(satWindow, pending);
+	} else
+		group->StartRestore(NULL, 0);
+
 	for (int i = 0; i < group->CountItems(); i++) {
 		SATWindow* listWindow = group->WindowAt(i);
 		if (listWindow != satWindow)

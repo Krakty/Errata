@@ -29,6 +29,26 @@ class FontManager;
 class ServerFont;
 
 
+/*!	What the font manager needs to know of a style without opening its font
+	file: what a scan of the font file found, as the font scan cache keeps it.
+*/
+struct font_style_info {
+	FT_Long			faceIndex;
+	BString			familyName;
+	BString			styleName;
+	bool			fixedWidth;
+	bool			scalable;
+	bool			hasKerning;
+	bool			fullAndHalfFixed;
+	int32			tunedCount;
+	int32			glyphCount;
+	int32			charMapCount;
+	font_height		height;
+
+	static	void	FromFace(FT_Face face, font_style_info& info);
+};
+
+
 /*!
 	\class FontStyle FontStyle.h
 	\brief Object used to represent a font style
@@ -40,6 +60,11 @@ class FontStyle : public BReferenceable {
 	public:
 						FontStyle(node_ref& nodeRef, const char* path,
 							FT_Face face, FontManager* fontManager);
+						FontStyle(node_ref& nodeRef, const char* path,
+							FT_Face face, const font_style_info& info,
+							FontManager* fontManager);
+							// face may be NULL: the font file is then only
+							// opened when the face is first needed
 		virtual			~FontStyle();
 
 		const node_ref& NodeRef() const { return fNodeRef; }
@@ -53,7 +78,7 @@ class FontStyle : public BReferenceable {
 	\return true if fixed, false if not
 */
 		bool			IsFixedWidth() const
-							{ return FT_IS_FIXED_WIDTH(fFreeTypeFace); }
+							{ return fInfo.fixedWidth; }
 
 
 /*	\fn bool FontStyle::IsFullAndHalfFixed()
@@ -61,7 +86,7 @@ class FontStyle : public BReferenceable {
 	\return false (for now)
 */
 		bool			IsFullAndHalfFixed() const
-							{ return fFullAndHalfFixed; };
+							{ return fInfo.fullAndHalfFixed; };
 
 /*!
 	\fn bool FontStyle::IsScalable(void)
@@ -69,42 +94,42 @@ class FontStyle : public BReferenceable {
 	\return true if scalable, false if not
 */
 		bool			IsScalable() const
-							{ return FT_IS_SCALABLE(fFreeTypeFace); }
+							{ return fInfo.scalable; }
 /*!
 	\fn bool FontStyle::HasKerning(void)
 	\brief Determines whether the font has kerning information
 	\return true if kerning info is available, false if not
 */
 		bool			HasKerning() const
-							{ return FT_HAS_KERNING(fFreeTypeFace); }
+							{ return fInfo.hasKerning; }
 /*!
 	\fn bool FontStyle::HasTuned(void)
 	\brief Determines whether the font contains strikes
 	\return true if it has strikes included, false if not
 */
 		bool			HasTuned() const
-							{ return FT_HAS_FIXED_SIZES(fFreeTypeFace); }
+							{ return fInfo.tunedCount > 0; }
 /*!
 	\fn bool FontStyle::TunedCount(void)
 	\brief Returns the number of strikes the style contains
 	\return The number of strikes the style contains
 */
 		int32			TunedCount() const
-							{ return fFreeTypeFace->num_fixed_sizes; }
+							{ return fInfo.tunedCount; }
 /*!
 	\fn bool FontStyle::GlyphCount(void)
 	\brief Returns the number of glyphs in the style
 	\return The number of glyphs the style contains
 */
 		uint16			GlyphCount() const
-							{ return fFreeTypeFace->num_glyphs; }
+							{ return fInfo.glyphCount; }
 /*!
 	\fn bool FontStyle::CharMapCount(void)
 	\brief Returns the number of character maps the style contains
 	\return The number of character maps the style contains
 */
 		uint16			CharMapCount() const
-							{ return fFreeTypeFace->num_charmaps; }
+							{ return fInfo.charMapCount; }
 
 		const char*		Name() const
 							{ return fName.String(); }
@@ -127,8 +152,11 @@ class FontStyle : public BReferenceable {
 		font_file_format FileFormat() const
 							{ return B_TRUETYPE_WINDOWS; }
 
-		FT_Face			FreeTypeFace() const
-							{ return fFreeTypeFace; }
+		FT_Face			FreeTypeFace() const;
+		FT_Long			FaceIndex() const
+							{ return fInfo.faceIndex; }
+		const font_style_info& Info() const
+							{ return fInfo; }
 
 		status_t		UpdateFace(FT_Face face);
 
@@ -145,10 +173,13 @@ class FontStyle : public BReferenceable {
 	private:
 		friend class FontFamily;
 		friend class FontManager;
+		void			_Init();
 		uint16			_TranslateStyleToFace(const char *name) const;
 		void			_SetFontFamily(FontFamily* family, uint16 id);
 	private:
-		FT_Face			fFreeTypeFace;
+		mutable FT_Face	fFreeTypeFace;
+		mutable bool	fLazyFace;
+		font_style_info	fInfo;
 		BString			fName;
 		BPath			fPath;
 		node_ref		fNodeRef;
@@ -159,9 +190,7 @@ class FontStyle : public BReferenceable {
 
 		BRect			fBounds;
 
-		font_height		fHeight;
 		uint16			fFace;
-		bool			fFullAndHalfFixed;
 
 		FT_Byte*		fFontData;
 		uint32			fFontDataSize;

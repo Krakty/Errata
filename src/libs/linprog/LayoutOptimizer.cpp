@@ -475,6 +475,7 @@ LayoutOptimizer::LayoutOptimizer(const ConstraintList& list,
 	int32 variableCount)
 	:
 	fVariableCount(0),
+	fConstraintCount(0),
 	fTemp1(NULL),
 	fTemp2(NULL),
 	fZtrans(NULL),
@@ -500,7 +501,8 @@ LayoutOptimizer::SetConstraints(const ConstraintList& list, int32 variableCount)
 	fConstraints = (ConstraintList*)&list;
 	int32 constraintCount = fConstraints->CountItems();
 
-	if (fVariableCount != variableCount) {
+	if (fVariableCount != variableCount
+		|| fConstraintCount != constraintCount) {
 		_MakeEmpty();
 		_Init(variableCount, constraintCount);
 	}
@@ -605,14 +607,18 @@ void
 LayoutOptimizer::_Init(int32 variableCount, int32 nConstraints)
 {
 	fVariableCount = variableCount;
+	fConstraintCount = nConstraints;
 
+	// G, Q and Z^T have a row and a column per variable (Q comes from the
+	// QR decomposition of the transposed active constraints, which has a
+	// row per variable)
 	int32 maxExtend = max(variableCount, nConstraints);
 	fTemp1 = allocate_matrix(maxExtend, maxExtend);
 	fTemp2 = allocate_matrix(maxExtend, maxExtend);
-	fZtrans = allocate_matrix(nConstraints, fVariableCount);
+	fZtrans = allocate_matrix(fVariableCount, fVariableCount);
 	fSoftConstraints = allocate_matrix(nConstraints, fVariableCount);
-	fQ = allocate_matrix(nConstraints, fVariableCount);
-	fG = allocate_matrix(nConstraints, nConstraints);
+	fQ = allocate_matrix(fVariableCount, fVariableCount);
+	fG = allocate_matrix(fVariableCount, fVariableCount);
 
 	fDesired = new(std::nothrow) double[fVariableCount];
 }
