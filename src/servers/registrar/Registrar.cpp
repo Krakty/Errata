@@ -19,6 +19,7 @@
 #include <Application.h>
 #include <Clipboard.h>
 #include <FindDirectory.h>
+#include <LaunchDaemonDefs.h>
 #include <Message.h>
 #include <MessengerPrivate.h>
 #include <OS.h>
@@ -219,6 +220,9 @@ Registrar::_AskApplicationsToRegister()
 			if (strcmp(portInfo.name, "AppLooperPort") != 0
 				&& strcmp(portInfo.name, "AppPort") != 0
 					// the user launch_daemon's
+				&& strcmp(portInfo.name, B_LAUNCH_DAEMON_PORT_NAME) != 0
+					// the system launch_daemon's: it doesn't register, but
+					// checks for the jobs that ended without a registrar
 				&& strcmp(portInfo.name, kRAppLooperPortName) != 0
 				&& strncasecmp(portInfo.name, "x-vnd.", 6) != 0) {
 				continue;

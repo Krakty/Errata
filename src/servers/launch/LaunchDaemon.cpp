@@ -33,6 +33,7 @@
 #include <LaunchRosterPrivate.h>
 #include <locks.h>
 #include <MessengerPrivate.h>
+#include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include <syscalls.h>
 #include <system_info.h>
@@ -177,8 +178,11 @@ public:
 
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
+	virtual	void				DispatchMessage(BMessage* message,
+									BHandler* handler);
 
 private:
+			void				_CheckTeams();
 			void				_HandleGetLaunchData(BMessage* message);
 			void				_HandleLaunchTarget(BMessage* message);
 			void				_HandleStopLaunchTarget(BMessage* message);
@@ -661,6 +665,45 @@ deferred_restart_thread(void* data)
 
 
 void
+LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
+{
+	BServer::DispatchMessage(message, handler);
+
+	// (BApplication handles this message itself)
+	if (message->what == B_REG_REGISTRAR_RESTARTED && handler == this)
+		_CheckTeams();
+}
+
+
+/*!	The kernel reports the end of a team through the registrar. What it
+	had to report while there was no registrar is lost: a job that ended
+	between the end of the registrar and the start of its successor would
+	never be noticed, and a service never be restarted. The new registrar
+	tells us when it has taken over; look for those jobs then.
+*/
+void
+LaunchDaemon::_CheckTeams()
+{
+	MutexLocker locker(fTeamsLock);
+
+	for (TeamMap::iterator iterator = fTeams.begin();
+			iterator != fTeams.end(); iterator++) {
+		team_id team = iterator->first;
+		team_info info;
+		if (iterator->second->Team() != team
+			|| get_team_info(team, &info) == B_OK) {
+			continue;
+		}
+
+		BMessage message(B_SYSTEM_OBJECT_UPDATE);
+		message.AddInt32("opcode", B_TEAM_DELETED);
+		message.AddInt32("team", team);
+		PostMessage(&message);
+	}
+}
+
+
+void
 LaunchDaemon::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
@@ -676,6 +719,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				Job* job = found->second;
+				fTeams.erase(found);
+				if (job->Team() != team) {
+					// The end of this team has been handled already: it
+					// can be reported twice, by the kernel and by
+					// _CheckTeams().
+					break;
+				}
 				TRACE("Job %s ended!\n", job->Name());
 
 				// Get the exit status, and pass it on to the log (the

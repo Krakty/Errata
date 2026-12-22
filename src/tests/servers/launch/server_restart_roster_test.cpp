@@ -24,10 +24,16 @@
 	in a child process with a deadline. A request that isn't answered in
 	time fails the test instead of blocking it.
 
+	With "--together" the app_server is killed right after the registrar,
+	while there is none. The kernel reports the end of a team through the
+	registrar, and what it has to report while there is none is lost: the
+	user launch_daemon never learned that the app_server had ended, and
+	never restarted it.
+
 	Run it in a test system with a display. It kills the registrar and the
 	app_server.
 
-	Usage: server_restart_roster_test [rounds]
+	Usage: server_restart_roster_test [--together] [rounds]
 		(default: 1)
 */
 
@@ -71,11 +77,8 @@ find_team(const char* name)
 }
 
 
-/*!	Kills the server \a name, and waits until the launch_daemon has
-	started it again. Returns the new team, or -1.
-*/
 static team_id
-restart_server(const char* name)
+kill_server(const char* name)
 {
 	team_id team = find_team(name);
 	if (team < 0) {
@@ -89,6 +92,16 @@ restart_server(const char* name)
 		return -1;
 	}
 
+	return team;
+}
+
+
+/*!	Waits until the launch_daemon has started the server \a name, which
+	ran as \a team, again. Returns the new team, or -1.
+*/
+static team_id
+wait_for_restart(const char* name, team_id team)
+{
 	bigtime_t start = system_time();
 	while (system_time() - start < kRestartTimeout) {
 		snooze(250000);
@@ -104,6 +117,20 @@ restart_server(const char* name)
 	printf("FAIL: %s (team %d) was not restarted within %d s\n", name,
 		(int)team, (int)(kRestartTimeout / 1000000));
 	return -1;
+}
+
+
+/*!	Kills the server \a name, and waits until the launch_daemon has
+	started it again. Returns the new team, or -1.
+*/
+static team_id
+restart_server(const char* name)
+{
+	team_id team = kill_server(name);
+	if (team < 0)
+		return -1;
+
+	return wait_for_restart(name, team);
 }
 
 
@@ -190,7 +217,8 @@ int
 main(int argc, char** argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	int rounds = argc > 1 ? atoi(argv[1]) : 1;
+	bool together = argc > 1 && strcmp(argv[1], "--together") == 0;
+	int rounds = argc > (together ? 2 : 1) ? atoi(argv[together ? 2 : 1]) : 1;
 
 	// they have to answer before anything is killed, too
 	if (!ask_servers_with_deadline())
@@ -200,13 +228,23 @@ main(int argc, char** argv)
 		if (rounds > 1)
 			printf("round %d\n", round);
 
-		if (restart_server("registrar") < 0)
-			return 1;
-		// the applications register again
-		snooze(3000000);
+		if (together) {
+			team_id registrar = kill_server("registrar");
+			team_id appServer = kill_server("app_server");
+			if (registrar < 0 || appServer < 0
+				|| wait_for_restart("registrar", registrar) < 0
+				|| wait_for_restart("app_server", appServer) < 0) {
+				return 1;
+			}
+		} else {
+			if (restart_server("registrar") < 0)
+				return 1;
+			// the applications register again
+			snooze(3000000);
 
-		if (restart_server("app_server") < 0)
-			return 1;
+			if (restart_server("app_server") < 0)
+				return 1;
+		}
 		// the app_server tells the registrar that it has started, which
 		// tells the applications in the roster
 		snooze(5000000);
