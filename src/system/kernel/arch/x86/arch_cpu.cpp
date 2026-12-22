@@ -113,7 +113,9 @@ static vint32 sTSCSyncRendezvous;
 
 /* Some specials for the double fault handler */
 static addr_t sDoubleFaultStacks = 0;
-static const size_t kDoubleFaultStackSize = 4096;	// size per CPU
+static const size_t kDoubleFaultStackSize = 16 * 1024;	// size per CPU
+	// The kernel debugger runs on it after a double fault, and its "bt"
+	// needs more than one page.
 	// The same area also holds one debug exception stack per CPU, after the
 	// double fault stacks (see x86_get_debug_exception_stack()).
 

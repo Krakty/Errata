@@ -37,6 +37,7 @@
 #include <fs/fd.h>
 #include <heap.h>
 #include <kernel.h>
+#include <kernel_stack_depth.h>
 #include <interrupts.h>
 #include <lock.h>
 #include <low_resource_manager.h>
@@ -4313,6 +4314,8 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 		faultAddress));
 
 	TPF(PageFaultStart(address, isWrite, isUser, faultAddress));
+
+	kernel_stack_depth_check(thread_get_current_thread());
 
 	addr_t pageAddress = ROUNDDOWN(address, B_PAGE_SIZE);
 	VMAddressSpace* addressSpace = NULL;
