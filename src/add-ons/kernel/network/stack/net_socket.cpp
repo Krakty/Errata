@@ -73,6 +73,11 @@ struct net_socket_private : net_socket,
 	bool						is_in_socket_list;
 	bool						send_shut_down;
 		// shutdown(SHUT_WR or SHUT_RDWR) was called
+
+	struct list					undelivered;
+		// What socket_receive() got from the protocol but could not copy
+		// to the caller, oldest first. Guarded by the lock.
+	int32						undelivered_bytes;
 };
 
 
@@ -103,8 +108,11 @@ net_socket_private::net_socket_private()
 	select_pool(NULL),
 	is_connected(false),
 	is_in_socket_list(false),
-	send_shut_down(false)
+	send_shut_down(false),
+	undelivered_bytes(0)
 {
+	list_init(&undelivered);
+
 	first_protocol = NULL;
 	first_info = NULL;
 	options = 0;
@@ -133,6 +141,9 @@ net_socket_private::~net_socket_private()
 
 	if (parent != NULL)
 		panic("socket still has a parent!");
+
+	while (net_buffer* buffer = (net_buffer*)list_remove_head_item(&undelivered))
+		gNetBufferModule.free(buffer);
 
 	if (is_in_socket_list) {
 		MutexLocker _(sSocketLock);
@@ -358,6 +369,66 @@ calculate_total_length(msghdr* header, void* data, size_t length)
 			totalLength += header->msg_iov[i].iov_len;
 	}
 	return totalLength;
+}
+
+
+/*!	Keeps \a buffer, which socket_receive() got from the protocol and could
+	not copy to the caller, for the next call: the protocol has taken it off
+	its queue for good. \a front puts back what take_undelivered() returned.
+*/
+static void
+keep_undelivered(net_socket_private* socket, net_buffer* buffer, bool front)
+{
+	MutexLocker _(socket->lock);
+
+	if (front)
+		list_add_link_to_head(&socket->undelivered, &buffer->link);
+	else
+		list_add_link_to_tail(&socket->undelivered, &buffer->link);
+	atomic_add(&socket->undelivered_bytes, buffer->size);
+
+	// it is still there to be read
+	if (socket->select_pool != NULL)
+		notify_select_event_pool(socket->select_pool, B_SELECT_READ);
+}
+
+
+/*!	Returns the oldest buffer kept by keep_undelivered(), or a clone of it
+	if \a peek is set; NULL if there is none.
+*/
+static status_t
+take_undelivered(net_socket_private* socket, bool peek, net_buffer** _buffer)
+{
+	*_buffer = NULL;
+
+	MutexLocker _(socket->lock);
+
+	net_buffer* buffer = (net_buffer*)list_get_first_item(&socket->undelivered);
+	if (buffer == NULL)
+		return B_OK;
+
+	if (peek) {
+		*_buffer = gNetBufferModule.clone(buffer, true);
+		return *_buffer != NULL ? B_OK : ENOBUFS;
+	}
+
+	list_remove_item(&socket->undelivered, buffer);
+	atomic_add(&socket->undelivered_bytes, -(int32)buffer->size);
+	*_buffer = buffer;
+	return B_OK;
+}
+
+
+static void
+drop_undelivered(net_socket_private* socket)
+{
+	MutexLocker _(socket->lock);
+
+	while (net_buffer* buffer
+			= (net_buffer*)list_remove_head_item(&socket->undelivered)) {
+		gNetBufferModule.free(buffer);
+	}
+	atomic_set(&socket->undelivered_bytes, 0);
 }
 
 
@@ -631,7 +702,15 @@ socket_control(net_socket* socket, uint32 op, void* data, size_t length)
 ssize_t
 socket_read_avail(net_socket* socket)
 {
-	return socket->first_info->read_avail(socket->first_protocol);
+	ssize_t available = socket->first_info->read_avail(socket->first_protocol);
+
+	// what a failed socket_receive() has kept can still be read
+	int32 undelivered
+		= atomic_get(&((net_socket_private*)socket)->undelivered_bytes);
+	if (undelivered > 0)
+		available = (available > 0 ? available : 0) + undelivered;
+
+	return available;
 }
 
 
@@ -1360,9 +1439,10 @@ socket_listen(net_socket* socket, int backlog)
 
 
 ssize_t
-socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
+socket_receive(net_socket* _socket, msghdr* header, void* data, size_t length,
 	int flags)
 {
+	net_socket_private* socket = (net_socket_private*)_socket;
 	const int originalFlags = flags;
 
 	// MSG_NOSIGNAL is only meaningful for send(), not receive(), but it is
@@ -1377,12 +1457,26 @@ socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
 	flags &= ~(MSG_TRUNC);
 
 	size_t totalLength = calculate_total_length(header, data, length);
+	const bool peek = (flags & MSG_PEEK) != 0;
 
-	net_buffer* buffer;
-	status_t status = socket->first_info->read_data(
-		socket->first_protocol, totalLength, flags, &buffer);
-	if (status != B_OK)
-		return status;
+	// What an earlier call could not copy to its caller comes first: the
+	// protocol does not have it any more.
+	net_buffer* buffer = NULL;
+	bool wasKept = false;
+	status_t status = B_OK;
+	if (atomic_get(&socket->undelivered_bytes) > 0) {
+		status = take_undelivered(socket, peek, &buffer);
+		if (status != B_OK)
+			return status;
+		wasKept = buffer != NULL;
+	}
+
+	if (buffer == NULL) {
+		status = socket->first_info->read_data(socket->first_protocol,
+			totalLength, flags, &buffer);
+		if (status != B_OK)
+			return status;
+	}
 
 	// process ancillary data
 	if (header != NULL) {
@@ -1396,7 +1490,10 @@ socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
 			else
 				status = process_ancillary_data(socket, buffer, header, flags);
 			if (status != B_OK) {
-				gNetBufferModule.free(buffer);
+				if (wasKept && !peek)
+					keep_undelivered(socket, buffer, true);
+				else
+					gNetBufferModule.free(buffer);
 				return status;
 			}
 		} else
@@ -1421,41 +1518,52 @@ socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
 
 	size_t toRead = min_c(bytesReceived, length);
 	status = gNetBufferModule.read(buffer, 0, data, toRead);
-	if (status != B_OK) {
-		gNetBufferModule.free(buffer);
+	if (status == B_OK) {
+		bytesCopied += toRead;
 
-		if (status == B_BAD_ADDRESS)
-			return status;
-		return ENOBUFS;
-	}
-
-	// if first copy was a success, proceed to following copies as required
-	bytesCopied += toRead;
-
-	if (header != NULL) {
-		// We start at iovec[1] as { data, length } is iovec[0].
-		for (int i = 1; i < header->msg_iovlen && bytesCopied < bytesReceived; i++) {
+		// if first copy was a success, proceed to following copies as
+		// required. We start at iovec[1] as { data, length } is iovec[0].
+		for (int i = 1; header != NULL && i < header->msg_iovlen
+				&& bytesCopied < bytesReceived; i++) {
 			iovec& vec = header->msg_iov[i];
 			toRead = min_c(bytesReceived - bytesCopied, vec.iov_len);
 			status = gNetBufferModule.read(buffer, bytesCopied, vec.iov_base,
 				toRead);
-			if (status != B_OK) {
-				if (bytesCopied > 0)
-					break;
-
-				// Only empty vectors came before this one. Returning 0 would
-				// look like the end of the stream or an empty datagram.
-				gNetBufferModule.free(buffer);
-				return status == B_BAD_ADDRESS ? status : ENOBUFS;
-			}
+			if (status != B_OK)
+				break;
 
 			bytesCopied += toRead;
 		}
+	}
 
-		if (header->msg_name != NULL) {
-			header->msg_namelen = min_c(nameLen, buffer->source->sa_len);
-			memcpy(header->msg_name, buffer->source, header->msg_namelen);
-		}
+	if (status != B_OK && bytesCopied == 0) {
+		// Nothing has been delivered, so nothing may be gone. The protocol
+		// has taken the data off its queue already (unless this is a peek),
+		// so it is kept here for the next call. Returning 0 instead would
+		// look like the end of the stream or an empty datagram.
+		if (peek)
+			gNetBufferModule.free(buffer);
+		else
+			keep_undelivered(socket, buffer, wasKept);
+
+		return status == B_BAD_ADDRESS ? status : ENOBUFS;
+	}
+
+	if (header != NULL && header->msg_name != NULL) {
+		header->msg_namelen = min_c(nameLen, buffer->source->sa_len);
+		memcpy(header->msg_name, buffer->source, header->msg_namelen);
+	}
+
+	if (socket->type == SOCK_STREAM && bytesCopied < bytesReceived) {
+		// The copy failed after a part of the data, or more had been kept
+		// than this caller asked for: the rest of a stream is not lost.
+		if (!peek && gNetBufferModule.remove_header(buffer, bytesCopied)
+				== B_OK) {
+			keep_undelivered(socket, buffer, wasKept);
+		} else
+			gNetBufferModule.free(buffer);
+
+		return bytesCopied;
 	}
 
 	gNetBufferModule.free(buffer);
@@ -1806,6 +1914,8 @@ socket_shutdown(net_socket* _socket, int direction)
 
 	status_t status = socket->first_info->shutdown(socket->first_protocol,
 		direction);
+	if (status == B_OK && (direction == SHUT_RD || direction == SHUT_RDWR))
+		drop_undelivered(socket);
 	if (status == B_OK && (direction == SHUT_WR || direction == SHUT_RDWR)) {
 		// (protocols lock themselves before the socket, so ask first)
 		bool readClosed = socket_read_avail(socket) < 0;
