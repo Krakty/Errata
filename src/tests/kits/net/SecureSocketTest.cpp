@@ -16,8 +16,11 @@
 	8444  -cert selfsigned.pem                    not issued by the test CA
 	8445  -cert good.pem -tls1_1                  TLS 1.1 only
 	8446  -cert good.pem -tls1_2                  TLS 1.2 only
-	8447  -cert good.pem -servername good.renku.test -servername_fatal
-	      -cert2 wronghost.pem                    fails without the right SNI
+	8447  -cert wronghost.pem -servername good.renku.test -servername_fatal
+	      -cert2 good.pem                         fails without the right SNI
+	      (s_server answers with -cert2 when the client sends the name of
+	      -servername, with -cert when it sends none, and with a fatal alert
+	      when it sends another name)
 	8448  -cert good.pem -tls1                    TLS 1.0 only
 
 	good.pem names good.renku.test, *.wild.renku.test and the server IP.

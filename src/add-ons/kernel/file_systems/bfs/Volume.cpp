@@ -991,6 +991,14 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 		return status;
 
 	Sync();
+
+	// The volume object goes away with the caller, and nothing else deletes
+	// the journal of a volume that was never mounted: without this, the
+	// journal, its log flusher thread and its semaphores were left behind
+	// each time a volume was initialized. It needs the block cache.
+	delete fJournal;
+	fJournal = NULL;
+
 	opener.RemoveCache(true);
 	return B_OK;
 }
