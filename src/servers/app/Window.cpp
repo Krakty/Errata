@@ -63,6 +63,10 @@ using std::nothrow;
 // How long the compositor keeps what the screen showed while a client redraws
 // part of its window. A client that takes longer is shown as it draws.
 static const bigtime_t kMaxUpdatingTime = 100000;
+// How long the compositor leaves out what a window gained by a resize while
+// the window hasn't drawn its border and background there. The window draws
+// them when it gets to it, after what its client sent before.
+static const bigtime_t kMaxUndrawnTime = 500000;
 
 // fDeferredUpdate
 enum {
@@ -145,6 +149,8 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
+	fUndrawnSince(0),
+	fCompositedFrame(0, 0, -1, -1),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0)
 {
@@ -242,7 +248,31 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		BRect previousBounds = fShape.Bounds();
 		bool wasReady = fBufferReady;
 
+		// A window that changed its size has nothing in its buffer yet for
+		// what it gained: the old border, or whatever was drawn there when
+		// it last was that large. Until it has drawn its border and
+		// background there, the compositor keeps what the screen shows.
+		BRegion gained;
+		if (wasReady && fCompositedFrame.IsValid()
+			&& (fCompositedFrame.Width() != fFrame.Width()
+				|| fCompositedFrame.Height() != fFrame.Height())) {
+			BRegion previous(fCompositeRegion);
+			previous.OffsetBy((int32)(fFrame.left - fCompositedFrame.left),
+				(int32)(fFrame.top - fCompositedFrame.top));
+			gained = fVisibleRegion;
+			gained.Exclude(&previous);
+		}
+		fCompositedFrame = fFrame;
+
 		fCompositeRegion = fVisibleRegion;
+		{
+			BAutolock _(fUpdatingLock);
+			fUndrawnRegion.IntersectWith(&fCompositeRegion);
+			if (gained.CountRects() > 0) {
+				fUndrawnRegion.Include(&gained);
+				fUndrawnSince = system_time();
+			}
+		}
 
 		// A window with direct access draws to its buffer itself, in screen
 		// coordinates, so its buffer is laid out like the screen. That is the
@@ -440,11 +470,19 @@ void
 Window::GetUpdatingRegion(BRegion* region)
 {
 	BAutolock _(fUpdatingLock);
+	const bigtime_t now = system_time();
 	if (fUpdatingRegion.CountRects() == 0
-		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
+		|| now - fUpdatingSince > kMaxUpdatingTime) {
 		region->MakeEmpty();
 	} else
 		*region = fUpdatingRegion;
+
+	if (fUndrawnRegion.CountRects() > 0) {
+		if (now - fUndrawnSince > kMaxUndrawnTime)
+			fUndrawnRegion.MakeEmpty();
+		else
+			region->Include(&fUndrawnRegion);
+	}
 }
 
 
@@ -567,6 +605,7 @@ Window::MoveBy(int32 x, int32 y, bool moveStack)
 		BAutolock _(fUpdatingLock);
 		fUpdatingRegion.MakeEmpty();
 		fExposedRegion.MakeEmpty();
+		fUndrawnRegion.MakeEmpty();
 	}
 
 	fEffectiveDrawingRegionValid = false;
@@ -1072,6 +1111,19 @@ Window::RedrawDirtyRegion()
 
 		fRegionPool.Recycle(dirtyContentRegion);
 		fRegionPool.Recycle(exposeContentRegion);
+
+		// The border and the background are drawn: what the window gained
+		// by a resize can be shown.
+		if (fBufferInterface.IsSet()) {
+			BRegion drawn;
+			{
+				BAutolock _(fUpdatingLock);
+				drawn = fUndrawnRegion;
+				fUndrawnRegion.MakeEmpty();
+			}
+			if (drawn.CountRects() > 0)
+				fBufferInterface->InvalidateRegion(drawn);
+		}
 
 		if (fBufferInterface.IsSet() && !fBufferReady
 			&& fBufferInterface->Buffer().InitCheck() == B_OK) {
@@ -2107,6 +2159,17 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 		if (fDrawingEngine->LockParallelAccess()) {
 			bool copyToFrontEnabled = fDrawingEngine->CopyToFrontEnabled();
 			fDrawingEngine->SetCopyToFrontEnabled(true);
+			if (fBufferInterface.IsSet() && !IsTransparent()) {
+				// On the screen, a view without a view color leaves what
+				// was there. In the window's own buffer that is nothing at
+				// all, or what was there when the window last had this
+				// size, as its border: after a resize it would be shown
+				// until the client has laid its views out again.
+				BRegion fill(expose);
+				DesktopSettings settings(fDesktop);
+				fDrawingEngine->FillRegion(fill,
+					settings.UIColor(B_PANEL_BACKGROUND_COLOR));
+			}
 			fTopView->Draw(fDrawingEngine.Get(), &expose, &fContentRegion, true);
 			fDrawingEngine->SetCopyToFrontEnabled(copyToFrontEnabled);
 			fDrawingEngine->UnlockParallelAccess();
