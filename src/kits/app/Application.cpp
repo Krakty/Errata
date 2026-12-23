@@ -1597,10 +1597,19 @@ BApplication::_ReconnectToServer()
 	// that sent a request in the middle of it would send it to the new
 	// app_server's main port, and take the reply to AS_CREATE_APP from the
 	// receiver port, leaving this thread waiting for it forever.
+	//
+	// The bitmaps are given to the new app_server before any other thread
+	// gets to use the connection again: one that deleted a bitmap first
+	// would send the token the previous app_server gave it, which the new
+	// one may have given to another bitmap by now. (The lock is recursive,
+	// and the bitmaps lock the connection before their list. The pictures
+	// lock their list first: they have to stay outside.)
 	status_t status;
 	{
 		BPrivate::AppServerLink connectionLock;
 		status = _ConnectToServer();
+		if (status == B_OK)
+			reconnect_bitmaps_to_app_server();
 	}
 	if (status != B_OK) {
 		// Log it instead of dropping into the debugger. Don't quit: the
@@ -1624,7 +1633,6 @@ BApplication::_ReconnectToServer()
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
 
-	reconnect_bitmaps_to_app_server();
 	reconnect_pictures_to_app_server();
 }
 
