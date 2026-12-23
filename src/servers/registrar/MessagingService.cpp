@@ -32,6 +32,13 @@ MessagingService *MessagingService::sService = NULL;
 
 // constructor
 MessagingArea::MessagingArea()
+	:
+	fHeader(NULL),
+	fID(-1),
+	fSize(0),
+	fLockSem(-1),
+	fCounterSem(-1),
+	fNextArea(NULL)
 {
 }
 
@@ -64,7 +71,16 @@ MessagingArea::Create(area_id kernelAreaID, sem_id lockSem, sem_id counterSem,
 
 	// finish the initialization of the object
 	area->fID = areaID;
-	area->fSize = area->fHeader->size;
+	area_info info;
+	status_t error = get_area_info(areaID, &info);
+	if (error != B_OK
+		|| info.size < sizeof(messaging_area_header)
+			+ sizeof(messaging_command)) {
+		delete area;
+		return error != B_OK ? error : B_BAD_DATA;
+	}
+	area->fSize = (int32)info.size;
+		// not what the header says: that is checked with it
 	area->fLockSem = lockSem;
 	area->fCounterSem = counterSem;
 	area->fNextArea = NULL;
@@ -117,12 +133,26 @@ MessagingArea::CountCommands() const
 const messaging_command *
 MessagingArea::PopCommand()
 {
-	if (fHeader->command_count == 0)
+	if (fHeader->command_count <= 0)
 		return NULL;
 
-	// get the command
-	messaging_command *command
-		= (messaging_command*)((char*)fHeader + fHeader->first_command);
+	// Get the command. The kernel is trusted, but nothing outside of the
+	// area is read whatever is in it: an offset or a size that can't be
+	// right ends the list.
+	const int32 offset = fHeader->first_command;
+	messaging_command *command = (messaging_command*)((char*)fHeader + offset);
+	if (offset < (int32)sizeof(messaging_area_header)
+		|| offset > fSize - (int32)sizeof(messaging_command)
+		|| (offset & 0x3) != 0
+		|| command->size < (int32)sizeof(messaging_command)
+		|| command->size > fSize - offset) {
+		ERROR("MessagingArea::PopCommand(): area %" B_PRId32 ": no command "
+			"can be at offset %" B_PRId32 ", dropping %" B_PRId32
+			" commands\n", fID, offset, fHeader->command_count);
+		fHeader->command_count = 0;
+		fHeader->first_command = fHeader->last_command = 0;
+		return NULL;
+	}
 
 	// remove it from the area
 	// (as long as the area is still locked, no one will overwrite the contents)
@@ -185,16 +215,37 @@ class MessagingService::DefaultSendCommandHandler
 	virtual void HandleMessagingCommand(uint32 _command, const void *data,
 		int32 dataSize)
 	{
+		// The targets and the message must be in the command: the counts
+		// are not used before they were checked against its size.
 		const messaging_command_send_message *sendData
 			= (const messaging_command_send_message*)data;
+		if (dataSize < (int32)sizeof(messaging_command_send_message)) {
+			ERROR("MessagingService: send message command of %" B_PRId32
+				" bytes ignored\n", dataSize);
+			return;
+		}
+
+		const int32 targetCount = sendData->target_count;
+		const int32 messageSize = sendData->message_size;
+		const int32 available
+			= dataSize - (int32)sizeof(messaging_command_send_message);
+		if (targetCount <= 0 || messageSize <= 0
+			|| targetCount > available / (int32)sizeof(messaging_target)
+			|| messageSize > available
+				- targetCount * (int32)sizeof(messaging_target)) {
+			ERROR("MessagingService: send message command with %" B_PRId32
+				" targets and a message of %" B_PRId32 " bytes in %" B_PRId32
+				" bytes ignored\n", targetCount, messageSize, dataSize);
+			return;
+		}
+
 		const void *messageData = (uint8*)data
 			+ sizeof(messaging_command_send_message)
-			+ sizeof(messaging_target) * sendData->target_count;
+			+ sizeof(messaging_target) * targetCount;
 
-		DefaultMessagingTargetSet set(sendData->targets,
-			sendData->target_count);
-		MessageDeliverer::Default()->DeliverMessage(messageData,
-			sendData->message_size, set);
+		DefaultMessagingTargetSet set(sendData->targets, targetCount);
+		MessageDeliverer::Default()->DeliverMessage(messageData, messageSize,
+			set);
 	}
 };
 
