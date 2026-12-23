@@ -938,7 +938,9 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 	status_t status = B_OK;
 	ssize_t bytesTransferred = 0;
 	for (size_t i = 0; i < count; i++) {
-		if (vecs[i].iov_base == NULL)
+		// The hooks are not called for no bytes at all, just as
+		// common_user_io() does not: not every file system expects that.
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
 			continue;
 
 		size_t length = vecs[i].iov_len;

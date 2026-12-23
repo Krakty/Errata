@@ -2148,6 +2148,10 @@ file_cache_write(void* _cacheRef, void* cookie, off_t offset,
 	// file system which called us to already have done that and made
 	// adjustments as necessary, unlike in read().
 
+	// cache_io() needs something to transfer.
+	if (*_size == 0)
+		return B_OK;
+
 	if (ref->disabled_count > 0) {
 		// Caching is disabled -- write directly to the file.
 		if (buffer != NULL) {
