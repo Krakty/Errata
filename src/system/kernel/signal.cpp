@@ -1178,8 +1178,12 @@ handle_signals(Thread* thread)
 					// continue or kill pending, or there has been one since
 					// the stop signal was dequeued: another thread of the team
 					// may have handled a SIGCONT sent to the team already.
+					// A SIGCONT the thread blocks doesn't count: it has
+					// continued the thread when it was sent, which was before
+					// the stop signal (it would have removed that one, or the
+					// mark, otherwise), and it may stay pending forever.
 					locker.Lock();
-					if ((thread->AllPendingSignals()
+					if ((thread->AllPendingSignals() & ~thread->sig_block_mask
 							& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0) {
 						thread->going_to_suspend = false;
 					}
