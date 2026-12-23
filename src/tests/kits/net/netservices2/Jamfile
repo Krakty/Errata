@@ -26,6 +26,13 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		[ TargetLibstdc++ ]
 		;
 
+	SimpleTest HttpSessionConnectTimeoutTest :
+		HttpSessionConnectTimeoutTest.cpp
+		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ BuildFeatureAttribute nghttp2 : library ]
+		[ TargetLibstdc++ ]
+		;
+
 	SimpleTest HttpSessionProxyTest :
 		HttpSessionProxyTest.cpp
 		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
