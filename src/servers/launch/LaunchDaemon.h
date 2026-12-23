@@ -12,6 +12,7 @@
 static const uint32 kMsgEventTriggered = 'ldet';
 static const uint32 kMsgRestartJob = 'ldrj';
 static const uint32 kMsgUpdateDefaultPort = 'ldup';
+static const uint32 kMsgSessionReply = 'ldsr';
 
 
 #endif // LAUNCH_DAEMON_H

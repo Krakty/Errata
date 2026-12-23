@@ -74,9 +74,8 @@ static const char* kUserLaunchDirectory = "user_launch";
 #endif
 
 // How long the system launch_daemon waits for a user launch_daemon to
-// answer a query it passes on (targets, jobs, log). It waits on its
-// looper thread, which every team needs to find its servers: a user
-// launch_daemon that doesn't answer must not hold it up for good.
+// answer a query it passes on (targets, jobs, log). A thread waits for the
+// answer, not the looper, which every team needs to find its servers.
 static const bigtime_t kSessionDaemonTimeout = 5000000;
 
 // How long to wait for the registrar where its answer isn't essential. The
@@ -151,6 +150,13 @@ typedef std::map<BString, Target*> TargetMap;
 typedef std::map<BString, ExternalEventSource*> EventMap;
 typedef std::map<team_id, Job*> TeamMap;
 
+// A request that waits for the answer of the session's launch_daemon
+struct PendingSessionRequest {
+	BMessage*	message;
+	BMessage	partialReply;
+};
+typedef std::map<int32, PendingSessionRequest*> SessionRequestMap;
+
 
 class LaunchDaemon : public BServer, public Finder, public ConditionContext,
 	public EventRegistrator, public TeamListener {
@@ -190,6 +196,14 @@ public:
 private:
 			void				_CheckTeams();
 			void				_RestartJob(Job* job, bigtime_t delay);
+			void				_HandleSessionReply(BMessage* message);
+			status_t			_SendSessionRequest(Session* session,
+									BMessage& request,
+									const BMessage* partialReply = NULL);
+			void				_SendLaunchTargets(BMessage* message,
+									status_t status, BMessage& reply);
+			void				_SendLaunchJobs(BMessage* message,
+									status_t status, BMessage& reply);
 			void				_HandleGetLaunchData(BMessage* message);
 			void				_HandleLaunchTarget(BMessage* message);
 			void				_HandleStopLaunchTarget(BMessage* message);
@@ -266,6 +280,8 @@ private:
 			EventMap			fEvents;
 			JobQueue			fJobQueue;
 			SessionMap			fSessions;
+			SessionRequestMap	fSessionRequests;
+			int32				fNextSessionRequest;
 			MainWorker*			fMainWorker;
 			Target*				fInitTarget;
 			TeamMap				fTeams;
@@ -387,6 +403,7 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 		create_port(B_LOOPER_PORT_DEFAULT_CAPACITY,
 			userMode ? "AppPort" : B_LAUNCH_DAEMON_PORT_NAME), false, &error),
 	fJobQueue(false),
+	fNextSessionRequest(0),
 	fInitTarget(userMode ? NULL : new Target("init")),
 #ifdef TEST_MODE
 	fUserMode(true)
@@ -792,6 +809,42 @@ stop_job_thread(void* data)
 }
 
 
+// The system launch_daemon passes the requests for the lists of targets and
+// jobs and for the log on to the session's launch_daemon, and adds what it
+// knows itself to the answer. A thread waits for that answer and posts it
+// to the looper, which then replies to the request it has kept. The looper
+// doesn't wait: it has to answer B_GET_LAUNCH_DATA, which every BRoster and
+// every BMessenger made from a signature needs, and the session's
+// launch_daemon may itself be waiting for one of those.
+struct _SessionRequest {
+	LaunchDaemon*	daemon;
+	BMessenger		session;
+	BMessage		request;
+	int32			id;
+};
+
+
+static status_t
+session_request_thread(void* data)
+{
+	_SessionRequest* request = (_SessionRequest*)data;
+
+	BMessage reply;
+	status_t status = request->session.SendMessage(&request->request, &reply,
+		kSessionDaemonTimeout, kSessionDaemonTimeout);
+
+	BMessage message(kMsgSessionReply);
+	message.AddInt32("id", request->id);
+	message.AddInt32("status", status);
+	if (status == B_OK)
+		message.AddMessage("reply", &reply);
+	request->daemon->PostMessage(&message);
+
+	delete request;
+	return B_OK;
+}
+
+
 void
 LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
 {
@@ -1053,6 +1106,10 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgSessionReply:
+			_HandleSessionReply(message);
+			break;
+
 		case kMsgEventTriggered:
 		{
 			// An internal event has been triggered.
@@ -1120,6 +1177,91 @@ LaunchDaemon::_RestartJob(Job* job, bigtime_t delay)
 	}
 
 	_LaunchJob(job);
+}
+
+
+/*!	Sends \a request to the launch_daemon of \a session, and keeps the
+	current message until the answer has arrived, or the wait for it has
+	timed out: _HandleSessionReply() is called then.
+	\param partialReply What is to be kept with the request for the reply.
+	\return \c B_OK if the current message has been kept; it is still the
+		caller's to answer otherwise.
+*/
+status_t
+LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
+	const BMessage* partialReply)
+{
+	_SessionRequest* sessionRequest = new (std::nothrow) _SessionRequest;
+	PendingSessionRequest* pending
+		= new (std::nothrow) PendingSessionRequest;
+	if (sessionRequest == NULL || pending == NULL) {
+		delete sessionRequest;
+		delete pending;
+		return B_NO_MEMORY;
+	}
+
+	sessionRequest->daemon = this;
+	sessionRequest->session = session->Daemon();
+	sessionRequest->request = request;
+	sessionRequest->id = fNextSessionRequest++;
+	if (partialReply != NULL)
+		pending->partialReply = *partialReply;
+
+	thread_id thread = spawn_thread(session_request_thread,
+		"session request", B_NORMAL_PRIORITY, sessionRequest);
+	if (thread < 0) {
+		delete sessionRequest;
+		delete pending;
+		return thread;
+	}
+
+	pending->message = DetachCurrentMessage();
+	fSessionRequests.insert(std::make_pair(sessionRequest->id, pending));
+
+	resume_thread(thread);
+	return B_OK;
+}
+
+
+void
+LaunchDaemon::_HandleSessionReply(BMessage* message)
+{
+	SessionRequestMap::iterator found = fSessionRequests.find(
+		message->GetInt32("id", -1));
+	if (found == fSessionRequests.end())
+		return;
+
+	PendingSessionRequest* pending = found->second;
+	fSessionRequests.erase(found);
+
+	BMessage reply;
+	status_t status = message->GetInt32("status", B_ERROR);
+	if (status == B_OK)
+		status = message->FindMessage("reply", &reply);
+
+	switch (pending->message->what) {
+		case B_GET_LAUNCH_TARGETS:
+			if (status == B_OK)
+				status = reply.what;
+			_SendLaunchTargets(pending->message, status, reply);
+			break;
+
+		case B_GET_LAUNCH_JOBS:
+			if (status == B_OK)
+				status = reply.what;
+			_SendLaunchJobs(pending->message, status, reply);
+			break;
+
+		case B_GET_LAUNCH_LOG:
+			// the log comes without the user part on error
+			if (status == B_OK)
+				pending->partialReply.AddMessage("user", &reply);
+			pending->message->SendReply(&pending->partialReply);
+			break;
+	}
+
+	delete pending->message;
+	delete pending;
 }
 
 
@@ -1612,16 +1754,27 @@ LaunchDaemon::_HandleGetLaunchTargets(BMessage* message)
 		if (session != NULL) {
 			BMessage request(B_GET_LAUNCH_TARGETS);
 			status = request.AddInt32("user", 0);
-			if (status == B_OK) {
-				status = session->Daemon().SendMessage(&request,
-					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
-			}
 			if (status == B_OK)
-				status = reply.what;
+				status = _SendSessionRequest(session, request);
+			if (status == B_OK) {
+				// answered by _HandleSessionReply()
+				return;
+			}
 		} else
 			status = B_NAME_NOT_FOUND;
 	}
 
+	_SendLaunchTargets(message, status, reply);
+}
+
+
+/*!	Answers the B_GET_LAUNCH_TARGETS request \a message with our targets,
+	added to \a reply (the answer of the session's launch_daemon, if any).
+*/
+void
+LaunchDaemon::_SendLaunchTargets(BMessage* message, status_t status,
+	BMessage& reply)
+{
 	if (status == B_OK) {
 		TargetMap::const_iterator iterator = fTargets.begin();
 		for (; iterator != fTargets.end(); iterator++)
@@ -1682,15 +1835,28 @@ LaunchDaemon::_HandleGetLaunchJobs(BMessage* message)
 			status = request.AddInt32("user", 0);
 			if (status == B_OK && targetName != NULL)
 				status = request.AddString("target", targetName);
-			if (status == B_OK) {
-				status = session->Daemon().SendMessage(&request,
-					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
-			}
 			if (status == B_OK)
-				status = reply.what;
+				status = _SendSessionRequest(session, request);
+			if (status == B_OK) {
+				// answered by _HandleSessionReply()
+				return;
+			}
 		} else
 			status = B_NAME_NOT_FOUND;
 	}
+
+	_SendLaunchJobs(message, status, reply);
+}
+
+
+/*!	Answers the B_GET_LAUNCH_JOBS request \a message with our jobs, added
+	to \a reply (the answer of the session's launch_daemon, if any).
+*/
+void
+LaunchDaemon::_SendLaunchJobs(BMessage* message, status_t status,
+	BMessage& reply)
+{
+	const char* targetName = message->GetString("target");
 
 	if (status == B_OK) {
 		JobMap::const_iterator iterator = fJobs.begin();
@@ -1817,8 +1983,6 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			}
 		}
 
-		BMessage reply;
-
 		BMessage request(B_GET_LAUNCH_LOG);
 		status_t status = request.AddInt32("user", 0);
 		if (status == B_OK && (limit != 0 || !jobName.IsEmpty()
@@ -1828,12 +1992,12 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			if (status == B_OK)
 				status = request.AddMessage("filter", &filter);
 		}
-		if (status == B_OK) {
-			status = session->Daemon().SendMessage(&request, &reply,
-				kSessionDaemonTimeout, kSessionDaemonTimeout);
-		}
 		if (status == B_OK)
-			info.AddMessage("user", &reply);
+			status = _SendSessionRequest(session, request, &info);
+		if (status == B_OK) {
+			// answered by _HandleSessionReply(), with the user part
+			return;
+		}
 	}
 
 	message->SendReply(&info);
