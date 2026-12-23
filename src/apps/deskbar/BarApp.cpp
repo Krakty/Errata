@@ -39,6 +39,8 @@ All rights reserved.
 #include <locale.h>
 #include <strings.h>
 
+#include <new>
+
 #include <AppFileInfo.h>
 #include <Autolock.h>
 #include <Bitmap.h>
@@ -95,6 +97,56 @@ static const int32 kWatchRosterTries = 60;
 static const bigtime_t kIconRefreshInterval = 2000000;
 static const int32 kIconRefreshTries = 30;
 
+
+
+struct deferred_post {
+	BMessenger	target;
+	uint32		what;
+	bigtime_t	delay;
+};
+
+
+static status_t
+deferred_post_thread(void* data)
+{
+	deferred_post* post = (deferred_post*)data;
+	snooze(post->delay);
+	post->target.SendMessage(post->what);
+	delete post;
+	return B_OK;
+}
+
+
+/*!	Sends \a what to the application after \a delay. This is what a
+	BMessageRunner is for, but message runners are run by the registrar:
+	when there is no registrar they cannot be started, and one that was
+	started is lost with the registrar that ran it. Deskbar's timers are
+	about what to do when the registrar or the app_server are not there, so
+	they must not depend on either.
+*/
+static status_t
+post_later(uint32 what, bigtime_t delay)
+{
+	deferred_post* post = new(std::nothrow) deferred_post;
+	if (post == NULL)
+		return B_NO_MEMORY;
+
+	post->target = be_app_messenger;
+	post->what = what;
+	post->delay = delay;
+
+	thread_id thread = spawn_thread(deferred_post_thread, "deferred post",
+		B_LOW_PRIORITY, post);
+	if (thread < 0) {
+		delete post;
+		return thread;
+	}
+
+	resume_thread(thread);
+	return B_OK;
+}
+
+
 const uint32 kShowDeskbarMenu		= 'BeMn';
 const uint32 kShowTeamMenu			= 'TmMn';
 
@@ -117,6 +169,7 @@ TBarApp::TBarApp()
 	fClockSettingsFile(NULL),
 	fPreferencesWindow(NULL),
 	fIconRefreshTries(0),
+	fIconRefreshPending(false),
 	fPlaceBarLater(false),
 	fWatchingRoster(false),
 	fWatchRosterTries(0)
@@ -664,7 +717,7 @@ TBarApp::MessageReceived(BMessage* message)
 			break;
 
 		case kRefreshTeamIcons:
-			_RefreshTeamIcons();
+			_RefreshTeamIcons(true);
 			break;
 
 		case kSyncTeams:
@@ -936,11 +989,17 @@ TBarApp::FetchWindowIcon(bool local, bool minimized)
 	watcher, was not announced: an application that quit then would stay in
 	the list of teams for good, and one that started would never get into
 	it. So the list is compared with the roster afterwards.
+
+	And the one that tells it that the app_server has been restarted
+	(BApplication reconnects to it): this is when the team icons that could
+	not be created, and the placement of the bar, can be made up for.
 */
 void
 TBarApp::DispatchMessage(BMessage* message, BHandler* handler)
 {
 	bool registrarRestarted = message->what == B_REG_REGISTRAR_RESTARTED
+		&& handler == this;
+	bool appServerStarted = message->what == kMsgAppServerStarted
 		&& handler == this;
 
 	BServer::DispatchMessage(message, handler);
@@ -949,6 +1008,14 @@ TBarApp::DispatchMessage(BMessage* message, BHandler* handler)
 		BMessage sync(kSyncTeams);
 		for (size_t i = 0; i < B_COUNT_OF(kTeamSyncDelays); i++)
 			BMessageRunner::StartSending(this, &sync, kTeamSyncDelays[i], 1);
+	}
+
+	if (appServerStarted) {
+		if (sSubscriberLock.Lock()) {
+			fIconRefreshTries = kIconRefreshTries;
+			sSubscriberLock.Unlock();
+		}
+		_RefreshTeamIcons(false);
 	}
 }
 
@@ -1288,23 +1355,39 @@ TBarApp::PlaceBarLater()
 void
 TBarApp::_RefreshTeamIconsLater()
 {
-	if (fIconRefreshTries > 0)
+	if (fIconRefreshTries <= 0)
+		fIconRefreshTries = kIconRefreshTries;
+
+	_ScheduleIconRefresh();
+}
+
+
+/*!	Has kRefreshTeamIcons sent in a while, unless that is already under
+	way. If it cannot be, the tries are over: the next icon that fails, or
+	the next start of an app_server, begins anew.
+	The caller holds sSubscriberLock.
+*/
+void
+TBarApp::_ScheduleIconRefresh()
+{
+	if (fIconRefreshPending)
 		return;
 
-	fIconRefreshTries = kIconRefreshTries;
-	BMessage message(kRefreshTeamIcons);
-	BMessageRunner::StartSending(be_app_messenger, &message,
-		kIconRefreshInterval, 1);
+	if (post_later(kRefreshTeamIcons, kIconRefreshInterval) == B_OK)
+		fIconRefreshPending = true;
+	else
+		fIconRefreshTries = 0;
 }
 
 
 /*!	Replaces the team icons that could not be created when they were needed
 	(the app_server was being restarted), and has the application bar and
 	the switcher take the new ones. Tries again later if there still are
-	such icons, a limited number of times.
+	such icons, a limited number of times. \a scheduled tells that this is
+	the try that _ScheduleIconRefresh() asked for.
 */
 void
-TBarApp::_RefreshTeamIcons()
+TBarApp::_RefreshTeamIcons(bool scheduled)
 {
 	bool replaced = false;
 	bool missing = false;
@@ -1312,6 +1395,9 @@ TBarApp::_RefreshTeamIcons()
 	BAutolock autolock(sSubscriberLock);
 	if (!autolock.IsLocked())
 		return;
+
+	if (scheduled)
+		fIconRefreshPending = false;
 
 	for (int32 i = sBarTeamInfoList.CountItems() - 1; i >= 0; i--) {
 		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
@@ -1351,13 +1437,14 @@ TBarApp::_RefreshTeamIcons()
 			missing = true;
 	}
 
-	fIconRefreshTries = missing ? fIconRefreshTries - 1 : 0;
-	if (fIconRefreshTries > 0) {
-		BMessage message(kRefreshTeamIcons);
-		BMessageRunner::StartSending(be_app_messenger, &message,
-			kIconRefreshInterval, 1);
-	} else
+	// The bar stays to be placed when the tries are over: the next start
+	// of an app_server has it tried again.
+	if (place)
 		fPlaceBarLater = false;
+
+	fIconRefreshTries = missing ? fIconRefreshTries - 1 : 0;
+	if (fIconRefreshTries > 0)
+		_ScheduleIconRefresh();
 
 	autolock.Unlock();
 		// the application bar subscribes again, with its window locked

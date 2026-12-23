@@ -187,7 +187,8 @@ private:
 			BBitmap*				_CreateTeamIcon(BarTeamInfo* barInfo,
 										int32 size);
 			void					_RefreshTeamIconsLater();
-			void					_RefreshTeamIcons();
+			void					_ScheduleIconRefresh();
+			void					_RefreshTeamIcons(bool scheduled);
 			status_t				_CacheWindowIcon(WindowIconCache* winCache);
 
 private:
@@ -202,8 +203,9 @@ private:
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
 			int32					fIconRefreshTries;
+			bool					fIconRefreshPending;
 			bool					fPlaceBarLater;
-				// both guarded by sSubscriberLock
+				// all three guarded by sSubscriberLock
 			bool					fWatchingRoster;
 			int32					fWatchRosterTries;
 
