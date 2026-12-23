@@ -19,6 +19,17 @@
 	has been restarted, and that Tracker's Desktop window, if Tracker runs,
 	is back as well.
 
+	How long the restart takes is not what is tested: the launch_daemon
+	delays the restart of a service that keeps ending, by up to a minute,
+	so the test waits for the new app_server to be there, however long
+	that takes (if there is none after three minutes it ends with "NOT
+	RUN"). The limits are on what the application has to do from then on:
+	reconnect and have its window back within 20 seconds. While it waits,
+	a thread of the application asks the app_server about the windows all
+	the time, as other threads of an application do: the application's
+	main thread used to hang in its reconnect when that happened at the
+	same moment.
+
 	Run it on a system with a display. It kills the app_server.
 */
 
@@ -74,8 +85,17 @@ tracker_team()
 }
 
 
+// how long the launch_daemon may take to start the app_server again
+static const bigtime_t kRestartLimit = 180000000;
+// how long the application may take to have its window back, once there
+// is an app_server again
+static const bigtime_t kReconnectLimit = 20000000;
+static const bigtime_t kTrackerLimit = 30000000;
+
+
 static bool
-window_on_all_workspaces(const char* title, team_id team = -1)
+window_on_all_workspaces(const char* title, team_id team = -1,
+	bool quiet = false)
 {
 	int32 count;
 	int32* tokens = get_token_list(team >= 0 ? team : getpid(), &count);
@@ -87,8 +107,10 @@ window_on_all_workspaces(const char* title, team_id team = -1)
 		if (info == NULL)
 			continue;
 		if (strcmp(info->name, title) == 0) {
-			printf("window \"%s\" is on workspaces %#" B_PRIx32 "\n", title,
-				info->workspaces);
+			if (!quiet) {
+				printf("window \"%s\" is on workspaces %#" B_PRIx32 "\n",
+					title, info->workspaces);
+			}
 			found = info->workspaces == B_ALL_WORKSPACES;
 		}
 		free(info);
@@ -142,29 +164,53 @@ run_test(void*)
 	} else
 		printf("ok: the waiting thread got an error\n");
 
-	// wait for the restarted app_server and for the window to come back
+	// Wait for the restarted app_server, asking for the windows all the
+	// time. (The launch_daemon restarts a service that keeps ending after
+	// a delay that doubles each time, up to a minute: this is not limited
+	// to what a single restart takes, so that the test can be repeated
+	// back to back.)
+	start = system_time();
+	team_id restarted = -1;
+	while (system_time() - start < kRestartLimit) {
+		restarted = app_server_team();
+		if (restarted >= 0 && restarted != server)
+			break;
+		window_on_all_workspaces("everywhere", -1, true);
+		snooze(20000);
+	}
+	if (restarted < 0 || restarted == server) {
+		printf("NOT RUN: the app_server (team %d) was not restarted within "
+			"%d s\n", (int)server, (int)(kRestartLimit / 1000000));
+		printf("FAIL\n");
+		return 1;
+	}
+	printf("the app_server was restarted (team %d) after %.1f s\n",
+		(int)restarted, (system_time() - start) / 1000000.0);
+
+	// From now on it is up to the application.
 	start = system_time();
 	bool back = false;
-	while (system_time() - start < 30000000) {
-		snooze(500000);
-		team_id restarted = app_server_team();
-		if (restarted >= 0 && restarted != server
-			&& window_on_all_workspaces("everywhere")) {
+	while (system_time() - start < kReconnectLimit) {
+		if (window_on_all_workspaces("everywhere", -1, true)) {
 			back = true;
 			break;
 		}
+		snooze(20000);
 	}
 	if (!back) {
-		printf("FAIL: the window is not back on all workspaces after the "
-			"restart\n");
+		printf("FAIL: the window is not back on all workspaces %d s after "
+			"the app_server was restarted\n",
+			(int)(kReconnectLimit / 1000000));
 		failures++;
-	} else
-		printf("ok: the window is back on all workspaces\n");
+	} else {
+		printf("ok: the window is back on all workspaces %.1f s after the "
+			"app_server was restarted\n",
+			(system_time() - start) / 1000000.0);
+	}
 
 	if (tracker >= 0) {
-		start = system_time();
-		while (!window_on_all_workspaces("Desktop", tracker)
-			&& system_time() - start < 15000000) {
+		while (!window_on_all_workspaces("Desktop", tracker, true)
+			&& system_time() - start < kTrackerLimit) {
 			snooze(500000);
 		}
 		if (!window_on_all_workspaces("Desktop", tracker)) {

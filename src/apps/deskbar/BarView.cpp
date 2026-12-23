@@ -585,10 +585,33 @@ TBarView::PlaceTray(bool vertSwap, bool leftSwap)
 }
 
 
+/*!	Whether \a screenFrame is the frame of a screen. It is empty while there
+	is no app_server to ask (it is being restarted): the window must not be
+	sized and placed by it then, it would end up outside of the screen. It
+	is placed again when the app_server is back.
+*/
+static bool
+is_screen_frame(BRect screenFrame)
+{
+	if (screenFrame.IsValid() && screenFrame.Width() >= 1
+		&& screenFrame.Height() >= 1) {
+		return true;
+	}
+
+	static_cast<TBarApp*>(be_app)->PlaceBarLater();
+	return false;
+}
+
+
 void
 TBarView::PlaceApplicationBar()
 {
 	BRect screenFrame = (BScreen(Window())).Frame();
+	if (!is_screen_frame(screenFrame)) {
+		// The application bar would get no height (and show no team)
+		return;
+	}
+
 	if (State() == kMiniState) {
 		if (!fInlineScrollView->IsHidden())
 			fInlineScrollView->Hide();
@@ -696,6 +719,9 @@ TBarView::GetPreferredWindowSize(BRect screenFrame, float* width,
 void
 TBarView::SizeWindow(BRect screenFrame)
 {
+	if (!is_screen_frame(screenFrame))
+		return;
+
 	float windowWidth;
 	float windowHeight;
 	GetPreferredWindowSize(screenFrame, &windowWidth, &windowHeight);
@@ -707,6 +733,9 @@ TBarView::SizeWindow(BRect screenFrame)
 void
 TBarView::PositionWindow(BRect screenFrame)
 {
+	if (!is_screen_frame(screenFrame))
+		return;
+
 	float windowWidth;
 	float windowHeight;
 	GetPreferredWindowSize(screenFrame, &windowWidth, &windowHeight);

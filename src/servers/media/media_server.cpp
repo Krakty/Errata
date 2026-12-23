@@ -35,6 +35,7 @@ char __dont_remove_copyright_from_binary[] = "Copyright (c) 2002, 2003 "
 
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 
 #include <Alert.h>
 #include <Autolock.h>
@@ -68,6 +69,12 @@ NotificationManager* gNotificationManager;
 
 #define REPLY_TIMEOUT ((bigtime_t)500000)
 
+// A media_addon_server that ended on its own (it crashed, or was killed) is
+// started again, unless that has happened this many times within this time
+// already: it would only crash again then, at an add-on, for example.
+static const int32 kAddOnServerRestartLimit = 5;
+static const bigtime_t kAddOnServerRestartPeriod = 60 * 1000000LL;
+
 
 class ServerApp : public BServer {
 public:
@@ -85,6 +92,7 @@ private:
 									size_t size);
 			void				_LaunchAddOnServer();
 			void				_QuitAddOnServer();
+			void				_AddOnServerQuit();
 
 private:
 			port_id				_ControlPort() const { return fControlPort; }
@@ -94,14 +102,22 @@ private:
 			BLocker				fLocker;
 			port_id				fControlPort;
 			thread_id			fControlThread;
+
+			bool				fQuitting;
+			bigtime_t			fAddOnServerRestarts[kAddOnServerRestartLimit];
+				// when it was restarted, the oldest time first
 };
 
 
 ServerApp::ServerApp(status_t& error)
  	:
 	BServer(B_MEDIA_SERVER_SIGNATURE, true, &error),
-	fLocker("media server locker")
+	fLocker("media server locker"),
+	fQuitting(false)
 {
+	for (int32 i = 0; i < kAddOnServerRestartLimit; i++)
+		fAddOnServerRestarts[i] = 0;
+
  	gNotificationManager = new NotificationManager;
  	gBufferManager = new BufferManager;
 	gAppManager = new AppManager;
@@ -158,6 +174,7 @@ ServerApp::QuitRequested()
 	gMediaFilesManager->SaveState();
 	gNodeManager->SaveState();
 
+	fQuitting = true;
 	_QuitAddOnServer();
 
 	return true;
@@ -222,6 +239,54 @@ ServerApp::_LaunchAddOnServer()
 	fprintf(stderr, "Launching media_addon_server (%s) failed: %s\n",
 		B_MEDIA_ADDON_SERVER_SIGNATURE, strerror(err));
 	exit(1);
+}
+
+
+/*!	The media_addon_server has ended. Nothing else starts it but the
+	media_server, so unless the media_server ended it, or is about to start
+	one in ReadyToRun(), it is started again here: all nodes of the add-ons
+	(the mixer and the audio and video inputs and outputs among them) lived
+	in it, and there would be no sound or video until the media_server
+	itself is restarted. The new media_addon_server registers the system
+	time source and the add-ons again and has the defaults rescanned, after
+	which the applications are told that the media services are up (see
+	MEDIA_SERVER_RESCAN_COMPLETED).
+*/
+void
+ServerApp::_AddOnServerQuit()
+{
+	if (be_roster->IsRunning(B_MEDIA_ADDON_SERVER_SIGNATURE)) {
+		// this was an earlier one, that ReadyToRun() has replaced already
+		return;
+	}
+
+	// the default nodes were all in it
+	gNodeManager->AddOnServerQuit();
+
+	if (fQuitting || IsLaunching())
+		return;
+
+	bigtime_t now = system_time();
+	if (fAddOnServerRestarts[0] != 0
+		&& now - fAddOnServerRestarts[0] < kAddOnServerRestartPeriod) {
+		syslog(LOG_ERR, "media_server: the media_addon_server ended %" B_PRId32
+			" times within %" B_PRId64 " seconds, not starting it again\n",
+			kAddOnServerRestartLimit + 1,
+			(now - fAddOnServerRestarts[0]) / 1000000);
+		return;
+	}
+	for (int32 i = 1; i < kAddOnServerRestartLimit; i++)
+		fAddOnServerRestarts[i - 1] = fAddOnServerRestarts[i];
+	fAddOnServerRestarts[kAddOnServerRestartLimit - 1] = now;
+
+	status_t status = be_roster->Launch(B_MEDIA_ADDON_SERVER_SIGNATURE);
+	if (status == B_OK || status == B_ALREADY_RUNNING) {
+		syslog(LOG_NOTICE, "media_server: the media_addon_server ended, "
+			"started it again\n");
+	} else {
+		syslog(LOG_ERR, "media_server: the media_addon_server ended, and "
+			"cannot be started again: %s\n", strerror(status));
+	}
 }
 
 
@@ -958,6 +1023,9 @@ ServerApp::MessageReceived(BMessage* msg)
 					&& gAppManager->HasTeam(id)) {
 				gAppManager->UnregisterTeam(id);
 			}
+
+			if (mimeSig == B_MEDIA_ADDON_SERVER_SIGNATURE)
+				_AddOnServerQuit();
 			break;
 		}
 

@@ -119,6 +119,11 @@ SimpleTest OverlayUnsupportedTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest BitmapAppServerRestartTest :
+	BitmapAppServerRestartTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest CtrlTabShortcutTest :
 	CtrlTabShortcutTest.cpp
 	: be [ TargetLibsupc++ ]

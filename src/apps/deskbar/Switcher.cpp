@@ -541,6 +541,17 @@ TSwitchManager::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kRefreshTeamIcons:
+		{
+			// icons that could not be created before have been replaced
+			int32 teamCount = fGroupList.CountItems();
+			for (int32 index = 0; index < teamCount; index++) {
+				TTeamGroup* group = (TTeamGroup*)fGroupList.ItemAt(index);
+				group->CacheTeamIcons(fSmallIconSize, fLargeIconSize);
+			}
+			break;
+		}
+
 		case kAddTeam:
 		{
 			team_id team = message->FindInt32("team");
