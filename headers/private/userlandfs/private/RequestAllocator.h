@@ -28,6 +28,7 @@ public:
 			status_t			Error() const;
 
 			void				FinishDeferredInit();
+			void				RequestSent();
 
 			status_t			AllocateRequest(int32 size);
 			status_t			ReadRequest(bigtime_t timeout);
@@ -65,6 +66,9 @@ private:
 			int32				fRequestOffset;
 			area_id				fAllocatedAreas[MAX_REQUEST_ADDRESS_COUNT];
 			int32				fAllocatedAreaCount;
+			area_id				fClonedAreas[MAX_REQUEST_ADDRESS_COUNT];
+			team_id				fClonedAreaTeams[MAX_REQUEST_ADDRESS_COUNT];
+			int32				fClonedAreaCount;
 			DeferredInitInfo	fDeferredInitInfos[MAX_REQUEST_ADDRESS_COUNT];
 			int32				fDeferredInitInfoCount;
 			bool				fRequestInPortBuffer;

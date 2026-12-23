@@ -7,6 +7,10 @@
 #include <KernelExport.h>
 
 #include <kernel.h>
+#ifdef _KERNEL_MODE
+#	include <team.h>
+#	include <vm/vm.h>
+#endif
 
 #include "AreaSupport.h"
 #include "Compatibility.h"
@@ -24,6 +28,7 @@ RequestAllocator::RequestAllocator(Port* port)
 	fRequestSize(0),
 	fPortReservedOffset(0),
 	fAllocatedAreaCount(0),
+	fClonedAreaCount(0),
 	fDeferredInitInfoCount(0),
 	fRequestInPortBuffer(false)
 {
@@ -61,6 +66,15 @@ RequestAllocator::Uninit()
 	for (int32 i = 0; i < fAllocatedAreaCount; i++)
 		delete_area(fAllocatedAreas[i]);
 	fAllocatedAreaCount = 0;
+
+#ifdef _KERNEL_MODE
+	// The mappings in the server team of a request that was not sent: the
+	// server does not know of them. Those of a sent request are the
+	// server's, see RequestSent().
+	for (int32 i = 0; i < fClonedAreaCount; i++)
+		vm_delete_area(fClonedAreaTeams[i], fClonedAreas[i], true);
+#endif
+	fClonedAreaCount = 0;
 
 	for (int32 i = 0; i < fDeferredInitInfoCount; i++) {
 		if (fDeferredInitInfos[i].inPortBuffer)
@@ -101,6 +115,18 @@ RequestAllocator::FinishDeferredInit()
 		info.target->SetTo(info.area, info.offset, info.size);
 	}
 	fDeferredInitInfoCount = 0;
+}
+
+// RequestSent
+/*!	To be called when the request has been written to the port. The mappings
+	of its data in the server team belong to the receiver from now on: it
+	deletes them when it is done with the request, which may be after this
+	allocator is gone (a reply nobody waits for).
+*/
+void
+RequestAllocator::RequestSent()
+{
+	fClonedAreaCount = 0;
 }
 
 // AllocateRequest
@@ -235,22 +261,52 @@ RequestAllocator::AllocateAddress(Address& address, int32 size, int32 align,
 		if (fAllocatedAreaCount >= MAX_REQUEST_ADDRESS_COUNT)
 			RETURN_ERROR(B_ERROR);
 		int32 areaSize = (size + B_PAGE_SIZE - 1) / B_PAGE_SIZE * B_PAGE_SIZE;
-		area_id area = create_area("request data", data,
 #ifdef _KERNEL_MODE
-			B_ANY_KERNEL_ADDRESS,
+		// Not B_CLONEABLE_AREA: the data (file contents, names) are for the
+		// server only, and a cloneable area can be cloned by every team.
+		// We map the area into the server's team ourselves instead, and
+		// name that mapping in the request.
+		area_id kernelArea = create_area("request data", data,
+			B_ANY_KERNEL_ADDRESS, areaSize, B_NO_LOCK,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (kernelArea < 0)
+			RETURN_ERROR(kernelArea);
+		fAllocatedAreas[fAllocatedAreaCount++] = kernelArea;
+			// deleted in Uninit(), whatever happens from here on
+
+		// The server is the team that has registered the file system,
+		// see FileSystem::Init(): the data are mapped into that team and
+		// no other. Who owns the port the request goes to does not say
+		// who the server is: any team can make itself the owner of any
+		// port (set_port_owner() has no permission check). If the port
+		// has another owner than the server by now, something is wrong
+		// with it, and the data are not sent at all.
+		const team_id serverTeam = fPort->PeerTeam();
+		port_info portInfo;
+		status_t error = get_port_info(fPort->GetInfo()->owner_port,
+			&portInfo);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		if (serverTeam < 0 || serverTeam == team_get_kernel_team_id()
+			|| portInfo.team != serverTeam) {
+			RETURN_ERROR(B_NOT_ALLOWED);
+		}
+
+		void* cloneAddress = NULL;
+		area_id area = vm_clone_area(serverTeam,
+			KERNEL_REQUEST_DATA_AREA_NAME, &cloneAddress, B_ANY_ADDRESS,
+			B_READ_AREA, REGION_NO_PRIVATE_MAP, kernelArea, true);
+		if (area < 0)
+			RETURN_ERROR(area);
+		fClonedAreas[fClonedAreaCount] = area;
+		fClonedAreaTeams[fClonedAreaCount++] = serverTeam;
 #else
-			B_ANY_ADDRESS,
-#endif
-			areaSize, B_NO_LOCK,
-#ifdef _KERNEL_MODE
-			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA
-#else
-			B_READ_AREA | B_WRITE_AREA
-#endif
-			);
+		area_id area = create_area("request data", data, B_ANY_ADDRESS,
+			areaSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
 		if (area < 0)
 			RETURN_ERROR(area);
 		fAllocatedAreas[fAllocatedAreaCount++] = area;
+#endif
 		if (deferredInit) {
 			DeferredInitInfo& info
 				= fDeferredInitInfos[fDeferredInitInfoCount];

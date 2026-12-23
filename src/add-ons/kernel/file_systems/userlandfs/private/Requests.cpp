@@ -1,6 +1,8 @@
 // Requests.cpp
 
 #include <limits.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "Debug.h"
 #include "Requests.h"
@@ -467,23 +469,37 @@ struct RequestRelocator {
 					address->SetRelocatedAddress((uint8*)request + offset);
 				}
 			} else {
-				// clone the area
 				void* data;
-				area = clone_area("cloned request data", &data,
+				area_info areaInfo;
 #ifdef _KERNEL_MODE
-					B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA,
-#else
-					B_ANY_ADDRESS, B_READ_AREA,
-#endif
-					area);
+				// clone the area
+				area = clone_area("cloned request data", &data,
+					B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, area);
 				if (area < 0)
 					RETURN_ERROR(area);
 				fAreas[(*fAreaCount)++] = area;
-				// check offset and size
-				area_info areaInfo;
 				error = get_area_info(area, &areaInfo);
 				if (error != B_OK)
 					RETURN_ERROR(error);
+#else
+				// The kernel's areas cannot be cloned. The kernel has mapped
+				// the data into our team and names that mapping, see
+				// RequestAllocator::AllocateAddress(). Anybody can write to
+				// our port and name any area, though: we use (and delete,
+				// when we are done with the request) only what is such a
+				// mapping.
+				error = get_area_info(area, &areaInfo);
+				if (error != B_OK)
+					RETURN_ERROR(error);
+				if (areaInfo.team != getpid()
+					|| strcmp(areaInfo.name, KERNEL_REQUEST_DATA_AREA_NAME)
+						!= 0) {
+					RETURN_ERROR(B_BAD_DATA);
+				}
+				fAreas[(*fAreaCount)++] = area;
+				data = areaInfo.address;
+#endif
+				// check offset and size
 				if (offset + size > (int32)areaInfo.size)
 					RETURN_ERROR(B_BAD_DATA);
 //PRINT(("    -> relocated address: %p\n", (uint8*)data + offset));

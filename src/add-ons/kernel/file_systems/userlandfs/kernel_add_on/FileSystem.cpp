@@ -265,6 +265,20 @@ FileSystem::Init(const char* name, team_id team, Port::Info* infos, int32 count,
 	if (fNodeListeners == NULL || fNodeListeners->Init() != B_OK)
 		return B_NO_MEMORY;
 
+	// The server is the team that has registered the file system: \a team,
+	// the owner of the port the registration was read from. The ports it
+	// has named for the requests have to be its own. The team is recorded
+	// with each port: the data of a request are given to that team only,
+	// whoever owns the port later, see RequestAllocator::AllocateAddress().
+	for (int32 i = 0; i < count; i++) {
+		port_info portInfo;
+		error = get_port_info(infos[i].owner_port, &portInfo);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		if (portInfo.team != team)
+			RETURN_ERROR(B_NOT_ALLOWED);
+	}
+
 	// create the request ports
 	// the notification port
 	fNotificationPort = new(nothrow) RequestPort(infos);
@@ -273,6 +287,7 @@ FileSystem::Init(const char* name, team_id team, Port::Info* infos, int32 count,
 	error = fNotificationPort->InitCheck();
 	if (error != B_OK)
 		return error;
+	fNotificationPort->GetPort()->SetPeerTeam(team);
 
 	// the other request ports
 	for (int32 i = 1; i < count; i++) {
@@ -280,8 +295,10 @@ FileSystem::Init(const char* name, team_id team, Port::Info* infos, int32 count,
 		if (!port)
 			RETURN_ERROR(B_NO_MEMORY);
 		error = port->InitCheck();
-		if (error == B_OK)
+		if (error == B_OK) {
+			port->GetPort()->SetPeerTeam(team);
 			error = fPortPool.AddPort(port);
+		}
 		if (error != B_OK) {
 			delete port;
 			RETURN_ERROR(error);
