@@ -25,6 +25,17 @@
 	20 ms), or the sleeping one woke up that much too late. It runs for 15 s
 	by default.
 
+	Only time a victim spends ready and waiting for a CPU counts. Not
+	counted, as it happens in a virtual machine whose CPUs the host takes
+	away and says nothing about the scheduler:
+	- an interval after which the victim has made no progress, but is
+	  running: it has a CPU that does not execute it (a victim makes
+	  progress every 0.1 ms it runs);
+	- time during which the main thread did not get to look either,
+	  although nothing here has a higher priority. The result names the
+	  longest such time, and is INCONCLUSIVE if they add up to more than a
+	  fifth of the run.
+
 	Pinned threads: before that, if the scheduler_pin_test driver is
 	installed (src/tests/add-ons/kernel/drivers/scheduler), the
 	same with threads that are pinned to CPU 0, which wait in the run queue
@@ -67,6 +78,9 @@ static const bigtime_t kChattyWork = 1000;
 static const bigtime_t kChattySleep = 600;
 static const bigtime_t kSampleInterval = 25000;
 
+// how much of the run the main thread may miss, in percent
+static const int32 kMaxMissedPercent = 20;
+
 static int64 sLoopsPerMillisecond;
 static int64 sSleeperDue;
 	// when the sleeping victim should have woken up, 0 while it works
@@ -102,6 +116,35 @@ calibrate()
 		count += 10000;
 	}
 	sLoopsPerMillisecond = count / 50;
+}
+
+
+/*!	Tells how much later than expected the main thread looks again, if that
+	is more than one interval: time in which it did not run itself, to be
+	left out of what the victims have waited.
+*/
+static bigtime_t
+missed_time(bigtime_t now, bigtime_t previous, bigtime_t& longest,
+	bigtime_t& total)
+{
+	bigtime_t late = now - previous - kSampleInterval;
+	if (late <= kSampleInterval)
+		return 0;
+
+	if (late > longest)
+		longest = late;
+	total += late;
+	return late;
+}
+
+
+/*!	Whether the thread is on a CPU right now. */
+static bool
+is_running(thread_id thread)
+{
+	thread_info info;
+	return get_thread_info(thread, &info) == B_OK
+		&& info.state == B_THREAD_RUNNING;
 }
 
 
@@ -194,24 +237,24 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	bigtime_t* lastChange = new bigtime_t[victimCount];
 	bigtime_t* longestStall = new bigtime_t[victimCount];
 	const char** names = new const char*[victimCount];
+	thread_id* victims = new thread_id[victimCount];
 	thread_id* chattyThreads = new thread_id[chattyCount];
 	memset(progress, 0, victimCount * sizeof(int64));
 
-	thread_id thread;
 	for (int32 i = 0; i < victimCount; i++) {
 		bool started;
 		if (i < normalCount) {
 			names[i] = "normal priority";
 			started = start_thread(hog, "hog", B_NORMAL_PRIORITY,
-				&progress[i], &thread);
+				&progress[i], &victims[i]);
 		} else if (i == normalCount) {
 			names[i] = "low priority";
 			started = start_thread(hog, "low priority hog", B_LOW_PRIORITY,
-				&progress[i], &thread);
+				&progress[i], &victims[i]);
 		} else {
 			names[i] = "sleeping";
 			started = start_thread(sleeper, "sleeper", B_NORMAL_PRIORITY,
-				&progress[i], &thread);
+				&progress[i], &victims[i]);
 		}
 		if (!started)
 			return kInconclusive;
@@ -235,21 +278,36 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		longestStall[i] = 0;
 	}
 	bigtime_t latestWakeup = 0;
+	bigtime_t longestMissed = 0;
+	bigtime_t totalMissed = 0;
 
 	bigtime_t now;
+	bigtime_t previous = start;
+	bigtime_t lastLook = start;
 	while ((now = system_time()) - start < seconds * 1000000LL) {
+		bigtime_t missed = missed_time(now, previous, longestMissed,
+			totalMissed);
+		previous = now;
+
 		for (int32 i = 0; i < victimCount; i++) {
+			lastChange[i] += missed;
 			int64 current = atomic_get64(&progress[i]);
 			if (current != last[i]) {
 				last[i] = current;
 				lastChange[i] = now;
+			} else if (is_running(victims[i])) {
+				// it has a CPU: not the scheduler's doing
+				lastChange[i] += now - lastLook;
+				if (lastChange[i] > now)
+					lastChange[i] = now;
 			} else if (now - lastChange[i] > longestStall[i])
 				longestStall[i] = now - lastChange[i];
 		}
+		lastLook = now;
 
 		bigtime_t due = atomic_get64(&sSleeperDue);
-		if (due != 0 && now - due > latestWakeup)
-			latestWakeup = now - due;
+		if (due != 0 && now - due - missed > latestWakeup)
+			latestWakeup = now - due - missed;
 
 		snooze(kSampleInterval);
 	}
@@ -278,19 +336,25 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	for (int32 i = 0; i < normalCount; i++)
 		normalProgress += last[i] - first[i];
 
+	const char* text = failed ? "FAIL" : "PASS";
 	int result = failed ? kFailed : kPassed;
-	if (!failed && load < 0.6 * cpuCount)
+	if (totalMissed * 100 > (now - start) * kMaxMissedPercent) {
+		text = "INCONCLUSIVE (the test itself did not get to run)";
 		result = kInconclusive;
+	} else if (!failed && load < 0.6 * cpuCount) {
+		text = "INCONCLUSIVE (too little load)";
+		result = kInconclusive;
+	}
 
 	printf("%s: %d CPUs, %d s, the load used %.2f CPUs; longest time "
 		"without progress: normal priority %.3f s, low priority %.3f s, "
 		"sleeping %.3f s; latest wake-up %.3f s; normal priority threads "
-		"got %.2f CPUs\n",
-		result == kPassed ? "PASS" : result == kFailed
-			? "FAIL" : "INCONCLUSIVE (too little load)",
-		(int)cpuCount, (int)seconds, load, longestNormal / 1e6,
+		"got %.2f CPUs; not counted, as the main thread did not run "
+		"either: %.3f s, at most %.3f s at a time\n",
+		text, (int)cpuCount, (int)seconds, load, longestNormal / 1e6,
 		longestStall[normalCount] / 1e6, longestStall[normalCount + 1] / 1e6,
-		latestWakeup / 1e6, normalProgress * 100e-6 / elapsed);
+		latestWakeup / 1e6, normalProgress * 100e-6 / elapsed,
+		totalMissed / 1e6, longestMissed / 1e6);
 	return result;
 }
 
@@ -383,18 +447,31 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 	int64 first = last;
 	bigtime_t lastChange = start;
 	bigtime_t longestStall = 0;
+	bigtime_t longestMissed = 0;
+	bigtime_t totalMissed = 0;
 
 	// the load ends with the duration given to it: stop looking before
 	bigtime_t now;
+	bigtime_t previous = start;
+	bigtime_t lastLook = start;
 	while ((now = system_time()) - start < (seconds - 1) * 1000000LL) {
+		lastChange += missed_time(now, previous, longestMissed, totalMissed);
+		previous = now;
+
 		int64 current = last;
 		ioctl(victim.fd, SCHEDULER_PIN_TEST_GET_PROGRESS, &current,
 			sizeof(current));
 		if (current != last) {
 			last = current;
 			lastChange = now;
+		} else if (is_running(ids[count - 1])) {
+			// it has a CPU: not the scheduler's doing
+			lastChange += now - lastLook;
+			if (lastChange > now)
+				lastChange = now;
 		} else if (now - lastChange > longestStall)
 			longestStall = now - lastChange;
+		lastLook = now;
 
 		snooze(kSampleInterval);
 	}
@@ -413,16 +490,24 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 			result = kInconclusive;
 		}
 	}
-	if (result == kPassed && load < 0.6)
+	const char* text = result == kPassed ? "PASS" : result == kFailed
+		? "FAIL" : "INCONCLUSIVE";
+	if (result != kInconclusive
+		&& totalMissed * 100 > (now - start) * kMaxMissedPercent) {
+		text = "INCONCLUSIVE (the test itself did not get to run)";
 		result = kInconclusive;
+	} else if (result == kPassed && load < 0.6) {
+		text = "INCONCLUSIVE (too little load)";
+		result = kInconclusive;
+	}
 
 	printf("%s: pinned to CPU 0, %d s, the load used %.2f CPUs; longest "
 		"time without progress: %.3f s; the low priority thread got %.2f "
-		"CPUs\n",
-		result == kPassed ? "PASS" : result == kFailed
-			? "FAIL" : "INCONCLUSIVE (too little load)",
-		(int)seconds - 1, load, longestStall / 1e6,
-		(last - first) * 100e-6 / elapsed);
+		"CPUs; not counted, as the main thread did not run either: %.3f s, "
+		"at most %.3f s at a time\n",
+		text, (int)seconds - 1, load, longestStall / 1e6,
+		(last - first) * 100e-6 / elapsed, totalMissed / 1e6,
+		longestMissed / 1e6);
 	return result;
 }
 
