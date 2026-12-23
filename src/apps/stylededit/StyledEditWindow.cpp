@@ -1684,13 +1684,17 @@ StyledEditWindow::_ReloadDocument(BMessage* message)
 		if (charset != NULL)
 			forceEncoding = charset->GetName();
 	} else {
-		if (charset != NULL) {
+		// "next" and "previous" are relative to the current encoding; any
+		// other value names the encoding itself (or is "auto")
+		bool next = strcmp(forceEncoding, "next") == 0;
+		bool previous = strcmp(forceEncoding, "previous") == 0;
+		if (charset != NULL && (next || previous)) {
 			// UTF8 id assumed equal to -1
 			const uint32 idUTF8 = (uint32)-1;
 			uint32 id = charset->GetConversionID();
-			if (strcmp(forceEncoding, "next") == 0)
+			if (next)
 				id = id == B_MS_WINDOWS_1250_CONVERSION	? idUTF8 : id + 1;
-			else if (strcmp(forceEncoding, "previous") == 0)
+			else
 				id = id == idUTF8 ? B_MS_WINDOWS_1250_CONVERSION : id - 1;
 			const BCharacterSet* newCharset
 				= BCharacterSetRoster::GetCharacterSetByConversionID(id);

@@ -10,7 +10,7 @@
 	its focus view. GUI tests use it to press buttons and pick menu items.
 
 	Usage: window_message <app signature or name> <window title> <what>
-		[<name>=<int32> ...]
+		[<name>=<int32> | <name>=string:<text> ...]
 
 	<what> is a four character code ('bapl') or a number. The window is
 	found by its title; "*" takes the first window. Prints the reply.
@@ -66,7 +66,7 @@ main(int argc, char** argv)
 {
 	if (argc < 4) {
 		fprintf(stderr, "Usage: %s <app> <window title> <what> "
-			"[<name>=<int32> ...]\n", argv[0]);
+			"[<name>=<int32> | <name>=string:<text> ...]\n", argv[0]);
 		return 2;
 	}
 
@@ -121,7 +121,11 @@ main(int argc, char** argv)
 				continue;
 			BString name;
 			argument.CopyInto(name, 0, equals);
-			message.AddInt32(name.String(), atol(argv[i] + equals + 1));
+			const char* value = argv[i] + equals + 1;
+			if (strncmp(value, "string:", 7) == 0)
+				message.AddString(name.String(), value + 7);
+			else
+				message.AddInt32(name.String(), atol(value));
 		}
 		status_t status = window.SendMessage(&message, (BHandler*)NULL,
 			2000000);
