@@ -115,6 +115,8 @@ struct Compositor::GPU {
 	GLint shadowColor;
 	MallocBuffer* mask;
 	bool reported;
+	int32 rejected;
+		// pages in a row the driver didn't take for their size
 
 	#define DECLARE(name) __typeof__(&::name) name;
 	EGL_FUNCTIONS(DECLARE)
@@ -135,7 +137,8 @@ Compositor::GPU::GPU()
 	surface(EGL_NO_SURFACE),
 	cachedPixels(0),
 	mask(NULL),
-	reported(false)
+	reported(false),
+	rejected(0)
 {
 }
 
@@ -737,6 +740,16 @@ Compositor::_CompleteGPU()
 	if (ioctl(gpu.fd, VIRTGPU_RENDER_PRESENT, &gpu.page, sizeof(gpu.page)) != 0) {
 		if (errno == B_WOULD_BLOCK)
 			return B_WOULD_BLOCK;
+		if (errno == B_BAD_VALUE && ++gpu.rejected <= 3) {
+			// The driver takes a page of the display's size only. A frame
+			// drawn while the mode was being changed has the old one: it is
+			// dropped, and the screen is drawn again for the new mode.
+			fSubmitted = false;
+			RenderingBuffer* front = fDesktop->HWInterface()->FrontBuffer();
+			if (front != NULL)
+				Composite(BRegion((BRect)front->Bounds()));
+			return B_CANCELED;
+		}
 		debug_printf("app_server: scanout failed %s, fd %d, id %u, stride %u\n",
 			strerror(errno), gpu.fd, gpu.page.handle, gpu.page.stride);
 		_ShutdownGPU();
@@ -747,6 +760,7 @@ Compositor::_CompleteGPU()
 			gpu.page.width, gpu.page.height, gpu.page.stride, gpu.page.handle);
 		gpu.reported = true;
 	}
+	gpu.rejected = 0;
 	fSubmitted = false;
 	return B_OK;
 }
