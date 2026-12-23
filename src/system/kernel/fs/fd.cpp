@@ -598,11 +598,8 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 		select_sync* sync = info->sync;
 
 		// deselect the selected events
-		// A disconnected descriptor whose object has been closed has no ops
-		// left; its object can't be asked to deselect anymore.
 		uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-		if (descriptor->ops != NULL && descriptor->ops->fd_deselect != NULL
-			&& eventsToDeselect != 0) {
+		if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
 			for (uint16 event = 1; event < 16; event++) {
 				if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
 					descriptor->ops->fd_deselect(descriptor, event,
@@ -713,21 +710,9 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 	io_context* context = get_current_io_context(kernel);
 	WriteLocker locker(context->lock);
 
-	// Not get_fd_locked(): it refuses a descriptor that was disconnected
-	// (its device or volume went away) while the select was pending, and the
-	// info has to come out of the table all the same. It belongs to the
-	// caller, which frees it when it returns; left in the table, it would be
-	// used by the close() of this fd.
-	if (fd < 0 || (uint32)fd >= context->table_size)
+	descriptor.SetTo(get_fd_locked(context, fd));
+	if (!descriptor.IsSet())
 		return B_FILE_ERROR;
-
-	struct file_descriptor* slotDescriptor = context->fds[fd];
-	if (slotDescriptor == NULL) {
-		// closed meanwhile: remove_fd() has deselected the info already
-		return B_FILE_ERROR;
-	}
-	inc_fd_ref_count(slotDescriptor);
-	descriptor.SetTo(slotDescriptor);
 
 	// remove the info from the IO context
 
@@ -743,11 +728,9 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 
 	locker.Unlock();
 
-	// deselect the selected events; we hold a reference, so a disconnected
-	// descriptor's ops can't go away meanwhile, but they may be gone already
+	// deselect the selected events
 	uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-	if (descriptor->ops != NULL && descriptor->ops->fd_deselect != NULL
-		&& eventsToDeselect != 0) {
+	if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
 		for (uint16 event = 1; event < 16; event++) {
 			if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
 				descriptor->ops->fd_deselect(descriptor.Get(), event,
