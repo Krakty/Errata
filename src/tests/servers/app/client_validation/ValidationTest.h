@@ -92,6 +92,31 @@ private:
 };
 
 
+/*!	Returns the color that is on screen at \a where in \a view (the window
+	must be locked).
+*/
+static inline rgb_color
+view_pixel(BView* view, BPoint where)
+{
+	view->Sync();
+	snooze(300000);
+		// let the frame reach the screen
+
+	rgb_color color = { 0, 0, 0, 0 };
+	BPoint onScreen = view->ConvertToScreen(where);
+	BRect rect(onScreen, onScreen);
+	BBitmap bitmap(BRect(0, 0, 0, 0), B_RGB32);
+	if (BScreen(view->Window()).ReadBitmap(&bitmap, false, &rect) == B_OK) {
+		const uint8* bits = (const uint8*)bitmap.Bits();
+		color.red = bits[2];
+		color.green = bits[1];
+		color.blue = bits[0];
+		color.alpha = 255;
+	}
+	return color;
+}
+
+
 class ValidationView : public BView {
 public:
 	ValidationView(BRect frame, sem_id drawn)

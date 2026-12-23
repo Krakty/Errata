@@ -6,3 +6,8 @@ SimpleTest blend_layer_picture_test :
 	BlendLayerPictureTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest layer_bitmap_size_test :
+	LayerBitmapSizeTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

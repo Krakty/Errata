@@ -208,8 +208,16 @@ Layer::_DetermineBoundingBox(Canvas* canvas)
 	boundingBox.top = floorf(boundingBox.top);
 	boundingBox.bottom = ceilf(boundingBox.bottom) + 2;
 
-	// TODO: for optimization, crop the bounding box to the underlying
-	// view bounds here
+	// Nothing outside of the canvas is ever seen, and the coordinates of
+	// the client must not decide how large a bitmap is allocated: crop the
+	// box to the canvas. When nothing is left, keep one pixel, so that the
+	// picture is still played and its changes to the state take effect.
+	BRect canvasBounds = (BRect)canvas->Bounds();
+	boundingBox = boundingBox & canvasBounds;
+	if (!boundingBox.IsValid()) {
+		boundingBox.Set(canvasBounds.left, canvasBounds.top,
+			canvasBounds.left, canvasBounds.top);
+	}
 
 	return boundingBox;
 }
