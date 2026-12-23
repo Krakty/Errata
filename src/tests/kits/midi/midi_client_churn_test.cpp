@@ -415,6 +415,15 @@ main(int argc, char** argv)
 	pid_t stoppedBefore = -1;
 		// the stopped victim of the round before, killed since
 
+	// The midi_server is started on demand. Of several clients that ask
+	// for it at the same moment while it is not running yet, one may be
+	// told that there is none, and then cannot send a single request. That
+	// is a matter of the launch_daemon, not of the midi_server, so let one
+	// client start the server before the victims come in threes.
+	printf("-- before\n");
+	if (!run_fresh(argv[0], 0, NULL))
+		failedRounds++;
+
 	for (int round = 1; round <= rounds; round++) {
 		printf("-- round %d\n", round);
 		bool ok = true;
@@ -490,7 +499,7 @@ main(int argc, char** argv)
 		failedRounds++;
 
 	if (failedRounds > 0) {
-		printf("FAILED: %d of %d rounds (and the check afterwards)\n",
+		printf("FAILED: %d of %d rounds (and the checks before and afterwards)\n",
 			failedRounds, rounds);
 		return 1;
 	}
