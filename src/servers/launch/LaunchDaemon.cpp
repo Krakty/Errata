@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <syslog.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,6 +25,8 @@
 #include <MessageQueue.h>
 #include <Entry.h>
 #include <File.h>
+#include <FindDirectory.h>
+#include <image.h>
 #include <OS.h>
 #include <ObjectList.h>
 #include <Path.h>
@@ -216,6 +219,7 @@ private:
 									uid_t& _user);
 			bool				_MayControl(BMessage* message, uid_t owner);
 			bool				_IsFromRegistrar(BMessage* message);
+			bool				_IsRegistrarTeam(team_id team);
 			bool				_MayChangeEvent(BMessage* message,
 									uid_t user);
 			void				_Refuse(BMessage* message);
@@ -317,10 +321,17 @@ private:
 			Target*				fInitTarget;
 			TeamMap				fTeams;
 			mutex				fTeamsLock;
+			team_id				fRegistrarTeams[8];
+				// the teams the registrar has been launched as, the
+				// last ones (under fTeamsLock)
+			int32				fRegistrarTeamCount;
 			bool				fSafeMode;
 			bool				fReadOnlyBootVolume;
 			bool				fUserMode;
 };
+
+
+static const char* const kRegistrarJobName = "x-vnd.haiku-registrar";
 
 
 static const char*
@@ -432,12 +443,14 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 	:
 	BServer(kLaunchDaemonSignature, NULL,
 		create_port(B_LOOPER_PORT_DEFAULT_CAPACITY,
-			userMode ? "AppPort" : B_LAUNCH_DAEMON_PORT_NAME), false, &error),
+			userMode ? B_SESSION_LAUNCH_DAEMON_PORT_NAME
+				: B_LAUNCH_DAEMON_PORT_NAME), false, &error),
 	fJobQueue(false),
 	fNextSessionRequest(0),
 	fRefusedMessages(0),
 	fInternalWakePending(0),
 	fInitTarget(userMode ? NULL : new Target("init")),
+	fRegistrarTeamCount(0),
 #ifdef TEST_MODE
 	fUserMode(true)
 #else
@@ -445,6 +458,15 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 #endif
 {
 	mutex_init(&fTeamsLock, "teams lock");
+
+#ifdef TEST_MODE
+	// The launch_daemon of the tests has not launched a registrar. A test
+	// names the team it is to take for one (itself), to see what such a
+	// team is refused.
+	const char* registrar = getenv("TEST_LAUNCH_DAEMON_REGISTRAR_TEAM");
+	if (registrar != NULL)
+		fRegistrarTeams[fRegistrarTeamCount++] = atoi(registrar);
+#endif
 
 	fMainWorker = new MainWorker(fJobQueue);
 	fMainWorker->Init();
@@ -562,12 +584,20 @@ LaunchDaemon::TeamLaunched(Job* job, status_t status)
 {
 	fLog.JobLaunched(job, status);
 
+	const bool isRegistrar = status == B_OK && job->Team() >= 0
+		&& strcasecmp(job->Name(), kRegistrarJobName) == 0;
+
 	MutexLocker locker(fTeamsLock);
 	fTeams.insert(std::make_pair(job->Team(), job));
+	if (isRegistrar) {
+		// (also the ones that have ended: what they have sent may still
+		// be in the port, see _IsRegistrarTeam())
+		const int32 count = B_COUNT_OF(fRegistrarTeams);
+		fRegistrarTeams[fRegistrarTeamCount++ % count] = job->Team();
+	}
 	locker.Unlock();
 
-	if (status == B_OK && job->Team() >= 0
-		&& strcasecmp(job->Name(), "x-vnd.haiku-registrar") == 0) {
+	if (isRegistrar) {
 		// The kernel delivers its notifications through the registrar,
 		// including the one that a team has been deleted. When the
 		// registrar itself ends, that notification is never delivered:
@@ -1168,6 +1198,10 @@ LaunchDaemon::_MayControl(BMessage* message, uid_t owner)
 	if (_GetSender(message, team, user))
 		return true;
 
+	// (not for being root, see there)
+	if (_IsRegistrarTeam(team))
+		return false;
+
 	return user == 0 || user == owner;
 }
 
@@ -1191,9 +1225,70 @@ LaunchDaemon::_IsFromRegistrar(BMessage* message)
 	if (fUserMode)
 		return user == 0;
 
-	Job* registrar = FindJob("x-vnd.haiku-registrar");
+	Job* registrar = FindJob(kRegistrarJobName);
 	return registrar != NULL && registrar->Team() >= 0
 		&& registrar->Team() == team;
+}
+
+
+/*!	Whether \a team runs the program of the registrar.
+*/
+static bool
+is_registrar_program(team_id team)
+{
+	BPath path;
+	struct stat st;
+	if (find_directory(B_SYSTEM_SERVERS_DIRECTORY, &path) != B_OK
+		|| path.Append("registrar") != B_OK
+		|| stat(path.Path(), &st) != 0) {
+		return false;
+	}
+
+	image_info info;
+	int32 cookie = 0;
+	while (get_next_image_info(team, &cookie, &info) == B_OK) {
+		if (info.type == B_APP_IMAGE)
+			return info.device == st.st_dev && info.node == st.st_ino;
+	}
+
+	return false;
+}
+
+
+/*!	Whether \a team is the registrar: the one this daemon has launched (now
+	or before: a message of a registrar that has ended can still be in the
+	port), or any team that runs the registrar's program, which is how the
+	launch_daemon of a session knows it.
+
+	This is for refusing only. The registrar is root, but it also sends
+	messages for others: it delivers what a message runner was given, to
+	whatever target, and what was asked to be broadcast. Such a message
+	comes from the registrar's team as far as the kernel can tell. The
+	registrar itself never asks the launch_daemon to start, stop, enable
+	or register anything (it asks for launch data only), so a request for
+	that from its team is somebody else's, and is not granted for the
+	registrar being root. (The registrar does not deliver such messages
+	to a launch_daemon either, see is_launch_daemon_port() there.)
+*/
+bool
+LaunchDaemon::_IsRegistrarTeam(team_id team)
+{
+	if (team < 0)
+		return false;
+
+	MutexLocker locker(fTeamsLock);
+	for (int32 i = 0; i < fRegistrarTeamCount
+			&& i < (int32)B_COUNT_OF(fRegistrarTeams); i++) {
+		if (fRegistrarTeams[i] == team)
+			return true;
+	}
+	locker.Unlock();
+
+	Job* registrar = FindJob(kRegistrarJobName);
+	if (registrar != NULL && registrar->Team() == team)
+		return true;
+
+	return is_registrar_program(team);
 }
 
 
@@ -1213,6 +1308,10 @@ LaunchDaemon::_MayChangeEvent(BMessage* message, uid_t user)
 	uid_t senderUser;
 	if (_GetSender(message, team, senderUser))
 		return true;
+
+	// (not for being root, see there)
+	if (_IsRegistrarTeam(team))
+		return false;
 
 	if (user != 0 && !fUserMode) {
 		// only passed on, to the session of that user
@@ -2217,9 +2316,11 @@ LaunchDaemon::_HandleLaunchSession(BMessage* message)
 	team_id senderTeam;
 	uid_t sender;
 	if (status == B_OK && (user != 0
-			|| (!_GetSender(message, senderTeam, sender) && sender != 0))) {
+			|| (!_GetSender(message, senderTeam, sender)
+				&& (sender != 0 || _IsRegistrarTeam(senderTeam))))) {
 		// Only the root user can start sessions: whoever sent this, not
-		// whoever it says it is for
+		// whoever it says it is for (and not the registrar, which sends
+		// what others give it, see _IsRegistrarTeam())
 		_NoteRefused(message, "a request its sender may not make");
 		status = B_PERMISSION_DENIED;
 	}
@@ -2251,7 +2352,8 @@ LaunchDaemon::_HandleRegisterSessionDaemon(BMessage* message)
 	team_id senderTeam;
 	uid_t sender;
 	if (status == B_OK && (_GetSender(message, senderTeam, sender)
-			|| sender != user || target.Team() != senderTeam)) {
+			|| sender != user || target.Team() != senderTeam
+			|| _IsRegistrarTeam(senderTeam))) {
 		_NoteRefused(message, "a request its sender may not make");
 		status = B_PERMISSION_DENIED;
 	}

@@ -38,6 +38,7 @@
 #include "AppInfoListMessagingTargetSet.h"
 #include "Debug.h"
 #include "EventMaskWatcher.h"
+#include "LaunchDaemonTarget.h"
 #include "MessageDeliverer.h"
 #include "RegistrarDefs.h"
 #include "RosterAppInfo.h"
@@ -850,8 +851,14 @@ TRoster::HandleBroadcast(BMessage* request)
 
 				virtual bool Filter(const RosterAppInfo* info)
 				{
+					// (the port of an application is the one it has
+					// named when it registered: the message is the
+					// requester's, and is not written to a
+					// launch_daemon by the registrar, see
+					// is_launch_daemon_port())
 					return AppInfoListMessagingTargetSet::Filter(info)
-						&& (info->team != fTeam);
+						&& (info->team != fTeam)
+						&& !is_launch_daemon_port(info->port);
 				}
 
 			private:
