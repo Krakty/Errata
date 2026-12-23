@@ -1122,8 +1122,9 @@ LaunchDaemon::_CheckTeams()
 	itself: either way it would arrive as a message from the daemon, with
 	a code and with fields that depend on the request. The same goes for
 	the ports the daemon has created for its services, which would get a
-	message from the launch_daemon. Nobody has a reason to ask for that;
-	such a message is not handled at all.
+	message from the launch_daemon. Nobody has a reason to ask for that,
+	except the job itself for its own ports; such a message is not handled
+	at all.
 
 	(Whether the port belongs to the daemon's team does not tell: whoever
 	waits for a reply gives the port it waits at to the team it asks, until
@@ -1153,8 +1154,17 @@ LaunchDaemon::_IsAnsweredToUs(BMessage* message)
 
 	for (JobMap::const_iterator iterator = fJobs.begin();
 			iterator != fJobs.end(); iterator++) {
-		if (iterator->second->HasPort(replyPort))
-			return true;
+		Job* job = iterator->second;
+		if (!job->HasPort(replyPort))
+			continue;
+
+		// A job that wants the reply at a port of its own is an ordinary
+		// sender: BMessenger names the looper port of the sender when a
+		// message is sent without waiting for the reply, and for a job
+		// that is such a port. (By the team of the job as the daemon
+		// knows it, not by who owns the port now: any team can make
+		// itself the owner of a port.)
+		return job->Team() != sender;
 	}
 
 	return false;

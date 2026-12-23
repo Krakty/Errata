@@ -69,6 +69,11 @@ SimpleTest launch_daemon_sender_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest launch_daemon_job_message_test :
+	launch_daemon_job_message_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SimpleTest launch_daemon_registrar_test :
 	launch_daemon_registrar_test.cpp
 	: be [ TargetLibsupc++ ]
