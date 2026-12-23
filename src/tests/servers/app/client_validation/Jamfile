@@ -31,3 +31,8 @@ SimpleTest picture_clip_test :
 	PictureClipTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest clip_region_test :
+	ClipRegionTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

@@ -525,6 +525,14 @@ LinkReceiver::ReadRegion(BRegion* region)
 	}
 	if (status >= B_OK)
 		status = Read(&region->fBounds, sizeof(clipping_rect));
+	if (status >= B_OK && !_HoldsBlock((uint64)region->fCount
+			* sizeof(clipping_rect))) {
+		// The message does not hold that many rects: do not allocate
+		// them.
+		region->MakeEmpty();
+		fReadError = B_BAD_DATA;
+		return B_BAD_DATA;
+	}
 	if (status >= B_OK) {
 		if (!region->_SetSize(region->fCount)) {
 			status = B_NO_MEMORY;
