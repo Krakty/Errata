@@ -303,7 +303,19 @@ FolderNavigator::FindNextImage(const entry_ref& currentRef, entry_ref& nextRef,
 	} else {
 		index = fEntries.BinarySearchIndex(currentRef,
 			&FolderNavigator::_CompareRefs);
-		if (next)
+		if (index < 0) {
+			// The current file was renamed (or the folder has changed
+			// otherwise): read the folder again.
+			_BuildEntryList();
+			index = fEntries.BinarySearchIndex(currentRef,
+				&FolderNavigator::_CompareRefs);
+		}
+		if (index < 0) {
+			// still unknown: start from where it would be in the list
+			index = -(index + 1);
+			if (!next)
+				index--;
+		} else if (next)
 			index++;
 		else
 			index--;

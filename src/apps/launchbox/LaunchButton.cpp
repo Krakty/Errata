@@ -16,6 +16,7 @@
 #include <Bitmap.h>
 #include <Catalog.h>
 #include <File.h>
+#include <LocaleRoster.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Region.h>
@@ -393,7 +394,12 @@ LaunchButton::_UpdateToolTip()
 	SetToolTip(static_cast<BToolTip*>(NULL));
 
 	if (fRef) {
-		BString helper(fRef->name);
+		BString helper;
+		if (!BLocaleRoster::Default()->IsFilesystemTranslationPreferred()
+			|| BLocaleRoster::Default()->GetLocalizedFileName(helper, *fRef)
+				!= B_OK) {
+			helper = fRef->name;
+		}
 		if (fDescription.CountChars() > 0) {
 			if (fDescription != helper)
 				helper << "\n\n" << fDescription.String();

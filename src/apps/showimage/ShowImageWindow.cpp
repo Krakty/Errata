@@ -39,6 +39,7 @@
 #include <MenuBar.h>
 #include <MenuItem.h>
 #include <MessageRunner.h>
+#include <NodeMonitor.h>
 #include <Path.h>
 #include <PrintJob.h>
 #include <RecentItems.h>
@@ -304,6 +305,8 @@ ShowImageWindow::~ShowImageWindow()
 
 	_StopSlideShow();
 	delete fPrintSettings;
+
+	stop_watching(this);
 }
 
 
@@ -642,6 +645,11 @@ ShowImageWindow::MessageReceived(BMessage* message)
 	}
 
 	switch (message->what) {
+		case B_NODE_MONITOR:
+			if (message->GetInt32("opcode", 0) == B_ENTRY_MOVED)
+				_CurrentFileMoved(message);
+			break;
+
 		case kMsgImageCacheImageLoaded:
 		{
 			fProgressWindow->Stop();
@@ -690,6 +698,7 @@ ShowImageWindow::MessageReceived(BMessage* message)
 
 			fImageType = message->FindString("type");
 			fNavigator.SetTo(ref, page, pageCount);
+			_WatchCurrentFile();
 
 			fImageView->FitToBounds();
 			if (first) {
@@ -1154,6 +1163,57 @@ ShowImageWindow::_GetFileInfo(const entry_ref& ref)
 	BMessenger tracker("application/x-vnd.Be-TRAK");
 	message.AddRef("refs", &ref);
 	tracker.SendMessage(&message);
+}
+
+
+/*!	Watches the name of the shown file, so that the window can follow when
+	the file is renamed or moved.
+*/
+void
+ShowImageWindow::_WatchCurrentFile()
+{
+	node_ref nodeRef;
+	BEntry entry(&fNavigator.CurrentRef());
+	if (entry.GetNodeRef(&nodeRef) != B_OK || nodeRef == fCurrentNode)
+		return;
+
+	if (fCurrentNode.node >= 0)
+		watch_node(&fCurrentNode, B_STOP_WATCHING, this);
+
+	fCurrentNode = nodeRef;
+	watch_node(&fCurrentNode, B_WATCH_NAME, this);
+}
+
+
+/*!	The shown file has got a new name or folder: keep on using it under its
+	new name, for the title, for what is done with the file, and to find the
+	next and previous file.
+*/
+void
+ShowImageWindow::_CurrentFileMoved(const BMessage* message)
+{
+	node_ref nodeRef;
+	ino_t directory;
+	const char* name;
+	if (message->FindInt32("device", &nodeRef.device) != B_OK
+		|| message->FindInt64("node", &nodeRef.node) != B_OK
+		|| message->FindInt64("to directory", &directory) != B_OK
+		|| message->FindString("name", &name) != B_OK
+		|| nodeRef != fCurrentNode) {
+		return;
+	}
+
+	entry_ref ref(nodeRef.device, directory, name);
+	if (ref == fNavigator.CurrentRef())
+		return;
+
+	fNavigator.SetTo(ref, fNavigator.CurrentPage(), fNavigator.PageCount());
+	fImageView->SetImageRef(ref);
+
+	_UpdateStatusText(NULL);
+
+	BPath path(&ref);
+	SetTitle(path.Path());
 }
 
 

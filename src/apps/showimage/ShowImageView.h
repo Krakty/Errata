@@ -53,6 +53,9 @@ public:
 			status_t			SetImage(const entry_ref* ref, BBitmap* bitmap,
 									BitmapOwner* bitmapOwner);
 			const entry_ref*	Image() const { return &fCurrentRef; }
+			void				SetImageRef(const entry_ref& ref)
+									{ fCurrentRef = ref; }
+									// the shown file was renamed or moved
 			BBitmap*			Bitmap();
 
 			BPoint				ImageToView(BPoint p) const;
