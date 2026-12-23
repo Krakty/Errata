@@ -742,6 +742,11 @@ SLAACClient::_ApplyPrefix(const in6_addr& rawPrefix, uint8 length, uint8 flags,
 	if (valid == 0)
 		return B_OK;
 
+	// The on-link route belongs to the prefix, not to the address made from
+	// it: it is there when the advertisement has the L flag, with or without
+	// an address, and goes when the prefix expires. The address is added
+	// without a subnet route of its own (IFAF_NO_SUBNET_ROUTE), so the prefix
+	// is routed once, and only if it is on-link (RFC 5942 section 4).
 	if (onLink && !slot->onLink) {
 		in6_addr rawMask;
 		prefix_mask(rawMask, length);
@@ -794,7 +799,7 @@ SLAACClient::_ApplyPrefix(const in6_addr& rawPrefix, uint8 length, uint8 flags,
 	BNetworkInterfaceAddress slotAddress;
 	slotAddress.SetAddress(address);
 	slotAddress.SetMask(mask);
-	slotAddress.SetFlags(IFAF_AUTO_CONFIGURED);
+	slotAddress.SetFlags(IFAF_AUTO_CONFIGURED | IFAF_NO_SUBNET_ROUTE);
 	status_t status = interface.AddAddress(slotAddress);
 	if (status != B_OK && status != B_FILE_EXISTS) {
 		syslog(LOG_ERR, "slaac %s: add %s failed: %s\n", Device(),
