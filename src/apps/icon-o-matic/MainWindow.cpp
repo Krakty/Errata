@@ -590,6 +590,7 @@ case MSG_TRANSFORMER_SELECTED: {
 			fCanvasView, perspectiveTransformer);
 		fState->AddManipulator(transformBox);
 	}
+	break;
 }
 		case MSG_RENAME_OBJECT:
 			fPropertyListView->FocusNameProperty();
