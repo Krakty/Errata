@@ -12,6 +12,8 @@
  *		Paul Stadler
  */
 
+#include <algorithm>
+
 #include <File.h>
 #include <List.h>
 #include <MidiDefs.h>
@@ -20,6 +22,12 @@
 #include <string.h>
 
 #include "debug.h"
+
+
+// The run thread sprays an event this long (in ms) before it is due ...
+static const int32 kSprayAheadTime = 10;
+// ... and looks at least this often (in ms) whether it was stopped or paused
+static const int32 kMaxSnoozeTime = 50;
 
 
 struct BMidiEvent {
@@ -74,12 +82,21 @@ BMidiStore::BMidiStore()
 	fLooping = false;
 	fPaused = false;
 	fFinished = false;
+	fInHook = 0;
 	fInstruments = new bool[128];
 }
 
 
 BMidiStore::~BMidiStore()
 {
+	// The run thread must not find its events gone. It looks whether it was
+	// stopped every few milliseconds. Once it calls the file hook it does
+	// not use the events anymore, and the hook may be waiting for a lock
+	// the caller holds: don't wait for that.
+	Stop();
+	while (IsRunning() && fInHook == 0)
+		snooze(1000);
+
 	for (int32 t = 0; t < fEvents->CountItems(); ++t) {
 		delete EventAt(t);
 	}
@@ -406,6 +423,7 @@ BMidiStore::Run()
 
 	fPaused = false;
 	fFinished = false;
+	fInHook = 0;
 
 	int32 timeAdjust = 0;
 	uint32 baseTime = 0;
@@ -442,17 +460,44 @@ BMidiStore::Run()
 			SprayEvent(event, baseTime);
 			firstEvent = false;
 			resetTime = false;
-		} else
-			SprayEvent(event, GetEventTime(event) + timeAdjust);
+		} else {
+			// Don't run ahead of the events: what has been sprayed can't be
+			// taken back when we are stopped or paused, and the consumers
+			// hold up everything that is sent to them later (the "all
+			// notes off" of Stop() included) until it is due.
+			uint32 time = GetEventTime(event) + timeAdjust;
+			while (KeepRunning() && !fPaused) {
+				int32 ahead = (int32)(time - B_NOW);
+				if (ahead <= kSprayAheadTime)
+					break;
+				snooze(std::min(ahead - kSprayAheadTime, kMaxSnoozeTime)
+					* 1000LL);
+			}
+			if (!KeepRunning() || fPaused)
+				continue;
+
+			SprayEvent(event, time);
+		}
 
 		++fCurrentEvent;
+	}
+
+	if (!KeepRunning()) {
+		// We were stopped. An event of ours may have gone out after the
+		// "all notes off" of Stop(): silence that, too.
+		AllNotesOff();
 	}
 
 	fFinished = true;
 	fPaused = false;
 
-	if (fHookFunc != NULL)
-		(*fHookFunc)(fHookArg);
+	synth_file_hook hookFunc = fHookFunc;
+	int32 hookArg = fHookArg;
+	fInHook = 1;
+		// from here on the store may be deleted
+
+	if (hookFunc != NULL)
+		(*hookFunc)(hookArg);
 }
 
 

@@ -184,8 +184,10 @@ BMidi::Start()
 void 
 BMidi::Stop()
 {
-	AllNotesOff();
+	// Tell the run thread to stop before silencing the notes: otherwise it
+	// keeps on delivering events while the "all notes off" are on their way.
 	fThreadId = -1;
+	AllNotesOff();
 }
     
 

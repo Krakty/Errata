@@ -127,7 +127,10 @@ private:
 	bool fPaused;
 	bool fFinished;
 
-	uint32 _reserved2[12];
+	volatile int32 fInHook;
+		// the run thread is done with the events and calls the file hook
+
+	uint32 _reserved2[11];
 };
 
 #endif // _MIDI_STORE_H
