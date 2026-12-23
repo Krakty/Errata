@@ -6,6 +6,8 @@
 
 #include "DataView.h"
 
+#include <algorithm>
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -106,6 +108,8 @@ DataView::DataView(DataEditor &editor)
 	fDragMessageSize(-1)
 {
 	fStart = fEnd = 0;
+	fFileSize = -1;
+		// not known before UpdateFromEditor()
 
 	if (fEditor.Lock()) {
 		fDataSize = fEditor.ViewSize();
@@ -156,7 +160,10 @@ DataView::UpdateFromEditor(BMessage *message)
 
 	BAutolock locker(fEditor);
 
+	off_t oldFileSize = fFileSize;
 	fFileSize = fEditor.FileSize();
+	if (fFileSize != oldFileSize)
+		UpdateScroller();
 
 	// get the range of the changes
 
@@ -952,8 +959,18 @@ DataView::UpdateScroller()
 	float width, height;
 	GetPreferredSize(&width, &height);
 
-	SetExplicitMinSize(BSize(250, 200));
-	SetExplicitMaxSize(BSize(B_SIZE_UNSET, height));
+	// Data shorter than what the view can show (a file or an attribute of
+	// a few bytes) does not need the height of a whole block: don't let the
+	// window grow, or zoom, beyond the lines that are there.
+	float maxHeight = height;
+	if (fFileSize >= 0 && fFileSize < (off_t)fDataSize) {
+		maxHeight = fFontHeight * ((fFileSize + kBlockSize - 1) / kBlockSize)
+			+ 2 * kVerticalSpace;
+	}
+
+	const float kMinHeight = 200;
+	SetExplicitMinSize(BSize(250, kMinHeight));
+	SetExplicitMaxSize(BSize(B_SIZE_UNSET, std::max(maxHeight, kMinHeight)));
 	SetExplicitPreferredSize(BSize(width, height));
 
 	BScrollBar *bar;
