@@ -1473,6 +1473,12 @@ void
 remove_interface(Interface* interface)
 {
 	interface->SetDown();
+
+	// Its routes are only removed when the interface goes down, not when it
+	// is down already: one that was added since would stay in the table for
+	// good, with an address of an interface that does not exist anymore.
+	interface->WentDown();
+
 	interface->RemoveAddresses();
 
 	RecursiveLocker locker(sLock);
