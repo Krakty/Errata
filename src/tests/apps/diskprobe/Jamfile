@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps diskprobe ;
+
+SimpleTest DiskProbeStringEditorSaveTest :
+	StringEditorSaveTest.cpp
+	: be [ TargetLibsupc++ ]
+;

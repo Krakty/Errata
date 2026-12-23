@@ -1719,6 +1719,13 @@ ProbeView::_Save()
 }
 
 
+status_t
+ProbeView::Save()
+{
+	return _Save();
+}
+
+
 bool
 ProbeView::QuitRequested()
 {

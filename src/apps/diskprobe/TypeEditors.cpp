@@ -40,6 +40,37 @@ static const uint32 kMsgScaleChanged = 'scch';
 static const uint32 kMimeTypeItem = 'miti';
 
 
+// A text view that tells its parent when the user changes its text
+class ModifiedTextView : public BTextView {
+	public:
+		ModifiedTextView(const char* name, uint32 flags)
+			: BTextView(name, flags)
+		{
+		}
+
+	protected:
+		virtual void InsertText(const char* text, int32 length, int32 offset,
+			const text_run_array* runs)
+		{
+			BTextView::InsertText(text, length, offset, runs);
+			_Notify();
+		}
+
+		virtual void DeleteText(int32 start, int32 finish)
+		{
+			BTextView::DeleteText(start, finish);
+			_Notify();
+		}
+
+	private:
+		void _Notify()
+		{
+			if (Parent() != NULL && Window() != NULL)
+				Window()->PostMessage(kMsgValueChanged, Parent());
+		}
+};
+
+
 class StringEditor : public TypeEditorView {
 	public:
 		StringEditor(DataEditor& editor);
@@ -202,7 +233,7 @@ StringEditor::StringEditor(DataEditor& editor)
 	BStringView *stringView = new BStringView(B_EMPTY_STRING,
 		B_TRANSLATE("Contents:"));
 
-	fTextView = new BTextView(B_EMPTY_STRING, B_WILL_DRAW);
+	fTextView = new ModifiedTextView(B_EMPTY_STRING, B_WILL_DRAW);
 	BScrollView* scrollView = new BScrollView("scroller", fTextView, 0, true, true);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
@@ -239,6 +270,7 @@ StringEditor::CommitChanges()
 	if (fPreviousText != fTextView->Text()) {
 		fEditor.Replace(0, (const uint8 *)fTextView->Text(),
 			fTextView->TextLength() + 1);
+		fPreviousText.SetTo(fTextView->Text());
 	}
 }
 
@@ -264,7 +296,16 @@ StringEditor::DetachedFromWindow()
 void
 StringEditor::MessageReceived(BMessage *message)
 {
-	BView::MessageReceived(message);
+	switch (message->what) {
+		case kMsgValueChanged:
+			// Pass every change on to the editor: that is what enables
+			// "Save" and what the window asks about when it is closed.
+			CommitChanges();
+			break;
+
+		default:
+			BView::MessageReceived(message);
+	}
 }
 
 
