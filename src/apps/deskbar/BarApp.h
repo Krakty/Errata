@@ -59,6 +59,7 @@ const uint32 kUnsubscribe = 'Unsb';
 const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
 const uint32 kRefreshTeamIcons = 'RfTI';
+const uint32 kSyncTeams = 'SyTm';
 const uint32 kRestart = 'Rtrt';
 const uint32 kShutDown = 'ShDn';
 
@@ -143,6 +144,8 @@ public:
 
 	virtual	bool					QuitRequested();
 	virtual	void					MessageReceived(BMessage* message);
+	virtual	void					DispatchMessage(BMessage* message,
+										BHandler* handler);
 	virtual	void					RefsReceived(BMessage* refs);
 
 			desk_settings*			Settings() { return &fSettings; }
@@ -168,6 +171,8 @@ private:
 			void					AddTeam(team_id team, uint32 flags,
 										const char* sig, entry_ref*);
 			void					RemoveTeam(team_id);
+			void					_AddTeamsFromRoster();
+			void					_SyncTeamsWithRoster();
 
 			void					InitSettings();
 			void					SaveSettings();
@@ -197,6 +202,8 @@ private:
 			PreferencesWindow*		fPreferencesWindow;
 			int32					fIconRefreshTries;
 				// guarded by sSubscriberLock
+			bool					fWatchingRoster;
+			int32					fWatchRosterTries;
 
 	static	BLocker					sSubscriberLock;
 	static	BList					sBarTeamInfoList;

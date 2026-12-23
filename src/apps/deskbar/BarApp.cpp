@@ -59,6 +59,7 @@ All rights reserved.
 #include <Roster.h>
 
 #include <DeskbarPrivate.h>
+#include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include "tracker_private.h"
 
@@ -79,6 +80,15 @@ BList TBarApp::sBarTeamInfoList;
 BList TBarApp::sWindowIconCache;
 BList TBarApp::sSubscribers;
 
+
+// When the registrar has been restarted, the list of teams is compared with
+// the roster after these times: the applications register with the new
+// registrar one after the other.
+static const bigtime_t kTeamSyncDelays[] = { 1000000, 5000000, 20000000 };
+
+// watching the roster is tried again if the registrar was not there
+static const bigtime_t kWatchRosterInterval = 2000000;
+static const int32 kWatchRosterTries = 60;
 
 // team icons that could not be created (no app_server) are tried again
 static const bigtime_t kIconRefreshInterval = 2000000;
@@ -105,7 +115,9 @@ TBarApp::TBarApp()
 	fSettingsFile(NULL),
 	fClockSettingsFile(NULL),
 	fPreferencesWindow(NULL),
-	fIconRefreshTries(0)
+	fIconRefreshTries(0),
+	fWatchingRoster(false),
+	fWatchRosterTries(0)
 {
 	InitSettings();
 	InitIconPreloader();
@@ -113,25 +125,21 @@ TBarApp::TBarApp()
 	fBarWindow = new TBarWindow();
 	fBarView = fBarWindow->BarView();
 
-	be_roster->StartWatching(this);
+	fWatchingRoster = be_roster->StartWatching(this) == B_OK;
+	if (!fWatchingRoster) {
+		// The registrar is not there (it is being restarted): without this
+		// no team that starts or quits would ever be noticed. Try again.
+		fWatchRosterTries = kWatchRosterTries;
+		BMessage message(kSyncTeams);
+		BMessageRunner::StartSending(this, &message, kWatchRosterInterval, 1);
+	}
 
 	gLocalizedNamePreferred
 		= BLocaleRoster::Default()->IsFilesystemTranslationPreferred();
 
 	sBarTeamInfoList.MakeEmpty();
 
-	BList teamList;
-	int32 numTeams;
-	be_roster->GetAppList(&teamList);
-	numTeams = teamList.CountItems();
-	for (int32 i = 0; i < numTeams; i++) {
-		app_info appInfo;
-		team_id tID = (addr_t)teamList.ItemAt(i);
-		if (be_roster->GetRunningAppInfo(tID, &appInfo) == B_OK) {
-			AddTeam(appInfo.team, appInfo.flags, appInfo.signature,
-				&appInfo.ref);
-		}
-	}
+	_AddTeamsFromRoster();
 
 	sWindowIconCache.MakeEmpty();
 	for (int32 id = R_WindowShownIcon; id <= R_WindowHiddenSwitchIcon; id++) {
@@ -657,6 +665,18 @@ TBarApp::MessageReceived(BMessage* message)
 			_RefreshTeamIcons();
 			break;
 
+		case kSyncTeams:
+			if (!fWatchingRoster) {
+				fWatchingRoster = be_roster->StartWatching(this) == B_OK;
+				if (!fWatchingRoster && --fWatchRosterTries > 0) {
+					BMessage again(kSyncTeams);
+					BMessageRunner::StartSending(this, &again,
+						kWatchRosterInterval, 1);
+				}
+			}
+			_SyncTeamsWithRoster();
+			break;
+
 		case kResizeTeamIcons:
 		{
 			int32 oldIconSize = fSettings.iconSize;
@@ -904,6 +924,78 @@ TBarApp::FetchWindowIcon(bool local, bool minimized)
 	_CacheWindowIcon(winCache);
 
 	return winCache->icon;
+}
+
+
+/*!	Also sees the message that tells the application that the registrar
+	has been restarted (BApplication handles it, and registers the
+	application and what it watches with the new registrar). Everything that
+	happened while there was no registrar, or before the new one knew this
+	watcher, was not announced: an application that quit then would stay in
+	the list of teams for good, and one that started would never get into
+	it. So the list is compared with the roster afterwards.
+*/
+void
+TBarApp::DispatchMessage(BMessage* message, BHandler* handler)
+{
+	bool registrarRestarted = message->what == B_REG_REGISTRAR_RESTARTED
+		&& handler == this;
+
+	BServer::DispatchMessage(message, handler);
+
+	if (registrarRestarted) {
+		BMessage sync(kSyncTeams);
+		for (size_t i = 0; i < B_COUNT_OF(kTeamSyncDelays); i++)
+			BMessageRunner::StartSending(this, &sync, kTeamSyncDelays[i], 1);
+	}
+}
+
+
+//!	Adds the teams of the roster that are not in the list of teams yet.
+void
+TBarApp::_AddTeamsFromRoster()
+{
+	BList teamList;
+	be_roster->GetAppList(&teamList);
+	int32 numTeams = teamList.CountItems();
+	for (int32 i = 0; i < numTeams; i++) {
+		app_info appInfo;
+		team_id tID = (addr_t)teamList.ItemAt(i);
+		if (be_roster->GetRunningAppInfo(tID, &appInfo) == B_OK) {
+			AddTeam(appInfo.team, appInfo.flags, appInfo.signature,
+				&appInfo.ref);
+		}
+	}
+}
+
+
+/*!	Removes the teams that do not exist anymore from the list of teams, and
+	adds those of the roster that are missing. A team that the roster does
+	not know (yet) is kept as long as it exists: after a restart of the
+	registrar the applications register again one after the other.
+*/
+void
+TBarApp::_SyncTeamsWithRoster()
+{
+	BList gone;
+	if (sSubscriberLock.Lock()) {
+		int32 teamCount = sBarTeamInfoList.CountItems();
+		for (int32 i = 0; i < teamCount; i++) {
+			BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+			for (int32 j = 0; j < barInfo->teams->CountItems(); j++) {
+				team_id team = (addr_t)barInfo->teams->ItemAt(j);
+				team_info info;
+				if (get_team_info(team, &info) != B_OK)
+					gone.AddItem((void*)(addr_t)team);
+			}
+		}
+		sSubscriberLock.Unlock();
+	}
+
+	for (int32 i = 0; i < gone.CountItems(); i++)
+		RemoveTeam((addr_t)gone.ItemAt(i));
+
+	_AddTeamsFromRoster();
 }
 
 
