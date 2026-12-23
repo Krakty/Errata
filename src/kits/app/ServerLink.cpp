@@ -79,6 +79,18 @@ _PeerIsAlive(port_id port)
 status_t
 ServerLink::FlushWithReply(int32& code)
 {
+	// A request to an app_server that is gone has to fail right away. The
+	// port it would be written to can still be there (see _PeerIsAlive()):
+	// the request would be queued in it, the reply waited for in vain for a
+	// second, and once the port is full the write would block for good,
+	// with the connection locked. An application that asks the app_server
+	// many things after it died (to lay out its views, for example) would
+	// take a second for each, and then never get to reconnect.
+	if (!_PeerIsAlive(SenderPort())) {
+		CancelMessage();
+		return B_BAD_PORT_ID;
+	}
+
 	status_t status = Flush(B_INFINITE_TIMEOUT, true);
 	if (status < B_OK)
 		return status;
