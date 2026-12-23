@@ -218,6 +218,7 @@ private:
 			bool				_GetSender(BMessage* message, team_id& _team,
 									uid_t& _user);
 			bool				_MayControl(BMessage* message, uid_t owner);
+			bool				_IsForAnotherSession(BMessage* message);
 			bool				_IsFromRegistrar(BMessage* message);
 			bool				_IsRegistrarTeam(team_id team);
 			bool				_IsOwnPort(port_id port) const;
@@ -1214,6 +1215,26 @@ LaunchDaemon::_MayControl(BMessage* message, uid_t owner)
 }
 
 
+/*!	Whether \a message is a request for the session of another user than the
+	one of this launch_daemon (that of a session).
+
+	The system launch_daemon passes the requests for a user on to the port
+	that was registered for that user's session, as root. Who owns a port
+	can be changed by any team, so that port can be the one of another
+	user's session: its launch_daemon would take the request of a user who
+	is nobody there for one of root. The user a request is for is what the
+	system launch_daemon has checked the sender for, so go by that.
+	(0 is the system, and every session: only root is passed on with that.)
+*/
+bool
+LaunchDaemon::_IsForAnotherSession(BMessage* message)
+{
+	int32 user;
+	return fUserMode && message->FindInt32("user", &user) == B_OK
+		&& user != 0 && (uid_t)user != geteuid();
+}
+
+
 /*!	Whether \a message is from the registrar, which reports the teams that
 	have ended and the applications that were launched, or from the daemon
 	itself (see _CheckTeams() and _WatchRegistrar()).
@@ -1437,6 +1458,11 @@ LaunchDaemon::_NoteRefused(BMessage* message, const char* why)
 void
 LaunchDaemon::MessageReceived(BMessage* message)
 {
+	if (_IsForAnotherSession(message)) {
+		_Refuse(message);
+		return;
+	}
+
 	switch (message->what) {
 		case kMsgInternalWake:
 			_HandleInternalMessages();

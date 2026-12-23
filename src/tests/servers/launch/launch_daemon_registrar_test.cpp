@@ -28,6 +28,8 @@
 			expects B_PERMISSION_DENIED and nothing changed. The same
 			requests from a child (root, another team) are granted, and
 			the questions anybody may ask are answered to the test.
+			A request that names the session of another user is refused,
+			also from root.
 
 	Nothing here is acted on if it is not refused: the runner messages
 	have a code nobody knows, the broadcast is a question for the list of
@@ -600,6 +602,27 @@ test_daemon(Receiver* receiver)
 		"root in another team disables %s (%s, %s) and enables it again (%s)",
 		kService, strerror(status), disabled ? "disabled" : "still enabled",
 		strerror(enableStatus));
+
+	// the same from root, for the session of another user: what the system
+	// launch_daemon passes on for a user comes from root and names that user
+	const int32 otherUser = getuid() + 1234;
+	BMessage otherDisable = disable;
+	otherDisable.ReplaceInt32("user", otherUser);
+	status = send_from_child(sTestDaemon, otherDisable);
+	check(status == B_PERMISSION_DENIED && job_enabled(kService),
+		"root disables %s for the session of user %" B_PRId32 ", which this "
+		"launch_daemon is not of: %s, the job is %s", kService, otherUser,
+		denied(status), job_enabled(kService) ? "enabled" : "DISABLED");
+
+	BMessage otherStart = start;
+	otherStart.ReplaceInt32("user", otherUser);
+	status = send_from_child(sTestDaemon, otherStart);
+	jobInfo.MakeEmpty();
+	job_info(kJob, jobInfo);
+	check(status == B_PERMISSION_DENIED && !jobInfo.GetBool("launched"),
+		"root starts %s for that session: %s, the job was %s", kJob,
+		denied(status),
+		jobInfo.GetBool("launched") ? "LAUNCHED" : "not launched");
 
 	for (int i = 0; i < 4; i++) {
 		BMessage event = event_request(kRequests[i]);
