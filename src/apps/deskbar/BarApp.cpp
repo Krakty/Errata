@@ -1419,11 +1419,15 @@ TBarApp::_RefreshTeamIcons(bool scheduled)
 		}
 	}
 
-	// the bar is placed once there is a screen again
+	// The bar is placed once there is a screen again. Not by the try that
+	// is made as soon as the app_server has started, though: the window
+	// has to be created in the new app_server first, which its own thread
+	// does when it gets to it, and what is asked for a window that is
+	// not there yet is lost. The scheduled try follows.
 	bool place = false;
 	if (fPlaceBarLater) {
 		BRect screenFrame = BScreen(fBarWindow).Frame();
-		if (screenFrame.IsValid() && screenFrame.Width() >= 1)
+		if (scheduled && screenFrame.IsValid() && screenFrame.Width() >= 1)
 			place = true;
 		else
 			missing = true;
