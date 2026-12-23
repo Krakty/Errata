@@ -96,8 +96,11 @@ RequestPort::SendRequest(RequestAllocator* allocator)
 		debugger("Request is not a kernel request.");
 	}
 #endif
-	RETURN_ERROR(fPort.Send(allocator->GetRequest(),
-		allocator->GetRequestSize()));
+	status_t error = fPort.Send(allocator->GetRequest(),
+		allocator->GetRequestSize());
+	if (error == B_OK)
+		allocator->RequestSent();
+	RETURN_ERROR(error);
 }
 
 // SendRequest
