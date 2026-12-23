@@ -14,7 +14,11 @@
  *		Paul Stadler
  */
 
+#include <new>
+
+#include <Autolock.h>
 #include <List.h>
+#include <Locker.h>
 #include <Midi.h>
 #include <MidiProducer.h>
 
@@ -24,12 +28,54 @@
 using namespace BPrivate;
 
 
+// Which thread runs which object. The run thread may not touch its object
+// after Run() has returned: a BMidiStore calls a hook at the end of Run(),
+// and the hook, or somebody it tells, may delete the object. So the thread
+// looks the object up here, where the destructor has removed it.
+struct RunEntry {
+	BMidi*		midi;
+	thread_id	thread;
+};
+
+static BLocker sRunLock("midi run threads");
+static BList sRunEntries;
+
+
+// sRunLock must be held
+static RunEntry*
+find_run_entry(const BMidi* midi)
+{
+	for (int32 i = 0; i < sRunEntries.CountItems(); i++) {
+		RunEntry* entry = (RunEntry*)sRunEntries.ItemAt(i);
+		if (entry->midi == midi)
+			return entry;
+	}
+	return NULL;
+}
+
+
+// sRunLock must be held
+static void
+remove_run_entry(RunEntry* entry)
+{
+	sRunEntries.RemoveItem(entry);
+	delete entry;
+}
+
+
 status_t 
 _run_thread(void* data)
 {
 	BMidi* midi = (BMidi*)data;
 	midi->Run();
-	midi->fIsRunning = false;
+
+	// The object may be gone by now, and another one may be at its address.
+	BAutolock locker(sRunLock);
+	RunEntry* entry = find_run_entry(midi);
+	if (entry != NULL && entry->thread == find_thread(NULL)) {
+		midi->fIsRunning = false;
+		remove_run_entry(entry);
+	}
 	return 0;
 }
 
@@ -54,6 +100,13 @@ BMidi::~BMidi()
 
 	status_t result;
 	wait_for_thread(fThreadId, &result);
+
+	// A run thread that is still around must leave this object alone.
+	sRunLock.Lock();
+	RunEntry* entry = find_run_entry(this);
+	if (entry != NULL)
+		remove_run_entry(entry);
+	sRunLock.Unlock();
 
 	fProducer->Release();
 	fConsumer->Release();
@@ -159,22 +212,33 @@ BMidi::AllNotesOff(bool justChannel, uint32 time)
 status_t 
 BMidi::Start()
 {
+	BAutolock locker(sRunLock);
+
 	if (fIsRunning) 
 		return B_OK;
+
+	RunEntry* entry = new(std::nothrow) RunEntry;
+	if (entry == NULL || !sRunEntries.AddItem(entry)) {
+		delete entry;
+		return B_NO_MEMORY;
+	}
 
 	status_t err = spawn_thread(
 		_run_thread, "MidiRunThread", B_URGENT_PRIORITY, this);
 
-	if (err < B_OK) 
-		return err;
+	if (err >= B_OK) {
+		fThreadId = err;
+		fIsRunning = true;
+		entry->midi = this;
+		entry->thread = fThreadId;
 
-	fThreadId  = err;
-	fIsRunning = true;
+		err = resume_thread(fThreadId);
+	}
 
-	err = resume_thread(fThreadId);
 	if (err != B_OK) {
 		fThreadId  = -1;
 		fIsRunning = false;
+		remove_run_entry(entry);
 	}
 
 	return err;
@@ -184,8 +248,10 @@ BMidi::Start()
 void 
 BMidi::Stop()
 {
-	AllNotesOff();
+	// Tell the run thread to stop before silencing the notes: otherwise it
+	// keeps on delivering events while the "all notes off" are on their way.
 	fThreadId = -1;
+	AllNotesOff();
 }
     
 
@@ -247,6 +313,34 @@ bool
 BMidi::KeepRunning()
 {
 	return (fThreadId != -1);
+}
+
+
+/*!	Returns the thread that is in Run() for this object, or -1 if none is
+	(anymore).
+*/
+thread_id
+BMidi::_RunThread() const
+{
+	BAutolock locker(sRunLock);
+	RunEntry* entry = find_run_entry(this);
+	return entry != NULL ? entry->thread : -1;
+}
+
+
+/*!	Called by the run thread when it is done with the object, although it
+	has not returned from Run() yet: the object is not running anymore and
+	can be started again, or deleted.
+*/
+void
+BMidi::_RunDone()
+{
+	BAutolock locker(sRunLock);
+	RunEntry* entry = find_run_entry(this);
+	if (entry != NULL && entry->thread == find_thread(NULL)) {
+		fIsRunning = false;
+		remove_run_entry(entry);
+	}
 }
 
 

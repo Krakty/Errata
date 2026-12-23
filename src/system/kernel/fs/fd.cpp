@@ -56,6 +56,33 @@ static void deselect_select_infos(file_descriptor* descriptor,
 	select_info* infos, bool putSyncObjects);
 
 
+/*!	Holds a descriptor's pos_lock while read(), write() or lseek() use its
+	position, so that threads and processes sharing an open file each get a
+	position of their own (POSIX.1-2017 XSH 2.9.7). Character devices don't
+	have atomic_pos set: a read from a terminal may block for a long time and
+	must not stop a write to it. Pipes and sockets have no position at all.
+*/
+class PositionLocker {
+public:
+	PositionLocker(file_descriptor* descriptor, bool usesPosition)
+		:
+		fDescriptor(usesPosition && descriptor->atomic_pos ? descriptor : NULL)
+	{
+		if (fDescriptor != NULL)
+			mutex_lock(&fDescriptor->pos_lock);
+	}
+
+	~PositionLocker()
+	{
+		if (fDescriptor != NULL)
+			mutex_unlock(&fDescriptor->pos_lock);
+	}
+
+private:
+	file_descriptor*	fDescriptor;
+};
+
+
 //	#pragma mark - General fd routines
 
 
@@ -91,6 +118,8 @@ alloc_fd(void)
 	descriptor->open_count = 0;
 	descriptor->open_mode = 0;
 	descriptor->pos = -1;
+	descriptor->atomic_pos = false;
+	mutex_init(&descriptor->pos_lock, "fd position");
 
 	return descriptor;
 }
@@ -282,6 +311,7 @@ put_fd(struct file_descriptor* descriptor)
 		if (descriptor->ops != NULL && descriptor->ops->fd_free != NULL)
 			descriptor->ops->fd_free(descriptor);
 
+		mutex_destroy(&descriptor->pos_lock);
 		object_cache_free(sFileDescriptorCache, descriptor, 0);
 	}
 }
@@ -873,6 +903,7 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 		return B_FILE_ERROR;
 	}
 
+	PositionLocker positionLocker(descriptor.Get(), pos == -1);
 	bool movePosition = false;
 	if (pos == -1 && descriptor->pos != -1) {
 		pos = descriptor->pos;
@@ -884,7 +915,12 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 		return B_BAD_VALUE;
 	}
 
-	if (!movePosition && count > 1 && (write ? descriptor->ops->fd_writev != NULL
+	// A single vector is transferred by the loop below, unless it is an
+	// empty one to be written: that is passed on as a list as well, so that
+	// it is one write of no bytes (an empty datagram on a socket) whatever
+	// its base is.
+	bool asList = count > 1 || (write && count == 1 && vecs[0].iov_len == 0);
+	if (!movePosition && asList && (write ? descriptor->ops->fd_writev != NULL
 			: descriptor->ops->fd_readv != NULL)) {
 		ssize_t result;
 		if (write) {
@@ -956,6 +992,7 @@ common_user_io(int fd, off_t pos, void* buffer, size_t length, bool write)
 		return B_FILE_ERROR;
 	}
 
+	PositionLocker positionLocker(descriptor.Get(), pos == -1);
 	bool movePosition = false;
 	if (pos == -1 && descriptor->pos != -1) {
 		pos = descriptor->pos;
@@ -1003,7 +1040,7 @@ common_user_vector_io(int fd, off_t pos, const iovec* userVecs, size_t count,
 	if (!vecs.IsValid())
 		return B_NO_MEMORY;
 
-	status_t error = get_iovecs_from_user(userVecs, count, vecs, true);
+	status_t error = get_iovecs_from_user(userVecs, count, vecs);
 	if (error != B_OK)
 		return error;
 
@@ -1096,6 +1133,7 @@ _user_seek(int fd, off_t pos, int seekType)
 
 	TRACE(("user_seek(descriptor = %p)\n", descriptor));
 
+	PositionLocker positionLocker(descriptor.Get(), true);
 	if (descriptor->ops->fd_seek)
 		pos = descriptor->ops->fd_seek(descriptor.Get(), pos, seekType);
 	else
@@ -1247,6 +1285,7 @@ _kern_read(int fd, off_t pos, void* buffer, size_t length)
 	if ((descriptor->open_mode & O_RWMASK) == O_WRONLY)
 		return B_FILE_ERROR;
 
+	PositionLocker positionLocker(descriptor.Get(), pos == -1);
 	bool movePosition = false;
 	if (pos == -1 && descriptor->pos != -1) {
 		pos = descriptor->pos;
@@ -1287,6 +1326,7 @@ _kern_write(int fd, off_t pos, const void* buffer, size_t length)
 	if ((descriptor->open_mode & O_RWMASK) == O_RDONLY)
 		return B_FILE_ERROR;
 
+	PositionLocker positionLocker(descriptor.Get(), pos == -1);
 	bool movePosition = false;
 	if (pos == -1 && descriptor->pos != -1) {
 		pos = descriptor->pos;
@@ -1337,6 +1377,7 @@ _kern_seek(int fd, off_t pos, int seekType)
 	if (!descriptor.IsSet())
 		return B_FILE_ERROR;
 
+	PositionLocker positionLocker(descriptor.Get(), true);
 	if (descriptor->ops->fd_seek)
 		pos = descriptor->ops->fd_seek(descriptor.Get(), pos, seekType);
 	else

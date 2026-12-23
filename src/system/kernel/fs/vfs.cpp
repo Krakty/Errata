@@ -2293,8 +2293,14 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	bool missing;
 
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+		if (missing)
+			return B_ENTRY_NOT_FOUND;
+		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+			return B_OK;
+
+		// The entry may have been removed, and its node deleted, after we
+		// found it in the cache (then get_vnode() fails with B_BUSY, or the
+		// file system can no longer read the node): ask the file system.
 	}
 
 	status_t status = FS_CALL(dir, lookup, name, &id);
@@ -3056,6 +3062,10 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 			// FIFOs, and sockets specially, so we allow seeking all others.
 			default:
 				descriptor->pos = 0;
+				// A read from a character device (a terminal) may wait for a
+				// long time; it must not hold the position lock that a write
+				// to the same descriptor needs.
+				descriptor->atomic_pos = !S_ISCHR(vnode->Type());
 				break;
 		}
 	}
@@ -4954,7 +4964,8 @@ vfs_read_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(ReadPages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -4982,7 +4993,8 @@ vfs_write_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(WritePages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -6159,15 +6171,28 @@ file_vector_io(struct file_descriptor* descriptor, off_t pos,
 	if (!iovecs.IsValid())
 		return B_NO_MEMORY;
 
+	// Leave out the vectors nothing is transferred to or from: the empty
+	// ones, whose base may be any address, and the ones with a NULL base,
+	// which common_vector_io() skips as well. The I/O request decides by the
+	// base of its first vector whether the memory is userland's, so neither
+	// kind may get there.
 	generic_size_t length = 0;
+	int ioCount = 0;
 	for (int i = 0; i < count; i++) {
-		iovecs[i].base = (generic_addr_t)vecs[i].iov_base;
-		iovecs[i].length = vecs[i].iov_len;
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
+			continue;
+
+		iovecs[ioCount].base = (generic_addr_t)vecs[i].iov_base;
+		iovecs[ioCount].length = vecs[i].iov_len;
 		length += vecs[i].iov_len;
+		ioCount++;
 	}
 
+	if (ioCount == 0)
+		return 0;
+
 	status_t status = (write ? vfs_write_pages : vfs_read_pages)(vnode,
-		descriptor->cookie, pos, iovecs, count, 0, &length);
+		descriptor->cookie, pos, iovecs, ioCount, 0, &length);
 	if (length > 0)
 		return length;
 	return status;
@@ -7131,6 +7156,8 @@ common_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 		&& (statMask & B_STAT_SIZE) != 0) {
 		return B_BAD_VALUE;
 	}
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_stat))
 		return B_READ_ONLY_DEVICE;
@@ -7164,6 +7191,9 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 {
 	FUNCTION(("common_write_stat: fd: %d, path '%s', stat %p, stat_mask %d, "
 		"kernel %d\n", fd, path, stat, statMask, kernel));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	VnodePutter vnode;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
@@ -7462,6 +7492,9 @@ attr_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 	struct vnode* vnode = descriptor->u.vnode;
 
 	FUNCTION(("attr_write_stat: stat = %p, statMask %d\n", stat, statMask));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_attr_stat))
 		return B_READ_ONLY_DEVICE;

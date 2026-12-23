@@ -153,11 +153,11 @@ modern_write_64(addr_t address, uint64 value)
 
 
 static status_t
-virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
-	void* buffer, size_t size)
+virtio_pci_find_capability(pci_device_module_info* pci, pci_device* device,
+	uint8 cfgType, void* buffer, size_t size)
 {
 	uint8 capabilityOffset;
-	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec,
+	if (pci->find_pci_capability(device, PCI_cap_id_vendspec,
 		&capabilityOffset) != B_OK)
 		return B_ENTRY_NOT_FOUND;
 
@@ -177,7 +177,7 @@ virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 		if (capabilityOffset > 256 - sizeof(uint32))
 			return B_BAD_DATA;
 
-		data.reg[0] = bus->pci->read_pci_config(bus->device,
+		data.reg[0] = pci->read_pci_config(device,
 			capabilityOffset, sizeof(uint32));
 		if (data.capability.cap_vndr != PCI_cap_id_vendspec) {
 			capabilityOffset = data.capability.cap_next;
@@ -188,7 +188,7 @@ virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 			return B_BAD_DATA;
 
 		for (size_t i = 1; i < sizeof(struct virtio_pci_cap) / sizeof(uint32); i++) {
-			data.reg[i] = bus->pci->read_pci_config(bus->device,
+			data.reg[i] = pci->read_pci_config(device,
 				(uint16)(capabilityOffset + i * sizeof(uint32)), sizeof(uint32));
 		}
 
@@ -196,7 +196,7 @@ virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 			&& data.capability.cap_len >= size) {
 			for (size_t i = sizeof(struct virtio_pci_cap) / sizeof(uint32);
 				i < size / sizeof(uint32); i++) {
-				data.reg[i] = bus->pci->read_pci_config(bus->device,
+				data.reg[i] = pci->read_pci_config(device,
 					(uint16)(capabilityOffset + i * sizeof(uint32)), sizeof(uint32));
 			}
 
@@ -264,6 +264,43 @@ virtio_pci_validate_capability(const pci_info& info,
 	}
 
 	return B_OK;
+}
+
+
+/*!	Returns whether the device is driven through the modern (virtio 1)
+	register interface. That is the only one a modern device has. A
+	transitional device is driven through its legacy register block in BAR 0,
+	as before, unless that BAR has no address: a device that is hot-plugged
+	behind a bridge without an I/O window does not get one for its I/O BAR.
+	Its modern registers are in a memory BAR, and used instead if they are
+	complete.
+*/
+static bool
+virtio_pci_use_modern(pci_device_module_info* pci, pci_device* device,
+	const pci_info& info)
+{
+	if (info.device_id >= VIRTIO_PCI_DEVICEID_MODERN_MIN
+		&& info.device_id <= VIRTIO_PCI_DEVICEID_MODERN_MAX)
+		return true;
+
+	if (virtio_pci_bar_info(info, 0, NULL, NULL))
+		return false;
+
+	struct virtio_pci_cap common, isr;
+	struct virtio_pci_notify_cap notify;
+	return virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_COMMON_CFG,
+			&common, sizeof(common)) == B_OK
+		&& virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_ISR_CFG,
+			&isr, sizeof(isr)) == B_OK
+		&& virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_NOTIFY_CFG,
+			&notify, sizeof(notify)) == B_OK
+		&& virtio_pci_validate_capability(info, &common,
+			sizeof(struct virtio_pci_common_cfg), "virtio common registers")
+			== B_OK
+		&& virtio_pci_validate_capability(info, &isr, sizeof(uint8),
+			"virtio ISR registers") == B_OK
+		&& virtio_pci_validate_capability(info, &notify.cap, sizeof(uint16),
+			"virtio notify registers") == B_OK;
 }
 
 
@@ -972,30 +1009,34 @@ init_bus(device_node* node, void** bus_cookie)
 	pci_info *pciInfo = &bus->info;
 	pci->get_pci_info(device, pciInfo);
 
-	bus->virtio1 = pciInfo->device_id >= VIRTIO_PCI_DEVICEID_MODERN_MIN
-		&& pciInfo->device_id <= VIRTIO_PCI_DEVICEID_MODERN_MAX;
+	bus->virtio1 = virtio_pci_use_modern(pci, device, *pciInfo);
+	if (bus->virtio1 && pciInfo->device_id < VIRTIO_PCI_DEVICEID_MODERN_MIN) {
+		TRACE_ALWAYS("%02x:%02x.%u: the legacy registers BAR is not "
+			"assigned, using the modern interface\n", pciInfo->bus,
+			pciInfo->device, pciInfo->function);
+	}
 
 	if (bus->virtio1) {
 		struct virtio_pci_cap common, isr, deviceCap;
 		struct virtio_pci_notify_cap notify;
 		bool deviceCfgFound = false;
-		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_COMMON_CFG, &common,
-			sizeof(common)) != B_OK) {
+		if (virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_COMMON_CFG,
+				&common, sizeof(common)) != B_OK) {
 			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
-		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_ISR_CFG, &isr,
-			sizeof(isr)) != B_OK) {
+		if (virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_ISR_CFG,
+				&isr, sizeof(isr)) != B_OK) {
 			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
-		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_NOTIFY_CFG, &notify,
-			sizeof(notify)) != B_OK) {
+		if (virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_NOTIFY_CFG,
+				&notify, sizeof(notify)) != B_OK) {
 			free_bus(bus);
 			return B_DEVICE_NOT_FOUND;
 		}
-		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_DEVICE_CFG, &deviceCap,
-			sizeof(deviceCap)) == B_OK && deviceCap.length != 0) {
+		if (virtio_pci_find_capability(pci, device, VIRTIO_PCI_CAP_DEVICE_CFG,
+				&deviceCap, sizeof(deviceCap)) == B_OK && deviceCap.length != 0) {
 			deviceCfgFound = true;
 		} else {
 			memset(&deviceCap, 0, sizeof(deviceCap));
@@ -1185,12 +1226,17 @@ register_child_devices(void* cookie)
 	uint16 pciSubDeviceId = pci->read_pci_config(device, PCI_subsystem_id, 2);
 	uint16 pciDeviceId = pci->read_pci_config(device, PCI_device_id, 2);
 
+	// (a transitional device has its type in the subsystem ID, whichever
+	// interface it is driven through: see init_bus())
+	pci_info info;
+	pci->get_pci_info(device, &info);
+
 	uint8 virtioVersion = 0;
 	uint16 virtioDeviceId = pciSubDeviceId;
-	if (pciDeviceId >= VIRTIO_PCI_DEVICEID_MODERN_MIN) {
+	if (virtio_pci_use_modern(pci, device, info))
 		virtioVersion = 1;
+	if (pciDeviceId >= VIRTIO_PCI_DEVICEID_MODERN_MIN)
 		virtioDeviceId = pciDeviceId - VIRTIO_PCI_DEVICEID_MODERN_MIN;
-	}
 
 	char prettyName[25];
 	sprintf(prettyName, "Virtio Device %" B_PRIu16, virtioDeviceId);
