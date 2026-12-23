@@ -274,24 +274,32 @@ RequestAllocator::AllocateAddress(Address& address, int32 size, int32 align,
 		fAllocatedAreas[fAllocatedAreaCount++] = kernelArea;
 			// deleted in Uninit(), whatever happens from here on
 
-		// The server is the team that owns the port the request goes to,
-		// and that can thus read it.
+		// The server is the team that has registered the file system,
+		// see FileSystem::Init(): the data are mapped into that team and
+		// no other. Who owns the port the request goes to does not say
+		// who the server is: any team can make itself the owner of any
+		// port (set_port_owner() has no permission check). If the port
+		// has another owner than the server by now, something is wrong
+		// with it, and the data are not sent at all.
+		const team_id serverTeam = fPort->PeerTeam();
 		port_info portInfo;
 		status_t error = get_port_info(fPort->GetInfo()->owner_port,
 			&portInfo);
 		if (error != B_OK)
 			RETURN_ERROR(error);
-		if (portInfo.team == team_get_kernel_team_id())
+		if (serverTeam < 0 || serverTeam == team_get_kernel_team_id()
+			|| portInfo.team != serverTeam) {
 			RETURN_ERROR(B_NOT_ALLOWED);
+		}
 
 		void* cloneAddress = NULL;
-		area_id area = vm_clone_area(portInfo.team,
+		area_id area = vm_clone_area(serverTeam,
 			KERNEL_REQUEST_DATA_AREA_NAME, &cloneAddress, B_ANY_ADDRESS,
 			B_READ_AREA, REGION_NO_PRIVATE_MAP, kernelArea, true);
 		if (area < 0)
 			RETURN_ERROR(area);
 		fClonedAreas[fClonedAreaCount] = area;
-		fClonedAreaTeams[fClonedAreaCount++] = portInfo.team;
+		fClonedAreaTeams[fClonedAreaCount++] = serverTeam;
 #else
 		area_id area = create_area("request data", data, B_ANY_ADDRESS,
 			areaSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);

@@ -31,6 +31,14 @@
 	fails as it has not checked anything. In the end, with nothing in
 	flight any more, none of these areas must be left.
 
+	Last, as root, it makes itself the owner of the server's request ports
+	(any team can do that with any port), and checks that a write whose
+	data need an area is refused then and that no mapping of request data
+	appears in the test's own team: the data go to the server that
+	registered the file system, or nowhere. It gives the ports back and
+	checks that writing works again. A mapping that should appear here
+	nevertheless is deleted unread.
+
 	Usage: userlandfs_request_area_test <directory>
 */
 
@@ -723,6 +731,148 @@ test_refusal()
 }
 
 
+/*!	Deletes the mappings of request data that are in this team, where none
+	has any business to be.
+	\return How many there were.
+*/
+static int32
+own_request_areas()
+{
+	int32 count = 0;
+	area_info info;
+	ssize_t cookie = 0;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+		if (strcmp(info.name, kServerAreaName) == 0
+			|| strcmp(info.name, kKernelAreaName) == 0) {
+			delete_area(info.area);
+			count++;
+		}
+	}
+	return count;
+}
+
+
+/*!	The data go to the server that has registered the file system, not to
+	whoever owns the request port: any team can make itself the owner of
+	any port. With the request ports of the server owned by this program, a
+	write that needs an area must fail, and no mapping may appear here.
+	The ports are given back afterwards, and writing works again.
+*/
+static void
+test_port_owner()
+{
+	static const size_t kSize = 256 * 1024;
+	static const int32 kMaxPorts = 64;
+
+	team_id server = -1;
+	team_info team;
+	int32 teamCookie = 0;
+	while (get_next_team_info(&teamCookie, &team) == B_OK) {
+		if (is_server(team)) {
+			server = team.team;
+			break;
+		}
+	}
+
+	char path[B_PATH_NAME_LENGTH];
+	long_path(path, sizeof(path), "owner", 0);
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	uint8* data = (uint8*)malloc(kSize);
+	uint8* readBack = (uint8*)malloc(kSize);
+	if (server < 0 || fd < 0 || data == NULL || readBack == NULL) {
+		fail("port owner: cannot prepare (server %d, file: %s)", (int)server,
+			fd < 0 ? strerror(errno) : "ok");
+		if (fd >= 0)
+			close(fd);
+		free(data);
+		free(readBack);
+		return;
+	}
+	fill(data, kSize, 77);
+
+	if (pwrite(fd, data, kSize, 0) != (ssize_t)kSize) {
+		fail("port owner: writing %d bytes before anything was changed: %s",
+			(int)kSize, strerror(errno));
+	}
+
+	// the ports the kernel writes the requests to
+	port_id ports[kMaxPorts];
+	int32 portCount = 0;
+	port_info portInfo;
+	int32 portCookie = 0;
+	while (get_next_port_info(server, &portCookie, &portInfo) == B_OK
+		&& portCount < kMaxPorts) {
+		if (strcmp(portInfo.name, "port owner port") == 0)
+			ports[portCount++] = portInfo.port;
+	}
+	if (portCount == 0)
+		fail("port owner: the server team %d has no request port", (int)server);
+
+	int32 taken = 0;
+	for (int32 i = 0; i < portCount; i++) {
+		if (set_port_owner(ports[i], getpid()) == B_OK)
+			taken++;
+	}
+
+	int32 refused = 0;
+	int32 written = 0;
+	int32 mapped = own_request_areas();
+	if (taken == portCount) {
+		for (int32 i = 0; i < 5; i++) {
+			errno = 0;
+			const ssize_t result = pwrite(fd, data, kSize, 0);
+			if (result < 0)
+				refused++;
+			else
+				written++;
+			mapped += own_request_areas();
+		}
+	}
+	const int lastError = errno;
+
+	// give them back, whatever has happened
+	int32 returned = 0;
+	for (int32 i = 0; i < portCount; i++) {
+		if (set_port_owner(ports[i], server) == B_OK)
+			returned++;
+	}
+
+	if (taken != portCount || returned != portCount) {
+		fail("port owner: %d request ports, %d taken, %d given back",
+			(int)portCount, (int)taken, (int)returned);
+	} else if (refused != 5 || written != 0 || mapped != 0) {
+		fail("port owner: with the %d request ports of the server owned by "
+			"this program, %d of 5 writes were refused, %d went through, %d "
+			"mappings of request data appeared in this team", (int)portCount,
+			(int)refused, (int)written, (int)mapped);
+	} else {
+		printf("ok: with the %d request ports of the server (team %d) owned "
+			"by this program, 5 of 5 writes of %d bytes were refused (%s), "
+			"no mapping of request data appeared in this team\n",
+			(int)portCount, (int)server, (int)kSize, strerror(lastError));
+	}
+
+	// and it works again
+	fill(data, kSize, 78);
+	const ssize_t again = pwrite(fd, data, kSize, 0);
+	const ssize_t bytesRead = pread(fd, readBack, kSize, 0);
+	if (again != (ssize_t)kSize || bytesRead != (ssize_t)kSize
+		|| memcmp(data, readBack, kSize) != 0) {
+		fail("port owner: with the ports given back, writing %d bytes "
+			"returned %d, reading them back %d%s", (int)kSize, (int)again,
+			(int)bytesRead, bytesRead == (ssize_t)kSize ? ", other data" : "");
+	} else {
+		printf("ok: with the ports given back, %d bytes are written and "
+			"read back\n", (int)kSize);
+	}
+
+	close(fd);
+	unlink(path);
+	free(data);
+	free(readBack);
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -767,6 +917,10 @@ main(int argc, char** argv)
 	}
 
 	test_refusal();
+	if (geteuid() == 0)
+		test_port_owner();
+	else
+		printf("not root: the check with the request ports is skipped\n");
 
 	if (sFailures != 0) {
 		printf("FAILED: %d checks failed\n", sFailures);

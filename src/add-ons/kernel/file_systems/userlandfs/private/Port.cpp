@@ -26,7 +26,8 @@ Port::Port(int32 size)
 	fCapacity(0),
 	fReservedSize(0),
 	fInitStatus(B_NO_INIT),
-	fOwner(true)
+	fOwner(true),
+	fPeerTeam(-1)
 {
 	// adjust size to be within the sane bounds
 	if (size < kMinPortSize)
@@ -64,7 +65,8 @@ Port::Port(const Info* info)
 	fCapacity(0),
 	fReservedSize(0),
 	fInitStatus(B_NO_INIT),
-	fOwner(false)
+	fOwner(false),
+	fPeerTeam(-1)
 {
 	// check parameters
 	if (!info || info->owner_port < 0 || info->client_port < 0
