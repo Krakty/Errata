@@ -462,6 +462,7 @@ Team::Team(team_id id, bool kernel)
 	dead_children.kernel_time = 0;
 	dead_children.user_time = 0;
 
+	stop_reported = false;
 	job_control_entry = new(nothrow) ::job_control_entry;
 	if (job_control_entry != NULL) {
 		job_control_entry->state = JOB_CONTROL_STATE_NONE;
