@@ -65,6 +65,11 @@ static recursive_lock sLock = RECURSIVE_LOCK_INITIALIZER(kLockName);
 // They nest when a terminator unloads a library; sLock serializes them.
 static int32 sUnloadDepth = 0;
 
+// libroot's _thread_atexit_hooks_for_each_dso(), once it has been looked up
+typedef void (*thread_atexit_hook_callback)(void* dsoHandle, void* cookie);
+static void (*sThreadAtExitHooksForEachDSO)(thread_atexit_hook_callback,
+	void*) = NULL;
+
 
 static const char *
 find_dt_string(image_t *image, int32 d_tag)
@@ -906,6 +911,56 @@ err:
 }
 
 
+static void
+mark_image_needed_by_threads(void* dsoHandle, void* _lastHandle)
+{
+	// the hooks of a thread tend to belong to few images
+	void** lastHandle = (void**)_lastHandle;
+	if (dsoHandle == *lastHandle)
+		return;
+	*lastHandle = dsoHandle;
+
+	image_t* image = find_loaded_image_by_address((addr_t)dsoHandle);
+	if (image != NULL)
+		image->flags |= RFLAG_NEEDED_BY_THREADS;
+}
+
+
+/*!	Sets RFLAG_NEEDED_BY_THREADS for the loaded images in which a thread has
+	yet to call a hook that it registered with __cxa_thread_atexit_impl(),
+	that is the destructor of a thread_local object, and clears it for the
+	others. libroot has the list of these hooks.
+	To be called before put_image() and put_images_kept_for_threads().
+*/
+static void
+update_images_needed_by_threads()
+{
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		image->flags &= ~RFLAG_NEEDED_BY_THREADS;
+	}
+
+	if (sThreadAtExitHooksForEachDSO == NULL) {
+		// A libroot without the function keeps no such hooks.
+		image_t* libroot = find_loaded_image_by_name("libroot.so",
+			IMAGE_TYPE_TO_MASK(B_LIBRARY_IMAGE));
+		void* function;
+		if (libroot == NULL
+			|| find_symbol(libroot,
+				SymbolLookupInfo("_thread_atexit_hooks_for_each_dso",
+					B_SYMBOL_TYPE_TEXT), &function) != B_OK) {
+			return;
+		}
+
+		sThreadAtExitHooksForEachDSO
+			= (void (*)(thread_atexit_hook_callback, void*))function;
+	}
+
+	void* lastHandle = NULL;
+	sThreadAtExitHooksForEachDSO(&mark_image_needed_by_threads, &lastHandle);
+}
+
+
 status_t
 unload_library(void* handle, image_id imageID, bool addOn)
 {
@@ -928,6 +983,13 @@ unload_library(void* handle, image_id imageID, bool addOn)
 
 	// we only check images that have been already initialized
 
+	// An image that threads still have hooks in is kept. Those that were
+	// kept by earlier calls for threads that have called their hooks by now
+	// (or are gone) are unloaded with this one: a thread does not unload
+	// anything when it exits. libroot is asked now: it must not be called
+	// with the bind lock held, as its own calls may have to be bound.
+	update_images_needed_by_threads();
+
 	if (handle != NULL) {
 		image = (image_t*)handle;
 	} else {
@@ -938,10 +1000,17 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		// unload image
 		if (type != image->type)
 			return B_BAD_VALUE;
+
+		// an add-on that was unloaded before, and only kept for threads
+		if ((image->flags & RFLAG_KEPT_FOR_THREADS) != 0
+			&& image->ref_count == 1) {
+			return B_BAD_IMAGE_ID;
+		}
 	}
 
 	bind_lock_write_lock();
 	put_image(image);
+	put_images_kept_for_threads();
 
 	// Images that stay loaded, but were loaded together with an image that
 	// goes away, from now on bind lazily in their own scope.
