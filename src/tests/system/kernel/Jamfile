@@ -33,6 +33,10 @@ SimpleTest scheduler_starvation_test : scheduler_starvation_test.cpp ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 SimpleTest thread_affinity_pinned_test : thread_affinity_pinned_test.cpp ;
 SimpleTest thread_affinity_sibling_test : thread_affinity_sibling_test.cpp ;
+SourceHdrs thread_affinity_blocked_pinned_test.cpp
+	: [ FDirName $(HAIKU_TOP) src tests add-ons kernel drivers scheduler ] ;
+SimpleTest thread_affinity_blocked_pinned_test
+	: thread_affinity_blocked_pinned_test.cpp ;
 
 if $(TARGET_ARCH) = x86_64 || $(TARGET_ARCH) = x86 {
 	SimpleTest get_cpuid_cpu_test : get_cpuid_cpu_test.cpp ;

@@ -282,8 +282,11 @@ scheduler_set_thread_affinity(Thread *thread, const CPUSet& mask)
 		} else if (thread->state == B_THREAD_READY) {
 			// The thread isn't running, but is enqueued on a masked core.
 			requeue(thread, threadData);
-		} else {
+		} else if (thread->pinned_to_cpu == 0) {
 			// The thread isn't running or queued, but still has a core set.
+			// (A thread that is pinned to its CPU keeps it: it goes back
+			// into the run queue of that CPU when it wakes up, see
+			// enqueue(), and follows its mask once it is unpinned.)
 			threadData->UnassignCore();
 		}
 	} else if (thread->state == B_THREAD_READY && !mask.IsEmpty()
