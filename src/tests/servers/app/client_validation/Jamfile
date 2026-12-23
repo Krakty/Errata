@@ -36,3 +36,8 @@ SimpleTest clip_region_test :
 	ClipRegionTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest gradient_picture_test :
+	GradientPictureTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

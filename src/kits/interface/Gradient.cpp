@@ -564,16 +564,36 @@ gradient_for_type(BGradient::Type type)
 }
 
 
+/*!	Reads exactly \a size bytes from \a stream. A stream that ends early is
+	an error: BDataIO::Read() then returns fewer bytes, not an error code.
+*/
+static status_t
+read_exactly(BDataIO* stream, void* buffer, size_t size)
+{
+	ssize_t bytesRead = stream->Read(buffer, size);
+	if (bytesRead < 0)
+		return bytesRead;
+
+	return (size_t)bytesRead == size ? B_OK : B_BAD_DATA;
+}
+
+
 status_t
 BGradient::Unflatten(BGradient *&output, BDataIO* stream)
 {
+	// The data may come from anywhere, for example from the data of a
+	// BPicture that the app_server plays: every read is checked, so that
+	// the color stop count cannot ask for more stops than the data holds.
 	output = NULL;
 	Type gradientType;
 	int32 colorsCount;
-	stream->Read(&gradientType, sizeof(Type));
-	status_t status = stream->Read(&colorsCount, sizeof(int32));
-	if (status < B_OK)
+	status_t status = read_exactly(stream, &gradientType, sizeof(Type));
+	if (status == B_OK)
+		status = read_exactly(stream, &colorsCount, sizeof(int32));
+	if (status != B_OK)
 		return status;
+	if (colorsCount < 0)
+		return B_BAD_DATA;
 
 	ObjectDeleter<BGradient> gradient(gradient_for_type(gradientType));
 	if (!gradient.IsSet())
@@ -582,8 +602,10 @@ BGradient::Unflatten(BGradient *&output, BDataIO* stream)
 	if (colorsCount > 0) {
 		ColorStop stop;
 		for (int i = 0; i < colorsCount; i++) {
-			if ((status = stream->Read(&stop, sizeof(ColorStop))) < B_OK)
+			if ((status = read_exactly(stream, &stop, sizeof(ColorStop)))
+					!= B_OK) {
 				return status;
+			}
 			if (!gradient->AddColorStop(stop, i))
 				return B_NO_MEMORY;
 		}
@@ -591,40 +613,30 @@ BGradient::Unflatten(BGradient *&output, BDataIO* stream)
 
 	switch (gradientType) {
 		case TYPE_LINEAR:
-			stream->Read(&gradient->fData.linear.x1, sizeof(float));
-			stream->Read(&gradient->fData.linear.y1, sizeof(float));
-			stream->Read(&gradient->fData.linear.x2, sizeof(float));
-			if ((status = stream->Read(&gradient->fData.linear.y2, sizeof(float))) < B_OK)
-				return status;
+			status = read_exactly(stream, &gradient->fData.linear,
+				4 * sizeof(float));
 			break;
 		case TYPE_RADIAL:
-			stream->Read(&gradient->fData.radial.cx, sizeof(float));
-			stream->Read(&gradient->fData.radial.cy, sizeof(float));
-			if ((stream->Read(&gradient->fData.radial.radius, sizeof(float))) < B_OK)
-				return status;
+			status = read_exactly(stream, &gradient->fData.radial,
+				3 * sizeof(float));
 			break;
 		case TYPE_RADIAL_FOCUS:
-			stream->Read(&gradient->fData.radial_focus.cx, sizeof(float));
-			stream->Read(&gradient->fData.radial_focus.cy, sizeof(float));
-			stream->Read(&gradient->fData.radial_focus.fx, sizeof(float));
-			stream->Read(&gradient->fData.radial_focus.fy, sizeof(float));
-			if ((stream->Read(&gradient->fData.radial_focus.radius, sizeof(float))) < B_OK)
-				return status;
+			status = read_exactly(stream, &gradient->fData.radial_focus,
+				5 * sizeof(float));
 			break;
 		case TYPE_DIAMOND:
-			stream->Read(&gradient->fData.diamond.cx, sizeof(float));
-			if ((stream->Read(&gradient->fData.diamond.cy, sizeof(float))) < B_OK)
-				return status;
+			status = read_exactly(stream, &gradient->fData.diamond,
+				2 * sizeof(float));
 			break;
 		case TYPE_CONIC:
-			stream->Read(&gradient->fData.conic.cx, sizeof(float));
-			stream->Read(&gradient->fData.conic.cy, sizeof(float));
-			if ((stream->Read(&gradient->fData.conic.angle, sizeof(float))) < B_OK)
-				return status;
+			status = read_exactly(stream, &gradient->fData.conic,
+				3 * sizeof(float));
 			break;
 		case TYPE_NONE:
 			break;
 	}
+	if (status != B_OK)
+		return status;
 
 	output = gradient.Detach();
 	return B_OK;
