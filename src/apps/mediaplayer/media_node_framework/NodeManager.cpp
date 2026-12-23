@@ -656,6 +656,11 @@ NodeManager::_StartNodes()
 	}
 	bool running = timeSource->IsRunning();
 
+	// Let the video producer get past its expensive first frames before the
+	// start time is chosen.
+	if (fVideoProducer != NULL && fVideoConsumer != NULL)
+		fVideoProducer->DecodeAhead(CurrentFrame());
+
 	// workaround for people without sound cards
 	// because the system time source won't be running
 	bigtime_t real = BTimeSource::RealTime();
