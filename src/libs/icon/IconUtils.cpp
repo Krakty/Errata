@@ -14,6 +14,7 @@
 
 #include <new>
 #include <fs_attr.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -617,9 +618,45 @@ BIconUtils::GetCMAP8Icon(BNode* node, const char* smallIconAttrName,
 }
 
 
+static pthread_mutex_t sSystemIconLock = PTHREAD_MUTEX_INITIALIZER;
+
+
+class SystemIconLocker {
+public:
+	SystemIconLocker()
+		:
+		fLocked(true)
+	{
+		pthread_mutex_lock(&sSystemIconLock);
+	}
+
+	~SystemIconLocker()
+	{
+		Unlock();
+	}
+
+	void Unlock()
+	{
+		if (fLocked) {
+			fLocked = false;
+			pthread_mutex_unlock(&sSystemIconLock);
+		}
+	}
+
+private:
+	bool	fLocked;
+};
+
+
 status_t
 BIconUtils::GetSystemIcon(const char* iconName, BBitmap* icon)
 {
+	// The resources are shared by all threads, and BResources reads the
+	// data of a resource from the file when it is first asked for: only
+	// one thread at a time may set them up or load from them. (What
+	// LoadResource() returns stays where it is afterwards.)
+	SystemIconLocker locker;
+
 	static BResources resources;
 	static bool resourcesAreLoaded = false;
 
@@ -650,21 +687,22 @@ BIconUtils::GetSystemIcon(const char* iconName, BBitmap* icon)
 		return B_BAD_DATA;
 	}
 
-	// Load the raw icon data
+	// Load the raw icon data, both kinds while we have the lock
 	size_t size = 0;
-	const uint8* rawIcon;
+	const uint8* rawIcon = (const uint8*)resources.LoadResource(
+		B_VECTOR_ICON_TYPE, iconName, &size);
+	const uint8* rawBitmapIcon = (const uint8*)resources.LoadResource(
+		B_LARGE_ICON_TYPE, iconName, NULL);
+	locker.Unlock();
 
-	// Try to load vector icon
-	rawIcon = (const uint8*)resources.LoadResource(B_VECTOR_ICON_TYPE,
-		iconName, &size);
+	// Try the vector icon
 	if (rawIcon != NULL
 		&& BIconUtils::GetVectorIcon(rawIcon, size, icon) == B_OK) {
 		return B_OK;
 	}
 
 	// Fall back to bitmap icon
-	rawIcon = (const uint8*)resources.LoadResource(B_LARGE_ICON_TYPE,
-		iconName, &size);
+	rawIcon = rawBitmapIcon;
 	if (rawIcon == NULL) {
 		delete icon;
 		return B_ENTRY_NOT_FOUND;
