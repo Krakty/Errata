@@ -67,6 +67,102 @@ file_contains(const char* path, const char* text)
 }
 
 
+static int
+file_contains_both(const char* path, const char* text, const char* more)
+{
+	char line[1024];
+	int found = 0;
+	FILE* file = fopen(path, "r");
+	if (file == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), file) != NULL) {
+		if (strstr(line, text) != NULL && strstr(line, more) != NULL) {
+			found = 1;
+			break;
+		}
+	}
+	fclose(file);
+	return found;
+}
+
+
+/*	The syslog_daemon that was launched again is stopped, and more messages
+	are logged than its port takes: syslog() must not wait for it for each
+	of them, and what was not taken is counted.
+*/
+static int
+test_stopped_daemon(const char* marker)
+{
+	char text[128];
+	team_id daemon = find_team("servers/syslog_daemon");
+	pid_t guard;
+	bigtime_t start;
+	bigtime_t longest = 0;
+	bigtime_t total;
+	int failures = 0;
+	int found = 0;
+	int i;
+
+	if (daemon < 0) {
+		printf("FAIL: no syslog_daemon to stop\n");
+		return 1;
+	}
+
+	guard = fork();
+	if (guard == 0) {
+		snooze(40000000);
+		kill(daemon, SIGCONT);
+		_exit(0);
+	}
+
+	kill(daemon, SIGSTOP);
+	start = system_time();
+	for (i = 0; i < 600; i++) {
+		bigtime_t before = system_time();
+		syslog(LOG_INFO, "%s stopped daemon %d", marker, i);
+		if (system_time() - before > longest)
+			longest = system_time() - before;
+	}
+	total = system_time() - start;
+	kill(daemon, SIGCONT);
+	kill(guard, SIGKILL);
+	waitpid(guard, NULL, 0);
+
+	printf("600 messages for a syslog_daemon that is stopped took %.3f s, "
+		"the longest syslog() %.3f s\n", total / 1000000.0,
+		longest / 1000000.0);
+	if (longest > 3000000 || total > 10000000) {
+		printf("FAIL: syslog() waited for a syslog_daemon that does not "
+			"read its port\n");
+		failures++;
+	} else {
+		printf("ok: syslog() did not wait long for a syslog_daemon that "
+			"does not read its port\n");
+	}
+
+	// when the daemon reads again, messages get through again (after the
+	// pause in which no write waits), with the number of those that did
+	// not
+	for (i = 0; i < 30 && !found; i++) {
+		snooze(1000000);
+		snprintf(text, sizeof(text), "%s continued %d", marker, i);
+		syslog(LOG_INFO, "%s", text);
+		snooze(500000);
+		found = file_contains("/var/log/syslog", text);
+	}
+	if (!found) {
+		printf("FAIL: no message reached the syslog within 45 s after the "
+			"syslog_daemon was continued\n");
+		failures++;
+	} else {
+		printf("ok: message %d after the syslog_daemon was continued is in "
+			"the syslog\n", i - 1);
+	}
+
+	return failures;
+}
+
+
 int
 main(void)
 {
@@ -171,6 +267,19 @@ main(void)
 		printf("ok: message %d after the launch_daemon was continued is in "
 			"the syslog\n", i - 1);
 	}
+
+	// the messages that were lost are counted, and the count is logged
+	// with the first one that gets through
+	snooze(1000000);
+	if (!file_contains_both("/var/log/syslog", "syslog-wait-test",
+			"messages were not logged while there was no syslog daemon")) {
+		printf("FAIL: the syslog does not say how many messages were "
+			"lost\n");
+		failures++;
+	} else
+		printf("ok: the syslog says how many messages were lost\n");
+
+	failures += test_stopped_daemon(marker);
 
 	printf("%s\n", failures == 0 ? "PASS" : "FAIL");
 	return failures == 0 ? 0 : 1;
