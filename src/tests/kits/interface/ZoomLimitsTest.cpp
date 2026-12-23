@@ -30,8 +30,6 @@ public:
 	{
 	}
 
-	using BWindow::Zoom;
-
 	virtual void Zoom(BPoint origin, float width, float height)
 	{
 		// record only; don't resize, so that every Zoom() zooms in
@@ -57,7 +55,7 @@ main()
 		window->Lock();
 		window->SetZoomLimits(size, size);
 		window->fWidth = window->fHeight = -1;
-		window->Zoom();
+		window->BWindow::Zoom();
 		float width = window->fWidth;
 		float height = window->fHeight;
 		window->Unlock();

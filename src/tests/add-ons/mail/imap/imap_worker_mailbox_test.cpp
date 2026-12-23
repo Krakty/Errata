@@ -208,8 +208,18 @@ is_guarded_size(size_t size)
 }
 
 
+// gcc 2 knows neither noexcept nor an operator new without a specification
+#if __GNUC__ < 3
+#	define NEW_THROWS throw(std::bad_alloc)
+#	define DELETE_THROWS throw()
+#else
+#	define NEW_THROWS
+#	define DELETE_THROWS noexcept
+#endif
+
+
 void*
-operator new(size_t size)
+operator new(size_t size) NEW_THROWS
 {
 	if (is_guarded_size(size)) {
 		pthread_mutex_lock(&sGuardLock);
@@ -237,7 +247,7 @@ operator new(size_t size)
 
 
 void
-operator delete(void* address) noexcept
+operator delete(void* address) DELETE_THROWS
 {
 	if (address == NULL)
 		return;
@@ -259,7 +269,7 @@ operator delete(void* address) noexcept
 
 
 void
-operator delete(void* address, size_t size) noexcept
+operator delete(void* address, size_t size) DELETE_THROWS
 {
 	operator delete(address);
 }
