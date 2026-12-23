@@ -1510,6 +1510,24 @@ signals_interrupt_thread(Thread* thread, sigset_t signals)
 }
 
 
+/*!	Returns the signals that a stop signal discards when it is generated:
+	those that have continued the receiver before. Of a signal that continues
+	and one that stops, the one sent later decides, also when both are pending
+	at the same time. POSIX wants every pending SIGCONT discarded. The signal
+	of resume_thread() goes only with SIGSTOP, which always stops: another
+	stop signal may be ignored, caught or discarded, and must not bring back a
+	suspend_thread() that has been undone.
+*/
+static inline sigset_t
+signals_discarded_by_stop_signal(uint32 signalNumber)
+{
+	sigset_t signals = SIGNAL_TO_MASK(SIGCONT);
+	if (signalNumber == SIGSTOP)
+		signals |= SIGNAL_TO_MASK(SIGNAL_CONTINUE_THREAD);
+	return signals;
+}
+
+
 /*!	Delivers a signal to the \a thread, but doesn't handle the signal -- it just
 	makes sure the thread gets the signal, i.e. unblocks it if needed.
 
@@ -1639,6 +1657,16 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 			thread->RemovePendingSignals(STOP_SIGNALS);
 			break;
 		}
+		case SIGSTOP:
+		case SIGTSTP:
+		case SIGTTIN:
+		case SIGTTOU:
+			// remove what has continued the thread before
+			thread->RemovePendingSignals(
+				signals_discarded_by_stop_signal(signalNumber));
+			thread->team->RemovePendingSignals(SIGNAL_TO_MASK(SIGCONT));
+
+			// fall through to interrupt the thread
 		default:
 			// If the signal is not masked, interrupt the thread.
 			if (signals_interrupt_thread(thread, thread->AllPendingSignals()
@@ -1864,12 +1892,17 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 		case SIGTSTP:
 		case SIGTTIN:
 		case SIGTTOU:
-			// send the stop signal to all threads
+			// send the stop signal to all threads, and remove what has
+			// continued them before
 			// TODO: Is that correct or should we only target the main thread?
 			for (Thread* thread = team->thread_list.First(); thread != NULL;
 					thread = team->thread_list.GetNext(thread)) {
+				thread->RemovePendingSignals(
+					signals_discarded_by_stop_signal(signalNumber));
 				thread->AddPendingSignal(signalNumber);
 			}
+
+			team->RemovePendingSignals(SIGNAL_TO_MASK(SIGCONT));
 
 			// remove the stop signal from the team again
 			if (signal != NULL) {

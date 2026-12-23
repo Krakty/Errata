@@ -67,6 +67,7 @@ if $(TARGET_ARCH) != x86 {
 }
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
 SimpleTest sigcont_blocked_stop_test : sigcont_blocked_stop_test.c ;
+SimpleTest sigcont_then_stop_test : sigcont_then_stop_test.c ;
 
 if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
 	SimpleTest fpu_state_test : fpu_state_test.cpp ;
