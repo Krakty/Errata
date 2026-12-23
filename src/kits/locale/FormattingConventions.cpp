@@ -150,33 +150,6 @@ CoerceFormatTo24HourClock(BString& format)
 }
 
 
-static void
-CoerceFormatToAbbreviatedTimezone(BString& format)
-{
-	char* s = format.LockBuffer(format.Length());
-	if (s == NULL)
-		return;
-
-	// replace a single 'z' with 'V'
-	bool inQuote = false;
-	bool lastWasZ = false;
-	for (; *s != '\0'; ++s) {
-		switch (*s) {
-			case '\'':
-				inQuote = !inQuote;
-				break;
-			case 'z':
-				if (!inQuote && !lastWasZ && *(s+1) != 'z')
-					*s = 'V';
-				lastWasZ = true;
-				continue;
-		}
-		lastWasZ = false;
-	}
-	format.UnlockBuffer(format.Length());
-}
-
-
 // #pragma mark - BFormattingConventions
 
 
@@ -480,11 +453,6 @@ BFormattingConventions::GetTimeFormat(BTimeFormatStyle style,
 
 	CoerceFormatForClock(outFormat);
 
-	if (style != B_FULL_TIME_FORMAT) {
-		// use abbreviated timezone in short timezone format
-		CoerceFormatToAbbreviatedTimezone(outFormat);
-	}
-
 	fCachedTimeFormats[style] = outFormat;
 
 	return B_OK;
@@ -523,11 +491,6 @@ BFormattingConventions::GetDateTimeFormat(BDateFormatStyle dateStyle,
 	icuString.toUTF8(stringConverter);
 
 	CoerceFormatForClock(outFormat);
-
-	if (dateStyle != B_FULL_DATE_FORMAT) {
-		// use abbreviated timezone in short timezone format
-		CoerceFormatToAbbreviatedTimezone(outFormat);
-	}
 
 	fCachedDateTimeFormats[dateStyle][timeStyle] = outFormat;
 
