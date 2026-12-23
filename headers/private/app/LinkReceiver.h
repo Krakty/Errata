@@ -37,6 +37,9 @@ class LinkReceiver {
 		int32 Code() const;
 
 		virtual status_t Read(void* data, ssize_t size);
+		size_t BytesLeft() const;
+		status_t ReadCount(int32* _count, size_t elementSize,
+			int32 maxCount = INT32_MAX, bool inOneBlock = true);
 		status_t ReadString(char** _string, size_t* _length = NULL);
 		status_t ReadString(BString& string, size_t* _length = NULL);
 		status_t ReadString(char* buffer, size_t bufferSize);
@@ -53,6 +56,7 @@ class LinkReceiver {
 		virtual status_t ReadFromPort(bigtime_t timeout);
 		virtual status_t AdjustReplyBuffer(bigtime_t timeout);
 		void ResetBuffer();
+		bool _HoldsBlock(uint64 size) const;
 
 		port_id fReceivePort;
 
