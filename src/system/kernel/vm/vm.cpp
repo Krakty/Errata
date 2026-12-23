@@ -3673,6 +3673,7 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 
 	bool changePageProtection = true;
 	bool changeTopCachePagesOnly = false;
+	bool keepLowerCachePagesReadOnly = false;
 
 	if (isWritable && !becomesWritable) {
 		// writable -> !writable
@@ -3726,6 +3727,17 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 				changeTopCachePagesOnly = true;
 			}
 		}
+	} else if (isWritable && becomesWritable) {
+		// writable -> writable (other bits change)
+
+		if (cache->source != NULL) {
+			// The area may map pages of lower caches. Those are mapped
+			// read-only, so that a write faults and gets the area's cache a
+			// copy, and they have to stay read-only: a writable mapping
+			// would let the area change the lower cache's pages, which are
+			// a file's or another team's.
+			keepLowerCachePagesReadOnly = true;
+		}
 	} else {
 		// we don't have anything special to do in all other cases
 	}
@@ -3736,7 +3748,27 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 			VMTranslationMap* map = area->address_space->TranslationMap();
 			map->Lock();
 
-			if (changeTopCachePagesOnly) {
+			if (keepLowerCachePagesReadOnly) {
+				// Give all pages the new protection without write access,
+				// then the pages of the area's own cache write access. The
+				// cache and the map are locked, so no write can fault in
+				// between.
+				map->ProtectArea(area,
+					newProtection & ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA));
+
+				const page_num_t firstPageOffset
+					= area->cache_offset / B_PAGE_SIZE;
+				const page_num_t endPageOffset
+					= firstPageOffset + area->Size() / B_PAGE_SIZE;
+				for (VMCachePagesTree::Iterator it = cache->pages.GetIterator();
+						vm_page* page = it.Next();) {
+					if (page->cache_offset >= firstPageOffset
+						&& page->cache_offset < endPageOffset) {
+						map->ProtectPage(area, virtual_page_address(area, page),
+							newProtection);
+					}
+				}
+			} else if (changeTopCachePagesOnly) {
 				page_num_t firstPageOffset = area->cache_offset / B_PAGE_SIZE;
 				page_num_t lastPageOffset
 					= firstPageOffset + area->Size() / B_PAGE_SIZE;
