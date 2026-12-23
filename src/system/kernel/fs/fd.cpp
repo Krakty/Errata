@@ -981,8 +981,15 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 	}
 
 	if (movePosition) {
-		descriptor->pos = write && (descriptor->open_mode & O_APPEND) != 0
-			? descriptor->ops->fd_seek(descriptor.Get(), 0, SEEK_END) : pos;
+		if (write && (descriptor->open_mode & O_APPEND) != 0) {
+			// Nothing written, nothing appended: the position stays where
+			// it is, as it does for a write() of no bytes.
+			if (bytesTransferred > 0) {
+				descriptor->pos = descriptor->ops->fd_seek(descriptor.Get(), 0,
+					SEEK_END);
+			}
+		} else
+			descriptor->pos = pos;
 	}
 
 	return bytesTransferred;

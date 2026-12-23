@@ -93,6 +93,7 @@ test_file(const char* path)
 		FILE_SIZE + 3000 };
 	struct iovec vecs[5];
 	ssize_t bytes;
+	off_t position;
 	int fd;
 	int i;
 
@@ -146,6 +147,18 @@ test_file(const char* path)
 		bytes = writev(fd, vecs, 5);
 		check(bytes == 0, "append", "writev() returns 0", (long)bytes);
 		check_file(fd, "append", FILE_SIZE);
+
+		/* nothing is appended, so the position does not move to the end */
+		position = lseek(fd, START, SEEK_SET);
+		bytes = writev(fd, vecs, 5);
+		position = lseek(fd, 0, SEEK_CUR);
+		check(bytes == 0 && position == START, "append",
+			"writev() of no bytes leaves the position", (long)position);
+		lseek(fd, START, SEEK_SET);
+		bytes = write(fd, sBuffer, 0);
+		position = lseek(fd, 0, SEEK_CUR);
+		check(bytes == 0 && position == START, "append",
+			"write() of no bytes leaves the position", (long)position);
 		vecs[4].iov_len = 5;
 		errno = 0;
 		bytes = writev(fd, vecs, 5);
