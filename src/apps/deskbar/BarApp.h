@@ -163,6 +163,7 @@ public:
 			int32					TeamIconSize();
 
 			BBitmap*				FetchTeamIcon(team_id team, int32 size);
+			void					PlaceBarLater();
 			BBitmap*				FetchWindowIcon(bool local = true,
 										bool minimized = false);
 
@@ -201,7 +202,8 @@ private:
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
 			int32					fIconRefreshTries;
-				// guarded by sSubscriberLock
+			bool					fPlaceBarLater;
+				// both guarded by sSubscriberLock
 			bool					fWatchingRoster;
 			int32					fWatchRosterTries;
 

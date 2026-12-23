@@ -57,6 +57,7 @@ All rights reserved.
 #include <Mime.h>
 #include <Path.h>
 #include <Roster.h>
+#include <Screen.h>
 
 #include <DeskbarPrivate.h>
 #include <RegistrarDefs.h>
@@ -116,6 +117,7 @@ TBarApp::TBarApp()
 	fClockSettingsFile(NULL),
 	fPreferencesWindow(NULL),
 	fIconRefreshTries(0),
+	fPlaceBarLater(false),
 	fWatchingRoster(false),
 	fWatchRosterTries(0)
 {
@@ -1264,6 +1266,22 @@ TBarApp::_CreateTeamIcon(BarTeamInfo* barInfo, int32 size)
 }
 
 
+/*!	The bar could not be sized and placed, because there is no screen to
+	place it on (no app_server): has that done when there is one again,
+	together with the team icons that could not be created.
+*/
+void
+TBarApp::PlaceBarLater()
+{
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked())
+		return;
+
+	fPlaceBarLater = true;
+	_RefreshTeamIconsLater();
+}
+
+
 /*!	Has the team icons that could not be created tried again in a while.
 	The caller holds sSubscriberLock.
 */
@@ -1323,23 +1341,38 @@ TBarApp::_RefreshTeamIcons()
 		}
 	}
 
+	// the bar is placed once there is a screen again
+	bool place = false;
+	if (fPlaceBarLater) {
+		BRect screenFrame = BScreen(fBarWindow).Frame();
+		if (screenFrame.IsValid() && screenFrame.Width() >= 1)
+			place = true;
+		else
+			missing = true;
+	}
+
 	fIconRefreshTries = missing ? fIconRefreshTries - 1 : 0;
 	if (fIconRefreshTries > 0) {
 		BMessage message(kRefreshTeamIcons);
 		BMessageRunner::StartSending(be_app_messenger, &message,
 			kIconRefreshInterval, 1);
-	}
+	} else
+		fPlaceBarLater = false;
 
 	autolock.Unlock();
 		// the application bar subscribes again, with its window locked
 
-	if (!replaced)
+	if (replaced)
+		fSwitcherMessenger.SendMessage(kRefreshTeamIcons);
+
+	if (!replaced && !place)
 		return;
 
-	fSwitcherMessenger.SendMessage(kRefreshTeamIcons);
-
-	if (!fBarView->MiniState() && fBarWindow->Lock()) {
-		fBarView->PlaceApplicationBar();
+	if (fBarWindow->Lock()) {
+		if (place)
+			fBarView->UpdatePlacement();
+		else if (!fBarView->MiniState())
+			fBarView->PlaceApplicationBar();
 		fBarWindow->Unlock();
 	}
 }
