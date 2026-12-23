@@ -43,6 +43,11 @@ static const int32 kMessagingAreaSize = B_PAGE_SIZE * 4;
 // in this many areas: nobody empties them in the meantime.
 static const int32 kMaxAreasWithoutServer = 256;
 
+// A server that runs empties the areas far faster than the kernel fills
+// them. One that is stopped, or hangs, does not: the areas are locked
+// memory, so there is a limit for it as well, 16 MiB of commands.
+static const int32 kMaxAreasWithServer = 1024;
+
 
 // #pragma mark - MessagingArea
 
@@ -765,12 +770,14 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 			area->InitHeader();
 			PRINT(("MessagingService::_AllocateCommand(): Not enough space "
 				"left in current area. Recycling discarded one: %p\n", area));
-		} else if (fAreaCount >= kMaxAreasWithoutServer && !_HasServer()) {
+		} else if (fAreaCount >= kMaxAreasWithoutServer
+			&& (fAreaCount >= kMaxAreasWithServer || !_HasServer())) {
 			// Nobody fetches the commands: don't queue without limit.
-			if (fDroppedCommands++ == 0) {
-				dprintf("messaging service: no server, and %" B_PRId32
-					" areas of commands are queued for the next one: "
-					"dropping further commands\n", fAreaCount);
+			if ((fDroppedCommands++ % 100000) == 0) {
+				dprintf("messaging service: %s, and %" B_PRId32 " areas of "
+					"commands are queued: dropping further commands\n",
+					_HasServer() ? "the server does not fetch them"
+						: "no server", fAreaCount);
 			}
 			fLastArea->Unlock();
 			return B_NO_MEMORY;
