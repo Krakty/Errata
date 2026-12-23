@@ -87,7 +87,8 @@ public:
 			::RestartBackoff&	RestartBackoff()
 									{ return fRestartBackoff; }
 
-			const PortMap&		Ports() const;
+			void				GetPorts(PortMap& ports) const;
+			bool				HasPort(port_id port) const;
 			port_id				Port(const char* name = NULL) const;
 
 			port_id				DefaultPort() const;
@@ -122,6 +123,7 @@ protected:
 
 private:
 			Job&				operator=(const Job& other);
+			void				_AddPort(BMessage& data);
 			void				_DeletePorts();
 			status_t			_AddRequirement(BJob* dependency);
 			void				_AddStringList(std::vector<const char*>& array,
@@ -148,6 +150,10 @@ private:
 			bool				fCreateDefaultPort;
 			bool				fLaunching;
 			PortMap				fPortMap;
+			mutable mutex		fPortsLock;
+				// for fPortMap, and for fDefaultPort where it is written:
+				// the thread that launches the job creates the ports,
+				// while the looper looks at them
 			status_t			fInitStatus;
 			team_id				fTeam;
 			bigtime_t			fLastLaunchTime;

@@ -40,6 +40,7 @@ Job::Job(const char* name)
 	fTeamListener(NULL)
 {
 	mutex_init(&fLaunchStatusLock, "launch status lock");
+	mutex_init(&fPortsLock, "job ports lock");
 }
 
 
@@ -61,6 +62,7 @@ Job::Job(const Job& other)
 	fPendingLaunchDataReplies(0)
 {
 	mutex_init(&fLaunchStatusLock, "launch status lock");
+	mutex_init(&fPortsLock, "job ports lock");
 
 	fCondition = other.fCondition;
 	// TODO: copy events
@@ -74,11 +76,7 @@ Job::Job(const Job& other)
 	for (int32 i = 0; i < other.Requirements().CountStrings(); i++)
 		AddRequirement(other.Requirements().StringAt(i));
 
-	PortMap::const_iterator constIterator = other.Ports().begin();
-	for (; constIterator != other.Ports().end(); constIterator++) {
-		fPortMap.insert(
-			std::make_pair(constIterator->first, constIterator->second));
-	}
+	other.GetPorts(fPortMap);
 
 	PortMap::iterator iterator = fPortMap.begin();
 	for (; iterator != fPortMap.end(); iterator++)
@@ -151,8 +149,8 @@ Job::SetCreateDefaultPort(bool createPort)
 void
 Job::AddPort(BMessage& data)
 {
-	const char* name = data.GetString("name");
-	fPortMap.insert(std::pair<BString, BMessage>(BString(name), data));
+	MutexLocker locker(fPortsLock);
+	_AddPort(data);
 }
 
 
@@ -320,16 +318,46 @@ Job::LastLaunchTime() const
 }
 
 
-const PortMap&
-Job::Ports() const
+/*!	Copies the descriptions of the ports to \a ports: the map itself
+	changes when the job is launched, in another thread.
+*/
+void
+Job::GetPorts(PortMap& ports) const
 {
-	return fPortMap;
+	MutexLocker locker(fPortsLock);
+	ports = fPortMap;
+}
+
+
+/*!	Whether \a port is one of this job: its default port, or one of those
+	the launch_daemon has created for it.
+*/
+bool
+Job::HasPort(port_id port) const
+{
+	if (port < 0)
+		return false;
+
+	MutexLocker locker(fPortsLock);
+
+	if (fDefaultPort == port)
+		return true;
+
+	for (PortMap::const_iterator iterator = fPortMap.begin();
+			iterator != fPortMap.end(); iterator++) {
+		if (iterator->second.GetInt32("port", -1) == port)
+			return true;
+	}
+
+	return false;
 }
 
 
 port_id
 Job::Port(const char* name) const
 {
+	MutexLocker locker(fPortsLock);
+
 	PortMap::const_iterator found = fPortMap.find(name);
 	if (found != fPortMap.end())
 		return found->second.GetInt32("port", -1);
@@ -348,6 +376,8 @@ Job::DefaultPort() const
 void
 Job::SetDefaultPort(port_id port)
 {
+	MutexLocker locker(fPortsLock);
+
 	fDefaultPort = port;
 
 	PortMap::iterator iterator = fPortMap.begin();
@@ -441,7 +471,10 @@ void
 Job::TeamDeleted()
 {
 	fTeam = -1;
+
+	MutexLocker portsLocker(fPortsLock);
 	fDefaultPort = -1;
+	portsLocker.Unlock();
 
 	if (IsService())
 		SetState(B_JOB_STATE_WAITING_TO_RUN);
@@ -551,10 +584,20 @@ Job::Execute()
 
 
 void
+Job::_AddPort(BMessage& data)
+{
+	const char* name = data.GetString("name");
+	fPortMap.insert(std::pair<BString, BMessage>(BString(name), data));
+}
+
+
+void
 Job::_DeletePorts()
 {
-	PortMap::const_iterator iterator = Ports().begin();
-	for (; iterator != Ports().end(); iterator++) {
+	MutexLocker locker(fPortsLock);
+
+	PortMap::const_iterator iterator = fPortMap.begin();
+	for (; iterator != fPortMap.end(); iterator++) {
 		port_id port = iterator->second.GetInt32("port", -1);
 		if (port >= 0)
 			delete_port(port);
@@ -617,6 +660,8 @@ Job::_SendLaunchDataReply(BMessage* message)
 	if (reply.what == B_OK) {
 		reply.AddInt32("team", fTeam);
 
+		MutexLocker locker(fPortsLock);
+
 		PortMap::const_iterator iterator = fPortMap.begin();
 		for (; iterator != fPortMap.end(); iterator++) {
 			BString name;
@@ -653,6 +698,8 @@ status_t
 Job::_CreateAndTransferPorts()
 {
 	// TODO: prefix system ports with "system:"
+
+	MutexLocker locker(fPortsLock);
 
 	bool defaultPort = false;
 
@@ -703,7 +750,7 @@ Job::_CreateAndTransferPorts()
 			port = fDefaultPort;
 
 		data.SetInt32("port", port);
-		AddPort(data);
+		_AddPort(data);
 	}
 
 	return B_OK;

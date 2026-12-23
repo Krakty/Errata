@@ -1148,15 +1148,8 @@ LaunchDaemon::_IsAnsweredToUs(BMessage* message)
 
 	for (JobMap::const_iterator iterator = fJobs.begin();
 			iterator != fJobs.end(); iterator++) {
-		Job* job = iterator->second;
-		if (job->DefaultPort() == replyPort)
+		if (iterator->second->HasPort(replyPort))
 			return true;
-
-		for (PortMap::const_iterator portIterator = job->Ports().begin();
-				portIterator != job->Ports().end(); portIterator++) {
-			if (portIterator->second.GetInt32("port", -1) == replyPort)
-				return true;
-		}
 	}
 
 	return false;
@@ -2724,8 +2717,10 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		for (int32 i = 0; i < job->Requirements().CountStrings(); i++)
 			info.AddString("requires", job->Requirements().StringAt(i));
 
-		PortMap::const_iterator iterator = job->Ports().begin();
-		for (; iterator != job->Ports().end(); iterator++)
+		PortMap ports;
+		job->GetPorts(ports);
+		PortMap::const_iterator iterator = ports.begin();
+		for (; iterator != ports.end(); iterator++)
 			info.AddMessage("port", &iterator->second);
 	}
 	message->SendReply(&info);
