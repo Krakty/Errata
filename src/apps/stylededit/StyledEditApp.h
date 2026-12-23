@@ -33,6 +33,7 @@ public:
 	virtual void				ArgvReceived(int32 argc, char** argv);
 	virtual void				RefsReceived(BMessage* message);
 	virtual void				ReadyToRun();
+	virtual bool				QuitRequested();
 
 			int32				NumberOfWindows();
 			void				OpenDocument();

@@ -9,3 +9,11 @@ SimpleTest StyledEditSymlinkSaveTest :
 
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+UsePrivateHeaders app interface ;
+
+SimpleTest StyledEditQuitRequestTool :
+	QuitRequestTool.cpp
+
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
