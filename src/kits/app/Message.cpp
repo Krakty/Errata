@@ -199,6 +199,12 @@ BMessage::operator=(const BMessage& other)
 
 	_Clear();
 
+	// A copy of a message that came through a port still came from whoever
+	// sent that.
+	fReserved[0] = other.fReserved[0];
+	fReserved[1] = other.fReserved[1];
+	fReserved[2] = other.fReserved[2];
+
 	fHeader = (message_header*)malloc(sizeof(message_header));
 	if (fHeader == NULL)
 		return *this;
@@ -364,6 +370,9 @@ BMessage::_InitCommon(bool initHeader)
 
 	fArchivingPointer = NULL;
 
+	fReserved[0] = 0;
+		// no port sender, see BMessage::Private::SetPortSender()
+
 	if (initHeader)
 		return _InitHeader();
 
@@ -431,6 +440,8 @@ BMessage::_Clear()
 
 	delete fOriginal;
 	fOriginal = NULL;
+
+	fReserved[0] = 0;
 
 	return B_OK;
 }

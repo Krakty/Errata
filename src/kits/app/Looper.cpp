@@ -1096,22 +1096,37 @@ void*
 BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 {
 	ssize_t bufferSize;
-	return _ReadRawFromPort(msgCode, &bufferSize, timeout);
+	team_id senderTeam;
+	uid_t sender;
+	return _ReadRawFromPort(msgCode, &bufferSize, timeout, &senderTeam,
+		&sender);
 }
 
 
+/*!	Reads the next message from the port.
+	\param _senderTeam Set to the team that wrote the message, as the kernel
+		reports it, or to -1 if that is not known for certain.
+	\param _sender Set to the effective user of that team, or to -1.
+*/
 void*
 BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
-	bigtime_t timeout)
+	bigtime_t timeout, team_id* _senderTeam, uid_t* _sender)
 {
 	PRINT(("BLooper::ReadRawFromPort()\n"));
 	*_bufferSize = 0;
+	*_senderTeam = -1;
+	*_sender = (uid_t)-1;
 	uint8* buffer = NULL;
 	ssize_t bufferSize;
 
+	// (port_buffer_size_etc() is this without the sender)
+	port_message_info info;
 	do {
-		bufferSize = port_buffer_size_etc(fMsgPort, B_RELATIVE_TIMEOUT, timeout);
+		bufferSize = get_port_message_info_etc(fMsgPort, &info,
+			B_RELATIVE_TIMEOUT, timeout);
 	} while (bufferSize == B_INTERRUPTED);
+	if (bufferSize == B_OK)
+		bufferSize = info.size;
 
 	if (bufferSize < B_OK) {
 		PRINT(("BLooper::ReadRawFromPort(): failed: %ld\n", bufferSize));
@@ -1136,6 +1151,15 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	PRINT(("BLooper::ReadRawFromPort() read: %.4s, %p (%d bytes)\n",
 		(char*)msgCode, buffer, bufferSize));
 
+	// The sender was that of the first message in the port. Any team can
+	// read from a port: had one taken that message since, we have read the
+	// next one, which then is from somebody we don't know. Its size tells
+	// that, unless it is the same.
+	if ((size_t)bufferSize == info.size) {
+		*_senderTeam = info.sender_team;
+		*_sender = info.sender;
+	}
+
 	*_bufferSize = bufferSize;
 	return buffer;
 }
@@ -1149,7 +1173,10 @@ BLooper::ReadMessageFromPort(bigtime_t timeout)
 	BMessage* message = NULL;
 
 	ssize_t bufferSize;
-	void* buffer = _ReadRawFromPort(&msgCode, &bufferSize, timeout);
+	team_id senderTeam;
+	uid_t sender;
+	void* buffer = _ReadRawFromPort(&msgCode, &bufferSize, timeout,
+		&senderTeam, &sender);
 	if (buffer == NULL)
 		return NULL;
 
@@ -1162,6 +1189,10 @@ BLooper::ReadMessageFromPort(bigtime_t timeout)
 	if (sRawMessageSlot >= 0)
 		tls_set(sRawMessageSlot, NULL);
 	free(buffer);
+
+	// Who sent it is what the kernel says, not what the message says.
+	if (message != NULL)
+		BMessage::Private(message).SetPortSender(senderTeam, sender);
 
 	PRINT(("BLooper::ReadMessageFromPort() done: %p\n", message));
 	return message;
