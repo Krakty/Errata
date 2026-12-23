@@ -915,10 +915,15 @@ session_request_thread(void* data)
 void
 LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
 {
+	// (the message may be gone when it has been handled: a request for
+	// launch data is deleted when it has been answered)
+	const bool registrarRestarted
+		= message->what == B_REG_REGISTRAR_RESTARTED && handler == this;
+
 	BServer::DispatchMessage(message, handler);
 
 	// (BApplication handles this message itself)
-	if (message->what == B_REG_REGISTRAR_RESTARTED && handler == this)
+	if (registrarRestarted)
 		_CheckTeams();
 }
 
