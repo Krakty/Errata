@@ -41,11 +41,8 @@ operator==(const display_mode &lhs, const display_mode &rhs)
 static bool
 is_mode_supported(display_mode* mode)
 {
-	return mode->virtual_width <= VIRTIO_GPU_MAX_MODE_EDGE
-		&& mode->virtual_height <= VIRTIO_GPU_MAX_MODE_EDGE
-		&& (uint64)mode->virtual_width * mode->virtual_height
-			<= (uint64)gInfo->shared_info->max_width
-				* gInfo->shared_info->max_height;
+	return virtio_gpu_size_fits(mode->virtual_width, mode->virtual_height,
+		gInfo->shared_info->max_width, gInfo->shared_info->max_height);
 }
 
 

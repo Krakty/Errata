@@ -572,10 +572,8 @@ virtio_gpu_get_display_info(virtio_gpu_driver_info* info,
 static bool
 virtio_gpu_fits(virtio_gpu_driver_info* info, uint32 width, uint32 height)
 {
-	return width <= VIRTIO_GPU_MAX_MODE_EDGE
-		&& height <= VIRTIO_GPU_MAX_MODE_EDGE
-		&& (uint64)width * height
-			<= (uint64)info->framebufferWidth * info->framebufferHeight;
+	return virtio_gpu_size_fits(width, height, info->framebufferWidth,
+		info->framebufferHeight);
 }
 
 
@@ -610,10 +608,8 @@ virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 					width, height, layout.width, layout.height);
 				continue;
 			}
-			while (!virtio_gpu_fits(info, width, height)) {
-				width = (uint32)((uint64)width * 7 / 8) & ~7;
-				height = (uint32)((uint64)height * 7 / 8);
-			}
+			virtio_gpu_shrink_to_fit(width, height, info->framebufferWidth,
+				info->framebufferHeight);
 			ERROR("output %" B_PRIu32 " wants %" B_PRIu32 " x %" B_PRIu32
 				", shown as %" B_PRIu32 " x %" B_PRIu32 "\n", i, rect.width,
 				rect.height, width, height);
@@ -2329,8 +2325,8 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		MutexLocker commandLocker(&info->commandLock);
 
 		// so we can fit every mode with as many pixels or fewer
-		info->framebufferWidth = 3840;
-		info->framebufferHeight = 2160;
+		info->framebufferWidth = VIRTIO_GPU_PAGE_WIDTH;
+		info->framebufferHeight = VIRTIO_GPU_PAGE_HEIGHT;
 		info->sharedInfo->max_width = info->framebufferWidth;
 		info->sharedInfo->max_height = info->framebufferHeight;
 

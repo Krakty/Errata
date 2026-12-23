@@ -155,6 +155,7 @@ std::vector<uint8> vdagent_encode_message(uint32 type, const void* data,
 	size_t size);
 void vdagent_fill_display_mode(display_mode& mode, uint32 width,
 	uint32 height);
+void vdagent_fit_screen_size(uint32& width, uint32& height);
 int32 vdagent_best_fitting_mode(const display_mode* modes, uint32 count,
 	uint32 width, uint32 height, color_space space);
 int vdagent_run_tests();
