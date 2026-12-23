@@ -2,6 +2,9 @@ SubDir HAIKU_TOP src tests system kernel vm ;
 
 UsePrivateKernelHeaders ;
 
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest cow_bug113_test : cow_bug113_test.cpp ;
 
 SimpleTest page_fault_cache_merge_test : page_fault_cache_merge_test.cpp ;
@@ -30,3 +33,5 @@ SimpleTest fork-mprotect-cow : fork-mprotect-cow.c hugetlbfs-testutils.c ;
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
+	}
+}
