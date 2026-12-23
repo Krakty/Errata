@@ -207,7 +207,6 @@ private:
 			bool					fPlaceBarLater;
 				// all three guarded by sSubscriberLock
 			bool					fWatchingRoster;
-			int32					fWatchRosterTries;
 
 	static	BLocker					sSubscriberLock;
 	static	BList					sBarTeamInfoList;

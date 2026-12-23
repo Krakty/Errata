@@ -54,7 +54,6 @@ All rights reserved.
 #include <IconUtils.h>
 #include <Locale.h>
 #include <Message.h>
-#include <MessageRunner.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <Path.h>
@@ -89,9 +88,9 @@ BList TBarApp::sSubscribers;
 // registrar one after the other.
 static const bigtime_t kTeamSyncDelays[] = { 1000000, 5000000, 20000000 };
 
-// watching the roster is tried again if the registrar was not there
+// watching the roster is tried again, until it works, if the registrar was
+// not there
 static const bigtime_t kWatchRosterInterval = 2000000;
-static const int32 kWatchRosterTries = 60;
 
 // team icons that could not be created (no app_server) are tried again
 static const bigtime_t kIconRefreshInterval = 2000000;
@@ -171,8 +170,7 @@ TBarApp::TBarApp()
 	fIconRefreshTries(0),
 	fIconRefreshPending(false),
 	fPlaceBarLater(false),
-	fWatchingRoster(false),
-	fWatchRosterTries(0)
+	fWatchingRoster(false)
 {
 	InitSettings();
 	InitIconPreloader();
@@ -184,9 +182,7 @@ TBarApp::TBarApp()
 	if (!fWatchingRoster) {
 		// The registrar is not there (it is being restarted): without this
 		// no team that starts or quits would ever be noticed. Try again.
-		fWatchRosterTries = kWatchRosterTries;
-		BMessage message(kSyncTeams);
-		BMessageRunner::StartSending(this, &message, kWatchRosterInterval, 1);
+		post_later(kSyncTeams, kWatchRosterInterval);
 	}
 
 	gLocalizedNamePreferred
@@ -723,11 +719,8 @@ TBarApp::MessageReceived(BMessage* message)
 		case kSyncTeams:
 			if (!fWatchingRoster) {
 				fWatchingRoster = be_roster->StartWatching(this) == B_OK;
-				if (!fWatchingRoster && --fWatchRosterTries > 0) {
-					BMessage again(kSyncTeams);
-					BMessageRunner::StartSending(this, &again,
-						kWatchRosterInterval, 1);
-				}
+				if (!fWatchingRoster)
+					post_later(kSyncTeams, kWatchRosterInterval);
 			}
 			_SyncTeamsWithRoster();
 			break;
@@ -1005,9 +998,8 @@ TBarApp::DispatchMessage(BMessage* message, BHandler* handler)
 	BServer::DispatchMessage(message, handler);
 
 	if (registrarRestarted) {
-		BMessage sync(kSyncTeams);
 		for (size_t i = 0; i < B_COUNT_OF(kTeamSyncDelays); i++)
-			BMessageRunner::StartSending(this, &sync, kTeamSyncDelays[i], 1);
+			post_later(kSyncTeams, kTeamSyncDelays[i]);
 	}
 
 	if (appServerStarted) {
