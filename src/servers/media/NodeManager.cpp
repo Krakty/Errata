@@ -1143,6 +1143,14 @@ NodeManager::SetNodeTimeSource(media_node_id node,
 }
 
 
+//!	The media_addon_server has ended: the default nodes were all its own.
+void
+NodeManager::AddOnServerQuit()
+{
+	fDefaultManager->AddOnServerQuit();
+}
+
+
 void
 NodeManager::CleanupTeam(team_id team)
 {

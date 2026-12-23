@@ -8,3 +8,6 @@ SimpleTest media_addon_hotplug_test : media_addon_hotplug_test.cpp
 	: media be ;
 
 Depends media_addon_hotplug_test : hotplug_test_addon ;
+
+SimpleTest MediaAddOnServerRestartTest : MediaAddOnServerRestartTest.cpp
+	: media be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;

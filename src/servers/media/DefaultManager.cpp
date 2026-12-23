@@ -1322,3 +1322,41 @@ void
 DefaultManager::CleanupTeam(team_id team)
 {
 }
+
+
+/*!	The media_addon_server has ended, and with it the nodes of all add-ons:
+	every default node but those of applications. Forgets them all, so that
+	the rescan that the next media_addon_server asks for finds its nodes,
+	connects the mixer to the audio output again, and lets that
+	media_addon_server set the system time source. The saved defaults are
+	kept: the same devices become the defaults again.
+*/
+void
+DefaultManager::AddOnServerQuit()
+{
+	BAutolock locker(fRescanLock);
+
+	fMixerConnected = false;
+	fPhysicalVideoOut = -1;
+	fPhysicalVideoIn = -1;
+	fPhysicalAudioOut = -1;
+	fPhysicalAudioIn = -1;
+	fSystemTimeSource = -1;
+	fTimeSource = -1;
+	fAudioMixer = -1;
+	fMixerToPhysicalAudioOut.node = media_node::null;
+	fPhysicalAudioOutFromMixer.node = media_node::null;
+
+	for (int32 i = 0; i < 4; i++)
+		fUsingFallback[i] = false;
+	fAbsentCount = 0;
+	fPendingPresenceCount = 0;
+	fAudioOutAwayFrom = -1;
+	fAudioOutAwayWasFallback = false;
+	fAudioInAwayFrom = -1;
+	fAudioInAwayWasFallback = false;
+	fAudioOutPluggedIn = -1;
+	fAudioOutBefore = -1;
+	fAudioOutBeforeWasFallback = false;
+	fAudioOutDeclined = -1;
+}
