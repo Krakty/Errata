@@ -1005,7 +1005,7 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 				launchJob = false;
 			}
 		}
-	} else if (!job->IsLaunched()) {
+	} else if (!job->IsLaunching() && !job->IsLaunched()) {
 		// A job that is not a service is not launched on demand. Whoever
 		// asks for its data would wait until it is launched some day,
 		// which may be never: its conditions may not be met, or it has
