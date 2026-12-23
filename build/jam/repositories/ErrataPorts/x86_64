@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+# The x86_64 packages Errata builds itself from ErrataPorts, for hardware
+# video decoding (Vulkan Video through Venus) in the image:
+# - ffmpeg8 with FFmpeg's Vulkan hwaccel (--enable-vulkan). HaikuPorts' and
+#   RenkuPorts' ffmpeg8 are built without it.
+# - mesa_venus, Mesa's Venus driver with Vulkan Video decode. No other
+#   repository has Mesa 26 or this driver.
+#
+# haikuporter makes every library a package links against a requirement for
+# at least the version the builder had, and ErrataPorts' builders run current
+# HaikuPorts packages, which are newer than the build-packages the
+# HaikuPorts definition pins. The libraries below are HaikuPorts' own
+# current builds of the ones ffmpeg8 and mesa_venus need newer than that (or,
+# for libvpx, with the other soname); the ErrataPorts server mirrors them.
+# The dependency solver of the image build takes them where a package asks
+# for them. The build features keep using the HaikuPorts definition's
+# versions, which come first.
+# A package that needs libstdc++.so cannot come from here: gcc_syslibs would
+# have to be newer too, and the image's own gcc packages require theirs
+# exactly. mesa_venus is linked without it for that reason.
+#
+# Each package is pinned by its SHA-256 in x86_64.sha256.
+#
+# These packages have no public server yet, so the repository is declared
+# only when HAIKU_ERRATA_PORTS_URL names one (in the environment or with
+# "jam -sHAIKU_ERRATA_PORTS_URL=..."; UserBuildConfig is read too late). Jam
+# fetches <url>/packages/<file> for each package below and builds the
+# repository's index from them. Without the variable the image is built as
+# before: the ffmpeg plugin against ffmpeg6, decoding in software.
+# The variable can be switched in a build directory: the ffmpeg plugin's
+# Jamfile rebuilds the plugin when its FFmpeg package changes.
+if $(HAIKU_ERRATA_PORTS_URL) {
+	RemotePackageRepository ErrataPorts
+		: x86_64
+		: $(HAIKU_ERRATA_PORTS_URL)
+		:
+		# architecture "any" packages
+		:
+		# repository architecture packages
+		ffmpeg8-8.1.3-4
+		ffmpeg8_avdevice-8.1.3-4
+		ffmpeg8_devel-8.1.3-4
+		mesa_venus-26.3.1-20
+		# newer libraries for them, from HaikuPorts
+		expat-2.11.0-1
+		libiconv-1.19.1-1
+		libvpx1.15-1.15.2-1
+		openjpeg-2.5.4-1
+		xz_utils-5.8.5-1
+		:
+		# source packages
+		:
+		# debuginfo packages
+		:
+		# URL layout
+		plain
+		;
+
+	# Build the ffmpeg plugin against this FFmpeg, and put it in the image
+	# (BuildFeatures, Jamfile).
+	HAIKU_PREFERRED_FFMPEG_PACKAGE = ffmpeg8 ;
+
+	# The profiles name xz_utils for the image, and a package named there is
+	# the first version of its family: let that be the newer one, which
+	# ffmpeg8 needs (liblzma).
+	local family = [ PackageFamily xz_utils ] ;
+	local versions = [ on $(family) return $(HAIKU_PACKAGE_VERSIONS) ] ;
+	if $(versions[2]) {
+		HAIKU_PACKAGE_VERSIONS on $(family) = $(versions[2]) $(versions[1]) ;
+	}
+}

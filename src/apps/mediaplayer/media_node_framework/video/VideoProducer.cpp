@@ -498,6 +498,45 @@ VideoProducer::Disconnect(const media_source& source,
 }
 
 
+/*!	Produces the frame at \a playlistFrame and the two after it into the
+	buffers of the connection and throws them away, before the node is
+	started. The first frames cost far more than the ones that follow: the
+	decoder sets itself up with the first frame it really has to decode
+	(its threads, or the hardware decoder's device and session) and every
+	buffer is written for the first time. With the clock already running
+	the frame generator found itself late by that time, dropped the frames
+	it was late for, had to decode them all the same to get to the next one,
+	and so stayed behind for a multiple of the time lost. Spend it here.
+*/
+void
+VideoProducer::DecodeAhead(int64 playlistFrame)
+{
+	BAutolock _(fLock);
+	if (!fConnected || fSupplier == NULL || fUsedBufferGroup == NULL)
+		return;
+
+	const int32 kFrames = 3;
+	BBuffer* buffers[kFrames];
+	size_t size = fConnectedFormat.display.bytes_per_row
+		* fConnectedFormat.display.line_count;
+	int32 count = 0;
+	for (; count < kFrames; count++) {
+		// do not wait: a buffer the consumer still holds is not one of
+		// those that have never been written
+		buffers[count] = fUsedBufferGroup->RequestBuffer(size, 0LL);
+		if (buffers[count] == NULL)
+			break;
+	}
+	for (int32 i = 0; i < count; i++) {
+		bool wasCached = false;
+		fSupplier->FillBuffer(playlistFrame + i, buffers[i]->Data(),
+			fConnectedFormat, true, wasCached);
+	}
+	for (int32 i = 0; i < count; i++)
+		buffers[i]->Recycle();
+}
+
+
 void
 VideoProducer::LateNoticeReceived(const media_source &source,
 		bigtime_t how_much, bigtime_t performanceTime)
@@ -762,11 +801,10 @@ VideoProducer::_FrameGeneratorThread()
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
 						wasCached);
 					if (err == B_TIMED_OUT) {
-						// Don't send the buffer if there was insufficient
-						// time for rendering, this will leave the last
-						// valid frame on screen until we catch up, instead
-						// of going black.
-						wasCached = true;
+						// There was not enough time to get to the frame. The
+						// buffer has the one the decoder got to; send that.
+						// The consumer shows it if the last picture has been
+						// on screen for long, and drops it otherwise.
 						err = B_OK;
 					}
 					// clean the buffer if something went wrong

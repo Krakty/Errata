@@ -449,6 +449,12 @@ AddFilesToHaikuImage system settings network : $(networkSettingsFiles) ;
 # repository config and cache files
 local repository ;
 for repository in $(HAIKU_REPOSITORIES) {
+	if $(repository:G=) = ErrataPorts {
+		# A build-time repository without a public server (see
+		# repositories/ErrataPorts): the installed system gets no
+		# configuration for it.
+		continue ;
+	}
 	local config = [ on $(repository) return $(HAIKU_REPOSITORY_CONFIG_FILE) ] ;
 	local cache = [ on $(repository) return $(HAIKU_REPOSITORY_CACHE_FILE) ] ;
 	if $(HAIKU_UPDATE_ALL_PACKAGES) {

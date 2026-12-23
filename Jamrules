@@ -97,7 +97,7 @@ include [ FDirName $(HAIKU_BUILD_RULES_DIR) DefaultBuildProfiles ] ;
 # Include the repositories for this architecture.
 local repositoriesDirectory
 	= [ FDirName $(HAIKU_BUILD_RULES_DIR) repositories ] ;
-local repositories = HaikuPorts RenkuPorts ;
+local repositories = HaikuPorts RenkuPorts ErrataPorts ;
 if $(HAIKU_BUILD_TYPE) = bootstrap {
 	repositories = HaikuPortsCross ;
 }

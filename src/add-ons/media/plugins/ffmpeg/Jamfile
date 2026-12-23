@@ -32,6 +32,23 @@ local sources =
 #	;
 #}
 
+rule FFmpegPackageStamp stamp
+{
+	# FFmpegPackageStamp <stamp> ;
+	#
+	# <stamp> is an empty file named after the FFmpeg package the plugin is
+	# built against. It is the only one of its kind in its directory, so it
+	# is missing, and gets made anew, whenever the package has changed.
+	MakeLocateArch $(stamp) ;
+	Clean clean : $(stamp) ;
+	FFmpegPackageStamp1 $(stamp) ;
+}
+
+actions FFmpegPackageStamp1
+{
+	$(RM) "$(1:D)"/built-against-* && touch "$(1)"
+}
+
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
@@ -47,6 +64,25 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		UseHeaders [ FDirName $(ffmpegHeaders) libavutil ] ;
 		UseHeaders [ FDirName $(ffmpegHeaders) libswscale ] ;
 		UseHeaders [ FDirName $(ffmpegHeaders) libswresample ] ;
+
+		# Another FFmpeg can have older files than the plugin's objects have:
+		# going back from ErrataPorts' ffmpeg8 to ffmpeg6 left a plugin that
+		# was still linked against FFmpeg 8. So the objects depend on the
+		# package, not only on its headers.
+		local ffmpegPackage
+			= [ Match ".*/([^/]*)/develop/headers" : $(ffmpegHeaders[1]) ] ;
+		local stamp
+			= [ FGristFiles built-against-$(ffmpegPackage:E=external-ffmpeg) ] ;
+		FFmpegPackageStamp $(stamp) ;
+		Depends [ FGristFiles $(sources:S=$(SUFOBJ)) ] : $(stamp) ;
+
+		# VulkanVideo.cpp probes the Vulkan devices for a video decode
+		# queue when it finds <vulkan/vulkan.h>.
+		if [ FIsBuildFeatureEnabled vulkan_headers ] {
+			UseBuildFeatureHeaders vulkan_headers ;
+			Includes [ FGristFiles VulkanVideo.cpp ]
+				: [ BuildFeatureAttribute vulkan_headers : headers ] ;
+		}
 
 		Addon [ MultiArchDefaultGristFiles ffmpeg ] :
 			$(sources)

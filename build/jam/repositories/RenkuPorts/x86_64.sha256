@@ -2,3 +2,5 @@
 # SHA-256 of each package pinned in ./x86_64.
 c1885cb910f405bf6eb39fcdc6239ff608941aad81c1f73aa7fb7593c6604659  noto_emoji_color-2.042-1-any.hpkg
 5c77ee3ed0c78f14a5dd5cbe0951afdf0c3f6bc26f9282b4586208ae21b85fa7  noto_regional-20260201-1-any.hpkg
+25a00972b4efb7f64bb35cd3f24ab17fdd4fa3be329b29f983a5a168a402b860  vulkan_headers-1.4.367-1-any.hpkg
+99cf3507de32353752a2afad5b8a4cc23319eac028c7ee39867baeb7d4233df1  vulkan_loader-1.4.367-1-x86_64.hpkg
