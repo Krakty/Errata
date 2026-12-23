@@ -17,5 +17,7 @@ SimpleTest ramfs_index_duplicates_test :
 ;
 
 SimpleTest ramfs_ioctl_test : ramfs_ioctl_test.c ;
+
+SimpleTest ramfs_size_limit_test : ramfs_size_limit_test.c ;
 	}
 }
