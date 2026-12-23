@@ -63,8 +63,10 @@ public:
 			void				Unlock() { fLock.Unlock(); }
 
 			// Draws what is due right now, for reading back what is on the
-			// screen. No window lock may be held.
-			void				Flush();
+			// screen. No window lock may be held. Returns whether the GPU
+			// drew it: what the screen shows is then in the front buffer
+			// only, where the frame was read back to.
+			bool				Flush();
 
 			// An application has taken over the screen, and this returns when
 			// nothing will touch it anymore. What happens from now on is drawn

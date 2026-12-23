@@ -298,7 +298,7 @@ Compositor::NextFrame()
 }
 
 
-void
+bool
 Compositor::Flush()
 {
 #ifdef HAVE_GPU_COMPOSITOR
@@ -307,7 +307,7 @@ Compositor::Flush()
 		if (fGPU != NULL) {
 			sem_id ready = create_sem(0, "compositor screenshot");
 			if (ready < 0)
-				return;
+				return true;
 			fSnapshots.push_back(ready);
 			_ScheduleFrame();
 			locker.Unlock();
@@ -315,7 +315,7 @@ Compositor::Flush()
 					== B_INTERRUPTED) {
 			}
 			delete_sem(ready);
-			return;
+			return true;
 		}
 	}
 #endif
@@ -323,6 +323,7 @@ Compositor::Flush()
 		_CompositeDamage();
 		fDesktop->UnlockSingleWindow();
 	}
+	return false;
 }
 
 
