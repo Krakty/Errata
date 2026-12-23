@@ -575,8 +575,9 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	PRINT_BYTES(fatLabel, 11);
 
 	// The label is kept in the BPB, unless the volume is too old to have a label field there,
-	// and in the label file of the root directory, if there is one. Get both blocks before
-	// changing either, so that a failure does not leave the volume with two different labels.
+	// in the label file of the root directory, if there is one, and in the backup boot sector
+	// of a FAT32 volume. Get every block before changing any, so that a failure does not leave
+	// the volume with different labels.
 	void* blockCache = bsdVolume->mnt_cache;
 	u_char* buffer;
 	status
@@ -612,11 +613,29 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 				INFORM("wfsstat: root directory position check failed\n");
 				block_cache_set_dirty(blockCache, rootDirSector, false, -1);
 				block_cache_put(blockCache, rootDirSector);
+				label_direntry = NULL;
 				status = B_ERROR;
 			}
 		}
 	} else {
 		// A future enhancement could be to create a label direntry if none exists already.
+	}
+
+	// The backup boot sector is a copy of the boot sector as it was when the volume was
+	// initialized. Tools of other systems expect its label to follow the boot sector's:
+	// fatlabel writes both, and fsck.fat reports a volume on which they differ.
+	u_char* backupBuffer = NULL;
+	daddr_t backupSector = 0;
+	if (status == B_OK && FAT32(fatVolume) != 0 && buffer[ebsOffset] == EXBOOTSIG) {
+		union bootsector* bootSector = reinterpret_cast<union bootsector*>(buffer);
+		struct byte_bpb710* bpb = reinterpret_cast<struct byte_bpb710*>(bootSector->bs710.bsBPB);
+		backupSector = getushort(bpb->bpbBackup);
+		if (backupSector > 0 && backupSector < fatVolume->pm_ResSectors) {
+			status = block_cache_get_writable_etc(blockCache, backupSector, -1,
+				reinterpret_cast<void**>(&backupBuffer));
+			if (status != B_OK)
+				backupBuffer = NULL;
+		}
 	}
 
 	if (status == B_OK) {
@@ -625,13 +644,20 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 		// mounted name, which is the root directory's, this makes the two agree again.
 		if (buffer[ebsOffset] == EXBOOTSIG)
 			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
-		if (label_direntry != NULL) {
+		if (label_direntry != NULL)
 			memcpy(label_direntry->deName, fatLabel, LABEL_LENGTH);
-			block_cache_put(blockCache, rootDirSector);
+		// only if the sector the BPB names does hold a boot sector
+		if (backupBuffer != NULL && backupBuffer[ebsOffset] == EXBOOTSIG
+			&& backupBuffer[0x1fe] == BOOTSIG0 && backupBuffer[0x1ff] == BOOTSIG1) {
+			memcpy(backupBuffer + labelOffset, fatLabel, LABEL_LENGTH);
 		}
 	} else {
 		block_cache_set_dirty(blockCache, 0, false, -1);
 	}
+	if (backupBuffer != NULL)
+		block_cache_put(blockCache, backupSector);
+	if (label_direntry != NULL)
+		block_cache_put(blockCache, rootDirSector);
 	block_cache_put(blockCache, 0);
 
 	if (status == B_OK) {

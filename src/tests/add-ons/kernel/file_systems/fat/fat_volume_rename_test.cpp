@@ -5,9 +5,10 @@
 
 
 /*!	Renaming a FAT volume has to change every copy of the label on disk: the
-	label field of the boot sector and the volume label entry of the root
-	directory. A rename that reports success must leave them equal, also on a
-	volume where they differed before (RenkuOS/Source #977).
+	label field of the boot sector, the volume label entry of the root
+	directory and, on FAT32, the label field of the backup boot sector. A
+	rename that reports success must leave them equal, also on a volume where
+	they differed before (RenkuOS/Source #977).
 
 	Usage: fat_volume_rename_test <device or image>...
 
@@ -51,6 +52,7 @@ struct Volume {
 	const char*	device;
 	int			fatBits;
 	off_t		bootLabelOffset;
+	off_t		backupLabelOffset;
 	off_t		rootDirOffset;
 	size_t		rootDirSize;
 };
@@ -145,8 +147,11 @@ parse_boot_sector(Volume& volume)
 		fatSectors = read32(boot, 36);
 		uint32 rootCluster = read32(boot, 44);
 		off_t dataStart = (off_t)(reservedSectors + fatCount * fatSectors) * bytesPerSector;
+		uint32 backupSector = read16(boot, 50);
 		volume.fatBits = 32;
 		volume.bootLabelOffset = 0x47;
+		if (backupSector > 0 && backupSector < reservedSectors)
+			volume.backupLabelOffset = (off_t)backupSector * bytesPerSector + 0x47;
 		volume.rootDirSize = sectorsPerCluster * bytesPerSector;
 		volume.rootDirOffset = dataStart + (off_t)(rootCluster - 2) * volume.rootDirSize;
 	} else {
@@ -236,7 +241,7 @@ rename_volume(const Volume& volume, const char* name, char* nameBefore)
 }
 
 
-/*!	Checks that the copies of the label on disk are \a expected, which is
+/*!	Checks that all copies of the label on disk are \a expected, which is
 	space padded to 11 characters. \a rootLabelOffset is -1 for a volume that
 	has no label in its root directory.
 */
@@ -251,6 +256,14 @@ check_labels(const Volume& volume, const char* step, off_t rootLabelOffset, cons
 	snprintf(message, sizeof(message), "boot sector label is \"%s\", expected \"%s\"", label,
 		expected);
 	check(isRead && memcmp(label, expected, kLabelLength) == 0, volume, step, message);
+
+	if (volume.backupLabelOffset >= 0) {
+		memset(label, 0, sizeof(label));
+		isRead = read_at(volume, volume.backupLabelOffset, label, kLabelLength);
+		snprintf(message, sizeof(message), "backup boot sector label is \"%s\", expected \"%s\"",
+			label, expected);
+		check(isRead && memcmp(label, expected, kLabelLength) == 0, volume, step, message);
+	}
 
 	if (rootLabelOffset < 0)
 		return;
@@ -269,6 +282,7 @@ test_volume(const char* device)
 	Volume volume;
 	volume.device = device;
 	volume.fatBits = 0;
+	volume.backupLabelOffset = -1;
 	if (!parse_boot_sector(volume)) {
 		check(false, volume, "setup", "a FAT boot sector with an extended boot signature");
 		return;
