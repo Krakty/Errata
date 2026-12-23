@@ -48,7 +48,8 @@ SimpleTest InterfaceAddressFlagsTest : InterfaceAddressFlagsTest.cpp
 
 SimpleTest secure_socket_handshake_timeout_test
 	: secure_socket_handshake_timeout_test.cpp
-	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
+	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ TargetLibstdc++ ] ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 
