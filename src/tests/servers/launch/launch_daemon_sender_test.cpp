@@ -702,6 +702,19 @@ test_events()
 	} else
 		check(false, "%s does not run", kEventOwnerJob);
 
+	// root, the same event by its name, with an owner that is no job: the
+	// event is found by its name, and is still the mount_server's
+	if (job_team(kEventOwnerJob) >= 0) {
+		for (int i = 1; i < 4; i++) {
+			BMessage mount = event_request(kRequests[i],
+				"application/x-vnd.test-sender", "initial_volumes_mounted");
+			status_t status = send_as(0, mount);
+			check(status == B_PERMISSION_DENIED, "root %s the event "
+				"initial_volumes_mounted, naming another owner: %s",
+				kNames[i], denied(status));
+		}
+	}
+
 	// root, an event of its own (nothing replies to a notification that is
 	// accepted)
 	for (int i = 0; i < 4; i++) {

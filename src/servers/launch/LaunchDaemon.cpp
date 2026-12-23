@@ -225,6 +225,8 @@ private:
 									BMessage* message);
 			bool				_MayChangeEvent(BMessage* message,
 									uid_t user);
+			bool				_MayChangeEventOf(BMessage* message,
+									const char* ownerName);
 			void				_Refuse(BMessage* message);
 			void				_NoteRefused(BMessage* message,
 									const char* why);
@@ -1317,13 +1319,31 @@ LaunchDaemon::_MayChangeEvent(BMessage* message, uid_t user)
 	if (senderUser != 0 && (!fUserMode || senderUser != geteuid()))
 		return false;
 
-	if (!fUserMode) {
-		Job* owner = FindJob(get_leaf(message->GetString("owner")));
-		if (owner != NULL && owner->Team() >= 0 && owner->Team() != team)
-			return false;
-	}
+	// (the owner the message names; the owner of the event that is found
+	// by its name is checked where it is found)
+	return _MayChangeEventOf(message, message->GetString("owner"));
+}
 
-	return true;
+
+/*!	Whether the sender of \a message may change an event of \a ownerName
+	as far as that owner goes: in the system launch_daemon the events of
+	one of its jobs that runs are that job's, and the sender has to be
+	its team.
+
+	An event is found by its name alone if that is enough to tell it,
+	whatever owner the request names: so this has to be asked for the
+	owner of the event that was found, too.
+*/
+bool
+LaunchDaemon::_MayChangeEventOf(BMessage* message, const char* ownerName)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user) || fUserMode)
+		return true;
+
+	Job* owner = FindJob(get_leaf(ownerName));
+	return owner == NULL || owner->Team() < 0 || owner->Team() == team;
 }
 
 
@@ -2530,8 +2550,21 @@ LaunchDaemon::_HandleUnregisterLaunchEvent(BMessage* message)
 			// Unregister short and fully qualified event name
 			ownerName = get_leaf(ownerName);
 
+			// The short name may be that of another owner's event (the
+			// first one registered has it): that one is not ours to
+			// remove, and if it is the event of a job that runs, only
+			// that job is to try.
 			BString eventName = name;
-			fEvents.erase(eventName);
+			EventMap::iterator found = fEvents.find(eventName);
+			if (found != fEvents.end()) {
+				if (!_MayChangeEventOf(message,
+						found->second->OwnerName())) {
+					_Refuse(message);
+					return;
+				}
+				if (strcasecmp(found->second->OwnerName(), ownerName) == 0)
+					fEvents.erase(found);
+			}
 
 			eventName.Prepend("/");
 			eventName.Prepend(ownerName);
@@ -2569,6 +2602,12 @@ LaunchDaemon::_HandleNotifyLaunchEvent(BMessage* message)
 
 		ExternalEventSource* event = _FindExternalEventSource(ownerName, name);
 		if (event != NULL) {
+			// (found by its name alone, maybe: it is its owner that
+			// counts, not the one the message names)
+			if (!_MayChangeEventOf(message, event->OwnerName())) {
+				_Refuse(message);
+				return;
+			}
 			fLog.ExternalEventTriggered(name);
 			event->Trigger();
 		}
@@ -2597,8 +2636,13 @@ LaunchDaemon::_HandleResetStickyLaunchEvent(BMessage* message)
 		// TODO: support arguments (as selectors)
 
 		ExternalEventSource* eventSource = _FindExternalEventSource(ownerName, name);
-		if (eventSource != NULL)
+		if (eventSource != NULL) {
+			if (!_MayChangeEventOf(message, eventSource->OwnerName())) {
+				_Refuse(message);
+				return;
+			}
 			eventSource->ResetSticky();
+		}
 	}
 
 	_ForwardEventMessage(user, message);
