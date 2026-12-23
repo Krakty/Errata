@@ -1504,6 +1504,11 @@ BApplication::_InitGUIContext()
 status_t
 BApplication::_ConnectToServer()
 {
+	// There is no app_server team to check while the requests go to the
+	// desktop's port: a write to that port that has to wait must not be
+	// given up because the previous app_server is gone.
+	fServerLink->SetTargetTeam(-1);
+
 	status_t status
 		= create_desktop_connection(fServerLink, "a<app_server", 100);
 	if (status != B_OK)
@@ -1569,11 +1574,23 @@ BApplication::_ReconnectToServer()
 		return;
 	}
 
-	// the sender port belongs to the app_server
 	delete_port(fServerLink->ReceiverPort());
 		// This also wakes up the threads that still wait for a reply of
 		// the previous app_server, which is why it is done before the
 		// connection is locked: they hold that lock while they wait.
+
+	// The sender port is the one of our ServerApp in the previous
+	// app_server, which made us its owner: it is still there, and nobody
+	// reads it anymore. A thread that sends requests without waiting for a
+	// reply blocks in the write once it is full, with the connection
+	// locked, and this thread would wait for that lock forever. Deleting
+	// the port wakes such a thread up. Only if it is ours: a port of the
+	// app_server itself is gone with it.
+	port_info senderInfo;
+	if (get_port_info(fServerLink->SenderPort(), &senderInfo) == B_OK
+		&& senderInfo.team == Team()) {
+		delete_port(fServerLink->SenderPort());
+	}
 
 	// The other threads of the application use this connection as well,
 	// through AppServerLink. Keep them out while it is replaced: a thread

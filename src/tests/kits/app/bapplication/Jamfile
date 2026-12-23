@@ -25,3 +25,8 @@ SimpleTest AppServerReconnectRaceTest
 	: AppServerReconnectRaceTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest AppServerReconnectWriterTest
+	: AppServerReconnectWriterTest.cpp
+	: be [ TargetLibsupc++ ]
+;
