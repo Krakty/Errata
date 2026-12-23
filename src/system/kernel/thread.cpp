@@ -3900,7 +3900,9 @@ _user_resume_thread(thread_id thread)
 	thread's block itself. It calls it again when a library loaded later
 	takes static TLS from the reserve: \a size grows, the bytes added at the
 	start of \a userImage are also copied into the blocks of the existing
-	threads, and the rest of each block is left alone.
+	threads, and the rest of each block is left alone. \a size shrinks when
+	the libraries that got static TLS last were unloaded: what a later call
+	adds again is new to all threads.
 */
 status_t
 _user_set_static_tls(const void* userImage, size_t size, size_t reserve)
@@ -3937,13 +3939,13 @@ _user_set_static_tls(const void* userImage, size_t size, size_t reserve)
 		return B_OK;
 	}
 
-	if (reserve != team->static_tls_reserve || size < team->static_tls_size)
+	if (reserve != team->static_tls_reserve)
 		return B_NOT_ALLOWED;
 
 	size_t oldSize = team->static_tls_size;
 	team->static_tls_image = (addr_t)userImage;
 	team->static_tls_size = size;
-	if (size == oldSize)
+	if (size <= oldSize)
 		return B_OK;
 
 	// Threads created from now on copy the new contents. Give the existing

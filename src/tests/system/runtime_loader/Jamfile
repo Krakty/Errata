@@ -22,6 +22,16 @@ MakeLocate tls_dlopen_threads_module.so
 	: [ on tls_dlopen_threads_test return $(LOCATE) ] ;
 Depends tls_dlopen_threads_test : tls_dlopen_threads_module.so ;
 
+# tls_reload_test: loads and unloads a library with thread-local variables
+# many times, with the general-dynamic and with the initial-exec TLS model.
+# The modules must be next to the program, or their paths given.
+Addon tls_reload_module.so : tls_reload_module.c ;
+Addon tls_reload_ie_module.so : tls_reload_ie_module.c ;
+SimpleTest tls_reload_test : tls_reload_test.c ;
+MakeLocate tls_reload_module.so tls_reload_ie_module.so
+	: [ on tls_reload_test return $(LOCATE) ] ;
+Depends tls_reload_test : tls_reload_module.so tls_reload_ie_module.so ;
+
 # static_tls_debugged_team_test.sh: run on Haiku with a C compiler; starts
 # programs under a team debugger and checks they set up their static TLS.
 
