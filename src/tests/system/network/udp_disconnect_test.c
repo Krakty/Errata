@@ -1,6 +1,8 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Thomas Lindell <tlindell@gmail.com>.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  *
  * A UDP socket disconnected with connect(AF_UNSPEC) can send to any address
  * again, and send() without one fails with EDESTADDRREQ.
@@ -42,8 +44,15 @@ static void
 test(int family, const char* name)
 {
 	struct sockaddr_storage address;
-	memset(&address, 0, sizeof(address));
 	socklen_t length;
+	int receiver, sender;
+	struct sockaddr unspecified;
+	struct sockaddr_storage peer;
+	socklen_t peerLength = sizeof(peer);
+	char buffer[4];
+	ssize_t bytes;
+
+	memset(&address, 0, sizeof(address));
 	if (family == AF_INET) {
 		struct sockaddr_in* in = (struct sockaddr_in*)&address;
 		in->sin_family = AF_INET;
@@ -56,14 +65,14 @@ test(int family, const char* name)
 		length = sizeof(*in6);
 	}
 
-	int receiver = socket(family, SOCK_DGRAM, 0);
+	receiver = socket(family, SOCK_DGRAM, 0);
 	if (bind(receiver, (struct sockaddr*)&address, length) != 0) {
 		check(0, name, "bind the receiver");
 		return;
 	}
 	getsockname(receiver, (struct sockaddr*)&address, &length);
 
-	int sender = socket(family, SOCK_DGRAM, 0);
+	sender = socket(family, SOCK_DGRAM, 0);
 	check(connect(sender, (struct sockaddr*)&address, length) == 0, name,
 		"connect()");
 	errno = 0;
@@ -71,14 +80,11 @@ test(int family, const char* name)
 			&& errno == EISCONN, name,
 		"sendto() with an address on a connected socket fails with EISCONN");
 
-	struct sockaddr unspecified;
 	memset(&unspecified, 0, sizeof(unspecified));
 	unspecified.sa_family = AF_UNSPEC;
 	check(connect(sender, &unspecified, sizeof(unspecified)) == 0, name,
 		"connect(AF_UNSPEC) disconnects");
 
-	struct sockaddr_storage peer;
-	socklen_t peerLength = sizeof(peer);
 	errno = 0;
 	check(getpeername(sender, (struct sockaddr*)&peer, &peerLength) < 0
 			&& errno == ENOTCONN, name,
@@ -86,9 +92,8 @@ test(int family, const char* name)
 
 	check(sendto(sender, "b", 1, 0, (struct sockaddr*)&address, length) == 1,
 		name, "sendto() with an address works after the disconnect");
-	char buffer[4];
 	wait_readable(receiver);
-	ssize_t bytes = recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT);
+	bytes = recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT);
 	if (bytes == 1 && buffer[0] == 'a') {
 		wait_readable(receiver);
 		bytes = recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT);

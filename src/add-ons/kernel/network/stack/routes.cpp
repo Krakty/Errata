@@ -706,6 +706,31 @@ is_multicast_address(const sockaddr* address)
 }
 
 
+/*!	Completes the \a source address of a buffer that is sent from the
+	interface address \a local: what is unspecified in it is taken from
+	\a local, and a multicast address is replaced by it.
+*/
+status_t
+update_source_address(net_domain* domain, sockaddr* source,
+	const sockaddr* local)
+{
+	if (!is_multicast_address(source))
+		return domain->address_module->update_to(source, local);
+
+	// A socket bound to a multicast group (mDNS responders bind to
+	// 224.0.0.251:5353) sends from the outgoing interface's address, as on
+	// BSD and Linux: a multicast source address is invalid, and every
+	// receiver, this host included, drops the datagram. This must happen
+	// before the transport protocol computes its checksum over the pseudo
+	// header.
+	uint16 port = domain->address_module->get_port(source);
+	status_t status = domain->address_module->set_to(source, local);
+	if (status == B_OK)
+		status = domain->address_module->set_port(source, port);
+	return status;
+}
+
+
 status_t
 get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 {
@@ -736,22 +761,8 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 	net_interface_address* interfaceAddress = sourceAddress != NULL
 		? sourceAddress : route->interface_address;
 	if (interfaceAddress != NULL && interfaceAddress->local != NULL) {
-		if (is_multicast_address(source)) {
-			// A socket bound to a multicast group (mDNS responders bind to
-			// 224.0.0.251:5353) sends from the outgoing interface's address,
-			// as on BSD and Linux: a multicast source address is invalid,
-			// and every receiver, this host included, drops the datagram.
-			// This must happen before the transport protocol computes its
-			// checksum over the pseudo header.
-			uint16 port = domain->address_module->get_port(source);
-			status = domain->address_module->set_to(source,
-				interfaceAddress->local);
-			if (status == B_OK)
-				status = domain->address_module->set_port(source, port);
-		} else {
-			status = domain->address_module->update_to(source,
-				interfaceAddress->local);
-		}
+		status = update_source_address(domain, source,
+			interfaceAddress->local);
 	}
 
 	if (sourceAddress != NULL)
