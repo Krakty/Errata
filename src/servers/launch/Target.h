@@ -30,6 +30,11 @@ public:
 									{ return fRequested; }
 			void				SetRequested(bool requested);
 
+			bigtime_t			EventRepeated() const
+									{ return fEventRepeated; }
+			void				SetEventRepeated(bigtime_t when)
+									{ fEventRepeated = when; }
+
 protected:
 	virtual	status_t			Execute();
 
@@ -39,6 +44,9 @@ private:
 			bool				fRequested;
 				// a run block or a launch request asked for the target;
 				// only then may its event launch it
+			bigtime_t			fEventRepeated;
+				// when its event was last triggered after it had been
+				// launched, or 0
 };
 
 

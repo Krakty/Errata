@@ -32,6 +32,7 @@ Job::Job(const char* name)
 	fTeam(-1),
 	fLastLaunchTime(0),
 	fDefaultPort(-1),
+	fKilledTime(0),
 	fToken((uint32)B_PREFERRED_TOKEN),
 	fLaunchStatus(B_NO_INIT),
 	fTarget(NULL),
@@ -53,6 +54,7 @@ Job::Job(const Job& other)
 	fTeam(-1),
 	fLastLaunchTime(0),
 	fDefaultPort(-1),
+	fKilledTime(0),
 	fToken((uint32)B_PREFERRED_TOKEN),
 	fLaunchStatus(B_NO_INIT),
 	fTarget(other.Target()),
@@ -364,6 +366,7 @@ status_t
 Job::Launch()
 {
 	fLastLaunchTime = system_time();
+	fKilledTime = 0;
 
 	// Build environment
 

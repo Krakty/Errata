@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <syslog.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -83,6 +84,11 @@ static const bigtime_t kSessionDaemonTimeout = 5000000;
 // registrar may not run at all: it is a service that can end, and it is
 // restarted with a delay when it keeps ending.
 static const bigtime_t kRegistrarTimeout = 2000000;
+
+// How long after the event of a launched target was triggered again (the
+// app_server was restarted) a job of the target that is killed counts as
+// taken down by that.
+static const bigtime_t kRelaunchKilledJobsTime = 60000000;
 
 
 enum launch_options {
@@ -199,6 +205,7 @@ public:
 private:
 			void				_CheckTeams();
 			void				_RestartJob(Job* job, bigtime_t delay);
+			void				_RelaunchKilledJobs(Target* target);
 			bool				_IsPostedByUs(BMessage* message);
 			bool				_IsInternal(BMessage* message);
 			void				_HandleSessionReply(BMessage* message);
@@ -1021,6 +1028,11 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				fLog.JobTerminated(job, exitStatus);
 				job->TeamDeleted();
 
+				// We are the parent of the team, and are told how it ended.
+				int childStatus = 0;
+				const bool killed = waitpid(team, &childStatus, WNOHANG) == team
+					&& WIFSIGNALED(childStatus);
+
 				if (job->IsService()) {
 					{
 						// Services that exit again right after being
@@ -1060,6 +1072,19 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 						// (unless the system is shutting down then)
 						_RestartJob(job, delay);
+					}
+				} else if (killed) {
+					// A job that did not get to its end. If that is because
+					// the app_server was restarted (which notifies the event
+					// of the job's target again), the job is launched
+					// again, see _RelaunchKilledJobs(): the event may have
+					// come before the job was gone.
+					job->SetWasKilled(true);
+					Target* target = job->Target();
+					if (target != NULL && target->EventRepeated() != 0
+						&& system_time() - target->EventRepeated()
+							< kRelaunchKilledJobsTime) {
+						_RelaunchKilledJobs(target);
 					}
 				}
 			}
@@ -1263,8 +1288,16 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				// and the jobs of the session (the first boot prompt, the
 				// user's boot script) are not to run again then. Services
 				// that ended with the app_server are restarted as such.
+				// A job that ended with the app_server before it was done
+				// is launched again, though: nothing else brings the first
+				// boot prompt back, which launches the desktop when it is
+				// done.
 				if (target->IsRequested() && !target->HasLaunched())
 					_LaunchJobs(target);
+				else if (target->IsRequested()) {
+					target->SetEventRepeated(system_time());
+					_RelaunchKilledJobs(target);
+				}
 				break;
 			}
 			break;
@@ -1273,6 +1306,41 @@ LaunchDaemon::MessageReceived(BMessage* message)
 		default:
 			BServer::MessageReceived(message);
 			break;
+	}
+}
+
+
+/*!	Launches the jobs of \a target again that are no services (those are
+	restarted anyway) and whose team was ended by a signal within the last
+	minute. Called when the event of the target is triggered again after
+	the target was launched, that is, when the app_server has been
+	restarted, and when a job is killed shortly after that.
+
+	A job that has run to its end, with whatever exit status, is not
+	launched again: the jobs of a session are to run once.
+*/
+void
+LaunchDaemon::_RelaunchKilledJobs(Target* target)
+{
+	for (JobMap::iterator iterator = fJobs.begin(); iterator != fJobs.end();
+			iterator++) {
+		Job* job = iterator->second;
+		if (job->Target() != target || job->IsService() || job->IsRunning()
+			|| job->IsLaunching() || !job->WasKilled()) {
+			continue;
+		}
+
+		// (one that was killed long before has nothing to do with this)
+		if (system_time() - job->KilledTime() > kRelaunchKilledJobsTime) {
+			job->SetWasKilled(false);
+			continue;
+		}
+
+		syslog(LOG_NOTICE, "launch_daemon: launching \"%s\" again, it was "
+			"killed and \"%s\" has been triggered again\n", job->Name(),
+			target->Name());
+		job->SetWasKilled(false);
+		_LaunchJob(job);
 	}
 }
 

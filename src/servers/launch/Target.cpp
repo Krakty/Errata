@@ -11,7 +11,8 @@ Target::Target(const char* name)
 	:
 	BaseJob(name),
 	fLaunched(false),
-	fRequested(false)
+	fRequested(false),
+	fEventRepeated(0)
 {
 }
 

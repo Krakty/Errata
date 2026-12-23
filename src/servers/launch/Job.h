@@ -93,6 +93,13 @@ public:
 			port_id				DefaultPort() const;
 			void				SetDefaultPort(port_id port);
 
+			bool				WasKilled() const
+									{ return fKilledTime != 0; }
+			bigtime_t			KilledTime() const
+									{ return fKilledTime; }
+			void				SetWasKilled(bool killed)
+									{ fKilledTime = killed ? system_time() : 0; }
+
 			status_t			Launch();
 			bool				IsLaunched() const;
 			bool				IsRunning() const;
@@ -145,6 +152,9 @@ private:
 			team_id				fTeam;
 			bigtime_t			fLastLaunchTime;
 			port_id				fDefaultPort;
+			bigtime_t			fKilledTime;
+				// when its team was ended by a signal, 0 if it was not, or
+				// has been launched again since
 			uint32				fToken;
 			status_t			fLaunchStatus;
 			mutex				fLaunchStatusLock;
