@@ -87,16 +87,92 @@ vulkan_video_debug()
 }
 
 
+#ifdef VULKAN_VIDEO_QUEUE_PROBE
+
+
+/*!	Whether \a device has a queue family that decodes video at all. */
+static bool
+device_decodes_video(AVBufferRef* device)
+{
+	const AVHWDeviceContext* deviceContext
+		= (const AVHWDeviceContext*)device->data;
+	const AVVulkanDeviceContext* vulkan
+		= (const AVVulkanDeviceContext*)deviceContext->hwctx;
+	for (int i = 0; i < vulkan->nb_qf; i++) {
+		if ((vulkan->qf[i].flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	How many physical devices the instance of \a device has. */
+static uint32
+physical_device_count(AVBufferRef* device)
+{
+	const AVHWDeviceContext* deviceContext
+		= (const AVHWDeviceContext*)device->data;
+	const AVVulkanDeviceContext* vulkan
+		= (const AVVulkanDeviceContext*)deviceContext->hwctx;
+	if (vulkan->get_proc_addr == NULL)
+		return 1;
+	PFN_vkEnumeratePhysicalDevices enumerate
+		= (PFN_vkEnumeratePhysicalDevices)vulkan->get_proc_addr(vulkan->inst,
+			"vkEnumeratePhysicalDevices");
+	uint32_t count = 0;
+	if (enumerate == NULL || enumerate(vulkan->inst, &count, NULL) < 0)
+		return 1;
+	return count;
+}
+
+
+#endif	// VULKAN_VIDEO_QUEUE_PROBE
+
+
+/*!	Creates the Vulkan device for video decoding.  FFmpeg takes the first
+	physical device unless told otherwise, and where lavapipe is installed
+	that is the software rasteriser, which decodes nothing: look for the
+	first device with a video decode queue.
+*/
+static int
+create_vulkan_video_device(AVBufferRef** _device)
+{
+	int error = av_hwdevice_ctx_create(_device, AV_HWDEVICE_TYPE_VULKAN,
+		NULL, NULL, 0);
+#ifdef VULKAN_VIDEO_QUEUE_PROBE
+	if (error < 0 || device_decodes_video(*_device))
+		return error;
+
+	uint32 count = physical_device_count(*_device);
+	av_buffer_unref(_device);
+	for (uint32 index = 1; index < count; index++) {
+		char name[16];
+		snprintf(name, sizeof(name), "%" B_PRIu32, index);
+		if (av_hwdevice_ctx_create(_device, AV_HWDEVICE_TYPE_VULKAN, name,
+				NULL, 0) < 0) {
+			*_device = NULL;
+			continue;
+		}
+		if (device_decodes_video(*_device))
+			return 0;
+		av_buffer_unref(_device);
+	}
+	return AVERROR(ENODEV);
+#else
+	return error;
+#endif
+}
+
+
 AVBufferRef*
 acquire_vulkan_video_device()
 {
 	pthread_mutex_lock(&sDeviceLock);
 	if (sDevice == NULL && !sDeviceFailed) {
-		int error = av_hwdevice_ctx_create(&sDevice, AV_HWDEVICE_TYPE_VULKAN,
-			NULL, NULL, 0);
+		int error = create_vulkan_video_device(&sDevice);
 		if (error < 0) {
-			// no Vulkan, or no device FFmpeg can use: do not try again for
-			// every stream of this team
+			// no Vulkan, or no device that decodes video: do not try again
+			// for every stream of this team
 			sDeviceFailed = true;
 			sDevice = NULL;
 			syslog(LOG_NOTICE, "ffmpeg plugin: no Vulkan device for video "
