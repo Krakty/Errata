@@ -62,10 +62,164 @@ CheckRoots(int fd, Key size)
 }
 
 
+static Key sRandom = 0x9e3779b97f4a7c15ULL;
+
+
+// A 64 KiB block that is stored in 64 KiB, 16 KiB or 1 KiB.
+static void
+Fill(char* block, size_t random, Key tag)
+{
+	for (size_t i = 0; i < kBlock; i += 8) {
+		Key value = tag;
+		if (i < random) {
+			sRandom ^= sRandom << 13;
+			sRandom ^= sRandom >> 7;
+			sRandom ^= sRandom << 17;
+			value = sRandom;
+		}
+		memcpy(block + i, &value, 8);
+	}
+}
+
+
+static Key
+Unit(const Node& file, size_t index)
+{
+	assert(index < file.refs.count);
+	return (file.refs.items[index].data_off & HAMMER2_OFF_MASK) / kUnit;
+}
+
+
+// An allocation that finds no room must leave the allocator as it was. The
+// search used to leave its cursor behind the units it had stepped over,
+// and the cursor also marks the end of what the open batch has reserved:
+// the next small blocks went into those units, whoever they belonged to.
+static void
+CheckFull(const char* path)
+{
+	const Key size = kMinSize;
+	const size_t kSmall = 40;
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	assert(fd >= 0 && ftruncate(fd, size) == 0);
+	static char block[kBlock];
+	static char kept[2048][24];
+	Key keptID, smallID;
+	size_t keptCount = 0, smallBase = 0;
+	{
+		Volume volume(fd, size);
+		assert(volume.Format("DATA") == B_OK && volume.TrackMount() == B_OK);
+		Node* keep;
+		Node* drop;
+		Node* pad;
+		Node* small;
+		assert(volume.Create(volume.root, "keep", HAMMER2_OBJTYPE_REGFILE, 0644,
+			keep) == B_OK);
+		assert(volume.Create(volume.root, "drop", HAMMER2_OBJTYPE_REGFILE, 0644,
+			drop) == B_OK);
+		assert(volume.Create(volume.root, "pad", HAMMER2_OBJTYPE_REGFILE, 0644,
+			pad) == B_OK);
+		assert(volume.Create(volume.root, "small", HAMMER2_OBJTYPE_REGFILE, 0644,
+			small) == B_OK);
+		keptID = keep->inode.meta.inum;
+		smallID = small->inode.meta.inum;
+
+		// One allocation unit per block, one after another: every unit at
+		// a multiple of four belongs to "drop", the three behind it to
+		// "keep". Leave room at the end for the commits.
+		Key first = 0, next = 0, end = size / kUnit - 96;
+		size_t dropped = 0;
+		for (;;) {
+			bool toDrop = keptCount != 0 && next % 4 == 0;
+			Node* file = toDrop ? drop : keep;
+			size_t index = toDrop ? dropped : keptCount;
+			Fill(block, 12 * 1024, 0);
+			size_t bytes = kBlock;
+			assert(volume.Write(*file, index * Key(kBlock), block, bytes) == B_OK);
+			Key unit = Unit(*file, index);
+			assert((file->refs.items[index].data_off & HAMMER2_OFF_MASK_RADIX) == 14);
+			if (keptCount == 0)
+				first = unit;
+			else
+				assert(unit == next);
+			next = unit + 1;
+			if (toDrop)
+				dropped++;
+			else
+				memcpy(kept[keptCount++], block, sizeof(kept[0]));
+			if (next >= end && next % 4 == 0)
+				break;
+		}
+		assert(volume.Sync() == B_OK);
+		assert(volume.Resize(*drop, 0) == B_OK);
+		assert(volume.Sync() == B_OK);
+
+		// Take every run of four free units that is left.
+		for (size_t i = 0; ; i++) {
+			Fill(block, kBlock, 0);
+			size_t bytes = kBlock;
+			status_t status = volume.Write(*pad, i * Key(kBlock), block, bytes);
+			if (status == B_DEVICE_FULL)
+				break;
+			assert(status == B_OK && i < 64);
+		}
+
+		// Open a batch in a unit "drop" has left, between units of "keep".
+		for (;; smallBase++) {
+			assert(smallBase < 2048);
+			Fill(block, 0, smallBase + 1);
+			size_t bytes = kBlock;
+			assert(volume.Write(*small, smallBase * Key(kBlock), block, bytes)
+				== B_OK);
+			Key unit = Unit(*small, smallBase);
+			if (unit >= first && unit < next && unit % 4 == 0)
+				break;
+		}
+		// No four units in a row are free.
+		Fill(block, kBlock, 0);
+		size_t bytes = kBlock;
+		Key padBlocks = pad->refs.count;
+		assert(volume.Write(*pad, padBlocks * kBlock, block, bytes)
+			== B_DEVICE_FULL);
+		// More small blocks than the rest of the unit holds.
+		for (size_t i = 1; i <= kSmall; i++) {
+			Fill(block, 0, smallBase + i + 1);
+			bytes = kBlock;
+			assert(volume.Write(*small, (smallBase + i) * Key(kBlock), block,
+				bytes) == B_OK);
+		}
+		assert(volume.Sync() == B_OK);
+	}
+	Volume volume(fd, size);
+	assert(volume.Mount("DATA", true) == B_OK);
+	assert(volume.Check(false) == B_OK);
+	Node* file;
+	assert(volume.GetNode(keptID, file) == B_OK);
+	for (size_t i = 0; i < keptCount; i++) {
+		size_t bytes = kBlock;
+		assert(volume.Read(*file, i * Key(kBlock), block, bytes) == B_OK);
+		assert(bytes == kBlock && memcmp(block, kept[i], sizeof(kept[0])) == 0);
+	}
+	assert(volume.GetNode(smallID, file) == B_OK);
+	for (size_t i = 0; i <= smallBase + kSmall; i++) {
+		size_t bytes = kBlock;
+		Fill(sData, 0, i + 1);
+		assert(volume.Read(*file, i * Key(kBlock), block, bytes) == B_OK);
+		assert(bytes == kBlock && memcmp(block, sData, kBlock) == 0);
+	}
+	close(fd);
+	puts("a failed allocation left the open batch and its neighbours alone");
+}
+
+
 int
 main(int argc, char** argv)
 {
 	assert(argc == 2);
+	{
+		char path[1024];
+		snprintf(path, sizeof(path), "%s.full", argv[1]);
+		CheckFull(path);
+	}
 	int fd = open(argv[1], O_CREAT | O_EXCL | O_RDWR, 0600);
 	assert(fd >= 0);
 	const Key size = 5 * kGiB;
