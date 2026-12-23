@@ -48,6 +48,14 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		UseHeaders [ FDirName $(ffmpegHeaders) libswscale ] ;
 		UseHeaders [ FDirName $(ffmpegHeaders) libswresample ] ;
 
+		# VulkanVideo.cpp probes the Vulkan devices for a video decode
+		# queue when it finds <vulkan/vulkan.h>.
+		if [ FIsBuildFeatureEnabled vulkan_headers ] {
+			UseBuildFeatureHeaders vulkan_headers ;
+			Includes [ FGristFiles VulkanVideo.cpp ]
+				: [ BuildFeatureAttribute vulkan_headers : headers ] ;
+		}
+
 		Addon [ MultiArchDefaultGristFiles ffmpeg ] :
 			$(sources)
 			:

@@ -1,7 +1,10 @@
 # The x86_64 packages the HaikuPorts repository in HaikuPorts/x86_64 lacks: the
 # Noto fonts of more scripts (noto_regional) and the colour emoji font, which
-# the release and nightly profiles add when a repository has them. These are
-# HaikuPorts' own builds, which the server mirrors.
+# the release and nightly profiles add when a repository has them, and the
+# Vulkan headers and loader: FFmpeg 8 built with its Vulkan hwaccel needs the
+# loader, and the ffmpeg media plugin needs the headers to choose the Vulkan
+# device that decodes video. These are HaikuPorts' own builds, which the
+# server mirrors.
 # Each package is pinned by its SHA-256 in x86_64.sha256.
 RemotePackageRepository RenkuPorts
 	: x86_64
@@ -10,8 +13,10 @@ RemotePackageRepository RenkuPorts
 	# architecture "any" packages
 	noto_emoji_color-2.042-1
 	noto_regional-20260201-1
+	vulkan_headers-1.4.367-1
 	:
 	# repository architecture packages
+	vulkan_loader-1.4.367-1
 	:
 	# source packages
 	:

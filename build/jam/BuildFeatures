@@ -297,6 +297,23 @@ if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! $(ffmpegPackage) {
 }
 
 
+# Vulkan headers
+# FFmpeg's Vulkan hwcontext header includes them. With them the ffmpeg plugin
+# chooses the Vulkan device that has a video decode queue; without them FFmpeg
+# takes the first device, which is the software rasteriser where one is
+# installed.
+if [ IsPackageAvailable vulkan_headers ] {
+	ExtractBuildFeatureArchives vulkan_headers :
+		file: base vulkan_headers
+			headers: $(developHeadersDir)
+		;
+
+	EnableBuildFeatures vulkan_headers ;
+} else {
+	unavailableBuildFeatures += vulkan_headers ;
+}
+
+
 # Fluidlite
 if $(HAIKU_EXTERNAL_FLUIDLITE_DIR) && $(HAIKU_EXTERNAL_LIBVORBIS_DIR)
 		&& ! [ IsPackageAvailable fluidlite_devel ] {
