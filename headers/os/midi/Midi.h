@@ -102,12 +102,16 @@ private:
 
 	friend status_t _run_thread(void* data);
 	friend class BMidiSynth;
+	friend class BMidiStore;
 
 	virtual void _ReservedMidi1();
 	virtual void _ReservedMidi2();
 	virtual void _ReservedMidi3();
 
 	virtual void Run();
+
+	thread_id _RunThread() const;
+	void _RunDone();
 
 	BMidiLocalProducer* fProducer;
 	BMidiLocalConsumer* fConsumer;

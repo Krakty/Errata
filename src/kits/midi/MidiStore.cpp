@@ -28,6 +28,10 @@
 static const int32 kSprayAheadTime = 10;
 // ... and looks at least this often (in ms) whether it was stopped or paused
 static const int32 kMaxSnoozeTime = 50;
+// Stop() waits this long for the run thread to stop. It normally does within
+// kMaxSnoozeTime, but it may be held up by a consumer, and that one by a
+// lock the caller of Stop() holds.
+static const bigtime_t kStopTimeout = 1000000;
 
 
 struct BMidiEvent {
@@ -82,20 +86,17 @@ BMidiStore::BMidiStore()
 	fLooping = false;
 	fPaused = false;
 	fFinished = false;
-	fInHook = 0;
 	fInstruments = new bool[128];
 }
 
 
 BMidiStore::~BMidiStore()
 {
-	// The run thread must not find its events gone. It looks whether it was
-	// stopped every few milliseconds. Once it calls the file hook it does
-	// not use the events anymore, and the hook may be waiting for a lock
-	// the caller holds: don't wait for that.
+	// The run thread must not find its events gone: wait until it is done
+	// with them, however long that takes. (Once it calls the file hook it
+	// does not use this object anymore, and is not waited for.)
 	Stop();
-	while (IsRunning() && fInHook == 0)
-		snooze(1000);
+	_WaitForRunThread(B_INFINITE_TIMEOUT);
 
 	for (int32 t = 0; t < fEvents->CountItems(); ++t) {
 		delete EventAt(t);
@@ -415,6 +416,45 @@ void BMidiStore::_ReservedMidiStore3() { }
 
 
 void
+BMidiStore::Stop()
+{
+	BMidi::Stop();
+
+	// The run thread looks whether it was stopped every few milliseconds.
+	// Wait for it: an event it was just sending may follow the "all notes
+	// off", and a Start() right after would find the object still running
+	// and do nothing. Not from the file hook, though: that is the run
+	// thread itself, which is done by then.
+	if (_WaitForRunThread(kStopTimeout)) {
+		// silence what may have gone out after the first "all notes off"
+		AllNotesOff();
+	}
+}
+
+
+/*!	Waits until the run thread is done with this object (it may still be in
+	the file hook then). Returns false if it still is not after \a timeout,
+	or if there is nothing to wait for.
+*/
+bool
+BMidiStore::_WaitForRunThread(bigtime_t timeout)
+{
+	thread_id thread = _RunThread();
+	if (thread < 0 || thread == find_thread(NULL))
+		return false;
+
+	bigtime_t end = timeout == B_INFINITE_TIMEOUT
+		? B_INFINITE_TIMEOUT : system_time() + timeout;
+	while (_RunThread() == thread) {
+		if (system_time() >= end)
+			return false;
+		snooze(1000);
+	}
+	return true;
+}
+
+
+void
 BMidiStore::Run()
 {
 	// This rather compilicated Run() loop is not only used by BMidiStore
@@ -423,18 +463,35 @@ BMidiStore::Run()
 
 	fPaused = false;
 	fFinished = false;
-	fInHook = 0;
 
 	int32 timeAdjust = 0;
 	uint32 baseTime = 0;
 	bool firstEvent = true;
 	bool resetTime = false;
+	bool wasPaused = false;
+	uint32 pauseTime = 0;
+	int32 pausedEvent = 0;
 
 	while (KeepRunning()) {
 		if (fPaused) {
-			resetTime = true;
-			snooze(100000);
+			if (!wasPaused) {
+				wasPaused = true;
+				pauseTime = B_NOW;
+				pausedEvent = fCurrentEvent;
+			}
+			snooze(kMaxSnoozeTime * 1000LL);
 			continue;
+		}
+
+		if (wasPaused) {
+			// Go on where we were: everything is due later by the time
+			// we were paused. If the position was changed meanwhile, the
+			// new current event is due now.
+			wasPaused = false;
+			if (firstEvent || fCurrentEvent != pausedEvent)
+				resetTime = true;
+			else
+				timeAdjust += B_NOW - pauseTime;
 		}
 
 		BMidiEvent* event = EventAt(fCurrentEvent);
@@ -482,19 +539,15 @@ BMidiStore::Run()
 		++fCurrentEvent;
 	}
 
-	if (!KeepRunning()) {
-		// We were stopped. An event of ours may have gone out after the
-		// "all notes off" of Stop(): silence that, too.
-		AllNotesOff();
-	}
-
 	fFinished = true;
 	fPaused = false;
 
 	synth_file_hook hookFunc = fHookFunc;
 	int32 hookArg = fHookArg;
-	fInHook = 1;
-		// from here on the store may be deleted
+
+	// From here on this object is not used anymore: it can be started
+	// again or deleted, by the hook as well.
+	_RunDone();
 
 	if (hookFunc != NULL)
 		(*hookFunc)(hookArg);
