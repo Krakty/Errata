@@ -69,7 +69,6 @@
 #include "vfs_tracing.h"
 #include "Vnode.h"
 #include "../cache/vnode_store.h"
-#include "../vm/ModifiedPageQueue.h"
 
 
 //#define TRACE_VFS
@@ -1039,26 +1038,6 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// other consumers will acquire this vnode in the meantime, we make the
 	// vnode's ref count negative.
 	vnode->ref_count = -1;
-
-	if (vnode->IsRemoved() && vnode->cache != NULL) {
-		// The file's data is gone with it, so are its modified pages: drop
-		// them now. Left to the file system's remove_vnode(), they count
-		// against the modified page quota until then, and the file system
-		// may first have to wait for a lock that a writer holds while it
-		// waits for that quota (BFS's journal lock, held by a write that
-		// grows a file): nobody would ever get on. No one else can get at
-		// the cache anymore: its areas and the file cache's users would have
-		// held references to the vnode.
-		VMCache* cache = vnode->cache;
-		cache->Lock();
-		cache->Discard(0, cache->virtual_end);
-		cache->Unlock();
-
-		ModifiedPageQueue* queue = cache->ModifiedQueue();
-		if (queue == NULL)
-			queue = vm_page_default_modified_queue();
-		queue->NotifyWriter();
-	}
 
 	if (!vnode->IsUnpublished()) {
 		if (vnode->IsRemoved())
