@@ -56,6 +56,10 @@ if $(HAIKU_ERRATA_PORTS_URL) {
 		plain
 		;
 
+	# Build the ffmpeg plugin against this FFmpeg, and put it in the image
+	# (BuildFeatures, Jamfile).
+	HAIKU_PREFERRED_FFMPEG_PACKAGE = ffmpeg8 ;
+
 	# The profiles name xz_utils for the image, and a package named there is
 	# the first version of its family: let that be the newer one, which
 	# ffmpeg8 needs (liblzma).

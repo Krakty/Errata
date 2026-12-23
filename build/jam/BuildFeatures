@@ -255,16 +255,23 @@ if $(HAIKU_EXTERNAL_GL_DIR) && ! [ IsPackageAvailable mesa_devel ] {
 
 
 # FFmpeg
-# FFmpeg 8 where the repositories have it: its Vulkan hwaccel decodes VP9 and
-# AV1 as well as H.264 and H.265 (the ffmpeg plugin's Vulkan Video path).
+# The plugin has to be built against the FFmpeg the image gets, so there is
+# one choice for both: ffmpeg6, unless a repository definition asks for
+# another package with HAIKU_PREFERRED_FFMPEG_PACKAGE. ErrataPorts does, for
+# its FFmpeg 8 with the Vulkan hwaccel (the ffmpeg plugin's Vulkan Video
+# path). That a repository merely has ffmpeg8, as HaikuPorts/arm64 does, is
+# no reason to take it: the image would still get ffmpeg6.
 local ffmpegPackage ;
-if [ IsPackageAvailable ffmpeg8_devel ] {
-	ffmpegPackage = ffmpeg8 ;
-} else if [ IsPackageAvailable ffmpeg6_devel ] {
-	ffmpegPackage = ffmpeg6 ;
+local ffmpegCandidate ;
+for ffmpegCandidate in $(HAIKU_PREFERRED_FFMPEG_PACKAGE) ffmpeg6 ffmpeg8 {
+	if ! $(ffmpegPackage) && [ IsPackageAvailable $(ffmpegCandidate)_devel ] {
+		ffmpegPackage = $(ffmpegCandidate) ;
+	}
 }
-# the package the image gets (Jamfile)
-HAIKU_FFMPEG_PACKAGE = $(ffmpegPackage) ;
+if $(TARGET_PACKAGING_ARCH) = $(TARGET_PACKAGING_ARCHS[1]) {
+	# the package the image gets (Jamfile)
+	HAIKU_FFMPEG_PACKAGE = $(ffmpegPackage) ;
+}
 if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! $(ffmpegPackage) {
 	# An FFmpeg built elsewhere for the target (extracted package), when the
 	# repositories have none for it.
