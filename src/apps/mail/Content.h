@@ -183,6 +183,10 @@ class TTextView : public BTextView {
 		void	WindowActivated(bool flag);
 		void	Undo(BClipboard *clipboard);
 		void	Redo();
+		bool	CanUndo() const
+					{ return fUndoBuffer.CanUndo(); }
+		bool	CanRedo() const
+					{ return fUndoBuffer.CanRedo(); }
 
 		const BFont *Font() const { return &fFont; }
 
