@@ -270,7 +270,7 @@ SizeIndex::Iterator::GetCurrent(uint8 *buffer, size_t *keyLength)
 	Entry *entry = GetCurrent();
 	if (entry) {
 		*(off_t*)buffer = entry->GetNode()->GetSize();
-		*keyLength = sizeof(size_t);
+		*keyLength = sizeof(off_t);
 	}
 	return entry;
 }
