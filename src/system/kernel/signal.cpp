@@ -926,6 +926,28 @@ setup_signal_frame(Thread* thread, struct sigaction* action, Signal* signal,
 }
 
 
+/*!	Tells the parent that the team has been continued, when one of its
+	threads gets to a SIGCONT. The main thread does that for any SIGCONT it
+	handles with the default action, as ever. In all other cases (another
+	thread got the signal, or it is ignored or caught) it is done only if the
+	parent has been told that the team is stopped, whether or not it has
+	collected that with waitpid(): otherwise that report would stand although
+	the team runs.
+	The caller must not hold any lock.
+*/
+static void
+report_team_continued(Team* team, Signal* signal, bool always)
+{
+	team->LockTeamAndParent(false);
+
+	if (always || team->stop_reported)
+		team_set_job_control_state(team, JOB_CONTROL_STATE_CONTINUED, signal);
+	team->stop_reported = false;
+
+	team->UnlockTeamAndParent();
+}
+
+
 /*! Actually handles pending signals -- i.e. the thread will exit, a custom
 	signal handler is prepared, or whatever the signal demands.
 	The function will not return, when a deadly signal is encountered. The
@@ -1056,6 +1078,10 @@ handle_signals(Thread* thread)
 			// notify the debugger
 			if (debugSignal)
 				notify_debugger(thread, signal, handler, false);
+
+			// an ignored SIGCONT has continued the team all the same
+			if (signal->Number() == SIGCONT)
+				report_team_continued(team, signal, false);
 			continue;
 		} else if (handler.sa_handler == SIG_DFL) {
 			// default signal behaviour
@@ -1108,18 +1134,11 @@ handle_signals(Thread* thread)
 						continue;
 
 					// notify threads waiting for team state changes
-					if (thread == team->main_thread) {
-						team->LockTeamAndParent(false);
-
-						team_set_job_control_state(team,
-							JOB_CONTROL_STATE_CONTINUED, signal);
-
-						team->UnlockTeamAndParent();
-
-						// The standard states that the system *may* send a
-						// SIGCHLD when a child is continued. I haven't found
-						// a good reason why we would want to, though.
-					}
+					// The standard states that the system *may* send a
+					// SIGCHLD when a child is continued. I haven't found
+					// a good reason why we would want to, though.
+					report_team_continued(team, signal,
+						thread == team->main_thread);
 					continue;
 
 				case SIGSTOP:
@@ -1145,12 +1164,36 @@ handle_signals(Thread* thread)
 						continue;
 					}
 
-					// notify threads waiting for team state changes
-					if (thread == team->main_thread) {
+					// Suspend the thread, unless there's already a signal to
+					// continue or kill pending, or there has been one since
+					// the stop signal was dequeued: another thread of the team
+					// may have handled a SIGCONT sent to the team already.
+					// A SIGCONT the thread blocks doesn't count: it has
+					// continued the thread when it was sent, which was before
+					// the stop signal (it would have removed that one, or the
+					// mark, otherwise), and it may stay pending forever.
+					// The main thread decides that with the team locked, and
+					// reports the stop to the parent only if it is going to
+					// suspend. Whoever gets to a SIGCONT sent from now on
+					// locks the team after us, finds the team reported as
+					// stopped and reports that it has been continued.
+					const bool isMainThread = thread == team->main_thread;
+					if (isMainThread)
 						team->LockTeamAndParent(false);
 
+					locker.Lock();
+					if ((thread->AllPendingSignals() & ~thread->sig_block_mask
+							& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0) {
+						thread->going_to_suspend = false;
+					}
+					const bool suspending = thread->going_to_suspend;
+					locker.Unlock();
+
+					// notify threads waiting for team state changes
+					if (isMainThread && suspending) {
 						team_set_job_control_state(team,
 							JOB_CONTROL_STATE_STOPPED, signal);
+						team->stop_reported = true;
 
 						// send a SIGCHLD to the parent (if it does have
 						// SA_NOCLDSTOP defined)
@@ -1168,22 +1211,12 @@ handle_signals(Thread* thread)
 							childSignal.SetSendingUser(signal->SendingUser());
 							send_signal_to_team(parentTeam, childSignal, 0);
 						}
-
-						team->UnlockTeamAndParent();
 					}
+
+					if (isMainThread)
+						team->UnlockTeamAndParent();
 
 					groupLocker.Unlock();
-
-					// Suspend the thread, unless there's already a signal to
-					// continue or kill pending, or there has been one since
-					// the stop signal was dequeued: another thread of the team
-					// may have handled a SIGCONT sent to the team already.
-					locker.Lock();
-					if ((thread->AllPendingSignals()
-							& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0) {
-						thread->going_to_suspend = false;
-					}
-					locker.Unlock();
 
 					thread_suspend();
 						// does nothing, if going_to_suspend is not set anymore
@@ -1281,6 +1314,10 @@ handle_signals(Thread* thread)
 		// notify the debugger
 		if (debugSignal && !notify_debugger(thread, signal, handler, false))
 			continue;
+
+		// a caught SIGCONT has continued the team all the same
+		if (signal->Number() == SIGCONT)
+			report_team_continued(team, signal, false);
 
 		if (!restart
 				|| (!alwaysRestart && (handler.sa_flags & SA_RESTART) == 0)) {
@@ -1506,6 +1543,24 @@ signals_interrupt_thread(Thread* thread, sigset_t signals)
 }
 
 
+/*!	Returns the signals that a stop signal discards when it is generated:
+	those that have continued the receiver before. Of a signal that continues
+	and one that stops, the one sent later decides, also when both are pending
+	at the same time. POSIX wants every pending SIGCONT discarded. The signal
+	of resume_thread() goes only with SIGSTOP, which always stops: another
+	stop signal may be ignored, caught or discarded, and must not bring back a
+	suspend_thread() that has been undone.
+*/
+static inline sigset_t
+signals_discarded_by_stop_signal(uint32 signalNumber)
+{
+	sigset_t signals = SIGNAL_TO_MASK(SIGCONT);
+	if (signalNumber == SIGSTOP)
+		signals |= SIGNAL_TO_MASK(SIGNAL_CONTINUE_THREAD);
+	return signals;
+}
+
+
 /*!	Delivers a signal to the \a thread, but doesn't handle the signal -- it just
 	makes sure the thread gets the signal, i.e. unblocks it if needed.
 
@@ -1635,6 +1690,16 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 			thread->RemovePendingSignals(STOP_SIGNALS);
 			break;
 		}
+		case SIGSTOP:
+		case SIGTSTP:
+		case SIGTTIN:
+		case SIGTTOU:
+			// remove what has continued the thread before
+			thread->RemovePendingSignals(
+				signals_discarded_by_stop_signal(signalNumber));
+			thread->team->RemovePendingSignals(SIGNAL_TO_MASK(SIGCONT));
+
+			// fall through to interrupt the thread
 		default:
 			// If the signal is not masked, interrupt the thread.
 			if (signals_interrupt_thread(thread, thread->AllPendingSignals()
@@ -1860,12 +1925,17 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 		case SIGTSTP:
 		case SIGTTIN:
 		case SIGTTOU:
-			// send the stop signal to all threads
+			// send the stop signal to all threads, and remove what has
+			// continued them before
 			// TODO: Is that correct or should we only target the main thread?
 			for (Thread* thread = team->thread_list.First(); thread != NULL;
 					thread = team->thread_list.GetNext(thread)) {
+				thread->RemovePendingSignals(
+					signals_discarded_by_stop_signal(signalNumber));
 				thread->AddPendingSignal(signalNumber);
 			}
+
+			team->RemovePendingSignals(SIGNAL_TO_MASK(SIGCONT));
 
 			// remove the stop signal from the team again
 			if (signal != NULL) {
