@@ -32,6 +32,7 @@
 /*****************************************************************************/
 #include <TestSuite.h>
 #include <TestSuiteAddon.h>
+#include "TranslatorRosterPathsTest.h"
 #include "TranslatorRosterTest.h"
 #include "BitmapStreamTest.h"
 #include "TranslationUtilsTest.h"
@@ -41,6 +42,8 @@ BTestSuite* getTestSuite() {
 	BTestSuite *suite = new BTestSuite("Translation");
 //	suite->addTest("TranslatorRosterTest", TranslatorRosterTest::Suite());
 //	suite->addTest("BitmapStreamTest", BitmapStreamTest::Suite());
+	suite->addTest("TranslatorRosterPathsTest",
+		TranslatorRosterPathsTest::Suite());
 	suite->addTest("TranslationUtilsTest", TranslationUtilsTest::Suite());
 	suite->addTest("TranslatorTest", TranslatorTest::Suite());
 	return suite;
