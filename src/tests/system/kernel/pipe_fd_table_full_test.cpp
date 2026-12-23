@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -114,6 +115,45 @@ run_case(const char* name, int (*function)(char* details, size_t size))
 }
 
 
+/*!	Fills the FD table with duplicates of FD 0 and returns them in an array
+	the caller has to free(); NULL (and \a details set), if dup() stopped for
+	another reason than a full table. The table can hold as many FDs as the
+	RLIMIT_NOFILE soft limit says, which is 8192 by default: an array of a
+	fixed size is not necessarily enough to fill it.
+*/
+static int*
+fill_fd_table(int& count, char* details, size_t size)
+{
+	struct rlimit limit;
+	size_t capacity = 65536;
+	if (getrlimit(RLIMIT_NOFILE, &limit) == 0
+		&& limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < capacity) {
+		capacity = limit.rlim_cur;
+	}
+
+	int* filled = (int*)malloc((capacity + 1) * sizeof(int));
+	if (filled == NULL) {
+		snprintf(details, size, "no memory for %zu FDs", capacity);
+		return NULL;
+	}
+
+	count = 0;
+	int fd = -1;
+	while ((size_t)count <= capacity && (fd = dup(0)) >= 0)
+		filled[count++] = fd;
+	if (fd >= 0 || errno != EMFILE) {
+		snprintf(details, size, "dup() ended after %d FDs with %s", count,
+			fd >= 0 ? "no error" : strerror(errno));
+		for (int i = 0; i < count; i++)
+			close(filled[i]);
+		free(filled);
+		return NULL;
+	}
+
+	return filled;
+}
+
+
 static int
 pipe_with_full_table(char* details, size_t size)
 {
@@ -165,11 +205,10 @@ pipe_repeated_failures(char* details, size_t size)
 {
 	// Failed pipe() calls must not leak anything: they used to keep their
 	// FIFO node. Afterwards a pipe must still work.
-	int fd;
-	int filled[4096];
 	int count = 0;
-	while ((fd = dup(0)) >= 0 && count < 4096)
-		filled[count++] = fd;
+	int* filled = fill_fd_table(count, details, size);
+	if (filled == NULL)
+		return 1;
 
 	for (int i = 0; i < 2000; i++) {
 		int fds[2];
@@ -181,6 +220,7 @@ pipe_repeated_failures(char* details, size_t size)
 
 	for (int i = 0; i < count; i++)
 		close(filled[i]);
+	free(filled);
 
 	int fds[2];
 	if (pipe(fds) != 0) {
@@ -357,11 +397,13 @@ fifo_opens_with_full_table(char* details, size_t size)
 		return 0;
 	}
 
-	int filled[4096];
 	int count = 0;
-	int fd;
-	while (count < 4096 && (fd = dup(0)) >= 0)
-		filled[count++] = fd;
+	int fd = -1;
+	int* filled = fill_fd_table(count, details, size);
+	if (filled == NULL) {
+		unlink(path);
+		return 1;
+	}
 
 	int result = 1;
 	for (int i = 0; i < 1000; i++) {
@@ -392,6 +434,7 @@ fifo_opens_with_full_table(char* details, size_t size)
 out:
 	for (int i = 0; i < count; i++)
 		close(filled[i]);
+	free(filled);
 	if (fd >= 0)
 		close(fd);
 	unlink(path);

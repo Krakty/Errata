@@ -23,12 +23,14 @@ SourceHdrs scheduler_starvation_test.cpp
 	: [ FDirName $(HAIKU_TOP) src tests add-ons kernel drivers scheduler ] ;
 SimpleTest scheduler_starvation_test : scheduler_starvation_test.cpp ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
+SimpleTest thread_affinity_pinned_test : thread_affinity_pinned_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
+SimpleTest team_exit_pipe_eof_test : team_exit_pipe_eof_test.cpp ;
 SimpleTest exec_args_test : exec_args_test.c ;
 SimpleTest exec_under_memory_pressure_test : exec_under_memory_pressure_test.c ;
 

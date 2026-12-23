@@ -1749,15 +1749,20 @@ _user_get_cpuclockid(thread_id id, int32 which, clockid_t* userclockID)
 	if (which != TEAM_ID && which != THREAD_ID)
 		return B_BAD_VALUE;
 
+	// Only check that the team or thread exists: the reference Get() returns
+	// must not be kept. A team that is never deleted keeps its FD table, and
+	// with it the write end of a pipe, for example, open forever.
 	if (which == TEAM_ID) {
 		Team* team = Team::Get(id);
 		if (team == NULL)
 			return B_BAD_VALUE;
+		team->ReleaseReference();
 		clockID = id | CPUCLOCK_TEAM;
 	} else if (which == THREAD_ID) {
 		Thread* thread = Thread::Get(id);
 		if (thread == NULL)
 			return B_BAD_VALUE;
+		thread->ReleaseReference();
 		clockID = id | CPUCLOCK_THREAD;
 	}
 

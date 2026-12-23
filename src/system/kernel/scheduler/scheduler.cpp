@@ -282,6 +282,15 @@ scheduler_set_thread_affinity(Thread *thread, const CPUSet& mask)
 			// The thread isn't running or queued, but still has a core set.
 			threadData->UnassignCore();
 		}
+	} else if (thread->state == B_THREAD_READY && !mask.IsEmpty()
+		&& threadData->Core() != NULL && threadData->Core()->CPUCount() > 1
+		&& thread->pinned_to_cpu == 0) {
+		// The thread waits in the run queue of its core, whose CPUs the
+		// mask has, but maybe not the one that was told about the thread
+		// when it was enqueued. That CPU leaves it alone now, and none of
+		// the others would look, even if idle. Enqueueing it again tells a
+		// CPU that may run it.
+		requeue(thread, threadData);
 	} else if (thread->state == B_THREAD_RUNNING && thread->cpu != NULL
 		&& !threadData->MayRunOn(thread->cpu->cpu_num)) {
 		// The mask has CPUs of the thread's core, but not the one it is
@@ -441,8 +450,12 @@ reschedule(int32 nextState)
 		case B_THREAD_READY:
 			enqueueOldThread = true;
 
+			// A thread pinned to this CPU stays, whatever its mask says:
+			// it is moved when it is rescheduled after it has been
+			// unpinned.
 			oldThreadMask = oldThreadData->GetCPUMask();
-			useOldThreadMask = !oldThreadMask.IsEmpty();
+			useOldThreadMask = !oldThreadMask.IsEmpty()
+				&& oldThread->pinned_to_cpu == 0;
 
 			if (!oldThreadData->IsIdle() && (!useOldThreadMask || oldThreadMask.GetBit(thisCPU))) {
 				oldThreadData->Continues();

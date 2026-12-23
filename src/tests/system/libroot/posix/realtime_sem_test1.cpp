@@ -205,12 +205,16 @@ test_open_close_fork()
 
 	if (child == 0) {
 		// child
-		sem = sem_open(kSemName1, O_CREAT);
+		// (With O_CREAT sem_open() takes the mode and the value as well.
+		// Without them it read whatever was in the argument registers,
+		// and failed with EINVAL when that was more than SEM_VALUE_MAX.)
+		sem = sem_open(kSemName1, O_CREAT, S_IRUSR | S_IWUSR, 1);
 		assert_posix_bool_success(sem != SEM_FAILED);
 		exit(0);
 	} else {
 		// parent
-		sem = sem_open(kSemName1, O_CREAT);
+		sem = sem_open(kSemName1, O_CREAT, S_IRUSR | S_IWUSR, 1);
+		assert_posix_bool_success(sem != SEM_FAILED);
 		wait_for_child(child);
 		assert_posix_success(sem_close(sem));
 	}

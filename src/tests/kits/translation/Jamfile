@@ -12,6 +12,7 @@ if $(TARGET_PLATFORM) = libbe_test {
 UnitTestLib libtranslationtest.so
 	: TranslationKitTestAddon.cpp
 		TranslatorRosterTest.cpp
+		TranslatorRosterPathsTest.cpp
 		BitmapStreamTest.cpp
 		TranslationUtilsTest.cpp
 		TranslatorTest.cpp

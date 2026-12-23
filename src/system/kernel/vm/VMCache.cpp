@@ -639,6 +639,7 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 	virtual_base = 0;
 	virtual_end = 0;
 	temporary = 0;
+	grown_beyond_source = 0;
 	page_count = 0;
 	fWiredPagesCount = 0;
 	fFaultCount = 0;
@@ -1600,6 +1601,8 @@ VMCache::Dump(bool showPages) const
 	kprintf("  virtual_base: 0x%" B_PRIx64 "\n", virtual_base);
 	kprintf("  virtual_end:  0x%" B_PRIx64 "\n", virtual_end);
 	kprintf("  temporary:    %" B_PRIu32 "\n", uint32(temporary));
+	if (grown_beyond_source)
+		kprintf("  grown beyond its source\n");
 	kprintf("  lock:         %p\n", &fLock);
 #if KDEBUG
 	kprintf("  lock.holder:  %" B_PRId32 "\n", fLock.holder);
@@ -1677,6 +1680,8 @@ VMCache::_MergeWithOnlyConsumer()
 
 	// merge the cache
 	consumer->Merge(this);
+	if (grown_beyond_source)
+		consumer->grown_beyond_source = 1;
 
 	// The remaining consumer has got a new source.
 	if (source != NULL) {

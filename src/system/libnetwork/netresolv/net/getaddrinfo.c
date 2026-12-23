@@ -627,8 +627,17 @@ getaddrinfo(const char *hostname, const char *servname,
 	for (ex = explore; ex->e_af >= 0; ex++) {
 		*pai = ai0;
 
-		/* ADDRCONFIG check */
-		if ((((uint64_t)1 << ex->e_af) & mask) == 0)
+		/*
+		 * ADDRCONFIG check. Not for a numeric address: the caller
+		 * names the address itself, there is no family to choose,
+		 * and no query is saved. Filtered, "127.0.0.1" could not be
+		 * resolved on a machine without an IPv4 address on another
+		 * interface than the loopback, nor "::1" on one without a
+		 * global IPv6 address; the name was then looked up in the
+		 * DNS and the call failed with EAI_AGAIN.
+		 */
+		if (hostname == NULL
+			&& (((uint64_t)1 << ex->e_af) & mask) == 0)
 			continue;
 
 		/* PF_UNSPEC entries are prepared for DNS queries only */
