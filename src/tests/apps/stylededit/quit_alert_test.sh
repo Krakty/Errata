@@ -98,6 +98,16 @@ count()
 	tool list | grep -c " $1\$"
 }
 
+# waits until the application shows $1 alerts (not longer than 20 s)
+wait_alerts()
+{
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		[ "$(count Alert)" = "$1" ] && break
+		sleep 1
+	done
+	sleep 1
+}
+
 start()
 {
 	guest "kill \$(pidof StyledEdit) > /dev/null 2>&1; sleep 1;
@@ -126,7 +136,7 @@ expect()
 echo "-- quit"
 start
 tool quit
-sleep 3
+wait_alerts 2
 expect "alerts after the quit request" "$(count Alert)" 2
 
 # the resize knobs of the two windows; afterwards the text is where the
@@ -140,37 +150,42 @@ expect "b.txt drawn after resizing" $drawn yes
 
 # "Cancel" for one document, "Don't save" for the other
 tool press "Alert 0 0" > /dev/null
-sleep 1
+wait_alerts 1
 tool press "Alert 0 1" > /dev/null
+wait_alerts 0
 sleep 2
 expect "alerts after answering" "$(count Alert)" 0
 expect "documents left" "$(tool list | grep -c '\.txt$')" 1
 
 tool quit
-sleep 3
+wait_alerts 1
 expect "alerts after the second quit request" "$(count Alert)" 1
 tool press "Alert 0 1" > /dev/null
+wait_alerts 0
 sleep 2
 expect "application after \"Don't save\"" "$(tool list)" "not running"
 
 echo "-- shutdown"
 start
 guest "$tool shutdown $signature > $dir/reply 2>&1 &"
-sleep 3
+wait_alerts 1
 expect "alerts after the shutdown request" "$(count Alert)" 1
 tool press "Alert 0 0" > /dev/null
+wait_alerts 0
 sleep 2
 expect "reply after \"Cancel\"" "$(guest "cat $dir/reply")" "result=false"
 expect "alerts after \"Cancel\"" "$(count Alert)" 0
 expect "documents left" "$(tool list | grep -c '\.txt$')" 2
 
 guest "$tool shutdown $signature > $dir/reply 2>&1 &"
-sleep 3
+wait_alerts 1
 expect "alerts after the second shutdown request" "$(count Alert)" 1
 tool press "Alert 0 1" > /dev/null
-sleep 2
+sleep 3
+wait_alerts 1
 expect "alerts after the first \"Don't save\"" "$(count Alert)" 1
 tool press "Alert 0 1" > /dev/null
+wait_alerts 0
 sleep 2
 expect "reply after \"Don't save\"" "$(guest "cat $dir/reply")" "result=true"
 expect "application" "$(tool list)" "not running"

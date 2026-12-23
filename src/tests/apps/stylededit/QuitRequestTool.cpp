@@ -43,7 +43,7 @@ static const uint32 kAlertButtonMessage = 'ALTB';
 // among the windows of the same title.
 template<typename Function>
 static void
-for_each_window(team_id team, Function function)
+for_each_window(team_id team, Function& function)
 {
 	int32 count;
 	int32* tokens = get_token_list(team, &count);
