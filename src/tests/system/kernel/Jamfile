@@ -183,5 +183,8 @@ if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
 	SubInclude HAIKU_TOP src tests system kernel file_corruption ;
 	SubInclude HAIKU_TOP src tests system kernel scheduler ;
 	SubInclude HAIKU_TOP src tests system kernel slab ;
-	SubInclude HAIKU_TOP src tests system kernel unit ;
 }
+
+# The kernel_unit_tests add-on is built with the compiler of the kernel as
+# well, but that is a modern one in the x86_gcc2 hybrid, too.
+SubInclude HAIKU_TOP src tests system kernel unit ;
