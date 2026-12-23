@@ -931,19 +931,37 @@ virtio_gpu_present(virtio_gpu_driver_info* info, uint32 handle, uint32 stride,
 {
 	uint32 width = info->displayWidth;
 	uint32 height = info->displayHeight;
-	if (handle == 0 && info->scanout == 0)
-		return B_OK;
+	if (handle == 0) {
+		if (info->scanout == 0)
+			return B_OK;
 
-	status_t status = virtio_gpu_bind_heads(info, info->layout,
-		handle != 0 ? handle : info->displayResourceId, width, height, stride,
-		blob);
+		// Back to the framebuffer. The render target may be freed as soon
+		// as this returns, so no output is put back on it when a command
+		// fails, and the update thread shows the framebuffer from here on
+		// whatever the host said: a command it didn't answer in time is
+		// still queued, and is done when the host gets to it.
+		status_t status = virtio_gpu_set_heads(info, info->layout,
+			info->layout, info->displayResourceId, width, height, 0, false);
+		if (status != B_OK) {
+			ERROR("back to the framebuffer from resource %" B_PRIu32 ": %s\n",
+				info->scanout, strerror(status));
+		}
+		info->scanout = 0;
+		info->scanoutStride = 0;
+		info->scanoutBlob = false;
+		// the host's copy of the framebuffer is as old as the last update
+		// before the render target took over
+		info->displayCopyValid = false;
+		return status;
+	}
+
+	status_t status = virtio_gpu_bind_heads(info, info->layout, handle, width,
+		height, stride, blob);
 	if (status != B_OK)
 		return status;
 	info->scanout = handle;
 	info->scanoutStride = stride;
 	info->scanoutBlob = blob;
-	if (handle == 0)
-		return B_OK;
 
 	struct virtio_gpu_resource_flush flush = {};
 	flush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
@@ -1803,6 +1821,12 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 	if (status != B_OK)
 		return status;
 	status = virtio_gpu_create_2d(info, newResourceId, width, height);
+	if (status == B_TIMED_OUT) {
+		// The command is still queued: a host that gets to it after all
+		// creates the resource, and the next mode change, which uses the
+		// same id, would fail for good. Queue its release behind it.
+		goto err1;
+	}
 	if (status != B_OK)
 		return status;
 
