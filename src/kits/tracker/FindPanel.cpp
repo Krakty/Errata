@@ -2407,7 +2407,7 @@ void
 FindPanel::AddMimeTypesToMenu()
 {
 	TTracker* tracker = dynamic_cast<TTracker*>(be_app);
-	ASSERT(tracker != NULL);
+		// NULL when the panel is used outside of Tracker
 
 	// add MIME type tree list
 
@@ -2429,7 +2429,10 @@ FindPanel::AddMimeTypesToMenu()
 		}
 	}
 
-	tracker->MimeTypes()->EachCommonType(&FindPanel::AddOneMimeTypeToMenu, fMimeTypeMenu);
+	if (tracker != NULL) {
+		tracker->MimeTypes()->EachCommonType(&FindPanel::AddOneMimeTypeToMenu,
+			fMimeTypeMenu);
+	}
 
 	// remove empty super type menus (and set target)
 	{
