@@ -1075,6 +1075,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		secondCache->Lock();
 		secondCacheLocker.SetTo(secondCache, true);
 		secondCache->temporary = cache->temporary;
+		secondCache->grown_beyond_source = cache->grown_beyond_source;
 		secondCache->virtual_base = secondCacheOffset;
 
 		size_t commitmentStolen = 0;
@@ -4709,9 +4710,12 @@ fault_get_page(PageFaultContext& context)
 {
 	VMCache* cache = context.topCache;
 	vm_page* page = NULL;
+	bool grownBeyondSource = false;
 
 	while (cache != NULL) {
 		// We already hold the lock of the cache at this point.
+		if (cache->grown_beyond_source)
+			grownBeyondSource = true;
 
 		page = cache->LookupPage(context.cacheOffset);
 		if (page != NULL && page->busy) {
@@ -4739,8 +4743,9 @@ fault_get_page(PageFaultContext& context)
 		// A page that a file mapping has past the end of the file doesn't
 		// exist, also not as a zero page in a private mapping: the caller
 		// raises SIGBUS. Pages that were copied before the file shrank are
-		// found in the caches above.
-		if (cache->type == CACHE_TYPE_VNODE
+		// found in the caches above. An area that resize_area() has grown
+		// is the exception: what it got then is its own memory.
+		if (cache->type == CACHE_TYPE_VNODE && !grownBeyondSource
 			&& context.cacheOffset >= PAGE_ALIGN(cache->virtual_end)) {
 			return B_BAD_ADDRESS;
 		}
@@ -5833,6 +5838,14 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 		status = cache->Resize(cache->virtual_base + newSize, priority);
 		if (status != B_OK)
 			return status;
+
+		// If this is a private file mapping, the new part is not a mapping
+		// of the file: brk() and sbrk() grow the data segment of the
+		// program this way, which is one. Its pages past the end of the
+		// file are fresh memory, not the SIGBUS of a mapping that is longer
+		// than its file (see fault_get_page()).
+		if (cache->source != NULL)
+			cache->grown_beyond_source = 1;
 	}
 
 	for (VMArea* current = cache->areas.First(); current != NULL;
