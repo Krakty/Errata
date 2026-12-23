@@ -15,6 +15,10 @@
 #include <StorageDefs.h>
 #include <util/kernel_cpp.h>
 
+#ifndef USER
+#	include <kernel.h>
+#endif
+
 #include "Cookie.h"
 
 
@@ -449,6 +453,15 @@ ReplyInterpreter::Read(void* buffer, uint32* size, bool* eof)
 		return B_BAD_DATA;
 	}
 
+	// The buffer is the caller's, which belongs to userland when the file
+	// was opened with O_DIRECT, for a named attribute, and when the file
+	// cache passes a large read through.
+#ifndef USER
+	if (length != 0 && IS_USER_ADDRESS(buffer)) {
+		if (user_memcpy(buffer, ptr, length) != B_OK)
+			return B_BAD_ADDRESS;
+	} else
+#endif
 	if (length != 0)
 		memcpy(buffer, ptr, length);
 	*size = length;

@@ -23,6 +23,7 @@
 #include <KDiskDeviceManager.h>
 #include <KDiskDeviceUtils.h>
 #include <KFileDiskDevice.h>
+#include <kernel.h>
 #include <file_systems/fs_ops_support.h>
 
 #include "Attribute.h"
@@ -260,6 +261,39 @@ squashfs_can_page(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+/*!	Reads into a buffer in userland. Inode::ReadAt() copies into kernel
+	memory, with the volume locked: read into a buffer of our own and copy
+	from there.
+*/
+static status_t
+read_at_user(Inode* inode, off_t pos, uint8* buffer, size_t* _length)
+{
+	const size_t kChunkSize = 16 * B_PAGE_SIZE;
+	uint8* chunk = (uint8*)malloc(kChunkSize);
+	if (chunk == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter chunkDeleter(chunk);
+
+	size_t done = 0;
+	while (done < *_length) {
+		size_t toRead = min_c(*_length - done, kChunkSize);
+		size_t bytes = toRead;
+		status_t status = inode->ReadAt(pos + done, chunk, &bytes);
+		if (status != B_OK)
+			return status;
+		if (user_memcpy(buffer + done, chunk, bytes) != B_OK)
+			return B_BAD_ADDRESS;
+
+		done += bytes;
+		if (bytes < toRead)
+			break;
+	}
+
+	*_length = done;
+	return B_OK;
+}
+
+
 static status_t
 squashfs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
@@ -270,8 +304,15 @@ squashfs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	for (size_t i = 0; i < count && total < *_numBytes; i++) {
 		size_t length = min_c(vecs[i].iov_len, *_numBytes - total);
 		size_t bytes = length;
-		status_t status = inode->ReadAt(pos, (uint8*)vecs[i].iov_base,
-			&bytes);
+		status_t status;
+		if (IS_USER_ADDRESS(vecs[i].iov_base)) {
+			// When memory is low, the file cache passes the buffer of a
+			// read() of 64 KiB or more through instead of its own pages.
+			status = read_at_user(inode, pos, (uint8*)vecs[i].iov_base,
+				&bytes);
+		} else {
+			status = inode->ReadAt(pos, (uint8*)vecs[i].iov_base, &bytes);
+		}
 		if (status != B_OK)
 			return status;
 

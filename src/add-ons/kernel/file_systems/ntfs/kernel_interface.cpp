@@ -14,6 +14,7 @@
 #include <AutoDeleter.h>
 #include <fs_cache.h>
 #include <fs_info.h>
+#include <kernel.h>
 #include <vfs.h>
 #include <NodeMonitor.h>
 #include <file_systems/DeviceOpener.h>
@@ -492,10 +493,94 @@ fs_can_page(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+static status_t fs_read_pages(fs_volume* _volume, fs_vnode* _node,
+	void* _cookie, off_t pos, const iovec* vecs, size_t count,
+	size_t* _numBytes);
+static status_t fs_write_pages(fs_volume* _volume, fs_vnode* _node,
+	void* _cookie, off_t pos, const iovec* vecs, size_t count,
+	size_t* _numBytes);
+
+
+static bool
+has_user_vecs(const iovec* vecs, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (IS_USER_ADDRESS(vecs[i].iov_base))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Reads or writes pages whose buffers are in userland: when memory is low,
+	the file cache passes the buffer of a read() or write() of 64 KiB or more
+	through instead of its own pages. libntfs copies with memcpy() and
+	memset() (resident, sparse and compressed data), and it is called with
+	the volume locked, so the data goes through a buffer of our own, a chunk
+	at a time, and is copied from and to userland with the volume unlocked.
+*/
+static status_t
+user_pages_io(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
+	const iovec* vecs, size_t count, size_t* _numBytes, bool write)
+{
+	const size_t kChunkSize = 16 * B_PAGE_SIZE;
+	char* chunk = (char*)malloc(kChunkSize);
+	if (chunk == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter chunkDeleter(chunk);
+
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		char* base = (char*)vecs[i].iov_base;
+		const size_t vecSize = min_c(bytesLeft, vecs[i].iov_len);
+		for (size_t done = 0; done < vecSize;) {
+			const size_t ioSize = min_c(vecSize - done, kChunkSize);
+			iovec vec = { chunk, ioSize };
+			size_t bytes = ioSize;
+			status_t status;
+			if (write) {
+				if (user_memcpy(chunk, base + done, ioSize) != B_OK)
+					return B_BAD_ADDRESS;
+				status = fs_write_pages(_volume, _node, _cookie, pos, &vec, 1,
+					&bytes);
+			} else {
+				status = fs_read_pages(_volume, _node, _cookie, pos, &vec, 1,
+					&bytes);
+				if (status == B_OK
+					&& user_memcpy(base + done, chunk, bytes) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+			}
+			if (status != B_OK) {
+				// the end of the file at the end of a chunk
+				if (status == B_BAD_VALUE && *_numBytes > 0)
+					return B_OK;
+				return status;
+			}
+
+			pos += bytes;
+			done += bytes;
+			*_numBytes += bytes;
+			bytesLeft -= bytes;
+			if (bytes != ioSize)
+				return B_OK;
+		}
+	}
+
+	return B_OK;
+}
+
+
 static status_t
 fs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
+	if (has_user_vecs(vecs, count)) {
+		return user_pages_io(_volume, _node, _cookie, pos, vecs, count,
+			_numBytes, false);
+	}
+
 	volume* volume = (struct volume*)_volume->private_volume;
 	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
@@ -536,6 +621,11 @@ static status_t
 fs_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
+	if (has_user_vecs(vecs, count)) {
+		return user_pages_io(_volume, _node, _cookie, pos, vecs, count,
+			_numBytes, true);
+	}
+
 	volume* volume = (struct volume*)_volume->private_volume;
 	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
