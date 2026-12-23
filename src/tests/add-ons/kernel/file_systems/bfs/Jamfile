@@ -65,8 +65,6 @@ SimpleTest bfs_stat_notify_test :
 SimpleTest bfs_corrupt_read_test :
 	bfs_corrupt_read_test.c
 ;
-	}
-}
 
 SimpleTest bfs_log_write_failure_test :
 	bfs_log_write_failure_test.c
@@ -79,6 +77,8 @@ SimpleTest bfs_freeze_grow_check_test :
 SimpleTest bfs_reserved_repair_test :
 	bfs_reserved_repair_test.c
 ;
+	}
+}
 
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
