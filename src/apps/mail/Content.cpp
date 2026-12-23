@@ -3375,6 +3375,11 @@ TTextView::Undo(BClipboard */*clipboard*/)
 		ScrollToSelection();
 		ContentChanged();
 		fUndoBuffer.On();
+
+		// What was deleted just now is not the first half of a
+		// replacement by what the user inserts next.
+		fUndoState.replaced = false;
+		fUndoState.deleted = false;
 	}
 }
 
@@ -3422,5 +3427,10 @@ TTextView::Redo()
 		ScrollToSelection();
 		ContentChanged();
 		fUndoBuffer.On();
+
+		// What was deleted just now is not the first half of a
+		// replacement by what the user inserts next.
+		fUndoState.replaced = false;
+		fUndoState.deleted = false;
 	}
 }
