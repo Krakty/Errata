@@ -730,6 +730,43 @@ CoreEntry::RemoveCPU(CPUEntry* cpu, ThreadProcessing& threadPostProcessing)
 }
 
 
+/*!	Takes the threads out of the run queue that none of the core's CPUs may
+	run, and hands them to \a threadPostProcessing to be put into the run
+	queue of a core that has a CPU of their mask. A thread gets into that
+	position when the set of enabled CPUs changes while it is waiting: the
+	CPUs of the core leave it alone (see PeekThread()), and nothing else
+	looks at it before one of its CPUs here is enabled again.
+	The caller must hold the scheduler mode lock for writing.
+*/
+void
+CoreEntry::RemoveStrandedThreads(ThreadProcessing& threadPostProcessing)
+{
+	if (gSingleCore || fCPUCount == 0)
+		return;
+
+	while (true) {
+		ThreadData* stranded = NULL;
+		ThreadRunQueue::ConstIterator iterator = fRunQueue.GetConstIterator();
+		while (iterator.HasNext()) {
+			ThreadData* thread = iterator.Next();
+			CPUSet mask = thread->GetCPUMask();
+			if (!mask.IsEmpty() && !mask.Matches(fCPUSet)) {
+				stranded = thread;
+				break;
+			}
+		}
+		if (stranded == NULL)
+			return;
+
+		Remove(stranded);
+		stranded->UnassignCore();
+
+		ASSERT(stranded->Core() == NULL);
+		threadPostProcessing(stranded);
+	}
+}
+
+
 void
 CoreEntry::_UpdateLoad(bool forceUpdate)
 {

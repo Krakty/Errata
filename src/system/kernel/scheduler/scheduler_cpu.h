@@ -173,6 +173,9 @@ public:
 						ThreadData*		PeekThread(int32 cpu) const;
 						ThreadData*		PeekStarvingThread(bigtime_t now,
 											int32 cpu) const;
+						void			RemoveStrandedThreads(
+											ThreadProcessing&
+												threadPostProcessing);
 
 	inline				bigtime_t		GetActiveTime() const;
 	inline				void			IncreaseActiveTime(

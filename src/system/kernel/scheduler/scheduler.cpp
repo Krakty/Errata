@@ -789,6 +789,27 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 	if (enabled) {
 		gCPU[cpuID].disabled = false;
 		cpu->Start();
+
+		// A thread whose mask had no enabled CPU could run anywhere; if
+		// this is a CPU of its mask, it has to come here now. The ones
+		// waiting in the run queue of another core are moved (its CPUs
+		// would leave them alone from now on), the others move when their
+		// CPU, or this one for the run queue of its own core, reschedules.
+		ThreadEnqueuer enqueuer;
+		for (int32 i = 0; i < gCoreCount; i++)
+			gCoreEntries[i].RemoveStrandedThreads(enqueuer);
+
+		for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+			if (gCPU[i].disabled)
+				continue;
+			if (i == smp_get_current_cpu()) {
+				gCPU[i].invoke_scheduler = true;
+			} else if (atomic_get_and_set(&gCPU[i].invoke_scheduler, true)
+					!= true) {
+				smp_send_ici(i, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
+					SMP_MSG_FLAG_ASYNC);
+			}
+		}
 	} else {
 		cpu->UpdatePriority(B_IDLE_PRIORITY);
 
