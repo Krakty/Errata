@@ -1011,16 +1011,6 @@ handle_signals(Thread* thread)
 		ASSERT(signal != NULL);
 		SignalHandledCaller signalHandledCaller(signal);
 
-		// A stop signal is no longer pending, but the thread hasn't suspended
-		// yet: wait_for_thread() must still see that it is about to (see
-		// resume_thread_if_suspended()), and a resume_thread() meanwhile
-		// must not be lost.
-		bool stopping = signal->Number() <= MAX_SIGNAL_NUMBER
-			&& (SIGNAL_TO_MASK(signal->Number()) & STOP_SIGNALS) != 0
-			&& team->SignalActionFor(signal->Number()).sa_handler == SIG_DFL;
-		if (stopping)
-			thread_prepare_suspend();
-
 		// get the action for the signal
 		struct sigaction handler;
 		if (signal->Number() <= MAX_SIGNAL_NUMBER) {
@@ -1033,6 +1023,16 @@ handle_signals(Thread* thread)
 		if ((handler.sa_flags & SA_ONESHOT) != 0
 			&& handler.sa_handler != SIG_IGN && handler.sa_handler != SIG_DFL) {
 			team->SignalActionFor(signal->Number()).sa_handler = SIG_DFL;
+		}
+
+		// A stop signal that has been dequeued is no longer pending, but it
+		// takes a while until the thread suspends. Mark it already, so that
+		// wait_for_thread() sees that it is going to, and so that a signal
+		// that continues or kills the thread meanwhile, which clears the mark,
+		// keeps it from suspending.
+		if (handler.sa_handler == SIG_DFL
+			&& (SIGNAL_TO_MASK(signal->Number()) & STOP_SIGNALS) != 0) {
+			thread_prepare_suspend();
 		}
 
 		locker.Unlock();
@@ -1175,15 +1175,18 @@ handle_signals(Thread* thread)
 					groupLocker.Unlock();
 
 					// Suspend the thread, unless there's already a signal to
-					// continue or kill pending.
+					// continue or kill pending, or there has been one since
+					// the stop signal was dequeued: another thread of the team
+					// may have handled a SIGCONT sent to the team already.
 					locker.Lock();
-					thread_prepare_suspend();
-					bool resume = (thread->AllPendingSignals()
-						& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0;
+					if ((thread->AllPendingSignals()
+							& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0) {
+						thread->going_to_suspend = false;
+					}
 					locker.Unlock();
 
-					if (!resume)
-						thread_suspend();
+					thread_suspend();
+						// does nothing, if going_to_suspend is not set anymore
 
 					continue;
 				}
@@ -1363,6 +1366,29 @@ is_team_signal_blocked(Team* team, int signal)
 	}
 
 	return true;
+}
+
+
+/*!	Checks whether a signal is pending that will stop the given thread, i.e.
+	a stop signal with the default action that the thread doesn't block.
+	The caller must hold \c team->signal_lock.
+*/
+bool
+is_stop_signal_pending(Thread* thread)
+{
+	const sigset_t stopSignals = thread->AllPendingSignals()
+		& ~thread->sig_block_mask & STOP_SIGNALS;
+	if (stopSignals == 0)
+		return false;
+
+	for (int32 number = 1; number <= MAX_SIGNAL_NUMBER; number++) {
+		if ((stopSignals & SIGNAL_TO_MASK(number)) != 0
+			&& thread->team->SignalActionFor(number).sa_handler == SIG_DFL) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 

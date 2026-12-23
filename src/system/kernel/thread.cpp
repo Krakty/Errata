@@ -2757,41 +2757,40 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 
 
 /*!	Resumes the thread with the given ID, if it is suspended or about to
-	suspend itself: it is suspended, has dequeued a stop signal and is on its
-	way to suspend, or has a stop signal pending (suspend_thread() followed by
-	wait_for_thread() is a common idiom; the stop signal is usually still
-	pending then). Unlike resume_thread() this leaves a thread that is running
-	or waiting alone.
+	suspend itself: suspend_thread() only makes a stop signal pending, which
+	the thread may not have handled yet. Unlike resume_thread() this leaves a
+	thread that is running or waiting alone.
 */
 static void
 resume_thread_if_suspended(thread_id id)
 {
-	static const sigset_t kStopSignals = SIGNAL_TO_MASK(SIGSTOP)
-		| SIGNAL_TO_MASK(SIGTSTP) | SIGNAL_TO_MASK(SIGTTIN)
-		| SIGNAL_TO_MASK(SIGTTOU);
-
-	Thread* thread = Thread::GetAndLock(id);
+	Thread* thread = Thread::Get(id);
 	if (thread == NULL)
 		return;
-	ThreadLocker threadLocker(thread, true);
 	BReference<Thread> threadReference(thread, true);
 
-	bool suspended;
 	{
-		// handle_signals() dequeues a stop signal and marks the thread as
-		// going to suspend with the team's signal lock held, so that the
-		// thread is always seen in one of the states below on its way.
-		InterruptsSpinLocker signalLocker(thread->team->signal_lock);
+		// On its way from a pending stop signal to being suspended the thread
+		// is in one of the states checked here at any time, if they are looked
+		// at with the signal lock held: handle_signals() sets going_to_suspend
+		// before it releases the lock it has dequeued the signal with.
+		InterruptsReadSpinLocker teamLocker(thread->team_lock);
+		SpinLocker signalLocker(thread->team->signal_lock);
 		SpinLocker schedulerLocker(thread->scheduler_lock);
-		suspended = thread->state == B_THREAD_SUSPENDED
-			|| thread->going_to_suspend
-			|| (thread->AllPendingSignals() & kStopSignals) != 0;
+
+		const bool suspended = thread->state == B_THREAD_SUSPENDED
+			|| thread->going_to_suspend;
+		schedulerLocker.Unlock();
+
+		if (!suspended && !is_stop_signal_pending(thread))
+			return;
+
+		// This is what resume_thread() does. The signal is not queued, so
+		// that a pending stop signal is handled first.
+		send_signal_to_thread_locked(thread, SIGNAL_CONTINUE_THREAD, NULL, 0);
 	}
 
-	threadLocker.Unlock();
-
-	if (suspended)
-		resume_thread(id);
+	scheduler_reschedule_if_necessary();
 }
 
 
