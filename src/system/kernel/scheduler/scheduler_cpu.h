@@ -106,8 +106,8 @@ private:
 						rw_spinlock 	fSchedulerModeLock;
 
 						ThreadRunQueue	fRunQueue;
-						// the threads in fRunQueue but the idle thread, see
-						// CoreEntry::fWaitingThreads
+						// the threads in fRunQueue of B_LOW_PRIORITY and
+						// above, see CoreEntry::fWaitingThreads
 						WaitingThreadList	fWaitingThreads;
 						spinlock		fQueueLock;
 
@@ -208,8 +208,10 @@ private:
 
 						int32			fThreadCount;
 						ThreadRunQueue	fRunQueue;
-						// The threads in fRunQueue, the one waiting longest
-						// first (ThreadData::WaitingSince()); approximately:
+						// The threads in fRunQueue of B_LOW_PRIORITY and
+						// above (see add_waiting_thread()), the one waiting
+						// longest first (ThreadData::WaitingSince());
+						// approximately:
 						// a preempted thread that is neither the oldest nor
 						// among the newest 16 is put behind those 16. It is
 						// then found late by as much as it takes them to

@@ -19,6 +19,14 @@
 	- a thread that works for 200 ms, sleeps for 50 ms, and so on: it wakes
 	  up with the penalty of a thread that uses a lot of CPU time.
 
+	Not a victim: a thread at B_LOWEST_ACTIVE_PRIORITY that never sleeps.
+	Threads below B_LOW_PRIORITY are there to use the CPUs nobody else
+	wants (the kernel's page scrubber is one), so while the load above is
+	running it must not get to run, however long it has waited. The test
+	fails if it, or the page scrubber, used more than 1% of a CPU (it gets
+	up to 0.5%, when a CPU has nothing else for a moment; a quantum every
+	20 ms is 2%).
+
 	The main thread, at B_URGENT_DISPLAY_PRIORITY, looks at them every 25 ms.
 	The test fails if a victim made no progress at all for longer than the
 	limit (default 250 ms; the scheduler lets a ready thread wait for about
@@ -77,6 +85,10 @@ static const int32 kChattyPerCPU = 8;
 static const bigtime_t kChattyWork = 1000;
 static const bigtime_t kChattySleep = 600;
 static const bigtime_t kSampleInterval = 25000;
+
+// how much of a CPU the threads below B_LOW_PRIORITY may use while the load
+// is running, in 1/1000
+static const int32 kMaxIdleClassPermille = 10;
 
 // how much of the run the main thread may miss, in percent
 static const int32 kMaxMissedPercent = 20;
@@ -145,6 +157,28 @@ is_running(thread_id thread)
 	thread_info info;
 	return get_thread_info(thread, &info) == B_OK
 		&& info.state == B_THREAD_RUNNING;
+}
+
+
+/*!	Returns the kernel's page scrubber, which has the lowest priority there
+	is and work to do whenever there are free pages that are not clear.
+*/
+static thread_id
+find_page_scrubber()
+{
+	team_info teamInfo;
+	int32 teamCookie = 0;
+	if (get_next_team_info(&teamCookie, &teamInfo) != B_OK)
+		return -1;
+		// the first team is the kernel's
+
+	thread_info info;
+	int32 cookie = 0;
+	while (get_next_thread_info(teamInfo.team, &cookie, &info) == B_OK) {
+		if (strcmp(info.name, "page scrubber") == 0)
+			return info.thread;
+	}
+	return -1;
 }
 
 
@@ -260,6 +294,14 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 			return kInconclusive;
 	}
 
+	int64 idleProgress = 0;
+	thread_id idleClass[2];
+	if (!start_thread(hog, "lowest priority hog", B_LOWEST_ACTIVE_PRIORITY,
+			&idleProgress, &idleClass[0])) {
+		return kInconclusive;
+	}
+	idleClass[1] = find_page_scrubber();
+
 	// let the victims earn their penalty
 	snooze(1000000);
 
@@ -272,6 +314,9 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 
 	bigtime_t start = system_time();
 	bigtime_t chattyStart = cpu_time(chattyThreads, chattyCount);
+	bigtime_t idleClassStart[2];
+	for (int32 i = 0; i < 2; i++)
+		idleClassStart[i] = cpu_time(&idleClass[i], 1);
 	for (int32 i = 0; i < victimCount; i++) {
 		first[i] = last[i] = atomic_get64(&progress[i]);
 		lastChange[i] = start;
@@ -315,8 +360,19 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	double elapsed = (now - start) / 1e6;
 	double load = (cpu_time(chattyThreads, chattyCount) - chattyStart) / 1e6
 		/ elapsed;
+	bigtime_t idleClassTime[2];
+	for (int32 i = 0; i < 2; i++)
+		idleClassTime[i] = cpu_time(&idleClass[i], 1) - idleClassStart[i];
 
 	bool failed = false;
+	for (int32 i = 0; i < 2; i++) {
+		if (idleClassTime[i] * 1000 > (now - start) * kMaxIdleClassPermille) {
+			printf("%s ran for %.3f s while the CPUs were busy\n",
+				i == 0 ? "lowest priority thread" : "page scrubber",
+				idleClassTime[i] / 1e6);
+			failed = true;
+		}
+	}
 	bigtime_t longestNormal = 0;
 	for (int32 i = 0; i < victimCount; i++) {
 		if (longestStall[i] > limit) {
@@ -349,11 +405,13 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	printf("%s: %d CPUs, %d s, the load used %.2f CPUs; longest time "
 		"without progress: normal priority %.3f s, low priority %.3f s, "
 		"sleeping %.3f s; latest wake-up %.3f s; normal priority threads "
-		"got %.2f CPUs; not counted, as the main thread did not run "
+		"got %.2f CPUs; lowest priority thread %.3f s, page scrubber "
+		"%.3f s of CPU time; not counted, as the main thread did not run "
 		"either: %.3f s, at most %.3f s at a time\n",
 		text, (int)cpuCount, (int)seconds, load, longestNormal / 1e6,
 		longestStall[normalCount] / 1e6, longestStall[normalCount + 1] / 1e6,
 		latestWakeup / 1e6, normalProgress * 100e-6 / elapsed,
+		idleClassTime[0] / 1e6, idleClassTime[1] / 1e6,
 		totalMissed / 1e6, longestMissed / 1e6);
 	return result;
 }

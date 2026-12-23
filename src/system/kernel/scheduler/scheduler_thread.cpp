@@ -25,6 +25,7 @@ ThreadData::_InitBase()
 	fWentSleep = 0;
 	fWentSleepActive = 0;
 	fWaitingSince = 0;
+	fInWaitingList = false;
 
 	fEnqueued = false;
 	fReady = false;

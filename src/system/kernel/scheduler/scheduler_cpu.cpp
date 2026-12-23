@@ -146,6 +146,16 @@ CPUEntry::Stop()
 static void
 add_waiting_thread(WaitingThreadList& list, ThreadData* thread)
 {
+	// Threads below B_LOW_PRIORITY are meant to run when nothing else wants
+	// the CPU, like the kernel's page scrubber: they are not in the list,
+	// so nobody waits for them however long they have been waiting. This
+	// goes by the priority the thread was given, not by what its penalty
+	// has made of it.
+	const bool guarded = thread->GetPriority() >= B_LOW_PRIORITY;
+	thread->SetInWaitingList(guarded);
+	if (!guarded)
+		return;
+
 	const bigtime_t since = thread->WaitingSince();
 
 	ThreadData* previous = list.Tail();
@@ -168,13 +178,22 @@ add_waiting_thread(WaitingThreadList& list, ThreadData* thread)
 }
 
 
+static inline void
+remove_waiting_thread(WaitingThreadList& list, ThreadData* thread)
+{
+	if (thread->IsInWaitingList()) {
+		list.Remove(thread);
+		thread->SetInWaitingList(false);
+	}
+}
+
+
 void
 CPUEntry::PushFront(ThreadData* thread, int32 priority)
 {
 	SCHEDULER_ENTER_FUNCTION();
 	fRunQueue.PushFront(thread, priority);
-	if (!thread->IsIdle())
-		add_waiting_thread(fWaitingThreads, thread);
+	add_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -183,8 +202,7 @@ CPUEntry::PushBack(ThreadData* thread, int32 priority)
 {
 	SCHEDULER_ENTER_FUNCTION();
 	fRunQueue.PushBack(thread, priority);
-	if (!thread->IsIdle())
-		add_waiting_thread(fWaitingThreads, thread);
+	add_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -195,8 +213,7 @@ CPUEntry::Remove(ThreadData* thread)
 	ASSERT(thread->IsEnqueued());
 	thread->SetDequeued();
 	fRunQueue.Remove(thread);
-	if (!thread->IsIdle())
-		fWaitingThreads.Remove(thread);
+	remove_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -610,7 +627,7 @@ CoreEntry::Remove(ThreadData* thread)
 	thread->SetDequeued();
 
 	fRunQueue.Remove(thread);
-	fWaitingThreads.Remove(thread);
+	remove_waiting_thread(fWaitingThreads, thread);
 	atomic_add(&fThreadCount, -1);
 }
 

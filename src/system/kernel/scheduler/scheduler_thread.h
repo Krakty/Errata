@@ -83,6 +83,8 @@ public:
 
 	inline	void		StartsWaiting()	{ fWaitingSince = system_time(); }
 	inline	bigtime_t	WaitingSince() const	{ return fWaitingSince; }
+	inline	bool		IsInWaitingList() const	{ return fInWaitingList; }
+	inline	void		SetInWaitingList(bool in)	{ fInWaitingList = in; }
 
 	inline	bool		IsEnqueued() const	{ return fEnqueued; }
 	inline	void		SetDequeued()	{ fEnqueued = false; }
@@ -121,6 +123,9 @@ private:
 			// CPUEntry::ChooseNextThread()). Being preempted before the
 			// quantum is over does not change it.
 			bigtime_t	fWaitingSince;
+			// in the list of waiting threads of its core or CPU, see
+			// add_waiting_thread()
+			bool		fInWaitingList;
 
 			bool		fEnqueued;
 			bool		fReady;
