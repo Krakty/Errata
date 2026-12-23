@@ -83,6 +83,8 @@ struct ifaliasreq {
 /* interface alias flags */
 #define IFAF_AUTO_CONFIGURED	0x0001	/* has been automatically configured */
 #define IFAF_CONFIGURING		0x0002	/* auto configuration in progress */
+#define IFAF_NO_SUBNET_ROUTE		0x0004	/* its mask does not make the subnet
+										   on-link: no route is added for it */
 
 
 /* used with SIOCGIFCOUNT, and SIOCGIFCONF */

@@ -29,7 +29,8 @@ struct net_device_interface;
 #define IFAF_DIRECT_ADDRESS		0x1000
 
 // Address flags that user space may set and read
-#define IFAF_USER_FLAGS			(IFAF_AUTO_CONFIGURED | IFAF_CONFIGURING)
+#define IFAF_USER_FLAGS			(IFAF_AUTO_CONFIGURED | IFAF_CONFIGURING \
+									| IFAF_NO_SUBNET_ROUTE)
 
 
 struct InterfaceAddress : DoublyLinkedListLinkImpl<InterfaceAddress>,

@@ -488,6 +488,8 @@ list_interface_addresses(BNetworkInterface& interface, uint32 flags)
 			fputs(", auto-configured", stdout);
 		if ((address.Flags() & IFAF_CONFIGURING) != 0)
 			fputs(", configuring", stdout);
+		if ((address.Flags() & IFAF_NO_SUBNET_ROUTE) != 0)
+			fputs(", no subnet route", stdout);
 
 		putchar('\n');
 	}
