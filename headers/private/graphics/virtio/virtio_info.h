@@ -12,6 +12,11 @@
 #include <edid.h>
 
 
+// The longest edge of a display mode. Within it a mode fits when it has no
+// more pixels than a framebuffer page (max_width by max_height).
+#define VIRTIO_GPU_MAX_MODE_EDGE	8192
+
+
 // What the client with explicit updates has drawn, in a ring it shares with
 // the driver: see virtio_gpu_shared_info::damage.
 #define VIRTIO_GPU_DAMAGE_SLOTS		128		// a power of two
@@ -42,8 +47,8 @@ struct virtio_gpu_shared_info {
 	char			name[32];
 	uint32			vram_size;
 
-	uint32			max_width;			// the framebuffer's size, which
-	uint32			max_height;			// limits the display modes
+	uint32			max_width;			// the size of a framebuffer page: a
+	uint32			max_height;			// mode has at most as many pixels
 	size_t			frame_buffer_size;	// in bytes: room for the pages
 
 	sem_id			retrace_sem;		// released when an update is shown

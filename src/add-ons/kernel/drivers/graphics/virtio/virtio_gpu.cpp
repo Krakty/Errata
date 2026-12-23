@@ -566,7 +566,22 @@ virtio_gpu_get_display_info(virtio_gpu_driver_info* info,
 }
 
 
+// A page of the framebuffer has room for framebufferWidth by
+// framebufferHeight pixels. A desktop of another shape with no more pixels
+// fits as well: three outputs side by side, or one that is very wide.
+static bool
+virtio_gpu_fits(virtio_gpu_driver_info* info, uint32 width, uint32 height)
+{
+	return width <= VIRTIO_GPU_MAX_MODE_EDGE
+		&& height <= VIRTIO_GPU_MAX_MODE_EDGE
+		&& (uint64)width * height
+			<= (uint64)info->framebufferWidth * info->framebufferHeight;
+}
+
+
 // Called with commandLock held. Ignore disabled slots, including holes.
+// An output that the framebuffer has no room for stays off; if that is
+// the first one, it shows a smaller desktop instead, which the host scales.
 static status_t
 virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 {
@@ -580,15 +595,32 @@ virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 		if (!displayInfo.pmodes[i].enabled)
 			continue;
 		const virtio_gpu_rect& rect = displayInfo.pmodes[i].r;
-		if (rect.width < 16 || rect.height < 16
-			|| rect.width > info->framebufferWidth - layout.width
-			|| rect.height > info->framebufferHeight) {
+		if (rect.width < 16 || rect.height < 16)
 			return B_BAD_VALUE;
+		uint32 width = rect.width;
+		uint32 height = rect.height;
+		if (!virtio_gpu_fits(info, layout.width + width,
+				max_c(layout.height, height))) {
+			if (layout.width != 0) {
+				ERROR("no room for output %" B_PRIu32 " (%" B_PRIu32 " x %"
+					B_PRIu32 ") beside %" B_PRIu32 " x %" B_PRIu32 "\n", i,
+					width, height, layout.width, layout.height);
+				continue;
+			}
+			while (!virtio_gpu_fits(info, width, height)) {
+				width = (width * 7 / 8) & ~7;
+				height = height * 7 / 8;
+			}
+			ERROR("output %" B_PRIu32 " wants %" B_PRIu32 " x %" B_PRIu32
+				", shown as %" B_PRIu32 " x %" B_PRIu32 "\n", i, rect.width,
+				rect.height, width, height);
+			if (width < 16 || height < 16)
+				return B_BAD_VALUE;
 		}
-		layout.widths[i] = rect.width;
-		layout.heights[i] = rect.height;
-		layout.width += rect.width;
-		layout.height = max_c(layout.height, rect.height);
+		layout.widths[i] = width;
+		layout.heights[i] = height;
+		layout.width += width;
+		layout.height = max_c(layout.height, height);
 	}
 	return layout.width >= 320 && layout.height >= 200 ? B_OK : B_BAD_VALUE;
 }
@@ -1837,8 +1869,7 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 
 	// every resource is backed by the one framebuffer area, so a mode must
 	// fit into it (the host would otherwise read past its end)
-	if (width == 0 || height == 0 || width > info->framebufferWidth
-		|| height > info->framebufferHeight
+	if (width == 0 || height == 0 || !virtio_gpu_fits(info, width, height)
 		|| (uint64)width * mode->virtual_height * 4 > info->framebufferSize) {
 		ERROR("set_display_mode: %" B_PRIu16 " x %" B_PRIu16 " does not fit the "
 			"%" B_PRIuSIZE " byte framebuffer\n", mode->virtual_width,
@@ -2294,7 +2325,7 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	{
 		MutexLocker commandLocker(&info->commandLock);
 
-		// so we can fit every mode
+		// so we can fit every mode with as many pixels or fewer
 		info->framebufferWidth = 3840;
 		info->framebufferHeight = 2160;
 		info->sharedInfo->max_width = info->framebufferWidth;
@@ -2315,7 +2346,7 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		const size_t pageSize = 4 * info->framebufferWidth
 			* info->framebufferHeight;
 		info->framebufferSize = ROUND_TO_PAGE_SIZE(2 * pageSize
-			+ 4 * info->framebufferWidth);
+			+ 4 * VIRTIO_GPU_MAX_MODE_EDGE);
 		info->framebufferArea = create_area("virtio_gpu framebuffer",
 			(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS, info->framebufferSize,
 			B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
