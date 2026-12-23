@@ -43,6 +43,12 @@ public:
 		static const int32	kMaxNestingDepth = 64;
 		static const int32	kMaxNestedPlays = 1 << 20;
 
+		// The size from which on a picture takes no further drawing ops
+		// when a client records into it, and above which uploaded picture
+		// data is refused. Pictures of printed pages with photos take tens
+		// of megabytes.
+		static const int32	kMaxDataSize = 256 * 1024 * 1024;
+
 public:
 								ServerPicture();
 								ServerPicture(const ServerPicture& other);
@@ -56,7 +62,7 @@ public:
 
 			bool				ReleaseClientReference();
 
-			void				EnterStateChange();
+			bool				EnterStateChange();
 			void				ExitStateChange();
 
 			void				SyncState(Canvas* canvas);

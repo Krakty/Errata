@@ -46,3 +46,8 @@ SimpleTest nesting_depth_test :
 	NestingDepthTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest picture_limits_test :
+	PictureLimitsTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

@@ -80,10 +80,12 @@ private:
 };
 
 
-Layer::Layer(uint8 opacity)
+Layer::Layer(uint8 opacity, int32 depth)
 	:
 	fOpacity(opacity),
-	fLeftTopOffset(0, 0)
+	fLeftTopOffset(0, 0),
+	fDepth(depth),
+	fIgnoredLayers(0)
 {
 }
 
@@ -104,6 +106,21 @@ Layer*
 Layer::PopLayer()
 {
 	return static_cast<Layer*>(PopPicture());
+}
+
+
+/*!	To be called when the client ends a layer: returns true if that was a
+	layer for which IgnoreNestedLayer() was called, and which therefore
+	does not exist.
+*/
+bool
+Layer::EndIgnoredLayer()
+{
+	if (fIgnoredLayers <= 0)
+		return false;
+
+	fIgnoredLayers--;
+	return true;
 }
 
 

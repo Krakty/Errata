@@ -4370,10 +4370,19 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
-			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity),
-				true);
-			if (nextLayer == NULL)
+			if (layer->Depth() + 1 >= Layer::kMaxDepth) {
+				// Nested too deep: what is drawn into this layer becomes
+				// part of the enclosing one, until its EndLayer().
+				layer->IgnoreNestedLayer();
 				break;
+			}
+
+			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity,
+				layer->Depth() + 1), true);
+			if (nextLayer == NULL) {
+				layer->IgnoreNestedLayer();
+				break;
+			}
 
 			if (opacity != 255) {
 				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
@@ -4391,6 +4400,9 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		{
 			BReference<Layer> layer(dynamic_cast<Layer*>(picture));
 			if (layer == NULL)
+				break;
+
+			if (layer->EndIgnoredLayer())
 				break;
 
 			BReference<Layer> previousLayer(layer->PopLayer(), true);

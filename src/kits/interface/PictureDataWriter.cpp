@@ -29,20 +29,34 @@
 // (at least, it's not mandatory) so we should write their size too.
 PictureDataWriter::PictureDataWriter()
 	:
-	fData(NULL)
+	fData(NULL),
+	fSizeLimit(0)
 {
 }
 
 
 PictureDataWriter::PictureDataWriter(BPositionIO* data)
 	:
-	fData(data)
+	fData(data),
+	fSizeLimit(0)
 {
 }
 
 
 PictureDataWriter::~PictureDataWriter()
 {
+}
+
+
+/*!	Sets the size from which on the data takes no further ops (0 for no
+	limit): the Write...() methods then fail with B_NO_MEMORY and write
+	nothing. An op that is begun below the limit is written completely, so
+	the data can exceed the limit by one op.
+*/
+void
+PictureDataWriter::SetSizeLimit(off_t limit)
+{
+	fSizeLimit = limit;
 }
 
 
@@ -971,6 +985,10 @@ PictureDataWriter::BeginOp(const int16& op)
 {
 	if (fData == NULL)
 		THROW_ERROR(B_NO_INIT);
+
+	// (only between ops: an op that contains other ops is completed)
+	if (fSizeLimit > 0 && fStack.empty() && fData->Position() >= fSizeLimit)
+		THROW_ERROR(B_NO_MEMORY);
 
 	fStack.push(fData->Position());
 	fData->Write(&op, sizeof(op));

@@ -792,7 +792,9 @@ public:
 		bool
 		Get(const T*& typed, size_t count = 1)
 		{
-			if (fRemaining < sizeof(T) * count)
+			// (the count is often picture data: its size in bytes must not
+			// wrap around, which it could where size_t has 32 bits)
+			if (count > fRemaining / sizeof(T))
 				return false;
 
 			typed = reinterpret_cast<const T *>(fBuffer);

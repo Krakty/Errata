@@ -132,6 +132,8 @@ public:
 									const void* opList, int32 ptCount,
 									const void* ptList, bool inverse);
 
+			void				SetSizeLimit(off_t limit);
+
 protected:
 	// throw a status_t on error
 			void				BeginOp(const int16& op);
@@ -143,6 +145,7 @@ protected:
 private:
 			BPositionIO*		fData;
 			std::stack<off_t>	fStack;
+			off_t				fSizeLimit;
 };
 
 

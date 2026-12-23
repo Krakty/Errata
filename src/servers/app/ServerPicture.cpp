@@ -1134,6 +1134,7 @@ ServerPicture::ServerPicture()
 	fData.SetTo(new(std::nothrow) BMallocIO());
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1160,6 +1161,7 @@ ServerPicture::ServerPicture(const ServerPicture& picture)
 		size);
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1186,6 +1188,7 @@ ServerPicture::ServerPicture(const char* fileName, int32 offset)
 	fData.SetTo(offsetFile);
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1255,10 +1258,18 @@ ServerPicture::SetOwner(ServerApp* owner)
 }
 
 
-void
+/*!	Returns false if the op could not be begun (the picture takes no more
+	data): ExitStateChange() must not be called then.
+*/
+bool
 ServerPicture::EnterStateChange()
 {
-	BeginOp(B_PIC_ENTER_STATE_CHANGE);
+	try {
+		BeginOp(B_PIC_ENTER_STATE_CHANGE);
+	} catch (status_t&) {
+		return false;
+	}
+	return true;
 }
 
 
@@ -1273,7 +1284,8 @@ void
 ServerPicture::SyncState(Canvas* canvas)
 {
 	// TODO: Finish this
-	EnterStateChange();
+	if (!EnterStateChange())
+		return;
 
 	WriteSetOrigin(canvas->CurrentState()->Origin());
 	WriteSetPenLocation(canvas->CurrentState()->PenLocation());
@@ -1295,7 +1307,12 @@ ServerPicture::SyncState(Canvas* canvas)
 void
 ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
 {
-	BeginOp(B_PIC_ENTER_FONT_STATE);
+	try {
+		BeginOp(B_PIC_ENTER_FONT_STATE);
+	} catch (status_t&) {
+		// the picture takes no more data
+		return;
+	}
 
 	if (mask & B_FONT_FAMILY_AND_STYLE) {
 		WriteSetFontFamily(font.Family());
@@ -1512,8 +1529,14 @@ ServerPicture::DataLength() const
 status_t
 ServerPicture::ImportData(BPrivate::LinkReceiver& link)
 {
+	// The size is the client's: it must not be negative or above the
+	// limit, and the message must hold that much data, before anything is
+	// allocated for it.
 	int32 size = 0;
-	link.Read<int32>(&size);
+	if (link.ReadCount(&size, 1, kMaxDataSize) != B_OK)
+		return B_BAD_VALUE;
+	if (!fData.IsSet())
+		return B_NO_MEMORY;
 
 	off_t oldPosition = fData->Position();
 	fData->Seek(0, SEEK_SET);
@@ -1523,7 +1546,7 @@ ServerPicture::ImportData(BPrivate::LinkReceiver& link)
 	if (buffer) {
 		status = B_OK;
 		ssize_t read = link.Read(buffer, size);
-		if (read < B_OK || fData->Write(buffer, size) < B_OK)
+		if (read < B_OK || fData->Write(buffer, size) != size)
 			status = B_ERROR;
 		delete [] buffer;
 	}
