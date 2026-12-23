@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <AutoDeleter.h>
+#include <util/AutoLock.h>
 #include <BytePointer.h>
 #include <KernelExport.h>
 #include <KMessage.h>
@@ -19,6 +20,7 @@
 #include <team.h>
 #include <thread.h>
 #include <vfs.h>
+#include <vm/vm.h>
 
 #include "MessagingService.h"
 
@@ -45,15 +47,35 @@ static const int32 kMaxAreasWithoutServer = 256;
 // #pragma mark - MessagingArea
 
 
+// All areas there are, whether the service has them in its list or not.
+// While the lock is held, neither the service nor an area is locked:
+// Clone() must not wait for those, see there.
+mutex MessagingArea::sExistingLock = MUTEX_INITIALIZER("messaging areas");
+MessagingArea *MessagingArea::sExisting = NULL;
+
+
 MessagingArea::MessagingArea()
+	:
+	fID(-1),
+	fNextExisting(NULL)
 {
 }
 
 
 MessagingArea::~MessagingArea()
 {
-	if (fID >= 0)
-		delete_area(fID);
+	if (fID < 0)
+		return;
+
+	mutex_lock(&sExistingLock);
+	MessagingArea **link = &sExisting;
+	while (*link != NULL && *link != this)
+		link = &(*link)->fNextExisting;
+	if (*link == this)
+		*link = fNextExisting;
+	mutex_unlock(&sExistingLock);
+
+	delete_area(fID);
 }
 
 
@@ -68,7 +90,9 @@ MessagingArea::Create(sem_id lockSem, sem_id counterSem)
 	// create the area
 	area->fID = create_area("messaging", (void**)&area->fHeader,
 		B_ANY_KERNEL_ADDRESS, kMessagingAreaSize, B_FULL_LOCK,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		// Not B_CLONEABLE_AREA: no team but the server may map the area,
+		// and that gets it from Clone().
 	if (area->fID < 0) {
 		delete area;
 		return NULL;
@@ -81,7 +105,42 @@ MessagingArea::Create(sem_id lockSem, sem_id counterSem)
 	area->fNextArea = NULL;
 	area->InitHeader();
 
+	mutex_lock(&sExistingLock);
+	area->fNextExisting = sExisting;
+	sExisting = area;
+	mutex_unlock(&sExistingLock);
+
 	return area;
+}
+
+
+/*!	Maps the messaging area with the ID \a kernelAreaID into \a team, the
+	server. This is the only way the areas get into a userland team: they
+	are not cloneable.
+
+	The server calls this (through the syscall) while it holds the lock of
+	the area before, and a thread that sends a message waits for that lock
+	with the service locked: the service must not be locked here. The list
+	of all areas has a lock of its own for that reason. It is held until the
+	area is mapped, so that the area can't go meanwhile.
+	\return The ID of the clone, or an error code.
+*/
+area_id
+MessagingArea::Clone(team_id team, area_id kernelAreaID, void *&address)
+{
+	MutexLocker locker(sExistingLock);
+
+	// the area must be one of ours, whatever else the kernel has
+	MessagingArea *area = sExisting;
+	while (area != NULL && area->fID != kernelAreaID)
+		area = area->fNextExisting;
+	if (area == NULL)
+		return B_BAD_VALUE;
+
+	address = NULL;
+	return vm_clone_area(team, "messaging", &address, B_ANY_ADDRESS,
+		B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP, kernelAreaID,
+		true);
 }
 
 
@@ -593,6 +652,16 @@ MessagingService::UnregisterService()
 }
 
 
+/*!	The team that registered as the server, or -1. May be called without
+	the service being locked, for a look at who it is right now.
+*/
+team_id
+MessagingService::ServerTeam() const
+{
+	return atomic_get((int32*)&fServerTeam);
+}
+
+
 status_t
 MessagingService::SendMessage(const void *message, int32 messageSize,
 	const messaging_target *targets, int32 targetCount)
@@ -825,6 +894,48 @@ _user_register_messaging_service(sem_id lockSem, sem_id counterSem)
 	sMessagingService->Unlock();
 
 	return (error != B_OK ? error : areaID);
+}
+
+
+/** \brief Called by the userland server to map one of the areas of the
+		   messaging service: the one _user_register_messaging_service()
+		   returned, or one that the header of an area it has names as the
+		   next one. Nobody else gets them.
+	\param kernelArea The ID of the kernel's area.
+	\param userAddress Where the address of the clone is returned.
+	\return The ID of the clone in the server team, or an error code.
+*/
+area_id
+_user_clone_messaging_area(area_id kernelArea, void **userAddress)
+{
+	// check, if init_messaging_service() has been called yet
+	if (!sMessagingService)
+		return B_NO_INIT;
+
+	if (!IS_USER_ADDRESS(userAddress))
+		return B_BAD_ADDRESS;
+
+	// The caller must be the team that is registered as the server, which
+	// only the registrar can be, see _user_register_messaging_service().
+	// The service is not locked for this, and nothing else is done that
+	// could wait for a thread that sends a message (is_registrar_team()
+	// looks at files), see MessagingArea::Clone(). A team that registers or
+	// unregisters at this very moment is its own problem.
+	const team_id team = team_get_current_team_id();
+	if (team != sMessagingService->ServerTeam())
+		return B_NOT_ALLOWED;
+
+	void *address = NULL;
+	area_id clonedArea = MessagingArea::Clone(team, kernelArea, address);
+	if (clonedArea < 0)
+		return clonedArea;
+
+	if (user_memcpy(userAddress, &address, sizeof(address)) != B_OK) {
+		vm_delete_area(team, clonedArea, true);
+		return B_BAD_ADDRESS;
+	}
+
+	return clonedArea;
 }
 
 

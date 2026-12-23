@@ -1034,6 +1034,7 @@ void _kern_change_root() {}
 void _kern_clear_caches() {}
 void _kern_clear_debugger_breakpoint() {}
 void _kern_clone_area() {}
+void _kern_clone_messaging_area() {}
 void _kern_close() {}
 void _kern_close_port() {}
 void _kern_close_range() {}

@@ -52,13 +52,15 @@ MessagingArea::Create(area_id kernelAreaID, sem_id lockSem, sem_id counterSem,
 	if (!area)
 		return B_NO_MEMORY;
 
-	// clone the kernel area
-	area_id areaID = clone_area("messaging", (void**)&area->fHeader,
-		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, kernelAreaID);
+	// Have the kernel map its area for us: nobody can clone it, as nobody
+	// else is to see or change what is in it.
+	void *address = NULL;
+	area_id areaID = _kern_clone_messaging_area(kernelAreaID, &address);
 	if (areaID < 0) {
 		delete area;
 		return areaID;
 	}
+	area->fHeader = (messaging_area_header*)address;
 
 	// finish the initialization of the object
 	area->fID = areaID;

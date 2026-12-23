@@ -21,3 +21,8 @@ SimpleTest messaging_service_carryover_test :
 	messaging_service_carryover_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest messaging_area_clone_test :
+	messaging_area_clone_test.cpp
+	: be [ TargetLibsupc++ ]
+;

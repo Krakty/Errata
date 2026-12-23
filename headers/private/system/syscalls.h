@@ -567,6 +567,8 @@ extern status_t		_kern_frame_buffer_update(addr_t baseAddress, int32 width,
 extern area_id		_kern_register_messaging_service(sem_id lockingSem,
 						sem_id counterSem);
 extern status_t		_kern_unregister_messaging_service();
+extern area_id		_kern_clone_messaging_area(area_id kernelArea,
+						void **_address);
 
 extern void			_kern_clear_caches(void *address, size_t length,
 						uint32 flags);

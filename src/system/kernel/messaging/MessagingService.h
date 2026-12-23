@@ -22,6 +22,7 @@ public:
 	~MessagingArea();
 
 	static MessagingArea *Create(sem_id lockSem, sem_id counterSem);
+	static area_id Clone(team_id team, area_id kernelAreaID, void *&address);
 
 	static bool CheckCommandSize(int32 dataSize);
 
@@ -52,6 +53,10 @@ private:
 	sem_id					fLockSem;
 	sem_id					fCounterSem;
 	MessagingArea			*fNextArea;
+	MessagingArea			*fNextExisting;
+
+	static mutex			sExistingLock;
+	static MessagingArea	*sExisting;
 };
 
 // MessagingService
@@ -68,6 +73,7 @@ public:
 	status_t RegisterService(sem_id lockingSem, sem_id counterSem,
 		area_id &areaID);
 	status_t UnregisterService();
+	team_id ServerTeam() const;
 
 	status_t SendMessage(const void *message, int32 messageSize,
 		const messaging_target *targets, int32 targetCount);

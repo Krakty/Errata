@@ -365,6 +365,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_stop_watching_disks", PORT, kCheckNone },
 	{ "_kern_register_messaging_service", PORT, kCheckNone },
 	{ "_kern_unregister_messaging_service", PORT, kCheckNone },
+	{ "_kern_clone_messaging_area", PORT, kCheckNone },
 
 	// AREA_SHARE
 	{ "_kern_clone_area", AREA_SHARE, kCheckNone },
