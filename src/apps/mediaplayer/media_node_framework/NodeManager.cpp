@@ -657,9 +657,12 @@ NodeManager::_StartNodes()
 	bool running = timeSource->IsRunning();
 
 	// Let the video producer get past its expensive first frames before the
-	// start time is chosen.
+	// start time is chosen. Any frames will do, so take the first ones of the
+	// file: CurrentFrame() still is the position in the item played before,
+	// and to get there in the new one everything from the last key frame on
+	// would have to be decoded, with the window blocked.
 	if (fVideoProducer != NULL && fVideoConsumer != NULL)
-		fVideoProducer->DecodeAhead(CurrentFrame());
+		fVideoProducer->DecodeAhead(0);
 
 	// workaround for people without sound cards
 	// because the system time source won't be running
