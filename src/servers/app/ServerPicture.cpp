@@ -242,7 +242,7 @@ ShapePainter::Draw(BRect frame, bool filled)
 class CanvasCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
 	CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
-		BObjectList<ServerPicture>& pictures);
+		BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -310,14 +310,19 @@ public:
 	virtual void StrokeLineGradient(const BPoint& start, const BPoint& end, BGradient& gradient);
 
 private:
+	ServerPicture* _PictureAt(int32 index) const;
+	void _UpdateAlphaMaskGeometry();
+
+private:
 	Canvas* const fCanvas;
 	ServerPicture* const fPicture;
-	BObjectList<ServerPicture>& fPictures;
+	BObjectList<ServerPicture>* const fPictures;
+		// NULL for a picture without nested pictures
 };
 
 
 CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
-	BObjectList<ServerPicture>& pictures)
+	BObjectList<ServerPicture>* pictures)
 	:
 	fCanvas(canvas),
 	fPicture(picture),
@@ -688,7 +693,7 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 void
 CanvasCallbacks::DrawPicture(const BPoint& where, int32 token)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(token), false);
+	BReference<ServerPicture> picture(_PictureAt(token), false);
 	if (picture != NULL) {
 		fCanvas->PushState();
 		fCanvas->SetDrawingOrigin(where);
@@ -723,15 +728,43 @@ void
 CanvasCallbacks::ClipToPicture(int32 pictureToken, const BPoint& where,
 	bool clipToInverse)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(pictureToken), false);
+	BReference<ServerPicture> picture(_PictureAt(pictureToken), false);
 	if (picture == NULL)
 		return;
 	BReference<AlphaMask> mask(new(std::nothrow) PictureAlphaMask(fCanvas->GetAlphaMask(),
 		picture, *fCanvas->CurrentState(), where, clipToInverse), true);
+	if (mask == NULL)
+		return;
 	fCanvas->SetAlphaMask(mask);
-	fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-		fCanvas->Bounds());
+	_UpdateAlphaMaskGeometry();
 	fCanvas->ResyncDrawState();
+}
+
+
+/*!	Returns the nested picture that the picture data names by \a index, or
+	NULL: the index comes from the data, and the picture may have no nested
+	pictures at all.
+*/
+ServerPicture*
+CanvasCallbacks::_PictureAt(int32 index) const
+{
+	if (fPictures == NULL)
+		return NULL;
+
+	return fPictures->ItemAt(index);
+}
+
+
+/*!	To be called after the clipping was changed in a way that may have set
+	an alpha mask. There is none when the shape was empty or the mask could
+	not be created.
+*/
+void
+CanvasCallbacks::_UpdateAlphaMaskGeometry()
+{
+	AlphaMask* mask = fCanvas->CurrentState()->GetAlphaMask();
+	if (mask != NULL)
+		mask->SetCanvasGeometry(BPoint(0, 0), fCanvas->Bounds());
 }
 
 
@@ -1044,8 +1077,7 @@ CanvasCallbacks::ClipToRect(const BRect& rect, bool inverse)
 {
 	bool needDrawStateUpdate = fCanvas->ClipToRect(rect, inverse);
 	if (needDrawStateUpdate) {
-		fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-			fCanvas->Bounds());
+		_UpdateAlphaMaskGeometry();
 		fCanvas->ResyncDrawState();
 	}
 	fCanvas->UpdateCurrentDrawingRegion();
@@ -1056,12 +1088,22 @@ void
 CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 	int32 ptCount, const BPoint ptList[], bool inverse)
 {
+	// The counts are picture data. (The player has checked that the data
+	// holds as many ops and points.)
+	if (opCount < 0 || ptCount <= 0)
+		return;
+
 	shape_data shapeData;
 
 	// TODO: avoid copies
 	shapeData.opList = (uint32*)malloc(opCount * sizeof(uint32));
-	memcpy(shapeData.opList, opList, opCount * sizeof(uint32));
 	shapeData.ptList = (BPoint*)malloc(ptCount * sizeof(BPoint));
+	if (shapeData.opList == NULL || shapeData.ptList == NULL) {
+		free(shapeData.opList);
+		free(shapeData.ptList);
+		return;
+	}
+	memcpy(shapeData.opList, opList, opCount * sizeof(uint32));
 	memcpy((void*)shapeData.ptList, ptList, ptCount * sizeof(BPoint));
 
 	shapeData.opCount = opCount;
@@ -1070,8 +1112,7 @@ CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 	shapeData.ptSize = ptCount * sizeof(BPoint);
 
 	fCanvas->ClipToShape(&shapeData, inverse);
-	fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-		fCanvas->Bounds());
+	_UpdateAlphaMaskGeometry();
 	fCanvas->ResyncDrawState();
 
 	free(shapeData.opList);
@@ -1288,7 +1329,7 @@ ServerPicture::Play(Canvas* target)
 	if (mallocIO == NULL)
 		return;
 
-	CanvasCallbacks callbacks(target, this, *fPictures.Get());
+	CanvasCallbacks callbacks(target, this, fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), PictureList::Private(fPictures.Get()).AsBList());

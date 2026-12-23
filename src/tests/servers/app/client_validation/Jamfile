@@ -26,3 +26,8 @@ SimpleTest bounding_boxes_strings_test :
 	BoundingBoxesStringsTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest picture_clip_test :
+	PictureClipTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
