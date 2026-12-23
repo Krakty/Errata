@@ -69,9 +69,12 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 		// behind, which never got closer: the position stayed where it was
 		// until the wanted frame passed the next key frame, showing only
 		// key frames.)
+		// At least one frame is decoded, so the buffer has a picture then.
 		const bigtime_t kMaxCatchUpTime = 200000;
+		const int64 firstFrame = frame;
 		while (frame < startFrame) {
 			if (!forceGeneration && startFrame - frame > 1
+				&& frame > firstFrame
 				&& system_time() - now > kMaxCatchUpTime) {
 				break;
 			}

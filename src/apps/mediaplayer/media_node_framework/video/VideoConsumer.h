@@ -122,6 +122,7 @@ private:
 									// the buffer on display when it is one of
 									// ours: the object BufferReceived() got
 									// for it, not the one in fBufferMap
+			bigtime_t			fLastShownTime;
 
 			bool				fTryOverlay;
 

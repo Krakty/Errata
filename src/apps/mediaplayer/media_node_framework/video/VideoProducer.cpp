@@ -801,11 +801,10 @@ VideoProducer::_FrameGeneratorThread()
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
 						wasCached);
 					if (err == B_TIMED_OUT) {
-						// Don't send the buffer if there was insufficient
-						// time for rendering, this will leave the last
-						// valid frame on screen until we catch up, instead
-						// of going black.
-						wasCached = true;
+						// There was not enough time to get to the frame. The
+						// buffer has the one the decoder got to; send that.
+						// The consumer shows it if the last picture has been
+						// on screen for long, and drops it otherwise.
 						err = B_OK;
 					}
 					// clean the buffer if something went wrong
