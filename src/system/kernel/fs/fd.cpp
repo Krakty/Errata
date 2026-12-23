@@ -1355,6 +1355,13 @@ _kern_write(int fd, off_t pos, const void* buffer, size_t length)
 	if (descriptor->ops->fd_write == NULL)
 		return B_BAD_VALUE;
 
+	// A write of no bytes writes nothing and changes nothing. The hook is
+	// not called for it, as it is not for write() and writev() from
+	// userland: not every file system expects that (BFS lets the file grow
+	// to pos, FAT takes it for an I/O error).
+	if (length == 0)
+		return 0;
+
 	SyscallFlagUnsetter _;
 
 	ssize_t bytesWritten = descriptor->ops->fd_write(descriptor.Get(), pos,

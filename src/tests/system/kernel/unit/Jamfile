@@ -5,6 +5,7 @@ UsePrivateKernelHeaders ;
 
 KernelAddon kernel_unit_tests :
 	kernel_unit_tests.cpp
+	FileWriteTests.cpp
 	LowResourceTests.cpp
 	Test.cpp
 	TestContext.cpp
