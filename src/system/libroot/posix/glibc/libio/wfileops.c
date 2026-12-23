@@ -132,6 +132,13 @@ _IO_wdo_write (fp, data, to_do)
 	      && (result != __codecvt_partial || new_data - data == 0))
 	    break;
 
+	  /* Nothing was converted although there was room for it (the
+	     buffer of our own above always has it), and no error was
+	     reported: a character the locale cannot represent.  Going on
+	     would try the same character forever.  */
+	  if (new_data == data)
+	    break;
+
 	  data = new_data;
 	}
       while (to_do > 0);
