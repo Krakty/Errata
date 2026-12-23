@@ -11,6 +11,8 @@
 
 #include "Journal.h"
 
+#include "bfs_control.h"
+
 #include "Debug.h"
 #include "Inode.h"
 
@@ -408,7 +410,8 @@ Journal::Journal(Volume* volume)
 	fUnwrittenTransactions(0),
 	fHasSubtransaction(false),
 	fSeparateSubTransactions(false),
-	fFailNextTransaction(0)
+	fFailNextTransaction(0),
+	fFailNextLogWrite(0)
 {
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
@@ -754,12 +757,15 @@ Journal::_LogFlusher(void* _journal)
 	try to detach an existing sub-transaction.
 */
 status_t
-Journal::_WriteTransactionToLog()
+Journal::_WriteTransactionToLog(int32 injectedFailure)
 {
 	// TODO: in case of a failure, we need a backup plan like writing all
 	//	changed blocks back to disk immediately (hello disk corruption!)
 
 	bool detached = false;
+
+	if (injectedFailure == BFS_FAIL_LOG_WRITE_TOO_LARGE)
+		return B_BUFFER_OVERFLOW;
 
 	if (_TransactionSize() >= fLogSize) {
 		// The current transaction won't fit into the log anymore (an entry
@@ -778,7 +784,17 @@ Journal::_WriteTransactionToLog()
 		}
 	}
 
+	// If the transaction cannot be written, it is still the block cache's
+	// as it was, with its sub-transaction: only that one is the caller's to
+	// abort, the earlier transactions that are batched in it are done, and
+	// what their inodes hold in memory depends on their blocks.
+	const bool hadSubTransaction = fHasSubtransaction;
 	fHasSubtransaction = false;
+
+	if (injectedFailure == BFS_FAIL_LOG_WRITE_NO_MEMORY) {
+		fHasSubtransaction = hadSubTransaction;
+		return B_NO_MEMORY;
+	}
 
 	int32 blockShift = fVolume->BlockShift();
 	off_t logOffset = fVolume->ToBlock(fVolume->Log()) << blockShift;
@@ -798,6 +814,7 @@ Journal::_WriteTransactionToLog()
 		status = runArrays.Insert(blockNumber);
 		if (status < B_OK) {
 			FATAL(("filling log entry failed!"));
+			fHasSubtransaction = hadSubTransaction;
 			return status;
 		}
 	}
@@ -836,6 +853,7 @@ Journal::_WriteTransactionToLog()
 	BStackOrHeapArray<iovec, 8> vecs(maxVecs);
 	if (!vecs.IsValid()) {
 		// TODO: write back log entries directly?
+		fHasSubtransaction = hadSubTransaction;
 		return B_NO_MEMORY;
 	}
 
@@ -870,8 +888,10 @@ Journal::_WriteTransactionToLog()
 				// make blocks available in the cache
 				const void* data = block_cache_get(fVolume->BlockCache(),
 					blockNumber + j);
-				if (data == NULL)
+				if (data == NULL) {
+					fHasSubtransaction = hadSubTransaction;
 					return B_IO_ERROR;
+				}
 
 				add_to_iovec(vecs, index, maxVecs, data, fVolume->BlockSize());
 				count++;
@@ -907,6 +927,7 @@ Journal::_WriteTransactionToLog()
 		runArrays.LogEntryLength());
 	if (logEntry == NULL) {
 		FATAL(("no memory to allocate log entries!"));
+		fHasSubtransaction = hadSubTransaction;
 		return B_NO_MEMORY;
 	}
 
@@ -1169,22 +1190,29 @@ Journal::_TransactionDone(bool success)
 		return B_OK;
 	}
 
-	fVolume->Allocator().TransactionDone(true);
+	// The allocator only forgets which allocation groups the transaction
+	// changed once it cannot be aborted anymore: if writing it to the log
+	// fails, Unlock() is called again, without success.
+	int32 injectedFailure = atomic_get_and_set(&fFailNextLogWrite, 0);
 
 	// Up to a maximum size, we will just batch several
 	// transactions together to improve speed
 	uint32 size = _TransactionSize();
-	if (size < fMaxTransactionSize) {
+	if (size < fMaxTransactionSize && injectedFailure == 0) {
 		// Flush the log from time to time, so that we have enough space
 		// for this transaction
 		if (size >= FreeLogBlocks())
 			cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
 
 		fUnwrittenTransactions++;
+		fVolume->Allocator().TransactionDone(true);
 		return B_OK;
 	}
 
-	return _WriteTransactionToLog();
+	status_t status = _WriteTransactionToLog(injectedFailure);
+	if (status == B_OK)
+		fVolume->Allocator().TransactionDone(true);
+	return status;
 }
 
 
