@@ -129,6 +129,9 @@ SimpleTest tcp_connection_test : tcp_connection_test.cpp
 SimpleTest tcp_inherit_buffers_test : tcp_inherit_buffers_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest interface_recreate_test : interface_recreate_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_reset_send_test : tcp_reset_send_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 

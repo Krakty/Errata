@@ -521,7 +521,8 @@ InterfaceAddress::_Init(net_interface* netInterface, net_domain* netDomain)
 Interface::Interface(const char* interfaceName,
 	net_device_interface* deviceInterface)
 	:
-	fBusy(false)
+	fBusy(false),
+	fRemoved(false)
 {
 	TRACE("Interface %p: new \"%s\", device interface %p\n", this,
 		interfaceName, deviceInterface);
@@ -1106,6 +1107,24 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 }
 
 
+/*!	Marks the interface as removed from the list of interfaces. Returns
+	\c false if it was already: only who gets \c true may take it out of the
+	list and release the list's reference.
+	You need to have the interface list's lock hold when calling this function.
+*/
+bool
+Interface::SetRemoved()
+{
+	ASSERT_LOCKED_RECURSIVE(&sLock);
+
+	if (fRemoved)
+		return false;
+
+	fRemoved = true;
+	return true;
+}
+
+
 void
 Interface::SetDown()
 {
@@ -1434,9 +1453,12 @@ add_interface(const char* name, net_domain_private* domain,
 		notify_interface_added(interface);
 	else {
 		locker.Lock();
-		sInterfaces.Remove(interface);
+		bool removed = interface->SetRemoved();
+		if (removed)
+			sInterfaces.Remove(interface);
 		locker.Unlock();
-		interface->ReleaseReference();
+		if (removed)
+			interface->ReleaseReference();
 	}
 
 	interface->ReleaseReference();
@@ -1451,9 +1473,20 @@ void
 remove_interface(Interface* interface)
 {
 	interface->SetDown();
+
+	// Its routes are only removed when the interface goes down, not when it
+	// is down already: one that was added since would stay in the table for
+	// good, with an address of an interface that does not exist anymore.
+	interface->WentDown();
+
 	interface->RemoveAddresses();
 
 	RecursiveLocker locker(sLock);
+	if (!interface->SetRemoved()) {
+		// Someone else has removed it in the meantime, and released the
+		// list's reference.
+		return;
+	}
 	sInterfaces.Remove(interface);
 	locker.Unlock();
 
