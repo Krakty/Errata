@@ -39,7 +39,8 @@
 // Other modes, for HttpSessionHttp2Test:
 //
 //	-std     Go's own server instead: HTTP/2 or HTTP/1.1, whichever ALPN
-//	         chooses. /proto answers "<protocol> conn=<n>", /slow as above.
+//	         chooses. /proto answers "<protocol> conn=<n>", /slow as above,
+//	         /redirect?to=U answers 302 with "Location: U".
 //	-noh2    with -std: do not offer HTTP/2
 //	-proxy   an HTTP proxy that only does CONNECT (no TLS, no certificate)
 //	-stallTLS  accept TCP connections and never answer (a TLS handshake
@@ -588,6 +589,12 @@ func serveStd(cert tls.Certificate) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/proto", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s conn=%d", r.Proto, r.Context().Value(connKey{}))
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		// 302 to everything after "to=", taken as it is
+		_, target, _ := strings.Cut(r.URL.RawQuery, "to=")
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
 	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
 		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
