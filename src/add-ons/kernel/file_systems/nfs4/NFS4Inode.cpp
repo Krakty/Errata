@@ -865,10 +865,12 @@ NFS4Inode::WriteFile(OpenStateCookie* cookie, OpenState* state, uint64 position,
 
 		req.PutFH(state->fInfo.fHandle);
 
-		req.Write(stateID, stateSeq, buffer, position, *length,
-			commit);
+		status_t result = req.Write(stateID, stateSeq, buffer, position,
+			*length, commit);
+		if (result != B_OK)
+			return result;
 
-		status_t result = request.Send(cookie);
+		result = request.Send(cookie);
 		if (result != B_OK)
 			return result;
 

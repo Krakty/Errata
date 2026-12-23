@@ -10,6 +10,7 @@ HaikuSubInclude iso9660 ;
 HaikuSubInclude packagefs ;
 HaikuSubInclude ramfs ;
 HaikuSubInclude shared ;
+HaikuSubInclude squashfs ;
 HaikuSubInclude udf ;
 HaikuSubInclude ufs2 ;
 HaikuSubInclude userlandfs ;

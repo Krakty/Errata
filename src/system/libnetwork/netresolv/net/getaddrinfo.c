@@ -1911,10 +1911,11 @@ addrconfig(uint64_t *mask)
 #ifdef INET6
 			/*
 			 * Every interface with IPv6 has a link-local address,
-			 * which cannot reach anything beyond the link: it does
-			 * not make IPv6 a configured family (RFC 3493 6.1, as in
-			 * glibc). Otherwise a host without IPv6 connectivity is
-			 * handed AAAA records first and fails to connect.
+			 * which cannot reach anything beyond the link: like the
+			 * loopback address (RFC 3493 6.1), it does not make IPv6
+			 * a configured family. Otherwise a host without IPv6
+			 * connectivity is handed AAAA records and fails to
+			 * connect to them.
 			 */
 			if (ifa->ifa_addr->sa_family == AF_INET6
 				&& IN6_IS_ADDR_LINKLOCAL(

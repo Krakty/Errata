@@ -778,7 +778,9 @@ RequestBuilder::Write(const uint32* id, uint32 stateSeq, const void* buffer,
 	fRequest->Stream().AddUInt(id[2]);
 	fRequest->Stream().AddUHyper(pos);
 	fRequest->Stream().AddInt(stable ? FILE_SYNC4 : UNSTABLE4);
-	fRequest->Stream().AddOpaque(buffer, len);
+	status_t result = fRequest->Stream().AddOpaque(buffer, len);
+	if (result != B_OK)
+		return result;
 
 	fOpCount++;
 

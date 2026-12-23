@@ -5,5 +5,7 @@ UsePrivateHeaders [ FDirName kernel ] ;
 SimpleTest tty-test : tty-test.cpp : libroot.so [ TargetLibstdc++ ] ;
 SimpleTest posix_openpt_test : posix_openpt_test.cpp : libroot.so ;
 SimpleTest pty_open_test : pty_open_test.cpp : libroot.so ;
+SimpleTest pty_echo_writer_test : pty_echo_writer_test.cpp
+	: libroot.so [ TargetLibstdc++ ] ;
 SimpleTest tty_termios_test : tty_termios_test.cpp : libroot.so ;
 

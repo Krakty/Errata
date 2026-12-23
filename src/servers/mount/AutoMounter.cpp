@@ -457,7 +457,11 @@ AutoMounter::MessageReceived(BMessage* message)
 			if (message->FindInt32("id", &deviceID) != B_OK)
 				break;
 
-			_MountVolumes(kNoVolumes, fRemovableMode, false, deviceID);
+			// A device that appears now, or gets new media, is new to the
+			// system whether it reports removable media or not (a USB disk
+			// or a registered disk image may not): the boot-time setting
+			// does not apply to it.
+			_MountVolumes(fRemovableMode, fRemovableMode, false, deviceID);
 			break;
 
 #if 0

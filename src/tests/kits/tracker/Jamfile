@@ -57,3 +57,8 @@ SimpleTest ColumnTitleLocaleTest :
 	ColumnTitleLocaleTest.cpp
 	: be tracker localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest QueryTemplateLocaleTest :
+	QueryTemplateLocaleTest.cpp
+	: be tracker localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

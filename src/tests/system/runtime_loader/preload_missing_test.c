@@ -24,6 +24,8 @@
 static int
 run_true(const char* preload)
 {
+	int status;
+	int i;
 	pid_t child = fork();
 	if (child < 0)
 		return -1;
@@ -35,8 +37,7 @@ run_true(const char* preload)
 
 	// A program that crashes is held by the debug server: wait for it
 	// for 10 seconds only.
-	int status;
-	for (int i = 0; ; i++) {
+	for (i = 0; ; i++) {
 		pid_t result = waitpid(child, &status, WNOHANG);
 		if (result == child)
 			break;
@@ -58,9 +59,9 @@ run_true(const char* preload)
 int
 main()
 {
-	// libbsd.so by its name, not its path: in the x86_gcc2 hybrid /bin/true
-	// is a program of the secondary architecture, and
-	// /boot/system/lib/libbsd.so is not a library it can load.
+	// libbsd.so is named without a path: the loader then takes the one for
+	// the architecture of /bin/true, which on the x86_gcc2 hybrid is not
+	// the one in /boot/system/lib.
 	static const char* kPreloads[] = {
 		"/nonexistent.so",
 		"libbsd.so /nonexistent.so",
@@ -70,7 +71,8 @@ main()
 	};
 
 	int failures = 0;
-	for (size_t i = 0; i < sizeof(kPreloads) / sizeof(kPreloads[0]); i++) {
+	size_t i;
+	for (i = 0; i < sizeof(kPreloads) / sizeof(kPreloads[0]); i++) {
 		int result = run_true(kPreloads[i]);
 		printf("LD_PRELOAD=\"%s\" /bin/true: ", kPreloads[i]);
 		if (result == 2000)

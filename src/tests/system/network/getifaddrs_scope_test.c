@@ -20,27 +20,31 @@ int
 main()
 {
 	struct ifaddrs* addresses;
+	struct ifaddrs* current;
+	int failures = 0;
+	int linkLocal = 0;
+
 	if (getifaddrs(&addresses) != 0) {
 		printf("FAIL: getifaddrs()\n");
 		return 1;
 	}
 
-	int failures = 0;
-	int linkLocal = 0;
-	for (struct ifaddrs* current = addresses; current != NULL;
-			current = current->ifa_next) {
+	for (current = addresses; current != NULL; current = current->ifa_next) {
+		struct sockaddr_in6* address;
+		char string[INET6_ADDRSTRLEN];
+		unsigned int index;
+
 		if (current->ifa_addr == NULL
 			|| current->ifa_addr->sa_family != AF_INET6) {
 			continue;
 		}
-		struct sockaddr_in6* address = (struct sockaddr_in6*)current->ifa_addr;
-		char string[INET6_ADDRSTRLEN];
+		address = (struct sockaddr_in6*)current->ifa_addr;
 		inet_ntop(AF_INET6, &address->sin6_addr, string, sizeof(string));
-		unsigned int index = if_nametoindex(current->ifa_name);
+		index = if_nametoindex(current->ifa_name);
 
 		if (IN6_IS_ADDR_LINKLOCAL(&address->sin6_addr)) {
-			linkLocal++;
 			int ok = address->sin6_scope_id == index && index != 0;
+			linkLocal++;
 			printf("%s: %s %s scope %u (interface index %u)\n",
 				ok ? "PASS" : "FAIL", current->ifa_name, string,
 				(unsigned int)address->sin6_scope_id, index);

@@ -91,6 +91,8 @@ class RequestOwner {
 		status_t Wait(bool interruptable, bigtime_t timeout = B_INFINITE_TIMEOUT);
 
 		bool IsFirstInQueues();
+		bool IsFirstInQueue(int32 index);
+		void SetSecondQueue(RequestQueue *queue);
 
 		void Notify(Request *request);
 		void NotifyError(Request *request, status_t error);
