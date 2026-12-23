@@ -11,5 +11,6 @@ SubInclude HAIKU_TOP src tests add-ons kernel drivers powervr_jh7110 ;
 SubInclude HAIKU_TOP src tests add-ons kernel drivers random ;
 SubInclude HAIKU_TOP src tests add-ons kernel drivers scheduler ;
 SubInclude HAIKU_TOP src tests add-ons kernel drivers tty ;
+SubInclude HAIKU_TOP src tests add-ons kernel drivers virtio_block ;
 SubInclude HAIKU_TOP src tests add-ons kernel drivers virtio_console ;
 SubInclude HAIKU_TOP src tests add-ons kernel drivers virtio_gpu ;

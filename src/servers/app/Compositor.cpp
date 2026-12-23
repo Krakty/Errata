@@ -157,6 +157,7 @@ Compositor::Compositor(Desktop* desktop)
 	fDesktop(desktop),
 	fLock("compositor"),
 	fDamageLock("compositor damage"),
+	fDamageCoarse(false),
 	fFrame(0),
 	fWakePending(false),
 	fWakeSem(create_sem(0, "compositor wake")),
@@ -242,10 +243,94 @@ Compositor::Composite(const BRegion& damage)
 		return;
 
 	BAutolock _(fDamageLock);
-	fDamage.Include(&damage);
+	if (fDamageCoarse)
+		_IncludeCoarseDamage(damage);
+	else {
+		fDamage.Include(&damage);
+		if (fDamage.CountRects() > kMaxExactDamageRects) {
+			// A client that flushes many small drawings in one frame: the
+			// union with a region of that many pieces was most of what
+			// drawing them cost. More than what changed is composed
+			// instead, which shows the same.
+			BRegion exact(fDamage);
+			fDamage.MakeEmpty();
+			memset(fDamageGrid, 0, sizeof(fDamageGrid));
+			fDamageBounds.left = fDamageBounds.top
+				= kDamageCell * kDamageCells;
+			fDamageBounds.right = fDamageBounds.bottom = -1;
+			fDamageCoarse = true;
+			_IncludeCoarseDamage(exact);
+		}
+	}
 	if (!fWakePending) {
 		fWakePending = true;
 		release_sem(fWakeSem);
+	}
+}
+
+
+/*!	Marks the grid cells that \a damage touches. fDamageLock must be held.
+*/
+void
+Compositor::_IncludeCoarseDamage(const BRegion& damage)
+{
+	const int32 limit = kDamageCell * kDamageCells;
+	for (int32 i = 0; i < damage.CountRects(); i++) {
+		clipping_rect rect = damage.RectAtInt(i);
+		if (rect.left < 0 || rect.top < 0 || rect.right >= limit
+			|| rect.bottom >= limit) {
+			fDamage.Include(rect);
+			continue;
+		}
+		fDamageBounds.left = min_c(fDamageBounds.left, rect.left);
+		fDamageBounds.top = min_c(fDamageBounds.top, rect.top);
+		fDamageBounds.right = max_c(fDamageBounds.right, rect.right);
+		fDamageBounds.bottom = max_c(fDamageBounds.bottom, rect.bottom);
+		const int32 right = rect.right / kDamageCell;
+		for (int32 y = rect.top / kDamageCell; y <= rect.bottom / kDamageCell;
+				y++) {
+			for (int32 x = rect.left / kDamageCell; x <= right; x++)
+				fDamageGrid[y][x / 32] |= 1u << (x % 32);
+		}
+	}
+}
+
+
+/*!	Moves the damage gathered since the last frame to \a damage.
+	fDamageLock must be held.
+*/
+void
+Compositor::_TakeDamage(BRegion& damage)
+{
+	damage = fDamage;
+	fDamage.MakeEmpty();
+	if (!fDamageCoarse)
+		return;
+	fDamageCoarse = false;
+	if (fDamageBounds.right < fDamageBounds.left)
+		return;
+
+	for (int32 y = fDamageBounds.top / kDamageCell;
+			y <= fDamageBounds.bottom / kDamageCell; y++) {
+		clipping_rect run;
+		run.top = max_c(y * kDamageCell, fDamageBounds.top);
+		run.bottom = min_c((y + 1) * kDamageCell - 1, fDamageBounds.bottom);
+		const int32 last = fDamageBounds.right / kDamageCell;
+		for (int32 x = fDamageBounds.left / kDamageCell; x <= last; x++) {
+			if ((fDamageGrid[y][x / 32] & (1u << (x % 32))) == 0)
+				continue;
+			int32 end = x;
+			while (end < last
+				&& (fDamageGrid[y][(end + 1) / 32]
+					& (1u << ((end + 1) % 32))) != 0) {
+				end++;
+			}
+			run.left = max_c(x * kDamageCell, fDamageBounds.left);
+			run.right = min_c((end + 1) * kDamageCell - 1,
+				fDamageBounds.right);
+			damage.Include(run);
+			x = end;
+		}
 	}
 }
 
@@ -561,8 +646,7 @@ Compositor::_CompositeDamage(BRegion* present)
 	uint32 frame;
 	{
 		BAutolock _(fDamageLock);
-		damage = fDamage;
-		fDamage.MakeEmpty();
+		_TakeDamage(damage);
 		moved = fMoved;
 		fMoved.MakeEmpty();
 		fWakePending = false;

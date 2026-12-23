@@ -5,5 +5,8 @@ SimpleTest miditest1 : test1.cpp : libmidi.so be stdc++.r4 ;
 SimpleTest midi_synth_file_delete_test : midi_synth_file_delete_test.cpp
 	: libmidi.so be ;
 
+SimpleTest midi_store_stop_test : midi_store_stop_test.cpp
+	: libmidi.so be [ TargetLibsupc++ ] ;
+
 SubInclude HAIKU_TOP src tests kits midi synth_file_reader ;
 

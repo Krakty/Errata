@@ -133,6 +133,42 @@ vdagent_run_tests()
 			"display mode for 1366 x 705");
 	}
 
+	// sizes asked for: what fits by its pixels stays, the rest shrinks
+	{
+		const uint32 sizes[][4] = {
+			{ 1366, 705, 1366, 705 },
+			{ 3840, 2160, 3840, 2160 },
+			{ 5120, 1440, 5120, 1440 },
+			{ 5760, 1080, 5760, 1080 },
+			{ 8192, 1012, 8192, 1012 },
+			{ 5120, 2160, 3920, 1653 },
+			{ 3840, 2400, 3360, 2100 },
+			{ 100, 100, 320, 200 },
+		};
+		bool ok = true;
+		for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			uint32 width = sizes[i][0];
+			uint32 height = sizes[i][1];
+			vdagent_fit_screen_size(width, height);
+			if (width != sizes[i][2] || height != sizes[i][3]) {
+				printf("%u x %u became %u x %u, not %u x %u\n",
+					(unsigned)sizes[i][0], (unsigned)sizes[i][1],
+					(unsigned)width, (unsigned)height,
+					(unsigned)sizes[i][2], (unsigned)sizes[i][3]);
+				ok = false;
+			}
+		}
+		check(ok, "screen sizes fit by their pixels");
+
+		// a size whose products would wrap in 32 bits
+		uint32 width = 0xffffff00;
+		uint32 height = 0xffffff00;
+		vdagent_fit_screen_size(width, height);
+		check(width >= 320 && height >= 200 && (uint64)width * height
+				<= (uint64)3840 * 2160 && width <= 8192 && height <= 8192,
+			"a huge size comes down to one that fits");
+	}
+
 	// the fallback for drivers with fixed modes
 	{
 		display_mode modes[4];

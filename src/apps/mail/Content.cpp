@@ -1217,20 +1217,20 @@ TTextView::MessageReceived(BMessage *msg)
 							inserted = true;
 						}
 
-						int32 offset = 0;
+						// turn CR and CR LF line ends into LF, and insert
+						// the file as a whole, as one step to undo
+						int32 length = 0;
 						for (int32 loop = 0; loop < size; loop++) {
-							if (text[loop] == '\n') {
-								Insert(&text[offset], loop - offset + 1);
-								offset = loop + 1;
-							} else if (text[loop] == '\r') {
-								text[loop] = '\n';
-								Insert(&text[offset], loop - offset + 1);
-								if ((loop + 1 < size)
-										&& (text[loop + 1] == '\n'))
+							if (text[loop] == '\r') {
+								if (loop + 1 < size && text[loop + 1] == '\n')
 									loop++;
-								offset = loop + 1;
-							}
+								text[length++] = '\n';
+							} else
+								text[length++] = text[loop];
 						}
+						fUndoBuffer.MakeNewUndoItem();
+						Insert(text, length);
+						fUndoBuffer.MakeNewUndoItem();
 						free(text);
 					} else {
 						isEnclosure = true;
@@ -3375,6 +3375,11 @@ TTextView::Undo(BClipboard */*clipboard*/)
 		ScrollToSelection();
 		ContentChanged();
 		fUndoBuffer.On();
+
+		// What was deleted just now is not the first half of a
+		// replacement by what the user inserts next.
+		fUndoState.replaced = false;
+		fUndoState.deleted = false;
 	}
 }
 
@@ -3422,5 +3427,10 @@ TTextView::Redo()
 		ScrollToSelection();
 		ContentChanged();
 		fUndoBuffer.On();
+
+		// What was deleted just now is not the first half of a
+		// replacement by what the user inserts next.
+		fUndoState.replaced = false;
+		fUndoState.deleted = false;
 	}
 }

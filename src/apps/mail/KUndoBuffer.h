@@ -59,6 +59,11 @@ public:
 								undo_type* history, int32* cursor_pos,
 								bool* replaced);
 
+			bool			CanUndo() const
+								{ return fIndex > 0; }
+			bool			CanRedo() const
+								{ return fIndex < CountItems(); }
+
 			void			PrintToStream();
 			void			On();
 			void			Off();

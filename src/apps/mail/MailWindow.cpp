@@ -270,30 +270,23 @@ TMailWindow::TMailWindow(BRect rect, const char* title, TMailApp* app,
 
 		BMenu* subMenu = new BMenu(B_TRANSLATE("Close and "));
 
-		read_flags flag;
-		read_read_attr(file, flag);
+		// "Leave as ..." keeps the status the mail has, whatever it is,
+		// and names it. The status attribute decides, as it is what the
+		// user sees: the read flag of the mail may disagree with it (the
+		// status may have been changed by an IMAP server or in Tracker),
+		// and then "Leave as 'New'" marked the mail as read. The label
+		// follows the status in MenusBeginning().
+		BString status;
+		file.ReadAttrString(B_MAIL_ATTR_STATUS, &status);
 
-		if (flag == B_UNREAD) {
-			subMenu->AddItem(new BMenuItem(
-				B_TRANSLATE_COMMENT("Leave as 'New'",
-				"Do not translate New - this is non-localizable e-mail status"),
-				new BMessage(kMsgCloseAndKeepAllStatus), 'W', B_SHIFT_KEY));
-		} else {
-			BString status;
-			file.ReadAttrString(B_MAIL_ATTR_STATUS, &status);
+		BString label;
+		if (status.Length() > 0) {
+			label.SetToFormat(B_TRANSLATE("Leave as '%s'"), status.String());
+		} else
+			label = B_TRANSLATE("Leave same");
 
-			BString label;
-			if (status.Length() > 0)
-				label.SetToFormat(B_TRANSLATE("Leave as '%s'"),
-					status.String());
-			else
-				label = B_TRANSLATE("Leave same");
-
-			subMenu->AddItem(new BMenuItem(label.String(),
-							new BMessage(B_QUIT_REQUESTED), 'W'));
-			AddShortcut('W', B_COMMAND_KEY | B_SHIFT_KEY,
-				new BMessage(kMsgCloseAndKeepAllStatus));
-		}
+		subMenu->AddItem(new BMenuItem(label.String(),
+			new BMessage(kMsgCloseAndKeepAllStatus), 'W', B_SHIFT_KEY));
 
 		subMenu->AddItem(new BMenuItem(B_TRANSLATE("Move to trash"),
 			new BMessage(M_DELETE), 'T', B_CONTROL_KEY));
@@ -1044,26 +1037,34 @@ TMailWindow::MenusBeginning()
 	if (!fIncoming)
 		fCut->SetEnabled(start != finish);
 
-	// Undo stuff
-	bool isRedo = false;
-	undo_state undoState = B_UNDO_UNAVAILABLE;
+	// Undo stuff: the text of the message has its own undo buffer with
+	// several steps and a redo; the header fields have the single step of
+	// BTextView, which a second undo takes back.
+	bool canUndo = false;
+	bool canRedo = false;
 
 	BTextView* focusTextView = dynamic_cast<BTextView*>(CurrentFocus());
-	if (focusTextView != NULL)
-		undoState = focusTextView->UndoState(&isRedo);
+	TTextView* contentTextView = dynamic_cast<TTextView*>(focusTextView);
+	if (contentTextView != NULL) {
+		// (a received mail cannot be edited, though showing it filled the
+		// buffer)
+		canUndo = contentTextView->IsEditable() && contentTextView->CanUndo();
+		canRedo = contentTextView->IsEditable() && contentTextView->CanRedo();
+	} else if (focusTextView != NULL) {
+		bool isRedo;
+		canUndo = focusTextView->UndoState(&isRedo) != B_UNDO_UNAVAILABLE;
+	}
 
-//	fUndo->SetLabel((isRedo)
-//	? kRedoStrings[undoState] : kUndoStrings[undoState]);
-	fUndo->SetEnabled(undoState != B_UNDO_UNAVAILABLE);
+	fUndo->SetEnabled(canUndo);
+	fRedo->SetEnabled(canRedo);
 
 	if (fLeaveStatusMenu != NULL && fRef != NULL) {
 		BFile file(fRef, B_READ_ONLY);
 		BString status;
 		file.ReadAttrString(B_MAIL_ATTR_STATUS, &status);
 
-		BMenuItem* LeaveStatus = fLeaveStatusMenu->FindItem(B_QUIT_REQUESTED);
-		if (LeaveStatus == NULL)
-			LeaveStatus = fLeaveStatusMenu->FindItem(kMsgCloseAndKeepAllStatus);
+		BMenuItem* LeaveStatus
+			= fLeaveStatusMenu->FindItem(kMsgCloseAndKeepAllStatus);
 
 		if (LeaveStatus != NULL && status.Length() > 0) {
 			BString label;
