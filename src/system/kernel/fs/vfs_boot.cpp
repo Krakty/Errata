@@ -490,6 +490,63 @@ vfs_bootstrap_file_systems(void)
 }
 
 
+/*!	Creates the link with the name of the boot volume in the root directory.
+
+	This and mount_boot_package_file_systems() are functions of their own, and
+	not inlined, so that their buffers are not on the stack while
+	vfs_mount_boot_file_system() goes on to load modules and to scan for
+	disk systems: those are the deepest call chains of the boot.
+*/
+static void __attribute__((noinline))
+create_boot_volume_link(dev_t bootDevice)
+{
+	fs_info info;
+	if (_kern_read_fs_info(bootDevice, &info) == B_OK) {
+		char path[B_FILE_NAME_LENGTH + 1];
+		snprintf(path, sizeof(path), "/%s", info.volume_name);
+
+		_kern_create_symlink(-1, path, "/boot", 0777);
+	}
+}
+
+
+/*!	If we're booting off a packaged system, mounts packagefs. */
+static void __attribute__((noinline))
+mount_boot_package_file_systems(KMessage& bootVolume)
+{
+	struct stat st;
+	if (bootVolume.GetBool(BOOT_VOLUME_PACKAGED, false)
+		|| (bootVolume.GetBool(BOOT_VOLUME_BOOTED_FROM_IMAGE, false)
+			&& lstat(kSystemPackagesDirectory, &st) == 0)) {
+		static const char* const kPackageFSName = "packagefs";
+
+		char arguments[256];
+		strlcpy(arguments, "packages /boot/system/packages; type system",
+			sizeof(arguments));
+		if (const char* stateName
+				= bootVolume.GetString(BOOT_VOLUME_PACKAGES_STATE, NULL)) {
+			strlcat(arguments, "; state ", sizeof(arguments));
+			strlcat(arguments, stateName, sizeof(arguments));
+		}
+
+		dev_t packageMount = _kern_mount("/boot/system", NULL, kPackageFSName,
+			0, arguments, 0 /* unused argument length */);
+		if (packageMount < 0) {
+			panic("Failed to mount system packagefs: %s",
+				strerror(packageMount));
+		}
+
+		packageMount = _kern_mount("/boot/home/config", NULL, kPackageFSName, 0,
+			"packages /boot/home/config/packages; type home",
+			0 /* unused argument length */);
+		if (packageMount < 0) {
+			dprintf("Failed to mount home packagefs: %s\n",
+				strerror(packageMount));
+		}
+	}
+}
+
+
 void
 vfs_mount_boot_file_system(kernel_args* args)
 {
@@ -565,47 +622,8 @@ vfs_mount_boot_file_system(kernel_args* args)
 	if (bootDevice < B_OK)
 		panic("could not mount boot device!\n");
 
-	// create link for the name of the boot device
-
-	fs_info info;
-	if (_kern_read_fs_info(bootDevice, &info) == B_OK) {
-		char path[B_FILE_NAME_LENGTH + 1];
-		snprintf(path, sizeof(path), "/%s", info.volume_name);
-
-		_kern_create_symlink(-1, path, "/boot", 0777);
-	}
-
-	// If we're booting off a packaged system, mount packagefs.
-	struct stat st;
-	if (bootVolume.GetBool(BOOT_VOLUME_PACKAGED, false)
-		|| (bootVolume.GetBool(BOOT_VOLUME_BOOTED_FROM_IMAGE, false)
-			&& lstat(kSystemPackagesDirectory, &st) == 0)) {
-		static const char* const kPackageFSName = "packagefs";
-
-		char arguments[256];
-		strlcpy(arguments, "packages /boot/system/packages; type system",
-			sizeof(arguments));
-		if (const char* stateName
-				= bootVolume.GetString(BOOT_VOLUME_PACKAGES_STATE, NULL)) {
-			strlcat(arguments, "; state ", sizeof(arguments));
-			strlcat(arguments, stateName, sizeof(arguments));
-		}
-
-		dev_t packageMount = _kern_mount("/boot/system", NULL, kPackageFSName,
-			0, arguments, 0 /* unused argument length */);
-		if (packageMount < 0) {
-			panic("Failed to mount system packagefs: %s",
-				strerror(packageMount));
-		}
-
-		packageMount = _kern_mount("/boot/home/config", NULL, kPackageFSName, 0,
-			"packages /boot/home/config/packages; type home",
-			0 /* unused argument length */);
-		if (packageMount < 0) {
-			dprintf("Failed to mount home packagefs: %s\n",
-				strerror(packageMount));
-		}
-	}
+	create_boot_volume_link(bootDevice);
+	mount_boot_package_file_systems(bootVolume);
 
 	// Now that packagefs is mounted, the boot volume is really ready.
 	gBootDevice = bootDevice;
