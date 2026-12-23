@@ -15,8 +15,8 @@
 
 	The test fails if the thread makes no progress for 250 ms. Needs a core
 	with two CPUs (in QEMU "-smp 8,sockets=1,cores=4,threads=2") and
-	another core. Prints PASS, FAIL or SKIPPED and exits with status 0, 1
-	or 0.
+	another core. A mask that cannot be set is a failure. Prints PASS, FAIL
+	or SKIPPED and exits with status 0, 1 or 0.
 */
 
 
@@ -133,6 +133,7 @@ main(int argc, char** argv)
 	}
 
 	int64 changes = 0;
+	int32 errors = 0;
 	int32 stalls = 0;
 	bigtime_t longest = 0;
 	int64 last = atomic_get64(&sProgress);
@@ -148,7 +149,8 @@ main(int argc, char** argv)
 			stalls++;
 			// get it going again: on another core it is put into a run
 			// queue anew, and wait until it is back
-			set_mask(thread, other);
+			if (set_mask(thread, other) != B_OK)
+				errors++;
 			while (atomic_get64(&sProgress) == last && system_time() < end)
 				snooze(1000);
 			now = system_time();
@@ -158,7 +160,8 @@ main(int argc, char** argv)
 			lastChange = now;
 		}
 
-		set_mask(thread, cpus[changes % 2]);
+		if (set_mask(thread, cpus[changes % 2]) != B_OK)
+			errors++;
 		changes++;
 		snooze(100);
 	}
@@ -169,8 +172,10 @@ main(int argc, char** argv)
 	wait_for_thread(thread, &result);
 
 	printf("%s: thread moved %lld times between CPUs %d and %d of one core: "
-		"%d times no progress for more than %.3f s, at most %.3f s\n",
-		stalls == 0 ? "PASS" : "FAIL", (long long)changes, (int)cpus[0],
-		(int)cpus[1], (int)stalls, kLimit / 1e6, longest / 1e6);
-	return stalls == 0 ? 0 : 1;
+		"%d times no progress for more than %.3f s, at most %.3f s; the "
+		"mask could not be set %d times\n",
+		stalls == 0 && errors == 0 ? "PASS" : "FAIL", (long long)changes,
+		(int)cpus[0], (int)cpus[1], (int)stalls, kLimit / 1e6, longest / 1e6,
+		(int)errors);
+	return stalls == 0 && errors == 0 ? 0 : 1;
 }

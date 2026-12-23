@@ -6,6 +6,10 @@
 /*!	cpu_disable_affinity_test [rounds]: threads with a CPU mask while CPUs
 	are disabled and enabled.
 
+	The thread that is watched tells which CPU it is on every time round
+	its loop (_kern_get_cpu()), and "runs on a CPU" below means that it was
+	seen there, not just that it got somewhere.
+
 	Moving: a thread that may use CPU A and CPU B of another core is ready
 	in the run queue of A's core when A is disabled. It has to run on B. A
 	core that has other CPUs keeps its run queue; those must not run the
@@ -22,6 +26,10 @@
 	busy during this part. The CPUs of a core with several CPUs left it
 	alone then, and it did not run again.
 
+	A mask that cannot be set is a failure, too: the test would not test
+	anything then. (It used to clear the mask of a thread that got stuck
+	with an empty mask, which the kernel refuses, and did not notice.)
+
 	Must run as root. Leaves all CPUs enabled. Prints PASS, FAIL or SKIPPED
 	and exits with status 0, 1 or 0.
 */
@@ -34,6 +42,7 @@
 #include <string.h>
 
 
+extern "C" int _kern_get_cpu();
 extern "C" status_t _kern_set_cpu_enabled(int32 cpu, bool enabled);
 extern "C" status_t _kern_set_thread_affinity(thread_id id, const void* mask,
 	size_t size);
@@ -46,6 +55,8 @@ static const bigtime_t kLimit = 250000;
 	// how long it may take
 
 static int64 sProgress;
+static int32 sCPU = -1;
+	// where the bound spinner saw itself last
 static int32 sCoreOfCPU[kMaxCPUs];
 
 
@@ -55,6 +66,19 @@ spinner(void* cookie)
 	int64* progress = (int64*)cookie;
 	while (true)
 		atomic_add64(progress, 1);
+	return B_OK;
+}
+
+
+/*!	The thread that is watched: says where it is. */
+static status_t
+bound_spinner(void* cookie)
+{
+	int64* progress = (int64*)cookie;
+	while (true) {
+		atomic_set(&sCPU, _kern_get_cpu());
+		atomic_add64(progress, 1);
+	}
 	return B_OK;
 }
 
@@ -73,6 +97,20 @@ set_mask(thread_id thread, int32 cpu1, int32 cpu2)
 }
 
 
+/*!	Lets the thread use all CPUs again. (The kernel refuses a mask without
+	a CPU; one with all enabled CPUs stands for none.)
+*/
+static status_t
+clear_mask(thread_id thread, int32 cpuCount)
+{
+	uint32 mask[64];
+	memset(mask, 0, sizeof(mask));
+	for (int32 i = 0; i < cpuCount; i++)
+		mask[i / 32] |= 1u << (i % 32);
+	return _kern_set_thread_affinity(thread, mask, sizeof(mask));
+}
+
+
 /*!	Returns how long it takes until \a progress changes, \c kWait at most. */
 static bigtime_t
 time_until_progress(int64* progress)
@@ -85,6 +123,23 @@ time_until_progress(int64* progress)
 		waited = system_time() - start;
 	}
 	return atomic_get64(progress) == before ? kWait : waited;
+}
+
+
+/*!	Returns how long it takes until the bound spinner has seen itself on
+	\a cpu, \c kWait at most. What it saw before does not count.
+*/
+static bigtime_t
+time_until_on_cpu(int32 cpu)
+{
+	atomic_set(&sCPU, -1);
+	bigtime_t start = system_time();
+	bigtime_t waited = 0;
+	while (atomic_get(&sCPU) != cpu && waited < kWait) {
+		snooze(500);
+		waited = system_time() - start;
+	}
+	return atomic_get(&sCPU) == cpu ? waited : kWait;
 }
 
 
@@ -144,12 +199,16 @@ run_moving_case(thread_id thread, int32 a, int32 b, int32 rounds)
 	for (int32 round = 0; round < rounds; round++) {
 		// the thread runs on A, and may then use B as well
 		if (set_mask(thread, a, -1) != B_OK
-			|| time_until_progress(&sProgress) >= kWait) {
+			|| time_until_on_cpu(a) >= kWait) {
 			printf("FAIL: moving: round %d: the thread does not run on CPU "
 				"%d\n", (int)round, (int)a);
 			return false;
 		}
-		set_mask(thread, a, b);
+		if (set_mask(thread, a, b) != B_OK) {
+			printf("FAIL: moving: round %d: can't set the mask\n",
+				(int)round);
+			return false;
+		}
 
 		// this thread goes to A to disable it and preempts the other one,
 		// which then waits in the run queue of A's core
@@ -159,7 +218,7 @@ run_moving_case(thread_id thread, int32 a, int32 b, int32 rounds)
 				strerror(status));
 			return false;
 		}
-		bigtime_t waited = time_until_progress(&sProgress);
+		bigtime_t waited = time_until_on_cpu(b);
 		_kern_set_cpu_enabled(a, true);
 
 		if (waited > longest)
@@ -169,10 +228,10 @@ run_moving_case(thread_id thread, int32 a, int32 b, int32 rounds)
 	}
 
 	printf("%s: moving: thread on CPUs %d and %d, CPU %d disabled %d times: "
-		"it ran again after at most %.3f s%s, %d times later than %.3f s\n",
-		late == 0 ? "PASS" : "FAIL", (int)a, (int)b, (int)a, (int)rounds,
-		longest / 1e6, longest >= kWait ? " (not at all)" : "", (int)late,
-		kLimit / 1e6);
+		"it ran on CPU %d after at most %.3f s%s, %d times later than "
+		"%.3f s\n", late == 0 ? "PASS" : "FAIL", (int)a, (int)b, (int)a,
+		(int)rounds, (int)b, longest / 1e6,
+		longest >= kWait ? " (not at all)" : "", (int)late, kLimit / 1e6);
 	return late == 0;
 }
 
@@ -193,9 +252,15 @@ run_coming_back_case(thread_id thread, int32 a, int32 cpuCount, int32 rounds)
 
 	bigtime_t longest = 0;
 	int32 late = 0;
+	int32 elsewhere = 0;
 	bool failed = false;
 	for (int32 round = 0; round < rounds && !failed; round++) {
-		set_mask(thread, a, -1);
+		if (set_mask(thread, a, -1) != B_OK) {
+			printf("FAIL: coming back: round %d: can't set the mask\n",
+				(int)round);
+			failed = true;
+			break;
+		}
 		status_t status = _kern_set_cpu_enabled(a, false);
 		if (status != B_OK) {
 			printf("FAIL: coming back: disabling CPU %d: %s\n", (int)a,
@@ -206,16 +271,24 @@ run_coming_back_case(thread_id thread, int32 a, int32 cpuCount, int32 rounds)
 		// now it runs wherever there is room
 		snooze(20000 + round % 7 * 1000);
 
+		// It has to run again, and on CPU A, the only one of its mask:
+		// one that just goes on where it was has not come back.
 		_kern_set_cpu_enabled(a, true);
-		bigtime_t waited = time_until_progress(&sProgress);
+		bigtime_t waited = time_until_on_cpu(a);
 
 		if (waited > longest)
 			longest = waited;
 		if (waited > kLimit)
 			late++;
+		if (waited >= kWait && time_until_progress(&sProgress) < kWait)
+			elsewhere++;
 
 		// a thread that got stuck: put it into a run queue anew
-		set_mask(thread, -1, -1);
+		if (clear_mask(thread, cpuCount) != B_OK) {
+			printf("FAIL: coming back: round %d: can't clear the mask\n",
+				(int)round);
+			failed = true;
+		}
 		snooze(5000);
 	}
 
@@ -228,10 +301,11 @@ run_coming_back_case(thread_id thread, int32 a, int32 cpuCount, int32 rounds)
 		return false;
 
 	printf("%s: coming back: thread on CPU %d, which was disabled and "
-		"enabled %d times: it ran again after at most %.3f s%s, %d times "
-		"later than %.3f s\n", late == 0 ? "PASS" : "FAIL", (int)a,
-		(int)rounds, longest / 1e6, longest >= kWait ? " (not at all)" : "",
-		(int)late, kLimit / 1e6);
+		"enabled %d times: it ran there again after at most %.3f s%s, %d "
+		"times later than %.3f s, %d of them while it was running on "
+		"another CPU\n", late == 0 ? "PASS" : "FAIL", (int)a, (int)rounds,
+		longest / 1e6, longest >= kWait ? " (not at all)" : "", (int)late,
+		kLimit / 1e6, (int)elsewhere);
 	return late == 0;
 }
 
@@ -249,7 +323,7 @@ main(int argc, char** argv)
 
 	set_thread_priority(find_thread(NULL), B_URGENT_DISPLAY_PRIORITY);
 
-	thread_id thread = spawn_thread(spinner, "bound spinner",
+	thread_id thread = spawn_thread(bound_spinner, "bound spinner",
 		B_NORMAL_PRIORITY, &sProgress);
 	if (thread < 0 || resume_thread(thread) != B_OK) {
 		printf("FAIL: can't start a thread\n");
