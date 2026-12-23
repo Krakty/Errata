@@ -14,9 +14,12 @@
 
 	registrar	It does not take a message runner whose target is a port of
 			a launch_daemon (BMessageRunner::InitCheck() is
-			B_NOT_ALLOWED), and leaves the launch_daemons out of a
-			broadcast. A runner for a looper of the test itself, and a
-			broadcast to an application of the test, work as ever.
+			B_NOT_ALLOWED), and leaves the ports of launch_daemons out
+			of a broadcast: the test puts an entry into the roster whose
+			port is the one of its own launch_daemon, and no launch_daemon
+			may answer the broadcast. A runner for a looper of the test
+			itself, and a broadcast to an application of the test, work
+			as ever.
 	daemon		A launch_daemon does not grant the registrar's team what it
 			grants root: start, stop, enable, targets, events, sessions.
 			The test runs a launch_daemon of its own (test_launch_daemon,
@@ -56,9 +59,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <Entry.h>
+
 #include <LaunchDaemonDefs.h>
 #include <MessagePrivate.h>
 #include <MessengerPrivate.h>
+#include <RosterPrivate.h>
 #include <TokenSpace.h>
 
 
@@ -68,6 +74,8 @@ using namespace BPrivate;
 static const char* const kLaunchDirectory = "/boot/home/test_launch";
 static const char* const kLaunchFile = "/boot/home/test_launch/registrar_test";
 static const char* const kAppSignature = "application/x-vnd.test-lhrt-app";
+static const char* const kEntrySignature
+	= "application/x-vnd.test-lhrt-entry";
 static const char* const kService = "x-vnd.test-lhrt-service";
 static const char* const kJob = "x-vnd.test-lhrt-job";
 static const char* const kTarget = "lhrt_target";
@@ -179,6 +187,34 @@ app_main()
 {
 	TestApp app;
 	app.Run();
+	return 0;
+}
+
+
+/*!	Puts this team into the roster as an application whose port is \a port,
+	which is not its own: the registrar takes the port of an application
+	from the registration. Stays until it is killed.
+*/
+static int
+entry_main(const char* self, port_id port)
+{
+	entry_ref ref;
+	status_t status = get_ref_for_path(self, &ref);
+	uint32 token = 0;
+	team_id otherTeam = -1;
+	if (status == B_OK) {
+		status = BRoster::Private().AddApplication(kEntrySignature, &ref,
+			B_MULTIPLE_LAUNCH, getpid(), find_thread(NULL), port, true,
+			&token, &otherTeam);
+	}
+	if (status != B_OK) {
+		printf("  (registering an application with port %" B_PRId32 ": %s)\n",
+			port, strerror(status));
+		fflush(stdout);
+		return 1;
+	}
+
+	snooze(120000000);
 	return 0;
 }
 
@@ -337,23 +373,28 @@ test_registrar(Receiver* receiver, team_id systemDaemon, port_id systemPort,
 	}
 	check(appTeam >= 0, "the application of the test is in the roster");
 
-	BList teams;
-	be_roster->GetAppList(kLaunchDaemonSignature, &teams);
-	int32 inRoster = 0;
-	for (int32 i = 0; i < teams.CountItems(); i++) {
-		const team_id team = (team_id)(addr_t)teams.ItemAt(i);
-		port_info info;
-		app_info appInfo;
-		if (be_roster->GetRunningAppInfo(team, &appInfo) == B_OK
-			&& get_port_info(appInfo.port, &info) == B_OK) {
-			printf("  (in the roster: launch_daemon team %" B_PRId32
-				", port %" B_PRId32 " \"%s\")\n", team, appInfo.port,
-				info.name);
-			inRoster++;
-		}
+	// The launch_daemons are not in the roster themselves. An entry
+	// whose port is the one of the test's launch_daemon: a broadcast
+	// goes to the ports of the entries.
+	char portString[16];
+	snprintf(portString, sizeof(portString), "%d", (int)testPort);
+	fflush(stdout);
+	pid_t entry = fork();
+	if (entry == 0) {
+		execl(self, self, "--entry", portString, (char*)NULL);
+		_exit(1);
 	}
-	check(inRoster > 0, "%" B_PRId32 " launch_daemon in the roster, which a "
-		"broadcast would reach", inRoster);
+	app_info entryInfo;
+	entryInfo.port = -1;
+	for (int32 tries = 0; tries < 100; tries++) {
+		snooze(100000);
+		if (be_roster->GetRunningAppInfo(entry, &entryInfo) == B_OK)
+			break;
+		entryInfo.port = -1;
+	}
+	check(entryInfo.port == testPort, "the roster has an entry (team %d) "
+		"whose port is %" B_PRId32 ", the one of the test's launch_daemon "
+		"(%" B_PRId32 ")", (int)entry, entryInfo.port, testPort);
 
 	// The registrar goes by the port: the looper port of an application
 	// has to be the application's, also of one a launch_daemon has
@@ -368,7 +409,7 @@ test_registrar(Receiver* receiver, team_id systemDaemon, port_id systemPort,
 		const team_id team = (team_id)(addr_t)all.ItemAt(i);
 		port_info info;
 		app_info appInfo;
-		if (is_daemon_team(team)
+		if (is_daemon_team(team) || team == entry
 			|| be_roster->GetRunningAppInfo(team, &appInfo) != B_OK
 			|| get_port_info(appInfo.port, &info) != B_OK) {
 			continue;
@@ -406,6 +447,8 @@ test_registrar(Receiver* receiver, team_id systemDaemon, port_id systemPort,
 
 	kill(app, SIGKILL);
 	waitpid(app, NULL, 0);
+	kill(entry, SIGKILL);
+	waitpid(entry, NULL, 0);
 }
 
 
@@ -598,6 +641,12 @@ main(int argc, char** argv)
 {
 	if (argc == 2 && strcmp(argv[1], "--app") == 0)
 		return app_main();
+	if (argc == 3 && strcmp(argv[1], "--entry") == 0) {
+		char path[B_PATH_NAME_LENGTH];
+		if (realpath(argv[0], path) == NULL)
+			return 1;
+		return entry_main(path, atoi(argv[2]));
+	}
 	if (argc != 2 || argv[1][0] == '-') {
 		fprintf(stderr, "Usage: %s <test_launch_daemon>\n", argv[0]);
 		return 1;

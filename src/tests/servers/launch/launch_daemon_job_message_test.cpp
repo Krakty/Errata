@@ -12,9 +12,14 @@
 	in. That is an ordinary message and has to be handled.
 
 	The test runs a launch_daemon of its own (test_launch_daemon, which
-	reads /boot/home/test_launch) with two jobs: an application of this
-	test, and a service that is never started. It checks that
+	reads /boot/home/test_launch) with an application of this test as a
+	job, a service that is never started and a job that is never launched.
+	It checks that
 
+	- the application, which asks for the launch data of its own job as
+	  the first thing it does, gets them, and a request for the launch
+	  data of a job that is not launched is answered at once (B_NO_INIT)
+	  instead of being kept;
 	- a request to disable the service that this program sends with the
 	  application's port as the reply address is not acted on;
 	- the same request sent by the application itself, one-way, is;
@@ -56,6 +61,8 @@ static const char* const kWorkDirectory = "/boot/home/job_message_test";
 static const char* const kAppFile = "/boot/home/job_message_test/app";
 static const char* const kGoFile = "/boot/home/job_message_test/go";
 static const char* const kSentFile = "/boot/home/job_message_test/sent";
+static const char* const kDataFile = "/boot/home/job_message_test/data";
+static const char* const kIdleJob = "x-vnd.test-jobmsg-idle";
 static const char* const kAppJob = "x-vnd.test-jobmsg-app";
 static const char* const kService = "x-vnd.test-jobmsg-service";
 static const char* const kTarget = "job_message_test";
@@ -153,9 +160,51 @@ public:
 };
 
 
+/*!	The first thing the application does: it asks the launch_daemon that
+	has launched it (its parent) for the launch data of its own job, as an
+	application does for its ports, and notes the answer.
+*/
+static void
+ask_for_launch_data()
+{
+	port_id daemonPort = -1;
+	int32 cookie = 0;
+	port_info info;
+	while (get_next_port_info(getppid(), &cookie, &info) == B_OK) {
+		if (strcmp(info.name, B_SESSION_LAUNCH_DAEMON_PORT_NAME) == 0) {
+			daemonPort = info.port;
+			break;
+		}
+	}
+
+	BMessenger daemon;
+	BMessenger::Private(daemon).SetTo(getppid(), daemonPort,
+		B_PREFERRED_TOKEN);
+	BMessage request(B_GET_LAUNCH_DATA);
+	request.AddInt32("user", getuid());
+	request.AddString("name", kAppJob);
+	BMessage reply;
+	const bigtime_t start = system_time();
+	status_t status = daemon.SendMessage(&request, &reply, 5000000LL,
+		20000000LL);
+	if (status == B_OK)
+		status = reply.what;
+
+	FILE* file = fopen(kDataFile, "w");
+	if (file != NULL) {
+		fprintf(file, "%d %d %d\n", (int)status,
+			(int)reply.GetInt32("team", -1),
+			(int)((system_time() - start) / 1000));
+		fclose(file);
+	}
+}
+
+
 static int
 app_main(const char* signature)
 {
+	ask_for_launch_data();
+
 	JobApp app(signature);
 	app.Run();
 	return 0;
@@ -210,7 +259,10 @@ write_launch_file(const char* self)
 	fprintf(file, "service %s {\n\tlaunch /bin/true\n\ton_demand\n}\n\n",
 		kService);
 	fprintf(file, "target %s {\n\tjob %s {\n\t\tlaunch %s --app "
-		"application/%s\n\t}\n}\n", kTarget, kAppJob, self, kAppJob);
+		"application/%s\n\t}\n}\n\n", kTarget, kAppJob, self, kAppJob);
+	// a job that is never launched: its target is not
+	fprintf(file, "target job_message_test_idle {\n\tjob %s {\n"
+		"\t\tlaunch /bin/true\n\t}\n}\n", kIdleJob);
 
 	fclose(file);
 	return true;
@@ -300,6 +352,33 @@ main(int argc, char** argv)
 		" for its job", appTeam, appPort, info.GetInt32("team", -1),
 		info.GetInt32("default port", -1));
 	check(service_enabled(), "%s is enabled", kService);
+
+	// launch data: the job that was being launched has got its own, and
+	// for a job that is not launched the answer comes at once and says so
+	int dataStatus = 1;
+	int dataTeam = -1;
+	int dataTime = -1;
+	FILE* dataFile = fopen(kDataFile, "r");
+	if (dataFile != NULL) {
+		if (fscanf(dataFile, "%d %d %d", &dataStatus, &dataTeam, &dataTime)
+				!= 3) {
+			dataStatus = 1;
+		}
+		fclose(dataFile);
+	}
+	check(dataStatus == B_OK && dataTeam == appTeam, "the application "
+		"asked for the launch data of its job when it started: %s, team %d, "
+		"after %d ms", dataStatus == 1 ? "no answer noted"
+			: strerror(dataStatus), dataTeam, dataTime);
+
+	BMessage idle(B_GET_LAUNCH_DATA);
+	idle.AddInt32("user", getuid());
+	idle.AddString("name", kIdleJob);
+	const bigtime_t asked = system_time();
+	status = send(idle);
+	check(status == B_NO_INIT, "the launch data of %s, a job that is not "
+		"launched: %s after %.2f s", kIdleJob, strerror(status),
+		(system_time() - asked) / 1000000.0);
 
 	if (known) {
 		// this program, naming the port of the job as the reply address

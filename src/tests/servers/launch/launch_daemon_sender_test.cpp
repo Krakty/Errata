@@ -230,11 +230,11 @@ test_register_session()
 	// job that runs
 	const port_id parentPort = create_port(1, "sender test parent");
 	BMessage running;
-	job_info(kRunningService, running);
+	job_info(kEventOwnerJob, running);
 	const port_id jobPort = running.GetInt32("default port", -1);
 	check(parentPort >= 0 && jobPort >= 0, "ports to try: %" B_PRId32
 		" of this program, %" B_PRId32 " of the job %s", parentPort, jobPort,
-		kRunningService);
+		kEventOwnerJob);
 
 	const int kResults = 9;
 	int fds[2];
