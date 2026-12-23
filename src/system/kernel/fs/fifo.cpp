@@ -20,6 +20,7 @@
 #include <KernelExport.h>
 #include <NodeMonitor.h>
 #include <Select.h>
+#include <StackOrHeapArray.h>
 
 #include <condition_variable.h>
 #include <debug_hex_dump.h>
@@ -1304,6 +1305,70 @@ fifo_write(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 }
 
 
+/*!	Writes the vectors as one write, if together they are small enough to be
+	written atomically (POSIX: a write of up to PIPE_BUF bytes is not
+	interleaved with the data of other writers, and writev() is one write).
+	The ring buffer takes one contiguous piece at a time only, so the vectors
+	are gathered first. Returns B_UNSUPPORTED for anything larger: that may
+	be written in pieces, which the caller does vector by vector.
+*/
+static status_t
+fifo_write_vectors(fs_vnode* _node, void* _cookie, const iovec* vecs,
+	size_t count, size_t* _length)
+{
+	file_cookie* cookie = (file_cookie*)_cookie;
+	Inode* inode = (Inode*)_node->private_node;
+
+	size_t total = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (vecs[i].iov_base == NULL)
+			continue;
+		if (vecs[i].iov_len > VFS_FIFO_ATOMIC_WRITE_SIZE - total)
+			return B_UNSUPPORTED;
+		total += vecs[i].iov_len;
+	}
+
+	*_length = 0;
+	if (total == 0)
+		return B_OK;
+
+	BStackOrHeapArray<uint8, 256> buffer(total);
+	if (!buffer.IsValid())
+		return B_NO_MEMORY;
+
+	// Gather what can be read. If a vector cannot, the ones before it are
+	// written, as they would have been one by one.
+	const bool isUser = is_called_via_syscall();
+	size_t length = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
+			continue;
+
+		if (isUser) {
+			if (!IS_USER_ADDRESS(vecs[i].iov_base)
+				|| user_memcpy(buffer + length, vecs[i].iov_base,
+					vecs[i].iov_len) != B_OK) {
+				if (length == 0)
+					return B_BAD_ADDRESS;
+				break;
+			}
+		} else
+			memcpy(buffer + length, vecs[i].iov_base, vecs[i].iov_len);
+
+		length += vecs[i].iov_len;
+	}
+
+	status_t status = inode->Write(buffer, &length,
+		(cookie->open_mode & O_NONBLOCK) != 0, false);
+
+	if (length > 0)
+		status = B_OK;
+
+	*_length = length;
+	return status;
+}
+
+
 static status_t
 fifo_read_stat(fs_volume* volume, fs_vnode* vnode, struct ::stat* st)
 {
@@ -1593,19 +1658,21 @@ create_fifo_vnode(fs_volume* superVolume, fs_vnode* vnode)
 }
 
 
-/*!	Reads from a FIFO into several vectors in one read.
+/*!	Reads from or writes to a FIFO with several vectors in one read or write.
 	Returns B_UNSUPPORTED, if \a vnode is not a FIFO, or if the vectors are
-	to be transferred one by one, as they are for a write.
+	to be transferred one by one.
 */
 ssize_t
 fifo_vector_io(fs_vnode* vnode, void* cookie, const iovec* vecs, size_t count,
 	bool write)
 {
-	if (vnode->ops != &sFIFOVnodeOps || write)
+	if (vnode->ops != &sFIFOVnodeOps)
 		return B_UNSUPPORTED;
 
 	size_t length = 0;
-	status_t status = fifo_read_vectors(vnode, cookie, vecs, count, &length);
+	status_t status = write
+		? fifo_write_vectors(vnode, cookie, vecs, count, &length)
+		: fifo_read_vectors(vnode, cookie, vecs, count, &length);
 	if (status != B_OK)
 		return status;
 
