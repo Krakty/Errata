@@ -32,4 +32,11 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		[ BuildFeatureAttribute nghttp2 : library ]
 		[ TargetLibstdc++ ]
 		;
+
+	# The test server of these tests, not the older one of the service kit
+	# tests, which has the same file name. The files are given with their
+	# grist, so that each Jamfile installs the script of its own directory.
+	local destDir = [ FDirName kits netservices2 ] ;
+	UnitTestResources [ FGristFiles proxy.py testserver.py ] : $(destDir)
+		: isExec ;
 }
