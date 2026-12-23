@@ -3889,15 +3889,16 @@ free_io_context(io_context* context)
 	if (context->cwd)
 		put_vnode(context->cwd);
 
-	rw_lock_write_lock(&context->lock);
-
+	// No one else uses the context anymore. The slots are emptied like close()
+	// does it, so that the select infos an event queue has left in them are
+	// deselected, and release their references to the descriptor and to the
+	// queue.
 	for (uint32 i = 0; i < context->table_size; i++) {
-		if (struct file_descriptor* descriptor = context->fds[i]) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		if (context->fds[i] != NULL)
+			close_fd_index(context, i);
 	}
 
+	rw_lock_write_lock(&context->lock);
 	rw_lock_destroy(&context->lock);
 
 	remove_node_monitors(context);
@@ -5253,26 +5254,16 @@ void
 vfs_exec_io_context(io_context* context)
 {
 	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
+		rw_lock_read_lock(&context->lock);
+		const bool remove = context->fds[i] != NULL
+			&& fd_close_on_exec(context, i);
+		rw_lock_read_unlock(&context->lock);
 
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			context->num_used_fds--;
-			if (i < context->first_free_fd)
-				context->first_free_fd = i;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		// Not just clearing the slot: its select infos (an event queue keeps
+		// them across the exec) have to be deselected with the descriptor
+		// they refer to, as close() does.
+		if (remove)
+			close_fd_index(context, i);
 	}
 }
 
