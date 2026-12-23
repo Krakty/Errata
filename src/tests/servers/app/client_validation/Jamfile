@@ -11,3 +11,8 @@ SimpleTest layer_bitmap_size_test :
 	LayerBitmapSizeTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest view_bitmap_tile_test :
+	ViewBitmapTileTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

@@ -15,6 +15,7 @@
 #include <SurfaceProtocol.h>
 #include "View.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 
@@ -1040,6 +1041,41 @@ View::SetCursor(ServerCursor* cursor)
 }
 
 
+/*!	For a bitmap that is repeated every \a size pixels along one axis,
+	starting at \a position and going on towards larger coordinates, and
+	towards smaller ones too when the position is beyond \a first: moves
+	\a position to the first tile that reaches into the range from
+	\a first to \a last, and returns how many tiles cover the range from
+	there. Tiles that lie before the range are not seen and are skipped.
+
+	Returns 0, for nothing to draw, when the values allow no such tile (not
+	finite, a size below one pixel, or so large that a step is lost in the
+	precision of a float). The count is at most the length of the range
+	plus two.
+*/
+static int32
+first_tile(float& position, float size, float first, float last)
+{
+	if (!isfinite(position) || !isfinite(size) || size < 1 || last < first)
+		return 0;
+
+	if (position > first)
+		position -= ceilf((position - first) / size) * size;
+	else if (position + size <= first)
+		position += floorf((first - position) / size) * size;
+
+	if (!isfinite(position) || position > first || position + size <= first)
+		return 0;
+	if (position >= last)
+		return 0;
+
+	float count = ceilf((last - position) / size);
+	if (!(count <= last - first + 2))
+		return 0;
+	return (int32)count;
+}
+
+
 void
 View::SetPicture(ServerPicture* picture)
 {
@@ -1106,15 +1142,28 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 
 			align_rect_to_pixels(&rect);
 
-			if (fBitmapOptions & B_TILE_BITMAP_Y) {
-				// move rect up as much as needed
-				while (rect.top > redraw->Frame().top)
-					rect.OffsetBy(0.0, -(rect.Height() + 1));
-			}
-			if (fBitmapOptions & B_TILE_BITMAP_X) {
-				// move rect left as much as needed
-				while (rect.left > redraw->Frame().left)
-					rect.OffsetBy(-(rect.Width() + 1), 0.0);
+			// The destination comes from the client, and follows the view
+			// when it is resized: it can be empty or inverted, which draws
+			// nothing. The tiles are counted before they are drawn, so
+			// that no rectangle can keep these loops from ending.
+			int32 columns = 1;
+			int32 rows = 1;
+			if (rect.IsValid()) {
+				const BRect frame = redraw->Frame();
+				if (fBitmapOptions & B_TILE_BITMAP_Y) {
+					// move rect up as much as needed
+					float top = rect.top;
+					rows = first_tile(top, rect.Height() + 1, frame.top,
+						frame.bottom);
+					rect.OffsetBy(0.0, top - rect.top);
+				}
+				if (fBitmapOptions & B_TILE_BITMAP_X) {
+					// move rect left as much as needed
+					float left = rect.left;
+					columns = first_tile(left, rect.Width() + 1, frame.left,
+						frame.right);
+					rect.OffsetBy(left - rect.left, 0.0);
+				}
 			}
 
 // XXX: locking removed because the Window keeps the engine locked
@@ -1132,8 +1181,8 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 					// tile across entire view
 
 					float start = rect.left;
-					while (rect.top < redraw->Frame().bottom) {
-						while (rect.left < redraw->Frame().right) {
+					for (int32 row = 0; row < rows; row++) {
+						for (int32 column = 0; column < columns; column++) {
 							drawingEngine->DrawBitmap(fViewBitmap,
 								fBitmapSource, rect, fBitmapOptions);
 							rect.OffsetBy(rect.Width() + 1, 0.0);
@@ -1145,7 +1194,7 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 				} else if ((fBitmapOptions & B_TILE_BITMAP_X) != 0) {
 					// tile in x direction
 
-					while (rect.left < redraw->Frame().right) {
+					for (int32 column = 0; column < columns; column++) {
 						drawingEngine->DrawBitmap(fViewBitmap, fBitmapSource,
 							rect, fBitmapOptions);
 						rect.OffsetBy(rect.Width() + 1, 0.0);
@@ -1157,7 +1206,7 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 				} else if ((fBitmapOptions & B_TILE_BITMAP_Y) != 0) {
 					// tile in y direction
 
-					while (rect.top < redraw->Frame().bottom) {
+					for (int32 row = 0; row < rows; row++) {
 						drawingEngine->DrawBitmap(fViewBitmap, fBitmapSource,
 							rect, fBitmapOptions);
 						rect.OffsetBy(0.0, rect.Height() + 1);

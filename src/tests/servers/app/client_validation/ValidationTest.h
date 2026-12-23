@@ -132,6 +132,29 @@ public:
 		release_sem(fDrawn);
 	}
 
+	/*!	Has the whole view redrawn, and waits until that was done. The
+		app_server draws the background of a view (its view bitmap) when
+		the window's thread begins the update, so the window, which must
+		be locked, is unlocked meanwhile.
+		Returns whether the view was drawn within ten seconds.
+	*/
+	bool Redraw()
+	{
+		while (acquire_sem_etc(fDrawn, 1, B_RELATIVE_TIMEOUT, 0) == B_OK)
+			;
+
+		Invalidate();
+		Sync();
+		Window()->Unlock();
+		status_t status = acquire_sem_etc(fDrawn, 1, B_RELATIVE_TIMEOUT,
+			10000000);
+		snooze(100000);
+			// let the update end
+		Window()->Lock();
+		Sync();
+		return status == B_OK;
+	}
+
 private:
 	sem_id	fDrawn;
 };
