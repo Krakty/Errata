@@ -114,7 +114,7 @@ write_all(int fd, const void* data, size_t size)
 
 class FakeProxy {
 public:
-	enum Mode { Reply, Tunnel };
+	enum Mode { Reply, Tunnel, Drip };
 
 	FakeProxy(Mode mode, const std::string& reply = "")
 		:
@@ -177,6 +177,17 @@ private:
 			return;
 		}
 
+		if (fMode == Drip) {
+			// The reply, one byte every 250 ms, for as long as the client takes them
+			for (size_t i = 0; i < fReply.size(); i++) {
+				snooze(250000);
+				if (send(client, fReply.data() + i, 1, MSG_NOSIGNAL) != 1)
+					break;
+			}
+			close(client);
+			return;
+		}
+
 		// Tunnel: "CONNECT host:port HTTP/1.0"
 		std::string target = header.substr(8, header.find(' ', 8) - 8);
 		size_t colon = target.rfind(':');
@@ -235,16 +246,17 @@ struct Outcome {
 	std::string body;
 	std::string error;
 	BNetworkRequestError::ErrorType errorType = BNetworkRequestError::NetworkError;
+	status_t errorCode = B_OK;
 };
 
 
 static Outcome
-fetch(BHttpSession& session, const char* url)
+fetch(BHttpSession& session, const char* url, bigtime_t timeout = 10000000)
 {
 	Outcome outcome;
 	auto body = make_exclusive_borrow<BMallocIO>();
 	BHttpRequest request(BUrl(url, true));
-	request.SetTimeout(10000000);
+	request.SetTimeout(timeout);
 	auto result = session.Execute(std::move(request), BBorrow<BDataIO>(body));
 	try {
 		outcome.status = result.Status().code;
@@ -253,6 +265,7 @@ fetch(BHttpSession& session, const char* url)
 	} catch (const BNetworkRequestError& error) {
 		outcome.error = error.DebugMessage().String();
 		outcome.errorType = error.Type();
+		outcome.errorCode = error.ErrorCode();
 	} catch (const BError& error) {
 		outcome.error = error.DebugMessage().String();
 	}
@@ -418,6 +431,51 @@ test_connect()
 }
 
 
+/*!	A proxy that answers CONNECT slowly must not hold the request (and the
+	session's control thread, which connects all requests) for longer than the
+	request's timeout. The reply is read a byte at a time, and the timeout
+	used to start again for each byte.
+*/
+static void
+test_slow_proxy()
+{
+	// 121 bytes at 4 per second: 30 seconds to deliver
+	std::string reply = "HTTP/1.1 200 Connection established\r\nX-Padding: ";
+	reply.append(121 - 4 - reply.size(), 'x');
+	reply += "\r\n\r\n";
+
+	// With two timeouts, to see that the time follows the timeout. The bounds are wide for
+	// a busy machine; without the deadline, the request takes the 30 seconds.
+	BHttpSession session;
+	bigtime_t times[2];
+	const bigtime_t kTimeouts[2] = {2000000, 6000000};
+	for (int i = 0; i < 2; i++) {
+		FakeProxy proxy(FakeProxy::Drip, reply);
+		session.SetProxy("127.0.0.1", proxy.Port());
+		bigtime_t start = system_time();
+		Outcome outcome = fetch(session, "https://origin.invalid/", kTimeouts[i]);
+		times[i] = system_time() - start;
+
+		char what[128];
+		snprintf(what, sizeof(what), "https: a proxy that drips its CONNECT reply is given up "
+			"at the timeout (%d s)", (int)(kTimeouts[i] / 1000000));
+		char detail[64];
+		snprintf(detail, sizeof(detail), " after %.2f s", times[i] / 1e6);
+		check(outcome.errorType == BNetworkRequestError::NetworkError
+				&& outcome.errorCode == B_TIMED_OUT
+				&& times[i] >= kTimeouts[i] - 100000 && times[i] < kTimeouts[i] + 3500000,
+			what, outcome.error + detail);
+	}
+	check(times[1] - times[0] > 2000000, "https: the time follows the timeout");
+
+	// The session is not held up: the next request is served
+	FakeProxy second(FakeProxy::Reply, kOkReply);
+	session.SetProxy("127.0.0.1", second.Port());
+	Outcome outcome = fetch(session, "http://origin.invalid/after");
+	check(outcome.status == 200, "http: the session works after the slow proxy", outcome.error);
+}
+
+
 /*!	What the session's serializer writes for \a url with a proxy set. */
 static std::string
 serialized_header(const char* url, const char* authorization)
@@ -526,6 +584,7 @@ main(int argc, char** argv)
 
 	test_http();
 	test_connect();
+	test_slow_proxy();
 	test_reply_parser();
 	test_tunnel_request();
 	test_tunnel();

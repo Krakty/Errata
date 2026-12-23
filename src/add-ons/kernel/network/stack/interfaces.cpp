@@ -328,6 +328,12 @@ InterfaceAddress::AddressFor(int32 option)
 
 /*!	Adds the default routes that every interface address needs, ie. the local
 	host route, and one for the subnet (if set).
+
+	An address with IFAF_NO_SUBNET_ROUTE gets no subnet route: for an IPv6
+	address made from a router advertisement, the prefix is on-link only if
+	the advertisement says so, and then for as long as it says, whatever
+	happens to the address (RFC 5942 section 4). Who configures such an
+	address adds that route, too.
 */
 void
 InterfaceAddress::AddDefaultRoutes(int32 option)
@@ -337,7 +343,8 @@ InterfaceAddress::AddDefaultRoutes(int32 option)
 	route.gateway = NULL;
 	route.interface_address = this;
 
-	if (mask != NULL && (option == SIOCSIFNETMASK || option == SIOCSIFADDR)) {
+	if (mask != NULL && (flags & IFAF_NO_SUBNET_ROUTE) == 0
+		&& (option == SIOCSIFNETMASK || option == SIOCSIFADDR)) {
 		route.mask = mask;
 		route.flags = 0;
 		add_route(domain, &route);
@@ -360,7 +367,8 @@ InterfaceAddress::RemoveDefaultRoutes(int32 option)
 	route.gateway = NULL;
 	route.interface_address = this;
 
-	if (mask != NULL && (option == SIOCSIFNETMASK || option == SIOCSIFADDR)) {
+	if (mask != NULL && (flags & IFAF_NO_SUBNET_ROUTE) == 0
+		&& (option == SIOCSIFNETMASK || option == SIOCSIFADDR)) {
 		route.mask = mask;
 		route.flags = 0;
 		remove_route(domain, &route);

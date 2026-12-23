@@ -53,7 +53,7 @@ exec(const std::vector<std::string>& args)
 std::string
 TestFilePath(const std::string& relativePath)
 {
-	return "resources/kits/service/" + relativePath;
+	return "resources/kits/netservices2/" + relativePath;
 }
 
 } // namespace

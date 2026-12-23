@@ -26,6 +26,7 @@ SimpleTest tcp_half_close_window_test : tcp_half_close_window_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_bind_in_use_test : tcp_bind_in_use_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_storm_test : tcp_storm_test.c : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs link_local_connect_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest link_local_connect_test : link_local_connect_test.c
@@ -33,6 +34,12 @@ SimpleTest link_local_connect_test : link_local_connect_test.c
 
 SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest ipv6_fragment_exthdr_test : ipv6_fragment_exthdr_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_dad_own_solicitation_test.cpp
+	: [ FDirName $(HAIKU_TOP) src servers net ] ;
+SimpleTest ipv6_dad_own_solicitation_test
+	: ipv6_dad_own_solicitation_test.cpp : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs ipv6_multicast_loop_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest ipv6_multicast_loop_test : ipv6_multicast_loop_test.c
@@ -47,6 +54,8 @@ SimpleTest ipv6_source_multicast_test : ipv6_source_multicast_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv4_multicast_loop_test : ipv4_multicast_loop_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs multicast_bound_source_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest multicast_bound_source_test : multicast_bound_source_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs ipv4_source_multicast_test.c
