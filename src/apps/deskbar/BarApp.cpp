@@ -52,6 +52,7 @@ All rights reserved.
 #include <IconUtils.h>
 #include <Locale.h>
 #include <Message.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <Path.h>
@@ -79,6 +80,10 @@ BList TBarApp::sWindowIconCache;
 BList TBarApp::sSubscribers;
 
 
+// team icons that could not be created (no app_server) are tried again
+static const bigtime_t kIconRefreshInterval = 2000000;
+static const int32 kIconRefreshTries = 30;
+
 const uint32 kShowDeskbarMenu		= 'BeMn';
 const uint32 kShowTeamMenu			= 'TmMn';
 
@@ -99,7 +104,8 @@ TBarApp::TBarApp()
 	BServer(kDeskbarSignature, true, NULL),
 	fSettingsFile(NULL),
 	fClockSettingsFile(NULL),
-	fPreferencesWindow(NULL)
+	fPreferencesWindow(NULL),
+	fIconRefreshTries(0)
 {
 	InitSettings();
 	InitIconPreloader();
@@ -647,6 +653,10 @@ TBarApp::MessageReceived(BMessage* message)
 			fBarWindow->Unlock();
 			break;
 
+		case kRefreshTeamIcons:
+			_RefreshTeamIcons();
+			break;
+
 		case kResizeTeamIcons:
 		{
 			int32 oldIconSize = fSettings.iconSize;
@@ -1093,39 +1103,60 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	if (barInfo->icon != NULL)
 		return B_OK;
 
+	// icon wasn't in cache, create it and cache it
+	BBitmap* icon = _CreateTeamIcon(barInfo, size);
+	barInfo->iconCache[index] = barInfo->icon = icon;
+	if (icon->InitCheck() != B_OK) {
+		// The bitmap is kept anyway, since a team is expected to have one,
+		// and is replaced when the app_server creates bitmaps again.
+		_RefreshTeamIconsLater();
+		return icon->InitCheck();
+	}
+
+	return B_OK;
+}
+
+
+/*!	Creates the icon of a team in the given size. The bitmap that is
+	returned is not valid if the app_server did not create it, which is what
+	happens while the app_server is restarted (after a crash): there is
+	nothing to write the icon to then.
+*/
+BBitmap*
+TBarApp::_CreateTeamIcon(BarTeamInfo* barInfo, int32 size)
+{
 	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
+	if (icon->InitCheck() != B_OK)
+		return icon;
 
-	// icon wasn't in cache, get it from be_roster and cache it
+	// get the icon from be_roster
 	app_info appInfo;
 	if (be_roster->GetAppInfo(barInfo->sig, &appInfo) == B_OK) {
 		// fetch the app icon
 		BFile file(&appInfo.ref, B_READ_ONLY);
 		BAppFileInfo appMime(&file);
-		if (appMime.GetIcon(icon, (icon_size)size) == B_OK) {
-			barInfo->iconCache[index] = barInfo->icon = icon;
-
-			return B_OK;
-		}
+		if (appMime.GetIcon(icon, (icon_size)size) == B_OK)
+			return icon;
 	}
 
 	// couldn't find the app icon
-	// fetch the generic 3 boxes icon and cache it
+	// fetch the generic 3 boxes icon
 	BMimeType defaultAppMime;
 	defaultAppMime.SetTo(B_APP_MIME_TYPE);
-	if (defaultAppMime.GetIcon(icon, (icon_size)size) == B_OK) {
-		barInfo->iconCache[index] = barInfo->icon = icon;
-
-		return B_OK;
-	}
+	if (defaultAppMime.GetIcon(icon, (icon_size)size) == B_OK)
+		return icon;
 
 	// couldn't find generic 3 boxes icon
 	// fill with transparent
 	uint8* iconBits = (uint8*)icon->Bits();
+	if (iconBits == NULL)
+		return icon;
+
 	if (icon->ColorSpace() == B_RGBA32) {
 		size_t i = 0;
-		while (i < icon->BitsLength()) {
+		while (i + 3 < (size_t)icon->BitsLength()) {
 			iconBits[i++] = B_TRANSPARENT_32_BIT.red;
 			iconBits[i++] = B_TRANSPARENT_32_BIT.green;
 			iconBits[i++] = B_TRANSPARENT_32_BIT.blue;
@@ -1133,13 +1164,92 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 		}
 	} else {
 		// Assume B_CMAP8
-		for (size_t i = 0; i < icon->BitsLength(); i++)
+		for (size_t i = 0; i < (size_t)icon->BitsLength(); i++)
 			iconBits[i] = B_TRANSPARENT_MAGIC_CMAP8;
 	}
 
-	barInfo->iconCache[index] = barInfo->icon = icon;
+	return icon;
+}
 
-	return B_OK;
+
+/*!	Has the team icons that could not be created tried again in a while.
+	The caller holds sSubscriberLock.
+*/
+void
+TBarApp::_RefreshTeamIconsLater()
+{
+	if (fIconRefreshTries > 0)
+		return;
+
+	fIconRefreshTries = kIconRefreshTries;
+	BMessage message(kRefreshTeamIcons);
+	BMessageRunner::StartSending(be_app_messenger, &message,
+		kIconRefreshInterval, 1);
+}
+
+
+/*!	Replaces the team icons that could not be created when they were needed
+	(the app_server was being restarted), and has the application bar and
+	the switcher take the new ones. Tries again later if there still are
+	such icons, a limited number of times.
+*/
+void
+TBarApp::_RefreshTeamIcons()
+{
+	bool replaced = false;
+	bool missing = false;
+
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked())
+		return;
+
+	for (int32 i = sBarTeamInfoList.CountItems() - 1; i >= 0; i--) {
+		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+		for (int32 index = 0; index < kIconCacheCount; index++) {
+			BBitmap* old = barInfo->iconCache[index];
+			if (old == NULL || old->InitCheck() == B_OK)
+				continue;
+
+			BBitmap* icon = _CreateTeamIcon(barInfo,
+				kMinimumIconSize + index * kIconSizeInterval);
+			if (icon->InitCheck() != B_OK) {
+				delete icon;
+				missing = true;
+				continue;
+			}
+
+			// The switcher keeps pointers to the icons it fetched: the
+			// old one has to stay until the team is gone.
+			if (!barInfo->retiredIcons.AddItem(old)) {
+				delete icon;
+				continue;
+			}
+			barInfo->iconCache[index] = icon;
+			if (barInfo->icon == old)
+				barInfo->icon = icon;
+			replaced = true;
+		}
+	}
+
+	fIconRefreshTries = missing ? fIconRefreshTries - 1 : 0;
+	if (fIconRefreshTries > 0) {
+		BMessage message(kRefreshTeamIcons);
+		BMessageRunner::StartSending(be_app_messenger, &message,
+			kIconRefreshInterval, 1);
+	}
+
+	autolock.Unlock();
+		// the application bar subscribes again, with its window locked
+
+	if (!replaced)
+		return;
+
+	fSwitcherMessenger.SendMessage(kRefreshTeamIcons);
+
+	if (!fBarView->MiniState() && fBarWindow->Lock()) {
+		fBarView->PlaceApplicationBar();
+		fBarWindow->Unlock();
+	}
 }
 
 
@@ -1230,6 +1340,8 @@ BarTeamInfo::~BarTeamInfo()
 	free(name);
 	for (int32 i = 0; i < kIconCacheCount; i++)
 		delete iconCache[i];
+	for (int32 i = retiredIcons.CountItems() - 1; i >= 0; i--)
+		delete (BBitmap*)retiredIcons.ItemAt(i);
 }
 
 

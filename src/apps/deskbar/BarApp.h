@@ -58,6 +58,7 @@ const uint32 kToggleDraggers = 'TDra';
 const uint32 kUnsubscribe = 'Unsb';
 const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
+const uint32 kRefreshTeamIcons = 'RfTI';
 const uint32 kRestart = 'Rtrt';
 const uint32 kShutDown = 'ShDn';
 
@@ -114,6 +115,8 @@ public:
 			char*					name;
 			BBitmap*				icon;
 			BBitmap*				iconCache[kIconCacheCount];
+			BList					retiredIcons;
+				// replaced, but others may still point to them
 };
 
 
@@ -175,6 +178,10 @@ private:
 			void					ResizeTeamIcons();
 			status_t				_CacheTeamIcon(BarTeamInfo* barInfo);
 			status_t				_CacheTeamIcon(BarTeamInfo* barInfo, int32 size);
+			BBitmap*				_CreateTeamIcon(BarTeamInfo* barInfo,
+										int32 size);
+			void					_RefreshTeamIconsLater();
+			void					_RefreshTeamIcons();
 			status_t				_CacheWindowIcon(WindowIconCache* winCache);
 
 private:
@@ -188,6 +195,8 @@ private:
 			desk_settings			fDefaultSettings;
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
+			int32					fIconRefreshTries;
+				// guarded by sSubscriberLock
 
 	static	BLocker					sSubscriberLock;
 	static	BList					sBarTeamInfoList;
