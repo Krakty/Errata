@@ -125,6 +125,7 @@ private:
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 			SwsContext*	_CreateSwsContext(int width, int height,
 							AVPixelFormat format);
+			void		_UpdateSwsColorDetails();
 			status_t	_ScaleFrameThreaded(int width, int height);
 #endif
 
@@ -169,6 +170,9 @@ private:
 			gfx_convert_func	fFormatConversionFunc;
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 			SwsContext*			fSwsContext;
+			int					fSwsColorDetails;
+									// what fSwsContext was last told about
+									// the frames, -1: nothing yet
 #endif
 
 			char*				fExtraData;

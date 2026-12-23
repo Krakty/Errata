@@ -111,6 +111,7 @@ AVCodecDecoder::AVCodecDecoder()
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	fSwsContext(NULL),
+	fSwsColorDetails(-1),
 #else
 	fFormatConversionFunc(NULL),
 #endif
@@ -1974,7 +1975,10 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 	if (fSwsContext == NULL) {
 		fSwsContext = _CreateSwsContext(displayWidth, displayHeight,
 			fDecodedPixelFormat);
+		fSwsColorDetails = -1;
 	}
+	if (fSwsContext != NULL)
+		_UpdateSwsColorDetails();
 #else
 	if (fFormatConversionFunc == NULL) {
 		fFormatConversionFunc = resolve_colorspace(fOutputColorSpace,
@@ -2144,6 +2148,56 @@ AVCodecDecoder::_CreateSwsContext(int width, int height, AVPixelFormat format)
 
 	return sws_getContext(width, height, format, width, height, outputFormat,
 		SWS_FAST_BILINEAR, NULL, NULL, NULL);
+}
+
+
+/*!	\brief Tells fSwsContext whether the samples of fRawDecodedPicture use
+	the full range.
+
+	libswscale takes the range from the pixel format alone when the context
+	is made: full for the "J" formats, which the H.264 and HEVC software
+	decoders give their full range 8 bit 4:2:0 streams, limited for every
+	other one. That left out the frames whose range is only in their
+	properties: those read back from Vulkan Video, which are plain YUV420P,
+	and the full range streams of the decoders that have no "J" format
+	(VP9, AV1, more than 8 bits). They were converted as limited range, with
+	the shadows and highlights clipped.
+*/
+void
+AVCodecDecoder::_UpdateSwsColorDetails()
+{
+	bool fullRange = fRawDecodedPicture->color_range == AVCOL_RANGE_JPEG;
+	switch (fDecodedPixelFormat) {
+		case AV_PIX_FMT_YUVJ411P:
+		case AV_PIX_FMT_YUVJ420P:
+		case AV_PIX_FMT_YUVJ422P:
+		case AV_PIX_FMT_YUVJ440P:
+		case AV_PIX_FMT_YUVJ444P:
+			fullRange = true;
+			break;
+		default:
+			break;
+	}
+
+	int details = fullRange ? 1 : 0;
+	if (details == fSwsColorDetails)
+		return;
+	fSwsColorDetails = details;
+
+	int* sourceTable;
+	int* targetTable;
+	int sourceRange;
+	int targetRange;
+	int brightness;
+	int contrast;
+	int saturation;
+	if (sws_getColorspaceDetails(fSwsContext, &sourceTable, &sourceRange,
+			&targetTable, &targetRange, &brightness, &contrast,
+			&saturation) < 0) {
+		return;
+	}
+	sws_setColorspaceDetails(fSwsContext, sourceTable, fullRange ? 1 : 0,
+		targetTable, targetRange, brightness, contrast, saturation);
 }
 
 

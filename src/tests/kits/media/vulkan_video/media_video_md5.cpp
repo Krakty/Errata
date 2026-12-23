@@ -22,11 +22,16 @@
 	stream, so they can be compared with those of a plain run
 	(run_media_seek.sh does that).
 
+	--dump FILE writes the visible pixels of the first frame to FILE as they
+	come (B_RGB32: blue, green, red, alpha), to compare the colour conversion
+	with a reference (make_range_clips.sh).
+
 	Usage: media_video_md5 [--bench] [--frames N] [--repeat N] [--yuv]
-		[--seek F1,F2,...] <file>
+		[--seek F1,F2,...] [--dump FILE] <file>
 */
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,6 +194,9 @@ team_memory()
 }
 
 
+static const char* sDumpPath = NULL;
+
+
 static int decode_file(const char* path, bool bench, bool yuv,
 	int64 maxFrames, const char* seeks);
 
@@ -213,12 +221,14 @@ main(int argc, char** argv)
 			repeat = atoll(argv[++i]);
 		else if (strcmp(argv[i], "--seek") == 0 && i + 1 < argc)
 			seeks = argv[++i];
+		else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
+			sDumpPath = argv[++i];
 		else
 			path = argv[i];
 	}
 	if (path == NULL) {
 		fprintf(stderr, "usage: %s [--bench] [--frames N] [--repeat N] [--yuv] "
-			"[--seek F1,F2,...] <file>\n", argv[0]);
+			"[--seek F1,F2,...] [--dump FILE] <file>\n", argv[0]);
 		return 2;
 	}
 
@@ -331,6 +341,17 @@ decode_file(const char* path, bool bench, bool yuv, int64 maxFrames,
 			// the end of the stream: go on with the next seek
 			inRun = maxFrames;
 			continue;
+		}
+		if (sDumpPath != NULL && frames == 0) {
+			FILE* dump = fopen(sDumpPath, "wb");
+			if (dump == NULL) {
+				fprintf(stderr, "%s: %s\n", sDumpPath, strerror(errno));
+			} else {
+				uint32 rowBytes = yuv ? width * 2 : width * 4;
+				for (uint32 y = 0; y < height; y++)
+					fwrite(buffer + (size_t)y * bytesPerRow, 1, rowBytes, dump);
+				fclose(dump);
+			}
 		}
 		if (!bench) {
 			md5_context context;
