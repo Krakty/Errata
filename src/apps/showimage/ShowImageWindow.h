@@ -12,6 +12,7 @@
 
 
 #include <MimeType.h>
+#include <Node.h>
 #include <NumberFormat.h>
 #include <ToolBar.h>
 #include <Window.h>
@@ -121,8 +122,13 @@ private:
 
 			void				_SaveWidthAndHeight();
 
+			void				_WatchCurrentFile();
+			void				_CurrentFileMoved(const BMessage* message);
+
 private:
 			ImageFileNavigator	fNavigator;
+			node_ref			fCurrentNode;
+				// of the shown file, watched for a new name
 			BFilePanel*			fSavePanel;
 			BMenuBar*			fBar;
 			BMenu*				fBrowseMenu;
