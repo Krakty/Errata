@@ -5,12 +5,12 @@
 
 #ifndef USERLAND_HID
 #include "Driver.h"
+#include "HIDDevice.h"
 #else
 #include "UserlandHID.h"
 #endif
 
 #include "HIDCollection.h"
-#include "HIDDevice.h"
 #include "HIDReport.h"
 #include "HIDReportItem.h"
 
