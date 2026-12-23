@@ -15,6 +15,10 @@
 
 #include <file_cache.h>
 
+#ifndef FS_SHELL
+#	include <kernel.h>
+#endif
+
 
 status_t
 DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
@@ -466,6 +470,14 @@ Icb::_Read(DescriptorList &list, off_t pos, void *_buffer, size_t *length, uint3
 		if (isEmpty) {
 			TRACE(("Icb::_Read: reading %ld empty bytes as zeros\n",
 				readLength));
+#ifndef FS_SHELL
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memset(buffer, 0, readLength) != B_OK) {
+					status = B_BAD_ADDRESS;
+					break;
+				}
+			} else
+#endif
 			memset(buffer, 0, readLength);
 		} else {
 			off_t diskBlock;
@@ -482,8 +494,18 @@ Icb::_Read(DescriptorList &list, off_t pos, void *_buffer, size_t *length, uint3
 				diskBlock, (const void**)&data);
 			if (status != B_OK)
 				break;
+#ifndef FS_SHELL
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(buffer, data + blockOffset, readLength)
+						!= B_OK) {
+					status = B_BAD_ADDRESS;
+				}
+			} else
+#endif
 			memcpy(buffer, data + blockOffset, readLength);
 			block_cache_put(volume->BlockCache(), diskBlock);
+			if (status != B_OK)
+				break;
 		}
 
 		bytesLeft -= readLength;
