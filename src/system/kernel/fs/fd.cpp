@@ -216,6 +216,9 @@ insert_fd(struct io_context* context, struct file_descriptor* descriptor,
 
 	TFD(NewFD(context, fd, descriptor));
 
+	// whoever empties a slot has to deselect its select infos
+	ASSERT(context->select_infos[fd] == NULL);
+
 	context->fds[fd] = descriptor;
 	context->num_used_fds++;
 

@@ -17,6 +17,7 @@ SimpleTest file_disk_device_dir_test : file_disk_device_dir_test.c ;
 SimpleTest concurrent_mount_test : concurrent_mount_test.cpp ;
 SimpleTest forced_unmount_fd_race_test : forced_unmount_fd_race_test.c ;
 
+SimpleTest event_queue_test : event_queue_test.cpp ;
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
 SimpleTest unreaped_children_test : unreaped_children_test.c ;
