@@ -29,6 +29,8 @@ public:
 								bool separateSubTransactions);
 			status_t		Unlock(Transaction* owner, bool success);
 			void			AssertLocked() { ASSERT_LOCKED_RECURSIVE(&fLock); }
+			void			TransferLock(thread_id thread)
+								{ recursive_lock_transfer_lock(&fLock, thread); }
 
 			status_t		ReplayLog();
 

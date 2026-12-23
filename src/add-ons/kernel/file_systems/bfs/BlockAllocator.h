@@ -86,6 +86,7 @@ private:
 								uint64& trimmedSize);
 
 	static	status_t		_Initialize(BlockAllocator* self);
+	static	status_t		_InitializeAndUnlockJournal(BlockAllocator* self);
 
 			void			_GroupChanged(int32 group);
 			void			_BlocksChanged(int32 group, uint16 start,
