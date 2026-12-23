@@ -190,6 +190,17 @@ public:
 		TEST_ASSERT_PRINT(count == 0, "Adopt() with a list that does not "
 			"end: %" B_PRId32 " commands", count);
 
+		// The server takes a command off the list by decrementing the count
+		// first: if that was all it got to do with the only command, the
+		// command is still on the list.
+		_InitCommand(kFirstOffset, 32, 0);
+		_SetList(0, kFirstOffset, kFirstOffset);
+		count = fArea->Adopt(-1, -1);
+		TEST_ASSERT_PRINT(count == 1 && fHeader->command_count == 1
+				&& fHeader->first_command == (int32)kFirstOffset,
+			"Adopt() with a count of 0 and a first command: %" B_PRId32
+			" commands", count);
+
 		// an empty area is empty
 		_SetList(0, 0, 0);
 		count = fArea->Adopt(-1, -1);

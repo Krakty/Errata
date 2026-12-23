@@ -174,12 +174,14 @@ MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
 	// checked before it is used.
 	int32 count = 0;
 	bool valid = true;
-	if (atomic_get(&fHeader->command_count) > 0) {
+	int32 offset = atomic_get(&fHeader->first_command);
+	if (atomic_get(&fHeader->command_count) > 0 || offset != 0) {
 		// The previous server takes a command off the list by decrementing
 		// the count first and setting first_command afterwards. Had it only
 		// got to the first step, the first command is delivered again: it
-		// had not been handled yet.
-		int32 offset = atomic_get(&fHeader->first_command);
+		// had not been handled yet. That is also so when it was the only
+		// command: the count is 0 then, but first_command is not, which it
+		// is in an area that is really empty.
 		const int32 lastOffset = atomic_get(&fHeader->last_command);
 		const int32 maxCount = fSize / (int32)sizeof(messaging_command);
 		while (true) {
