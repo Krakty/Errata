@@ -147,7 +147,7 @@ AudioProducer::AudioProducer(const char* name, AudioSupplier* supplier,
 	fStartTime(0),
 	fSupplier(supplier),
 
-	fPeakListener()
+	fPeakListener(NULL)
 {
 	TRACE("%p->AudioProducer::AudioProducer(%s, %p, %d)\n", this, name,
 		supplier, lowLatency);
@@ -681,10 +681,7 @@ AudioProducer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 void
 AudioProducer::SetPeakListener(BHandler* handler)
 {
-	if (handler != NULL)
-		fPeakListener = BMessenger(handler);
-	else
-		fPeakListener = BMessenger();
+	fPeakListener = handler;
 }
 
 
@@ -864,7 +861,7 @@ AudioProducer::_FillNextBuffer(bigtime_t eventTime)
 		track->WriteFrames(buffer->Data(), frameCount);
 #endif // DEBUG_TO_FILE
 
-	if (fPeakListener.IsValid()
+	if (fPeakListener
 		&& fOutput.format.u.raw_audio.format
 			== media_raw_audio_format::B_AUDIO_FLOAT) {
 		// TODO: extend the peak notifier for other sample formats
