@@ -1,0 +1,9 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel file_systems squashfs ;
+
+# squashfs_low_memory_read_test.sh: run on Haiku with the image written by
+# make_squashfs_test_image.py and low_memory_read next to it.
+SimpleTest low_memory_read : low_memory_read.c ;
