@@ -30,6 +30,7 @@ status_t virtio_gpu_accelerant_draw_on_display_page(uint32 page,
 	bool drawing);
 void virtio_gpu_flush_region(const fill_rect_params* rects, uint32 count);
 void virtio_gpu_set_damage_reporting(bool complete);
+status_t virtio_gpu_get_present_feedback(accelerant_present_feedback *feedback);
 
 // modes & constraints
 status_t virtio_gpu_get_display_change(display_mode* mode);
