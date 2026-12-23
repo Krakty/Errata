@@ -92,7 +92,9 @@ get_context()
 }
 
 
-//! Prints simplified syslog message to stderr.
+/*!	Prints simplified syslog message to stderr.
+	\a args are left as they are: the caller may use them again.
+*/
 static void
 message_to_console(syslog_context *context, const char *text, va_list args)
 {
@@ -101,7 +103,11 @@ message_to_console(syslog_context *context, const char *text, va_list args)
 	if (context->options & LOG_PID)
 		fprintf(stderr, "[%" B_PRId32 "] ", find_thread(NULL));
 
-	vfprintf(stderr, text, args);
+	// (__va_copy: gcc 2 has no va_copy)
+	va_list copy;
+	__va_copy(copy, args);
+	vfprintf(stderr, text, copy);
+	va_end(copy);
 	fputc('\n', stderr);
 }
 
@@ -161,8 +167,12 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 	message.priority = priority;
 	strcpy(message.ident, context->ident);
 
+	// (the arguments are needed again if the message goes to the console)
 	const int maxLength = sizeof(buffer) - sizeof(syslog_message);
-	int length = vsnprintf(message.message, maxLength, text, args);
+	va_list copy;
+	__va_copy(copy, args);
+	int length = vsnprintf(message.message, maxLength, text, copy);
+	va_end(copy);
 	if (length < 0)
 		length = 0;
 	else if (length >= maxLength)
@@ -179,6 +189,19 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 		status = write_port(port, SYSLOG_MESSAGE, &message,
 			sizeof(syslog_message) + length);
 	} while (status == B_INTERRUPTED);
+
+	if (status == B_BAD_PORT_ID) {
+		// The syslog daemon we knew is gone. It is a service, and has a
+		// new port when it has been launched again: ask for that once.
+		sSystemLoggerPort = -1;
+		port = get_system_logger_port();
+		if (port >= 0) {
+			do {
+				status = write_port(port, SYSLOG_MESSAGE, &message,
+					sizeof(syslog_message) + length);
+			} while (status == B_INTERRUPTED);
+		}
+	}
 
 	if (status < B_OK && (options & LOG_CONS) != 0
 		&& (options & LOG_PERROR) == 0) {
