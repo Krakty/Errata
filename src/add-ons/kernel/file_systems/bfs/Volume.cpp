@@ -540,7 +540,25 @@ Volume::_Freezer()
 {
 	// Waits for the transactions under way, writes the log, and writes back
 	// the block cache, so that the log is empty and the super block clean.
-	status_t status = fJournal->FlushLogAndLockJournal();
+	// Writing back the block cache does not make the log empty at once: the
+	// block cache tells the journal that an entry's blocks are home from
+	// another thread, and only then does the journal move the log start
+	// and write the super block. Wait for that as well, or the device may
+	// still hold a log to replay when the freeze is reported, and the
+	// super block is written while the volume is frozen.
+	status_t status;
+	for (int32 tries = 0;; tries++) {
+		status = fJournal->FlushLogAndLockJournal();
+		if (status != B_OK || fJournal->IsEmpty())
+			break;
+
+		fJournal->Unlock(NULL, true);
+		if (tries == 200) {
+			status = B_BUSY;
+			break;
+		}
+		snooze(50000);
+	}
 	if (status == B_OK) {
 		fJournalFrozen = true;
 		ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
