@@ -63,6 +63,7 @@ VideoConsumer::VideoConsumer(const char* name, BMediaAddOn* addon,
 	  fTargetLock(),
 	  fTarget(target),
 	  fLastBufferIndex(-1),
+	  fLastBuffer(NULL),
 	  fTryOverlay(true)
 {
 	FUNCTION("VideoConsumer::VideoConsumer\n");
@@ -283,6 +284,10 @@ VideoConsumer::DeleteBuffers()
 			if (fTarget)
 				fTarget->SetBitmap(NULL);
 			fLastBufferIndex = -1;
+		}
+		if (fLastBuffer != NULL) {
+			fLastBuffer->Recycle();
+			fLastBuffer = NULL;
 		}
 		fTargetLock.Unlock();
 
@@ -607,8 +612,9 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 			fPresentedFrames = fTarget->PresentedFrames();
 			if (fOurBuffers) {
 				// recycle the previous but not the current buffer
-				if (fLastBufferIndex >= 0)
-					fBufferMap[fLastBufferIndex]->Recycle();
+				if (fLastBuffer != NULL)
+					fLastBuffer->Recycle();
+				fLastBuffer = buffer;
 				recycle = false;
 			}
 			fLastBufferIndex = index;
@@ -683,8 +689,10 @@ VideoConsumer::_UnsetTargetBuffer()
 	if (fLastBufferIndex >= 0) {
 		if (fTarget)
 			fTarget->SetBitmap(NULL);
-		if (fOurBuffers)
-			fBufferMap[fLastBufferIndex]->Recycle();
+		if (fLastBuffer != NULL) {
+			fLastBuffer->Recycle();
+			fLastBuffer = NULL;
+		}
 		fLastBufferIndex = -1;
 	}
 	fTargetLock.Unlock();
