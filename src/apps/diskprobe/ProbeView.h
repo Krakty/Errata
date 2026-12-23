@@ -40,6 +40,7 @@ public:
 			void				AddViewAsMenuItems();
 
 			bool				QuitRequested();
+			status_t			Save();
 
 			DataEditor&			Editor() { return fEditor; }
 

@@ -11,3 +11,8 @@ SimpleTest ShowImageReplacedFileTest :
 	ImageCache.cpp
 	: be translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest ShowImagePlainFontSizeHelper :
+	PlainFontSizeHelper.cpp
+	: be [ TargetLibsupc++ ]
+;

@@ -46,6 +46,7 @@ private:
 			status_t			ProcessRefs(BMessage* message);
 
 			void				_SendOutput(BMessage& message);
+			bool				_GetCommandExitStatus(int32& _status);
 
 			thread_id			PipeCommand(int argc, const char** argv,
 									int& in, int& out, int& err,
@@ -63,6 +64,7 @@ private:
 			FILE*				fExpanderOutput;
 			FILE*				fExpanderError;
 			char				fExpanderOutputBuffer[LINE_MAX];
+			BString				fLastErrorLine;
 };
 
 

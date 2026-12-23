@@ -414,18 +414,19 @@ AppearancePrefView::_MakeFontSizeMenu(const char* label, uint32 command,
 	}
 
 	if (!found) {
-		for (uint32 i = 0; sizes[i]; i++) {
-			if (sizes[i] > atoi(size)) {
-				BMessage* message = new BMessage(command);
-				message->AddString("font_family", family);
-				message->AddString("font_style", style);
-				message->AddString("font_size", size);
-				BMenuItem* item = new BMenuItem(size, message);
-				item->SetMarked(true);
-				menu->AddItem(item, i);
-				break;
-			}
-		}
+		// A size that is not in the list goes before the first larger
+		// one, or at the end if it is larger than all of them.
+		uint32 index = 0;
+		while (sizes[index] != 0 && sizes[index] < atoi(size))
+			index++;
+
+		BMessage* message = new BMessage(command);
+		message->AddString("font_family", family);
+		message->AddString("font_style", style);
+		message->AddString("font_size", size);
+		BMenuItem* item = new BMenuItem(size, message);
+		item->SetMarked(true);
+		menu->AddItem(item, index);
 	}
 
 	return menu;
