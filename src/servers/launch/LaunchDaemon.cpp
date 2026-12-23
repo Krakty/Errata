@@ -155,6 +155,8 @@ typedef std::map<team_id, Job*> TeamMap;
 struct PendingSessionRequest {
 	BMessage*	message;
 	BMessage	partialReply;
+	bigtime_t	deadline;
+		// when the answer is no longer to be expected
 };
 typedef std::map<int32, PendingSessionRequest*> SessionRequestMap;
 
@@ -200,6 +202,7 @@ private:
 			bool				_IsPostedByUs(BMessage* message);
 			bool				_IsInternal(BMessage* message);
 			void				_HandleSessionReply(BMessage* message);
+			void				_ExpireSessionRequests();
 			status_t			_SendSessionRequest(Session* session,
 									BMessage& request,
 									const BMessage* partialReply = NULL);
@@ -885,7 +888,16 @@ session_request_thread(void* data)
 	message.AddInt32("status", status);
 	if (status == B_OK)
 		message.AddMessage("reply", &reply);
-	post_internal_message(request->daemon, message);
+
+	// Somebody waits for this: try again for some seconds when it could
+	// not be posted (for lack of memory). After that the looper gives up
+	// on the request by itself when the next one arrives, see
+	// LaunchDaemon::_ExpireSessionRequests().
+	for (int32 tries = 0; tries < 100; tries++) {
+		if (post_internal_message(request->daemon, message) == B_OK)
+			break;
+		snooze(100000);
+	}
 
 	delete request;
 	sSessionRequestThreads.Release();
@@ -1310,6 +1322,8 @@ status_t
 LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
 	const BMessage* partialReply)
 {
+	_ExpireSessionRequests();
+
 	// Each request has a thread that waits for the answer, for some
 	// seconds if the session's launch_daemon does not answer: when there
 	// are too many, the caller answers with what it has.
@@ -1342,11 +1356,51 @@ LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
 		return thread;
 	}
 
+	const int32 id = sessionRequest->id;
 	pending->message = DetachCurrentMessage();
-	fSessionRequests.insert(std::make_pair(sessionRequest->id, pending));
+	pending->deadline = system_time() + 2 * kSessionDaemonTimeout + 5000000;
+	fSessionRequests.insert(std::make_pair(id, pending));
 
-	resume_thread(thread);
+	status_t status = resume_thread(thread);
+	if (status != B_OK) {
+		// Nobody will ask the session's launch_daemon: answer the request,
+		// which is ours now, without it.
+		kill_thread(thread);
+		delete sessionRequest;
+		sSessionRequestThreads.Release();
+
+		BMessage failed(kMsgSessionReply);
+		failed.AddInt32("id", id);
+		failed.AddInt32("status", status);
+		_HandleSessionReply(&failed);
+	}
+
 	return B_OK;
+}
+
+
+/*!	Answers the requests whose thread has not reported back in time, which
+	it does even if the session's launch_daemon does not answer: it could
+	not post its message then, and the client would wait forever.
+*/
+void
+LaunchDaemon::_ExpireSessionRequests()
+{
+	const bigtime_t now = system_time();
+
+	SessionRequestMap::iterator iterator = fSessionRequests.begin();
+	while (iterator != fSessionRequests.end()) {
+		const int32 id = iterator->first;
+		const bool expired = iterator->second->deadline < now;
+		iterator++;
+			// _HandleSessionReply() removes the entry
+		if (expired) {
+			BMessage failed(kMsgSessionReply);
+			failed.AddInt32("id", id);
+			failed.AddInt32("status", B_TIMED_OUT);
+			_HandleSessionReply(&failed);
+		}
+	}
 }
 
 
