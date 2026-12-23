@@ -22,6 +22,13 @@
 	bitmap: one that is valid has data, and one that is not has neither
 	data nor a length. Bitmaps have to be valid again after each restart.
 
+	What becomes of the bitmaps that exist across a restart is checked as
+	well: one that was valid before is reconnected to the new app_server
+	and keeps its data. One that could not be created while there was no
+	app_server stays invalid, without data (its owner was told so by
+	InitCheck(), and has to create it again); it is not made valid behind
+	the owner's back.
+
 	Usage: BitmapAppServerRestartTest [<kills>]
 	Run it on a system with a display. It kills the app_server.
 */
@@ -44,6 +51,7 @@ static int32 sValid = 0;
 static int32 sInvalid = 0;
 static int32 sValidWithoutData = 0;
 static int32 sInvalidWithLength = 0;
+static int32 sNoneFailed = 0;
 
 
 static team_id
@@ -103,16 +111,31 @@ run_test(void*)
 			printf("FAIL: there is no app_server before kill %d\n", kill);
 			return 1;
 		}
+		BBitmap* kept = new BBitmap(BRect(0, 0, 63, 63), B_RGBA32);
+		if (kept->InitCheck() != B_OK) {
+			printf("FAIL: no bitmap before kill %d\n", kill);
+			return 1;
+		}
+		memset(kept->Bits(), 0x5a, kept->BitsLength());
+
 		::kill(server, SIGKILL);
 
 		// The launch_daemon restarts a service that keeps ending after a
 		// delay that doubles each time, up to a minute.
 		bigtime_t start = system_time();
 		team_id restarted = -1;
-		while (system_time() - start < 90000000) {
+		BBitmap* failed = NULL;
+		while (system_time() - start < 180000000) {
 			restarted = app_server_team();
 			if (restarted >= 0 && restarted != server)
 				break;
+			if (failed == NULL) {
+				failed = new BBitmap(BRect(0, 0, 63, 63), B_RGBA32);
+				if (failed->InitCheck() == B_OK) {
+					delete failed;
+					failed = NULL;
+				}
+			}
 			snooze(20000);
 		}
 		if (restarted < 0 || restarted == server) {
@@ -137,6 +160,35 @@ run_test(void*)
 		}
 		printf("ok: kill %d: bitmaps are created again after %.1f s\n", kill,
 			(system_time() - killed) / 1000000.0);
+
+		// the bitmap from before the restart
+		bool intact = kept->InitCheck() == B_OK && kept->Bits() != NULL
+			&& (size_t)kept->BitsLength() >= 64 * 64 * 4;
+		for (size_t i = 0; intact && i < (size_t)kept->BitsLength(); i++)
+			intact = ((uint8*)kept->Bits())[i] == 0x5a;
+		if (!intact) {
+			printf("FAIL: kill %d: the bitmap from before the restart is "
+				"not valid anymore, or lost its data\n", kill);
+			return 1;
+		}
+		delete kept;
+
+		// the one that could not be created in between
+		if (failed == NULL) {
+			atomic_add(&sNoneFailed, 1);
+		} else {
+			if (failed->InitCheck() == B_OK || failed->Bits() != NULL
+				|| failed->BitsLength() != 0) {
+				printf("FAIL: kill %d: the bitmap that could not be "
+					"created changed after the restart: %s, data %p, %d "
+					"bytes\n", kill, strerror(failed->InitCheck()),
+					failed->Bits(), (int)failed->BitsLength());
+				return 1;
+			}
+			delete failed;
+			printf("ok: kill %d: the bitmap that could not be created "
+				"stayed invalid\n", kill);
+		}
 		snooze(1000000);
 	}
 
@@ -155,6 +207,11 @@ run_test(void*)
 		printf("FAIL: %d bitmaps that could not be created had a "
 			"BitsLength()\n", (int)atomic_get(&sInvalidWithLength));
 		failures++;
+	}
+	if (atomic_get(&sNoneFailed) != 0) {
+		printf("note: after %d of the kills no bitmap failed in the test's "
+			"own thread: a failed bitmap was not checked there\n",
+			(int)atomic_get(&sNoneFailed));
 	}
 	if (atomic_get(&sInvalid) == 0) {
 		printf("note: every bitmap could be created: the failure paths "

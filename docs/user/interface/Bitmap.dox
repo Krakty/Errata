@@ -230,6 +230,11 @@ appFileInfo.GetIcon(iconBitmap, B_LARGE_ICON);
 	\returns B_OK if initialization succeeded, otherwise returns an
 	         error status.
 
+	A bitmap that could not be created has no data: Bits() returns \c NULL
+	and BitsLength() 0. That is also the case when the app_server could not
+	be reached, because it is being restarted. Such a bitmap stays invalid
+	when the app_server is back; create it again. Bitmaps that were valid
+	are reconnected to the new app_server and keep their data.
 
 	\since Haiku R1
 */

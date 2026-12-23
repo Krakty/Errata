@@ -547,6 +547,11 @@ BBitmap::LockBits(uint32* state)
 	//	It would be more or less useful to report what kind of bitmap
 	//	we got (ie. overlay, placeholder, or non-overlay)
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
+		// an overlay bitmap that could not be created has its flags, but
+		// no data
+		if (fBasePointer == NULL)
+			return B_NO_INIT;
+
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
 
 		status_t status;
@@ -577,7 +582,7 @@ BBitmap::LockBits(uint32* state)
 void
 BBitmap::UnlockBits()
 {
-	if ((fFlags & B_BITMAP_WILL_OVERLAY) == 0)
+	if ((fFlags & B_BITMAP_WILL_OVERLAY) == 0 || fBasePointer == NULL)
 		return;
 
 	overlay_client_data* data = (overlay_client_data*)fBasePointer;
@@ -605,6 +610,10 @@ BBitmap::Bits() const
 	const_cast<BBitmap*>(this)->_AssertPointer();
 
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
+		// no data at all if the bitmap could not be created
+		if (fBasePointer == NULL)
+			return NULL;
+
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
 		return overlay_bits(data);
 	}
@@ -1253,6 +1262,12 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 				// The bitmap has no data: BitsLength() must not promise
 				// any (the server's area could not be cloned, for
 				// example, after the size had been set).
+				// It stays that way. A bitmap that could not be created
+				// because the app_server was being restarted is not in
+				// the list of bitmaps that are reconnected to the new
+				// one: its owner has seen InitCheck() fail, and must not
+				// find the object changed under it by another thread
+				// later. It has to create the bitmap again.
 				fBasePointer = NULL;
 				fSize = 0;
 				fServerToken = -1;
