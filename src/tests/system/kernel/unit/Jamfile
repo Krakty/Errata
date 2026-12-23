@@ -13,6 +13,7 @@ KernelAddon kernel_unit_tests :
 	TestOutput.cpp
 	TestSuite.cpp
 	TestVisitor.cpp
+	UserMemoryTests.cpp
 
 	:
 	<nogrist>kernel_unit_tests_lock.o
