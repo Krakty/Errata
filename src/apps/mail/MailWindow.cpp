@@ -1037,17 +1037,26 @@ TMailWindow::MenusBeginning()
 	if (!fIncoming)
 		fCut->SetEnabled(start != finish);
 
-	// Undo stuff
-	bool isRedo = false;
-	undo_state undoState = B_UNDO_UNAVAILABLE;
+	// Undo stuff: the text of the message has its own undo buffer with
+	// several steps and a redo; the header fields have the single step of
+	// BTextView, which a second undo takes back.
+	bool canUndo = false;
+	bool canRedo = false;
 
 	BTextView* focusTextView = dynamic_cast<BTextView*>(CurrentFocus());
-	if (focusTextView != NULL)
-		undoState = focusTextView->UndoState(&isRedo);
+	TTextView* contentTextView = dynamic_cast<TTextView*>(focusTextView);
+	if (contentTextView != NULL) {
+		// (a received mail cannot be edited, though showing it filled the
+		// buffer)
+		canUndo = contentTextView->IsEditable() && contentTextView->CanUndo();
+		canRedo = contentTextView->IsEditable() && contentTextView->CanRedo();
+	} else if (focusTextView != NULL) {
+		bool isRedo;
+		canUndo = focusTextView->UndoState(&isRedo) != B_UNDO_UNAVAILABLE;
+	}
 
-//	fUndo->SetLabel((isRedo)
-//	? kRedoStrings[undoState] : kUndoStrings[undoState]);
-	fUndo->SetEnabled(undoState != B_UNDO_UNAVAILABLE);
+	fUndo->SetEnabled(canUndo);
+	fRedo->SetEnabled(canRedo);
 
 	if (fLeaveStatusMenu != NULL && fRef != NULL) {
 		BFile file(fRef, B_READ_ONLY);
