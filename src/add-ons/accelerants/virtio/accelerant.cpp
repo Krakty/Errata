@@ -325,7 +325,7 @@ static inline void
 cpu_relax()
 {
 #if defined(__i386__) || defined(__x86_64__)
-	__builtin_ia32_pause();
+	__asm__ __volatile__("pause");
 #endif
 }
 
