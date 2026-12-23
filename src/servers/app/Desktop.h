@@ -104,6 +104,11 @@ public:
 
 			const MultiLocker&	WindowLocker() { return fWindowLock; }
 
+	// Direct windows that draw to the back buffer, which the desktop shows
+	// each refresh.
+			void				AddDirectPresentedWindow();
+			void				RemoveDirectPresentedWindow();
+
 	// Mouse and cursor methods
 
 			void				SetCursor(ServerCursor* cursor);
@@ -416,6 +421,12 @@ private:
 			ObjectDeleter<Compositor>
 								fCompositor;
 			int32				fKeepWindowPreviews;
+
+	static	status_t			_DirectPresenter(void* data);
+			int32				fDirectPresentedWindows;
+			sem_id				fDirectPresenterSem;
+			thread_id			fDirectPresenterThread;
+			bool				fQuitting;
 };
 
 #endif	// DESKTOP_H

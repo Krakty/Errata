@@ -7,6 +7,8 @@ SimpleTest headless_app_server_cpu_test :
 	: root
 	;
 
+SimpleTest CompositorWindowTest : CompositorWindowTest.cpp : be ;
+
 SimpleTest app_server_debug :
 	app_server_debug.cpp
 	: be

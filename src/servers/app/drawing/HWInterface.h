@@ -32,6 +32,7 @@ class EventStream;
 class Overlay;
 class RenderingBuffer;
 class ServerBitmap;
+class Compositor;
 
 
 // RenkuOS: collects the parts of the screen that changed, for a client that
@@ -125,6 +126,8 @@ public:
 									const display_mode* low,
 									const display_mode* high) = 0;
 	virtual	status_t			GetPreferredMode(display_mode* mode);
+	virtual	status_t			GetDisplayChange(display_mode* mode)
+									{ return B_NOT_SUPPORTED; }
 	virtual status_t			GetMonitorInfo(monitor_info* info);
 
 	virtual sem_id				RetraceSemaphore() = 0;
@@ -158,6 +161,8 @@ public:
 	// cursor handling (these do their own Read/Write locking)
 			ServerCursorReference Cursor() const;
 			ServerCursorReference CursorAndDragBitmap() const;
+				void				SetCursorCompositor(Compositor* compositor);
+			void				NotifyScreenChanged(const BRegion& damage);
 	virtual	void				SetCursor(ServerCursor* cursor);
 	virtual	void				SetCursorVisible(bool visible);
 			bool				IsCursorVisible();
@@ -205,6 +210,23 @@ public:
 	// The frame isn't presented after all.
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
+
+	// Someone draws to the frame buffer directly, not through app_server:
+	// an application that has taken the screen, or a direct window without
+	// a compositor. While there is one, the screen must show the frame
+	// buffer as it is, not only what app_server says it has drawn.
+	virtual	void				AddUnmanagedScreenWriter() {}
+	virtual	void				RemoveUnmanagedScreenWriter() {}
+
+	// The screen shows a copy of the frame buffer, which is only updated
+	// when it is told to. Its retrace says that the last update is shown,
+	// not that a scanout has begun: a frame may be drawn after waiting for
+	// it, and then is no older than it has to be.
+	virtual	bool				ShowsUpdatesOnly() { return false; }
+
+	// The area of the drawing buffer, if it is a back buffer of its own
+	// that may be shared with a client, or -1.
+	virtual	area_id				DrawingBufferArea() const { return -1; }
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -316,6 +338,7 @@ protected:
 			ObjectDeleter<buffer_clip>
 								fCursorAreaBackup;
 	mutable	BLocker				fFloatingOverlaysLock;
+			Compositor*			fCursorCompositor;
 			bool				fFramePending;
 			BRegion				fPendingCursorDamage;
 

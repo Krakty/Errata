@@ -30,6 +30,7 @@
 #include "drawing_support.h"
 
 #include "DrawingEngine.h"
+#include "Compositor.h"
 #include "ParallelRows.h"
 #include "RenderingBuffer.h"
 #include "ScreenRotation.h"
@@ -144,6 +145,7 @@ HWInterface::HWInterface()
 	:
 	MultiLocker("hw interface lock"),
 	fFloatingOverlaysLock("floating overlays lock"),
+	fCursorCompositor(NULL),
 	fFramePending(false),
 	fCursor(NULL),
 	fDragBitmap(NULL),
@@ -519,9 +521,31 @@ HWInterface::_TakeCursorDamage(BRegion& update)
 
 /*! The object needs to be already locked!
 */
+void
+HWInterface::SetCursorCompositor(Compositor* compositor)
+{
+	BAutolock locker(fFloatingOverlaysLock);
+	fCursorCompositor = compositor;
+}
+
+
+void
+HWInterface::NotifyScreenChanged(const BRegion& damage)
+{
+	if (atomic_get(&fScreenObserverCount) > 0) {
+		for (int32 i = 0; i < damage.CountRects(); i++)
+			_ScreenChanged(damage.RectAt(i));
+	}
+}
+
+
 status_t
 HWInterface::Invalidate(const BRect& frame)
 {
+	if (fCursorCompositor != NULL) {
+		fCursorCompositor->Composite(BRegion(frame));
+		return B_OK;
+	}
 	if (atomic_get(&fScreenObserverCount) > 0)
 		_ScreenChanged(frame);
 
@@ -735,6 +759,8 @@ HWInterface::SetDisplaysListener(HWInterfaceListener* listener)
 void
 HWInterface::_DrawCursor(IntRect area) const
 {
+	if (fCursorCompositor != NULL)
+		return;
 	RenderingBuffer* backBuffer = DrawingBuffer();
 	if (!backBuffer || !area.IsValid())
 		return;

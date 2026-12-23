@@ -43,6 +43,10 @@
 
 #include <stdio.h>
 
+#ifdef OPENSSL_ENABLED
+#	include <openssl/crypto.h>
+#endif
+
 #include "BrowserWindow.h"
 #include "BrowsingHistory.h"
 #include "DownloadWindow.h"
@@ -685,6 +689,13 @@ BrowserApp::_ShowWindow(const BMessage* message, BWindow* window)
 int
 main(int, char**)
 {
+#ifdef OPENSSL_ENABLED
+	// WebKit's curl worker can outlive ShutdownOnce(). Keep OpenSSL's
+	// process-global locks alive until the kernel tears down the team.
+	if (!OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, NULL))
+		return 1;
+#endif
+
 	try {
 		new BrowserApp();
 		be_app->Run();

@@ -144,6 +144,7 @@ struct _array_hdr_;
 struct overlay_restrictions;
 
 namespace BPrivate {
+	class PortLink;
 	class ViewState;
 };
 
@@ -742,6 +743,7 @@ private:
 			void				_ClipToRect(BRect rect, bool inverse);
 			void				_ClipToShape(BShape* shape, bool inverse);
 
+			::BPrivate::PortLink* _ServerLink() const;
 			bool				_CheckOwnerLockAndSwitchCurrent() const;
 			bool				_CheckOwnerLock() const;
 			void				_CheckLockAndSwitchCurrent() const;

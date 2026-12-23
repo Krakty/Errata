@@ -12,6 +12,7 @@
  *		Julian Harnath <julian.harnath@rwth-aachen.de>
  *		Joseph Groover <looncraz@looncraz.net>
  */
+#include <SurfaceProtocol.h>
 #include "View.h"
 
 #include <new>
@@ -96,6 +97,8 @@ View::View(IntRect frame, IntPoint scrollingOffset, const char* name,
 	fViewBitmap(NULL),
 	fBitmapResizingMode(0),
 	fBitmapOptions(0),
+	fSurfacePort(-1),
+	fSurfaceSerial(0),
 
 	fResizeMode(resizeMode),
 	fFlags(flags),
@@ -133,6 +136,7 @@ View::View(IntRect frame, IntPoint scrollingOffset, const char* name,
 
 View::~View()
 {
+	_ReleaseSurface();
 	// iterate over children and delete each one
 	View* view = fFirstChild;
 	while (view) {
@@ -490,6 +494,19 @@ View::SetFlags(uint32 flags)
 
 
 void
+View::_ReleaseSurface()
+{
+	if (fSurfacePort < 0)
+		return;
+
+	SurfaceEvent event = { system_time(), fSurfaceSerial, B_OK };
+	write_port_etc(fSurfacePort, AS_SURFACE_RELEASE, &event, sizeof(event),
+		B_RELATIVE_TIMEOUT, 0);
+	fSurfacePort = -1;
+}
+
+
+void
 View::SetViewBitmap(ServerBitmap* bitmap, IntRect sourceRect,
 	IntRect destRect, int32 resizingMode, int32 options)
 {
@@ -506,6 +523,7 @@ View::SetViewBitmap(ServerBitmap* bitmap, IntRect sourceRect,
 			overlay->Hide();
 	}
 
+	_ReleaseSurface();
 	fViewBitmap.SetTo(bitmap, false);
 	fBitmapSource = sourceRect;
 	fBitmapDestination = destRect;

@@ -12,6 +12,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include <Autolock.h>
 #include <Catalog.h>
 #include <CheckBox.h>
 #include <Slider.h>
@@ -177,6 +178,8 @@ IFSSaver::StopSaver()
 void
 IFSSaver::DirectConnected(direct_buffer_info* info)
 {
+	// A STOP reply allows the server to sample or retire the buffer.
+	BAutolock locker(fLocker);
 	int32 request = info->buffer_state & B_DIRECT_MODE_MASK;
 
 	switch (request) {
@@ -205,11 +208,11 @@ IFSSaver::Draw(BView* view, int32 frame)
 	}
 
 	int32 frames = frame - fLastDrawnFrame;
-	if ((fIsPreview || fDirectInfo.bits == NULL) && fLocker.Lock()) {
+	BAutolock locker(fLocker);
+	if (fIsPreview || fDirectInfo.bits == NULL) {
 		fIFS->Draw(view, NULL, frames);
 
 		fLastDrawnFrame = frame;
-		fLocker.Unlock();
 	}
 }
 
@@ -220,6 +223,7 @@ IFSSaver::DirectDraw(int32 frame)
 	if (frame == 0)
 		fLastDrawnFrame = -1;
 
+	BAutolock locker(fLocker);
 	if (!fIsPreview && fDirectInfo.bits != NULL) {
 		fIFS->Draw(NULL, &fDirectInfo, frame - fLastDrawnFrame);
 		fLastDrawnFrame = frame;

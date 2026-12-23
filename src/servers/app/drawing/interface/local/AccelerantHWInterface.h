@@ -50,6 +50,7 @@ public:
 									const display_mode* low,
 									const display_mode* high);
 	virtual	status_t			GetPreferredMode(display_mode* mode);
+	virtual	status_t			GetDisplayChange(display_mode* mode);
 	virtual status_t			GetMonitorInfo(monitor_info* info);
 
 	virtual sem_id				RetraceSemaphore();
@@ -91,9 +92,15 @@ public:
 	virtual	RenderingBuffer*	BackBuffer() const;
 	virtual	bool				IsDoubleBuffered() const;
 
+	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
+
+	virtual	void				AddUnmanagedScreenWriter();
+	virtual	void				RemoveUnmanagedScreenWriter();
+	virtual	bool				ShowsUpdatesOnly();
+	virtual	area_id				DrawingBufferArea() const;
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -119,6 +126,11 @@ private:
 									display_mode& modeFound,
 									int32 *_diff = NULL) const;
 			status_t			_SetFallbackMode(display_mode& mode) const;
+			void				_SetDisplayUpdates();
+			status_t			_UpdateDisplay(int32 page,
+									const BRegion& region);
+			void				_DrawOnDisplayPage(int32 page,
+									bool drawing);
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
 
@@ -143,6 +155,7 @@ private:
 			get_timing_constraints	fAccGetTimingConstraints;
 			propose_display_mode	fAccProposeDisplayMode;
 			get_preferred_display_mode fAccGetPreferredDisplayMode;
+			get_preferred_display_mode fAccGetDisplayChange;
 			get_monitor_info		fAccGetMonitorInfo;
 			get_edid_info			fAccGetEDIDInfo;
 			set_cursor_shape		fAccSetCursorShape;
@@ -150,6 +163,9 @@ private:
 			move_cursor				fAccMoveCursor;
 			show_cursor				fAccShowCursor;
 			move_display_area		fAccMoveDisplay;
+			update_display			fAccUpdateDisplay;
+			set_display_updates		fAccSetDisplayUpdates;
+			draw_on_display_page	fAccDrawOnDisplayPage;
 
 			// dpms hooks
 			dpms_capabilities	fAccDPMSCapabilities;
@@ -183,6 +199,7 @@ private:
 
 			ObjectDeleter<RenderingBuffer>
 								fBackBuffer;
+			area_id				fBackBufferArea;
 			ObjectDeleter<AccelerantBuffer>
 								fFrontBuffer;
 
@@ -202,6 +219,12 @@ private:
 			BRegion				fPageBehind;
 				// what the hidden page misses of the shown one
 			uint32				fKDLDepth;
+
+			// A display that shows a copy of the frame buffer is told what
+			// to copy, when it is complete, unless someone draws to the
+			// frame buffer behind app_server's back.
+			bool				fExplicitUpdates;
+			int32				fUnmanagedScreenWriters;
 
 			sem_id				fRetraceSemaphore;
 

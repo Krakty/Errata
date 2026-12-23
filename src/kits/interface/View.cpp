@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <new>
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -51,6 +52,7 @@
 
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
 #include <InterfacePrivate.h>
@@ -59,6 +61,9 @@
 #include <PortLink.h>
 #include <ServerProtocol.h>
 #include <ServerProtocolStructs.h>
+#include <SurfaceProtocol.h>
+#include <sys/ioctl.h>
+#include <virtio/virtgpu_render.h>
 #include <ShapePrivate.h>
 #include <ToolTip.h>
 #include <ToolTipManager.h>
@@ -7458,6 +7463,101 @@ BView::_PrintTree()
 
 
 // #pragma mark -
+
+
+// Optional entry point for the Mesa EGL and Vulkan window-system drivers.
+// The frame callback releases the producer buffer after the consumer fence.
+extern "C" status_t
+renku_commit_gpu_view(BView* view, int fd, uint32 handle, uint32 stride,
+	uint32 width, uint32 height)
+{
+	if (view == NULL)
+		return B_BAD_VALUE;
+	status_t locked = view->LockLooperWithTimeout(50000);
+	if (locked != B_OK)
+		return locked == B_BAD_VALUE ? B_CANCELED : locked;
+	port_id port = create_port(1, "GPU frame callback");
+	if (port < 0) {
+		view->UnlockLooper();
+		return port;
+	}
+	status_t result = BView::Private(view).CommitGPU(port, fd, handle, stride,
+		width, height);
+	view->UnlockLooper();
+
+	// Do not keep the looper locked while waiting for the next frame.
+	if (result == B_OK) {
+		SurfaceEvent event;
+		int32 code;
+		ssize_t bytes;
+		do {
+			bytes = read_port_etc(port, &code, &event, sizeof(event),
+				B_RELATIVE_TIMEOUT, 1000000);
+		} while (bytes == B_INTERRUPTED);
+		if (bytes == sizeof(event) && code == AS_SURFACE_FRAME
+			&& event.serial == handle) {
+			result = event.status;
+		} else
+			result = bytes < 0 ? bytes : B_BAD_DATA;
+	}
+	if (result != B_OK) {
+		virtgpu_render_share revoke = { handle, -1, 0, 0 };
+		ioctl(fd, VIRTGPU_RENDER_SHARE_ASYNC, &revoke, sizeof(revoke));
+	}
+	delete_port(port);
+	return result;
+}
+
+
+BPrivate::PortLink*
+BView::_ServerLink() const
+{
+	return fOwner->fLink;
+}
+
+
+status_t
+BView::Private::CommitGPU(port_id port, int fd, uint32 handle, uint32 stride,
+	uint32 width, uint32 height)
+{
+	if (!fView->_CheckOwnerLockAndSwitchCurrent())
+		return B_BAD_VALUE;
+	BPrivate::PortLink* link = fView->_ServerLink();
+	port_info info;
+	if (get_port_info(link->SenderPort(), &info) != B_OK)
+		return B_BAD_PORT_ID;
+
+	virtgpu_render_share grant = { handle, info.team, 0, 0 };
+	if (ioctl(fd, VIRTGPU_RENDER_SHARE_ASYNC, &grant, sizeof(grant)) != 0)
+		return errno;
+
+	GPUSurface surface = { port, handle, stride, width, height };
+	link->StartMessage(AS_VIEW_COMMIT_GPU);
+	link->Attach<GPUSurface>(surface);
+	status_t reply;
+	status_t status = link->FlushWithReply(reply);
+	return status == B_OK ? reply : status;
+}
+
+
+status_t
+BView::Private::CommitSurface(const BBitmap* bitmap, clipping_rect damage,
+	port_id port, uint32 serial)
+{
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK
+		|| !fView->_CheckOwnerLockAndSwitchCurrent()) {
+		return B_BAD_VALUE;
+	}
+
+	BBitmap::Private source(const_cast<BBitmap*>(bitmap));
+	SurfaceCommit commit = { source.ServerToken(), damage, port, serial };
+	BPrivate::PortLink* link = fView->_ServerLink();
+	link->StartMessage(AS_VIEW_COMMIT_SURFACE);
+	link->Attach<SurfaceCommit>(commit);
+	status_t reply;
+	status_t status = link->FlushWithReply(reply);
+	return status == B_OK ? reply : status;
+}
 
 
 BLayoutItem*

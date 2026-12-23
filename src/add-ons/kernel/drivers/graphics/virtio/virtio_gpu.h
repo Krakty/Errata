@@ -63,6 +63,14 @@ typedef struct virtio_gpu_timeline {
 } virtio_gpu_timeline;
 
 
+struct virtio_gpu_watch {
+	virtio_gpu_watch* next;
+	virtio_gpu_timeline* timeline;
+	uint64 seqno;
+	sem_id ready;
+};
+
+
 typedef struct virtio_gpu_request {
 	struct virtio_gpu_request*	next;		// in the free list
 	addr_t			slot;
@@ -87,6 +95,27 @@ typedef struct virtio_gpu_hostmem_range {
 	uint64	offset;
 	uint64	size;
 } virtio_gpu_hostmem_range;
+
+
+// updates queued for the update thread before they are merged into one
+#define VIRTIO_GPU_MAX_PENDING_UPDATES	64
+
+
+struct virtio_gpu_handle;
+
+
+// Active heads share one horizontal desktop and one presentation clock.
+struct virtio_gpu_layout {
+	uint32	width;
+	uint32	height;
+	uint32	widths[VIRTIO_GPU_MAX_SCANOUTS];
+	uint32	heights[VIRTIO_GPU_MAX_SCANOUTS];
+};
+
+typedef struct {
+	uint32				page;
+	display_update_rect	rect;
+} virtio_gpu_pending_update;
 
 
 typedef struct {
@@ -124,6 +153,11 @@ typedef struct {
 	int32					abandonedRequests;	// given up on, still with the host
 	int32					testHoldCommand;	// testing: answers held back
 	bigtime_t				testHoldTime;
+	virtio_gpu_watch*		watches;	// protected by poolLock
+	team_id					displayTeam;
+	uint32					scanout;	// GPU resource, 0 for framebuffer
+	uint32					scanoutStride;
+	bool					scanoutBlob;
 
 	// the queues, interrupts and buffers above are set up while either the
 	// display or the render node is open
@@ -149,11 +183,59 @@ typedef struct {
 	area_id					framebufferArea;
 	addr_t					framebuffer;
 	size_t					framebufferSize;
+	// What the display resource holds, kept by the update thread, in the
+	// backing of the resource after the framebuffer: an update is copied
+	// here and goes to the device from here in one transfer. Not there if
+	// it couldn't be had.
+	area_id					displayCopyArea;
+	addr_t					displayCopy;
+	size_t					displayCopySize;
+	bool					displayCopyValid;
+	virtio_gpu_layout		layout;
 	uint32					displayWidth;
 	uint32					displayHeight;
+	// pages of displayHeight rows in the framebuffer, and the one shown
+	uint32					pageCount;
+	uint32					shownPage;
+	bigtime_t				frameInterval;
 
+	// The update thread copies the framebuffer to the display resource:
+	// all of the shown page every so often, or, with explicit updates, only
+	// what the client that asked for them queues. updateLock guards the
+	// queue and the mode, the thread waits on updateCondition.
 	thread_id				updateThread;
 	bool					updateThreadRunning;
+	spinlock				updateLock;
+	ConditionVariable		updateCondition;
+	struct virtio_gpu_handle*	explicitOwner;		// NULL: automatic
+	virtio_gpu_pending_update	pendingUpdates[VIRTIO_GPU_MAX_PENDING_UPDATES];
+	uint32					pendingCount;
+	bigtime_t				firstPending;			// when the oldest
+													// queued update came
+	bigtime_t				lastPending;			// and the newest
+	bool					pendingFlip;			// a whole new page
+	uint32					damageTail;				// the next position to
+													// take from the shared
+													// damage ring
+	int32					readPage;				// -1, or the page the device
+													// is being given
+	ConditionVariable		readCondition;
+	ConditionVariable		drawersCondition;		// drawing on the page
+													// shown ended; how
+													// much of it there is
+													// is counted in
+													// sharedInfo
+	virtio_gpu_pending_update	drawnUpdates[VIRTIO_GPU_MAX_PENDING_UPDATES];
+													// what was drawn while
+													// the update thread
+													// copied
+	bigtime_t				copiedUntil;			// when the newest
+													// update it copies came
+	bool					copyPostponed;			// the copy was drawn
+													// on by a new change:
+													// it waits for that
+	virtio_gpu_timeline		displayTimeline;
+	sem_id					retraceSem;
 
 	// display change events of the host, counted by the config interrupt
 	int32					displayEvents;
@@ -170,11 +252,14 @@ typedef struct {
 } virtio_gpu_driver_info;
 
 
-typedef struct {
+typedef struct virtio_gpu_handle {
 	virtio_gpu_driver_info*		info;
 } virtio_gpu_handle;
 
 
+status_t virtio_gpu_present(virtio_gpu_driver_info* info, uint32 handle,
+	uint32 stride, bool blob);
+void virtio_gpu_drop_scanout(virtio_gpu_driver_info* info, uint32 handle);
 status_t virtio_gpu_acquire_hw(virtio_gpu_driver_info* info);
 void virtio_gpu_release_hw(virtio_gpu_driver_info* info);
 void virtio_gpu_read_test_settings(virtio_gpu_driver_info* info);

@@ -460,7 +460,11 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fFocus(NULL),
 	fFront(NULL),
 	fBack(NULL),
-	fKeepWindowPreviews(0)
+	fKeepWindowPreviews(0),
+	fDirectPresentedWindows(0),
+	fDirectPresenterSem(-1),
+	fDirectPresenterThread(-1),
+	fQuitting(false)
 {
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
 
@@ -488,10 +492,80 @@ Desktop::~Desktop()
 	// its thread uses the desktop
 	fCompositor.Unset();
 
+	if (fDirectPresenterThread >= 0) {
+		fQuitting = true;
+		release_sem(fDirectPresenterSem);
+		status_t result;
+		wait_for_thread(fDirectPresenterThread, &result);
+	}
+	if (fDirectPresenterSem >= 0)
+		delete_sem(fDirectPresenterSem);
+
 	delete_area(fSharedReadOnlyArea);
 	delete_port(fMessagePort);
 
 	free(fTargetScreen);
+}
+
+
+/*!	A window that draws to the back buffer directly started to, or stopped.
+	Called with all windows locked.
+*/
+void
+Desktop::AddDirectPresentedWindow()
+{
+	if (fDirectPresenterThread < 0) {
+		fDirectPresenterSem = create_sem(0, "direct presenter");
+		if (fDirectPresenterSem < 0)
+			return;
+		fDirectPresenterThread = spawn_thread(&_DirectPresenter,
+			"direct window presenter", B_URGENT_DISPLAY_PRIORITY, this);
+		if (fDirectPresenterThread < 0)
+			return;
+		resume_thread(fDirectPresenterThread);
+	}
+	if (atomic_add(&fDirectPresentedWindows, 1) == 0)
+		release_sem(fDirectPresenterSem);
+}
+
+
+void
+Desktop::RemoveDirectPresentedWindow()
+{
+	atomic_add(&fDirectPresentedWindows, -1);
+}
+
+
+/*!	Shows what the direct windows that draw to the back buffer drew, once a
+	refresh, for as long as there are any.
+*/
+/*static*/ status_t
+Desktop::_DirectPresenter(void* data)
+{
+	Desktop* desktop = (Desktop*)data;
+	const bigtime_t kInterval = 16667;
+	while (!desktop->fQuitting) {
+		if (atomic_get(&desktop->fDirectPresentedWindows) <= 0) {
+			acquire_sem(desktop->fDirectPresenterSem);
+			continue;
+		}
+
+		bigtime_t now = system_time();
+		snooze_until(now - now % kInterval + kInterval, B_SYSTEM_TIMEBASE);
+		if (desktop->fQuitting)
+			break;
+
+		// The applications are waited for with the windows only read
+		// locked: one may be sending its window something meanwhile.
+		if (!desktop->LockSingleWindow())
+			continue;
+		for (Window* window = desktop->fAllWindows.FirstWindow();
+				window != NULL; window = window->NextWindow(kAllWindowList)) {
+			window->ServerWindow()->PresentDirectFrame();
+		}
+		desktop->UnlockSingleWindow();
+	}
+	return B_OK;
 }
 
 
@@ -1170,6 +1244,8 @@ Desktop::LockDirectScreen(team_id team)
 		fDirectScreenTeam = team;
 		if (fCompositor.IsSet())
 			fCompositor->ScreenTaken();
+		// The application draws to the frame buffer by itself.
+		HWInterface()->AddUnmanagedScreenWriter();
 	}
 
 	return status;
@@ -1182,6 +1258,7 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		HWInterface()->RemoveUnmanagedScreenWriter();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenReleased();
 		return B_OK;
