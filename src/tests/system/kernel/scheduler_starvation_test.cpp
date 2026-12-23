@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-/*!	scheduler_starvation_test [--chatty <n>] [--hogs <n>] [seconds
-	[limit-ms]]: threads that use the CPU without a break must not be kept
-	from running by threads of the same or a higher priority that never earn
-	a penalty.
+/*!	scheduler_starvation_test [--busy-host] [--chatty <n>] [--hogs <n>]
+	[seconds [limit-ms]]: threads that use the CPU without a break must not
+	be kept from running by threads of the same or a higher priority that
+	never earn a penalty.
 
 	Load: eight threads per CPU that work for 1 ms, sleep for 0.6 ms, and so
 	on. Such a thread has short bursts, and each sleep is long enough to
@@ -32,15 +32,32 @@
 	8 ms, works for 0.1 ms, and so on, like one that draws or handles input.
 	What the victims get must not be taken from its response time: the test
 	fails if the 99th percentile of its wake-up latency or the worst one is
-	above the limits (PROBE_LIMITS below). A thread at real-time priority
-	that only sleeps is the control: the scheduler never makes it wait, so
-	if it wakes up late as well, the virtual machine was held up, and
-	neither this nor the CPU time of the lowest priority thread is judged
-	(CPUs that are not run when they should be leave gaps): the result
-	says so. A victim that then made no progress for up to four times the
-	limit makes the result INCONCLUSIVE instead of FAIL. A third such
-	thread at B_NORMAL_PRIORITY is reported only: it has to wait for its
-	turn among the load.
+	above the limits (PROBE_LIMITS below). A third such thread at
+	B_NORMAL_PRIORITY is reported only: it has to wait for its turn among
+	the load.
+
+	The control: a thread at real-time priority that only sleeps. The
+	scheduler never makes it wait, so it is late (CONTROL_LIMITS below)
+	only if the kernel is at fault or if the machine did not run when it
+	should have, which is what a virtual machine on a busy host looks like
+	from the inside. This system has no clock for the time a hypervisor
+	took away, so the test cannot tell the two apart, and it does not
+	guess: it expects a host that runs the virtual machine without delay,
+	and a control thread that is late, or later than 250 us more than
+	three times in a run, is a failure. So is a main thread that
+	looked late for longer than the limit or for more than 2% of the run,
+	and a victim that was reported as running without getting anywhere
+	for longer than the limit.
+
+	--busy-host: for a host that is known to be busy (look at its view:
+	the time the threads of the virtual CPUs were runnable without
+	running). Then a late control thread means that the virtual machine
+	was held up, and neither the wake-ups nor the CPU time of the lowest
+	priority thread are judged (CPUs that are not run when they should be
+	leave gaps): the result says so, "PASS (latency not judged...)". A
+	victim that then made no progress for up to four times the limit makes
+	the result INCONCLUSIVE instead of FAIL. Without the option none of
+	this can end in anything but FAIL.
 
 	The main thread, at B_URGENT_DISPLAY_PRIORITY, looks at them every 25 ms.
 	The test fails if a victim made no progress at all for longer than the
@@ -58,6 +75,8 @@
 	  although nothing here has a higher priority. The result names the
 	  longest such time, and is INCONCLUSIVE if they add up to more than a
 	  fifth of the run.
+	Both are counted and reported, and fail the test without --busy-host
+	(see above).
 
 	Pinned threads: before that, if the scheduler_pin_test driver is
 	installed (src/tests/add-ons/kernel/drivers/scheduler), the
@@ -77,12 +96,15 @@
 	for one such thread at about every third wake-up, for a base quantum
 	(1 ms) and now and then for two, so the limit for the 99th percentile
 	of its wake-up latency is 3 ms in this case (CROWDED_LIMIT below), and
-	the victims count as load: they get more than half of the CPUs.
+	the victims count as load: they get more than half of the CPUs. Each
+	of them waits for all the others, so the default limit for their wait
+	is 500 ms then.
 
 	Prints PASS, FAIL or INCONCLUSIVE and exits with status 0, 1 or 2.
 	INCONCLUSIVE: the load could not be started, or did not use at least
 	60% of the CPUs (all of them, or CPU 0 for the pinned threads), so that
-	the victims were not put to the test.
+	the victims were not put to the test; or the kernel has no thread
+	named "page scrubber", so that this check tested nothing.
 */
 
 
@@ -130,11 +152,32 @@ static const bigtime_t kMaxProbeLatency99 = 200;
 static const bigtime_t kMaxCrowdedProbeLatency99 = 3000;
 static const int32 kCrowdedThreadsPerCPU = 20;
 static const bigtime_t kMaxProbeLatency = 20000;
+// CONTROL_LIMITS: how late the real-time control thread may wake up, and
+// how many times in a run it may be later than kControlLate, which is what
+// a host that is not busy at all still does to a virtual machine now and
+// then. (Measured on a host on which the virtual CPUs waited for a CPU for
+// 0.01 to 0.13% of the time: 99th percentile 12 to 22 us, worst 18 to 89
+// us, never later than 250 us; with a kernel that made it wait behind a
+// thread chosen for its long wait: 7 to 14 times in 3300 wake-ups, worst
+// 0.4 to 1.0 ms. On hosts with a load of 40 to 120 per 72 CPUs: 99th
+// percentile 0.2 to 22 ms.)
+static const bigtime_t kMaxControlLatency99 = 100;
+static const bigtime_t kMaxControlLatency = 10000;
+static const bigtime_t kControlLate = 250;
+static const int32 kMaxControlLateCount = 3;
+
+// the limit for a victim's wait with 20 or more threads per CPU, unless one
+// is given: with 24 victims per CPU each waits for the 23 others, 0.13 s as
+// a rule, 0.25 s seen
+static const bigtime_t kCrowdedLimit = 500000;
 static const int32 kMaxProbeSamples = 65536;
 
-// how much of the run the main thread may miss, in percent
+// how much of the run the main thread may miss, in percent: on a busy
+// host, and otherwise
 static const int32 kMaxMissedPercent = 20;
+static const int32 kMaxQuietMissedPercent = 2;
 
+static bool sBusyHost = false;
 static int32 sChattyPerCPU = kChattyPerCPU;
 static int32 sHogsPerCPU = 2;
 
@@ -312,6 +355,8 @@ struct Probe {
 	thread_id	thread;
 	bigtime_t	latency99;
 	bigtime_t	worst;
+	int32		lateCount;
+		// later than kControlLate
 };
 
 
@@ -368,6 +413,11 @@ stop_probe(Probe* data)
 	data->latency99 = data->count > 0
 		? data->latencies[data->count * 99 / 100] : 0;
 	data->worst = data->count > 0 ? data->latencies[data->count - 1] : 0;
+	data->lateCount = 0;
+	for (int32 i = data->count - 1; i >= 0
+			&& data->latencies[i] > kControlLate; i--) {
+		data->lateCount++;
+	}
 }
 
 
@@ -387,6 +437,7 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	int64* first = new int64[victimCount];
 	bigtime_t* lastChange = new bigtime_t[victimCount];
 	bigtime_t* longestStall = new bigtime_t[victimCount];
+	bigtime_t* excused = new bigtime_t[victimCount];
 	const char** names = new const char*[victimCount];
 	thread_id* victims = new thread_id[victimCount];
 	thread_id* chattyThreads = new thread_id[chattyCount];
@@ -447,7 +498,9 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		first[i] = last[i] = atomic_get64(&progress[i]);
 		lastChange[i] = start;
 		longestStall[i] = 0;
+		excused[i] = 0;
 	}
+	bigtime_t longestExcused = 0;
 	bigtime_t latestWakeup = 0;
 	bigtime_t longestMissed = 0;
 	bigtime_t totalMissed = 0;
@@ -466,11 +519,15 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 			if (current != last[i]) {
 				last[i] = current;
 				lastChange[i] = now;
+				excused[i] = 0;
 			} else if (is_running(victims[i])) {
 				// it has a CPU: not the scheduler's doing
 				lastChange[i] += now - lastLook;
 				if (lastChange[i] > now)
 					lastChange[i] = now;
+				excused[i] += now - lastLook;
+				if (excused[i] > longestExcused)
+					longestExcused = excused[i];
 			} else if (now - lastChange[i] > longestStall[i])
 				longestStall[i] = now - lastChange[i];
 		}
@@ -496,17 +553,34 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 
 	bool failed = false;
 	bool disturbed = false;
-	// The control thread tells whether the virtual machine was held up:
-	// then it is late as well, by half a limit, or (99th percentile) by
-	// more than 40% of what the display priority thread saw. Behind a
-	// thread that was chosen for its long wait that one is 4 to 30 times
-	// later than the control.
-	const bool heldUp = controlProbe->latency99 > kMaxProbeLatency99 / 2
-		|| controlProbe->worst > kMaxProbeLatency / 2;
+	// The control thread is late if the kernel made it wait or if the
+	// machine was not run. Only on a host that is known to be busy it is
+	// taken to tell that the virtual machine was held up: then, or if it
+	// is late (99th percentile) by more than 40% of what the display
+	// priority thread saw, the wake-ups are not judged. Behind a thread
+	// that was chosen for its long wait that one is 4 to 30 times later
+	// than the control.
+	const bool controlLate = controlProbe->latency99 > kMaxControlLatency99
+		|| controlProbe->worst > kMaxControlLatency
+		|| controlProbe->lateCount > kMaxControlLateCount;
+	if (controlLate && !sBusyHost) {
+		printf("real-time (control) thread woke up late: 99th percentile "
+			"%lld us (limit %lld), worst %lld us (limit %lld), %d times "
+			"later than %lld us (limit %d). Nothing in this system makes "
+			"it wait: either the kernel did, or the machine was not run "
+			"(a virtual machine on a busy host; this system cannot see "
+			"that, the host can). Use --busy-host only if the host says "
+			"so.\n", (long long)controlProbe->latency99,
+			(long long)kMaxControlLatency99, (long long)controlProbe->worst,
+			(long long)kMaxControlLatency, (int)controlProbe->lateCount,
+			(long long)kControlLate, (int)kMaxControlLateCount);
+		failed = true;
+	}
+	const bool heldUp = controlLate && sBusyHost;
 	const bool late99 = displayProbe->latency99 > maxProbeLatency99;
 	const bool lateWorst = displayProbe->worst > kMaxProbeLatency;
-	if (!heldUp && (lateWorst || (late99
-			&& controlProbe->latency99 * 5 <= displayProbe->latency99 * 2))) {
+	if (!heldUp && (lateWorst || (late99 && (!sBusyHost
+			|| controlProbe->latency99 * 5 <= displayProbe->latency99 * 2)))) {
 		printf("display priority thread woke up late: 99th percentile "
 			"%lld us, worst %lld us\n", (long long)displayProbe->latency99,
 			(long long)displayProbe->worst);
@@ -553,13 +627,30 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 			failed = true;
 	}
 
+	// what a busy host explains, and nothing else does
+	if (!sBusyHost) {
+		if (longestMissed > limit || totalMissed * 100
+				> (now - start) * kMaxQuietMissedPercent) {
+			printf("the main thread, at B_URGENT_DISPLAY_PRIORITY, did not "
+				"run for %.3f s in all, %.3f s at a time\n",
+				totalMissed / 1e6, longestMissed / 1e6);
+			failed = true;
+		}
+		if (longestExcused > limit) {
+			printf("a thread was running for %.3f s without making "
+				"progress\n", longestExcused / 1e6);
+			failed = true;
+		}
+	}
+
 	int64 normalProgress = 0;
 	for (int32 i = 0; i < normalCount; i++)
 		normalProgress += last[i] - first[i];
 
 	const char* text = failed ? "FAIL" : "PASS";
 	int result = failed ? kFailed : kPassed;
-	if (totalMissed * 100 > (now - start) * kMaxMissedPercent) {
+	if (sBusyHost
+		&& totalMissed * 100 > (now - start) * kMaxMissedPercent) {
 		text = "INCONCLUSIVE (the test itself did not get to run)";
 		result = kInconclusive;
 	} else if (!failed && heldUpStall) {
@@ -571,8 +662,14 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		result = kInconclusive;
 	}
 
+	if (result == kPassed && idleClass[1] < 0) {
+		text = "INCONCLUSIVE (no page scrubber thread found)";
+		result = kInconclusive;
+	}
+
 	if (result == kPassed && disturbed) {
 		// the victims were not held up, and that is what the test is for
+		// (only with --busy-host)
 		text = "PASS (latency not judged, the virtual machine was held up)";
 	}
 
@@ -583,8 +680,10 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		"got %.2f CPUs; lowest priority thread %.3f s, page scrubber "
 		"%.3f s of CPU time; wake-ups, 99th percentile and worst: display "
 		"priority %lld and %lld us, real-time (control) %lld and %lld us, "
-		"normal priority %lld and %lld us; not counted, as the main thread "
-		"did not run either: %.3f s, at most %.3f s at a time\n",
+		"normal priority %lld and %lld us; control later than %lld us: %d "
+		"times; not counted, as the main thread "
+		"did not run either: %.3f s, at most %.3f s at a time; running "
+		"without progress: at most %.3f s; judged as on a %s host\n",
 		text, (int)cpuCount, (int)seconds, (int)sChattyPerCPU,
 		(int)sHogsPerCPU, load, longestNormal / 1e6,
 		longestStall[normalCount] / 1e6, longestStall[normalCount + 1] / 1e6,
@@ -593,7 +692,9 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		(long long)displayProbe->latency99, (long long)displayProbe->worst,
 		(long long)controlProbe->latency99, (long long)controlProbe->worst,
 		(long long)normalProbe->latency99, (long long)normalProbe->worst,
-		totalMissed / 1e6, longestMissed / 1e6);
+		(long long)kControlLate, (int)controlProbe->lateCount,
+		totalMissed / 1e6, longestMissed / 1e6, longestExcused / 1e6,
+		sBusyHost ? "busy" : "quiet");
 	return result;
 }
 
@@ -688,6 +789,8 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 	bigtime_t longestStall = 0;
 	bigtime_t longestMissed = 0;
 	bigtime_t totalMissed = 0;
+	bigtime_t excused = 0;
+	bigtime_t longestExcused = 0;
 
 	// the load ends with the duration given to it: stop looking before
 	bigtime_t now;
@@ -703,11 +806,15 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 		if (current != last) {
 			last = current;
 			lastChange = now;
+			excused = 0;
 		} else if (is_running(ids[count - 1])) {
 			// it has a CPU: not the scheduler's doing
 			lastChange += now - lastLook;
 			if (lastChange > now)
 				lastChange = now;
+			excused += now - lastLook;
+			if (excused > longestExcused)
+				longestExcused = excused;
 		} else if (now - lastChange > longestStall)
 			longestStall = now - lastChange;
 		lastLook = now;
@@ -719,6 +826,15 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 	double load = (cpu_time(ids, count - 1) - chattyStart) / 1e6 / elapsed;
 
 	int result = longestStall > limit ? kFailed : kPassed;
+	if (!sBusyHost && (longestExcused > limit || longestMissed > limit
+			|| totalMissed * 100 > (now - start) * kMaxQuietMissedPercent)) {
+		// only a busy host explains these, see run_core_case()
+		printf("pinned: the main thread did not run for %.3f s in all, "
+			"%.3f s at a time; the low priority thread was running for "
+			"%.3f s without making progress\n", totalMissed / 1e6,
+			longestMissed / 1e6, longestExcused / 1e6);
+		result = kFailed;
+	}
 	for (int32 i = 0; i < count; i++) {
 		status_t status;
 		wait_for_thread(ids[i], &status);
@@ -731,7 +847,7 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 	}
 	const char* text = result == kPassed ? "PASS" : result == kFailed
 		? "FAIL" : "INCONCLUSIVE";
-	if (result != kInconclusive
+	if (result != kInconclusive && sBusyHost
 		&& totalMissed * 100 > (now - start) * kMaxMissedPercent) {
 		text = "INCONCLUSIVE (the test itself did not get to run)";
 		result = kInconclusive;
@@ -755,11 +871,13 @@ int
 main(int argc, char** argv)
 {
 	int32 seconds = 15;
-	bigtime_t limit = 250 * 1000LL;
+	bigtime_t limit = -1;
 	bool usage = false;
 	int32 positional = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--chatty") == 0 && i + 1 < argc)
+		if (strcmp(argv[i], "--busy-host") == 0)
+			sBusyHost = true;
+		else if (strcmp(argv[i], "--chatty") == 0 && i + 1 < argc)
 			sChattyPerCPU = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hogs") == 0 && i + 1 < argc)
 			sHogsPerCPU = atoi(argv[++i]);
@@ -770,11 +888,15 @@ main(int argc, char** argv)
 		else
 			limit = atoi(argv[i]) * 1000LL;
 	}
+	if (limit < 0) {
+		limit = sChattyPerCPU + sHogsPerCPU >= kCrowdedThreadsPerCPU
+			? kCrowdedLimit : 250 * 1000LL;
+	}
 	if (usage || seconds < 3 || sChattyPerCPU < 1 || sHogsPerCPU < 1
 		|| sChattyPerCPU > 64 || sHogsPerCPU > 64) {
-		fprintf(stderr, "usage: %s [--chatty <threads per CPU>] "
-			"[--hogs <threads per CPU>] [seconds [limit-ms]], 3 s or more, "
-			"1 to 64 threads\n", argv[0]);
+		fprintf(stderr, "usage: %s [--busy-host] [--chatty <threads per "
+			"CPU>] [--hogs <threads per CPU>] [seconds [limit-ms]], 3 s or "
+			"more, 1 to 64 threads\n", argv[0]);
 		return kInconclusive;
 	}
 
