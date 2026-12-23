@@ -1,10 +1,11 @@
 SubDir HAIKU_TOP src tests kits net netservices2 ;
 
+UsePrivateHeaders netservices2 shared support ;
+UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetservices2 ] ;
+
 if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 	# do not target the legacy platform
 	local architecture = $(TARGET_PACKAGING_ARCH) ;
-	UsePrivateHeaders netservices2 shared support ;
-	UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetservices2 ] ;
 
 	UnitTestLib netservicekit2test.so :
 		ServicesKitTestAddon.cpp
@@ -18,18 +19,27 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		[ BuildFeatureAttribute nghttp2 : library ]
 		[ TargetLibstdc++ ]
 		;
+}
 
-	SimpleTest http_session_fetch :
-		http_session_fetch.cpp
-		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
-		[ BuildFeatureAttribute nghttp2 : library ]
-		[ TargetLibstdc++ ]
-		;
+# The programs do not need the unit test library, so they can be built with
+# the modern compiler of a secondary architecture, too.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
+local architecture = $(TARGET_PACKAGING_ARCH) ;
 
-	SimpleTest HttpSessionProxyTest :
-		HttpSessionProxyTest.cpp
-		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
-		[ BuildFeatureAttribute nghttp2 : library ]
-		[ TargetLibstdc++ ]
-		;
+SimpleTest http_session_fetch :
+	http_session_fetch.cpp
+	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ BuildFeatureAttribute nghttp2 : library ]
+	[ TargetLibstdc++ ]
+	;
+
+SimpleTest HttpSessionProxyTest :
+	HttpSessionProxyTest.cpp
+	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ BuildFeatureAttribute nghttp2 : library ]
+	[ TargetLibstdc++ ]
+	;
+	}
 }
