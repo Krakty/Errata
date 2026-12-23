@@ -1571,8 +1571,20 @@ BApplication::_ReconnectToServer()
 
 	// the sender port belongs to the app_server
 	delete_port(fServerLink->ReceiverPort());
+		// This also wakes up the threads that still wait for a reply of
+		// the previous app_server, which is why it is done before the
+		// connection is locked: they hold that lock while they wait.
 
-	status_t status = _ConnectToServer();
+	// The other threads of the application use this connection as well,
+	// through AppServerLink. Keep them out while it is replaced: a thread
+	// that sent a request in the middle of it would send it to the new
+	// app_server's main port, and take the reply to AS_CREATE_APP from the
+	// receiver port, leaving this thread waiting for it forever.
+	status_t status;
+	{
+		BPrivate::AppServerLink connectionLock;
+		status = _ConnectToServer();
+	}
 	if (status != B_OK) {
 		// Log it instead of dropping into the debugger. Don't quit: the
 		// system servers (BServer) also get here when an app_server
