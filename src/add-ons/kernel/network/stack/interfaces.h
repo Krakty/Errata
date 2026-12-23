@@ -163,6 +163,8 @@ public:
 	inline	void				SetBusy(bool busy) { atomic_set(&fBusy, busy ? 1 : 0); }
 	inline	bool				IsBusy() const { return atomic_get((int32*)&fBusy) == 1 ; }
 
+			bool				SetRemoved();
+
 #if ENABLE_DEBUGGER_COMMANDS
 			void				Dump() const;
 #endif
@@ -178,6 +180,7 @@ private:
 private:
 			recursive_lock		fLock;
 			int32				fBusy;
+			bool				fRemoved;
 			net_device_interface* fDeviceInterface;
 			AddressList			fAddresses;
 			DatalinkTable		fDatalinkTable;
