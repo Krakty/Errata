@@ -19,6 +19,8 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	net_receive_func	func;
 	int32				type;
 	void*				cookie;
+	int32				ref_count;
+		// identical registrations share a single handler
 	int32				calls;
 		// calls in progress; the receive threads make them without
 		// handler_lock
