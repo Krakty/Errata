@@ -118,6 +118,11 @@ private:
 			BLocker				fTargetLock;	// locks the following variable
 			VideoTarget* volatile	fTarget;
 			int32				fLastBufferIndex;
+			BBuffer*			fLastBuffer;
+									// the buffer on display when it is one of
+									// ours: the object BufferReceived() got
+									// for it, not the one in fBufferMap
+			bigtime_t			fLastShownTime;
 
 			bool				fTryOverlay;
 

@@ -30,6 +30,11 @@ SimpleTest RosterAfterRegistrarRestartTest
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest WatchAfterRegistrarStartTest
+	: WatchAfterRegistrarStartTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SimpleTest RegistrarStateAfterRestartTest
 	: RegistrarStateAfterRestartTest.cpp
 	: be package [ TargetLibsupc++ ]

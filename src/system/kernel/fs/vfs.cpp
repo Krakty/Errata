@@ -2295,8 +2295,17 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
 		if (missing)
 			return B_ENTRY_NOT_FOUND;
-		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+		status_t status = get_vnode(dir->device, id, _vnode, true, false);
+		if (status == B_OK)
 			return B_OK;
+
+		// A mount that is being unmounted doesn't give out references to its
+		// vnodes anymore (see get_vnode()). The file system's lookup() would
+		// get one all the same, as it may: a path could then still be opened
+		// on a volume whose descriptors a forced unmount has disconnected
+		// already, and fs_unmount() would wait for that vnode forever.
+		if (dir->mount->unmounting)
+			return status;
 
 		// The entry may have been removed, and its node deleted, after we
 		// found it in the cache (then get_vnode() fails with B_BUSY, or the
@@ -4150,6 +4159,30 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 	}
 
 	dec_vnode_ref_count(vnode, false, true);
+	return B_OK;
+}
+
+
+/*!	Like put_vnode(), but if this was the last reference, the vnode undertaker
+	frees the node, not the calling thread. For threads that must not wait for
+	the locks of a file system, like those that report finished I/O.
+*/
+extern "C" status_t
+put_vnode_async(fs_volume* volume, ino_t vnodeID)
+{
+	struct vnode* vnode;
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode = lookup_vnode(volume->id, vnodeID);
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (vnode == NULL) {
+		KDEBUG_ONLY(panic("put_vnode_async(%p, %" B_PRIdINO "): not found!",
+			volume, vnodeID));
+		return B_BAD_VALUE;
+	}
+
+	dec_vnode_ref_count(vnode, false, false);
 	return B_OK;
 }
 

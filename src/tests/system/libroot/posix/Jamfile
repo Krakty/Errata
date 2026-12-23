@@ -38,7 +38,7 @@ SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest symlink_create_test : symlink_create_test.c ;
 SimpleTest fork_environ_test : fork_environ_test.c ;
 SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
-SimpleTest fork_from_thread_self_test : fork_from_thread_self_test.c ;
+SimpleTest fork_from_thread_self_test : fork_from_thread_self_test.cpp ;
 SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.c ;
 SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.c ;
 SimpleTest pthread_mutex_no_handoff_test : pthread_mutex_no_handoff_test.c ;

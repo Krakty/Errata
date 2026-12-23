@@ -1504,6 +1504,11 @@ BApplication::_InitGUIContext()
 status_t
 BApplication::_ConnectToServer()
 {
+	// There is no app_server team to check while the requests go to the
+	// desktop's port: a write to that port that has to wait must not be
+	// given up because the previous app_server is gone.
+	fServerLink->SetTargetTeam(-1);
+
 	status_t status
 		= create_desktop_connection(fServerLink, "a<app_server", 100);
 	if (status != B_OK)
@@ -1569,10 +1574,43 @@ BApplication::_ReconnectToServer()
 		return;
 	}
 
-	// the sender port belongs to the app_server
 	delete_port(fServerLink->ReceiverPort());
+		// This also wakes up the threads that still wait for a reply of
+		// the previous app_server, which is why it is done before the
+		// connection is locked: they hold that lock while they wait.
 
-	status_t status = _ConnectToServer();
+	// The sender port is the one of our ServerApp in the previous
+	// app_server, which made us its owner: it is still there, and nobody
+	// reads it anymore. A thread that sends requests without waiting for a
+	// reply blocks in the write once it is full, with the connection
+	// locked, and this thread would wait for that lock forever. Deleting
+	// the port wakes such a thread up. Only if it is ours: a port of the
+	// app_server itself is gone with it.
+	port_info senderInfo;
+	if (get_port_info(fServerLink->SenderPort(), &senderInfo) == B_OK
+		&& senderInfo.team == Team()) {
+		delete_port(fServerLink->SenderPort());
+	}
+
+	// The other threads of the application use this connection as well,
+	// through AppServerLink. Keep them out while it is replaced: a thread
+	// that sent a request in the middle of it would send it to the new
+	// app_server's main port, and take the reply to AS_CREATE_APP from the
+	// receiver port, leaving this thread waiting for it forever.
+	//
+	// The bitmaps are given to the new app_server before any other thread
+	// gets to use the connection again: one that deleted a bitmap first
+	// would send the token the previous app_server gave it, which the new
+	// one may have given to another bitmap by now. (The lock is recursive,
+	// and the bitmaps lock the connection before their list. The pictures
+	// lock their list first: they have to stay outside.)
+	status_t status;
+	{
+		BPrivate::AppServerLink connectionLock;
+		status = _ConnectToServer();
+		if (status == B_OK)
+			reconnect_bitmaps_to_app_server();
+	}
 	if (status != B_OK) {
 		// Log it instead of dropping into the debugger. Don't quit: the
 		// system servers (BServer) also get here when an app_server
@@ -1595,7 +1633,6 @@ BApplication::_ReconnectToServer()
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
 
-	reconnect_bitmaps_to_app_server();
 	reconnect_pictures_to_app_server();
 }
 

@@ -36,6 +36,8 @@ public:
 	
 	// BMediaNode interface
 public:
+			void			DecodeAhead(int64 playlistFrame);
+
 	virtual	BMediaAddOn*	AddOn(int32* _internalId) const;
 	virtual	status_t	 	HandleMessage(int32 message, const void* data,
 								size_t size);

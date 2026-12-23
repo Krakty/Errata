@@ -24,6 +24,7 @@
 extern "C" {
 	#include <libavutil/hwcontext.h>
 	#include <libavutil/imgutils.h>
+	#include <libavutil/log.h>
 	#include <libavutil/macros.h>
 	#include <libavutil/version.h>
 }
@@ -169,7 +170,16 @@ acquire_vulkan_video_device()
 {
 	pthread_mutex_lock(&sDeviceLock);
 	if (sDevice == NULL && !sDeviceFailed) {
+		// A machine without a Vulkan device is no error here, the stream
+		// decodes in software then: keep FFmpeg from printing "No devices
+		// found" and the like to every program's stderr. The level is
+		// FFmpeg's own, for all of its users in the team, so only for the
+		// length of this call.
+		int logLevel = av_log_get_level();
+		if (!vulkan_video_debug())
+			av_log_set_level(AV_LOG_QUIET);
 		int error = create_vulkan_video_device(&sDevice);
+		av_log_set_level(logLevel);
 		if (error < 0) {
 			// no Vulkan, or no device that decodes video: do not try again
 			// for every stream of this team

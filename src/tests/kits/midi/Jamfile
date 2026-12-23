@@ -8,5 +8,8 @@ SimpleTest midi_synth_file_delete_test : midi_synth_file_delete_test.cpp
 SimpleTest midi_store_stop_test : midi_store_stop_test.cpp
 	: libmidi.so be [ TargetLibsupc++ ] ;
 
+SimpleTest midi_client_churn_test : midi_client_churn_test.cpp
+	: libmidi2.so be [ TargetLibsupc++ ] ;
+
 SubInclude HAIKU_TOP src tests kits midi synth_file_reader ;
 

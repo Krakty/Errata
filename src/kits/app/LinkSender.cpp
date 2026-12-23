@@ -49,6 +49,8 @@
 static const size_t kMaxStringSize = 4096;
 static const size_t kWatermark = kInitialBufferSize - 24;
 	// if a message is started after this mark, the buffer is flushed automatically
+static const bigtime_t kTargetCheckInterval = 1000000;
+	// how often a write that blocks checks that the target team still exists
 
 namespace BPrivate {
 
@@ -440,14 +442,47 @@ LinkSender::Flush(bigtime_t timeout, bool needsReply)
 				fCurrentEnd, B_RELATIVE_TIMEOUT, timeout);
 		} while (err == B_INTERRUPTED);
 	} else {
-		do {
-			err = write_port(fPort, kLinkCode, fBuffer, fCurrentEnd);
-		} while (err == B_INTERRUPTED);
+		// Wait as long as it takes, but not for a team that is gone. The
+		// port can outlive the team that reads it: the app_server hands
+		// the port of an application's ServerApp over to the application.
+		// When the app_server dies that port stays, nobody reads it, and
+		// once it is full a write to it would block for good.
+		while (true) {
+			err = write_port_etc(fPort, kLinkCode, fBuffer, fCurrentEnd,
+				B_RELATIVE_TIMEOUT, kTargetCheckInterval);
+			if (err == B_INTERRUPTED)
+				continue;
+			if (err != B_TIMED_OUT && err != B_WOULD_BLOCK)
+				break;
+
+			team_info info;
+			if (fTargetTeam >= 0
+				&& get_team_info(fTargetTeam, &info) == B_BAD_TEAM_ID) {
+				// Nobody will ever read this port again. If it is ours,
+				// delete it: the other threads that wait to write to it
+				// wake up, and later writes fail without waiting.
+				port_info portInfo;
+				if (get_port_info(fPort, &portInfo) == B_OK
+					&& get_team_info(B_CURRENT_TEAM, &info) == B_OK
+					&& portInfo.team == info.team) {
+					delete_port(fPort);
+				}
+				err = B_BAD_PORT_ID;
+				break;
+			}
+		}
 	}
 
 	if (err < B_OK) {
 		STRACE(("error info: LinkSender Flush() failed for %ld bytes (%s) on port %ld.\n",
 			fCurrentEnd, strerror(err), fPort));
+		if (err == B_BAD_PORT_ID) {
+			// Whoever read this port will never get these messages. Don't
+			// keep them for the port that is set next: they would be sent
+			// to another receiver, ahead of what is meant for it.
+			fCurrentEnd = 0;
+			fCurrentStart = 0;
+		}
 		return err;
 	}
 

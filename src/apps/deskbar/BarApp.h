@@ -58,6 +58,8 @@ const uint32 kToggleDraggers = 'TDra';
 const uint32 kUnsubscribe = 'Unsb';
 const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
+const uint32 kRefreshTeamIcons = 'RfTI';
+const uint32 kSyncTeams = 'SyTm';
 const uint32 kRestart = 'Rtrt';
 const uint32 kShutDown = 'ShDn';
 
@@ -114,6 +116,8 @@ public:
 			char*					name;
 			BBitmap*				icon;
 			BBitmap*				iconCache[kIconCacheCount];
+			BList					retiredIcons;
+				// replaced, but others may still point to them
 };
 
 
@@ -140,6 +144,8 @@ public:
 
 	virtual	bool					QuitRequested();
 	virtual	void					MessageReceived(BMessage* message);
+	virtual	void					DispatchMessage(BMessage* message,
+										BHandler* handler);
 	virtual	void					RefsReceived(BMessage* refs);
 
 			desk_settings*			Settings() { return &fSettings; }
@@ -157,6 +163,7 @@ public:
 			int32					TeamIconSize();
 
 			BBitmap*				FetchTeamIcon(team_id team, int32 size);
+			void					PlaceBarLater();
 			BBitmap*				FetchWindowIcon(bool local = true,
 										bool minimized = false);
 
@@ -165,6 +172,8 @@ private:
 			void					AddTeam(team_id team, uint32 flags,
 										const char* sig, entry_ref*);
 			void					RemoveTeam(team_id);
+			void					_AddTeamsFromRoster();
+			void					_SyncTeamsWithRoster();
 
 			void					InitSettings();
 			void					SaveSettings();
@@ -175,6 +184,11 @@ private:
 			void					ResizeTeamIcons();
 			status_t				_CacheTeamIcon(BarTeamInfo* barInfo);
 			status_t				_CacheTeamIcon(BarTeamInfo* barInfo, int32 size);
+			BBitmap*				_CreateTeamIcon(BarTeamInfo* barInfo,
+										int32 size);
+			void					_RefreshTeamIconsLater();
+			void					_ScheduleIconRefresh();
+			void					_RefreshTeamIcons(bool scheduled);
 			status_t				_CacheWindowIcon(WindowIconCache* winCache);
 
 private:
@@ -188,6 +202,11 @@ private:
 			desk_settings			fDefaultSettings;
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
+			int32					fIconRefreshTries;
+			bool					fIconRefreshPending;
+			bool					fPlaceBarLater;
+				// all three guarded by sSubscriberLock
+			bool					fWatchingRoster;
 
 	static	BLocker					sSubscriberLock;
 	static	BList					sBarTeamInfoList;

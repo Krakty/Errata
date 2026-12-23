@@ -15,7 +15,6 @@
 
 #include "MediaDebug.h"
 #include "MediaMisc.h"
-#include "SharedBufferList.h"
 
 
 namespace BPrivate {
@@ -109,14 +108,14 @@ BufferCache::_Flush(port_id port, bool connectionOnly, int32 source,
 			&& (!connectionOnly || (entry.value.source == source
 				&& entry.value.destination == destination))) {
 			BBuffer* buffer = entry.value.buffer;
-			bool isReclaimed = (buffer->fFlags & BUFFER_TO_RECLAIM) == 0;
-			if (isReclaimed && buffer->fBufferList != NULL)
-				isReclaimed = buffer->fBufferList->RemoveBuffer(buffer) == B_OK;
-
-			if (isReclaimed)
+			if ((buffer->fFlags & BUFFER_TO_RECLAIM) == 0) {
+				// The consumer has given it back. This is our own clone: the
+				// shared buffer list knows the BBuffer objects of the groups
+				// the buffer belongs to, not this one, and those stay with
+				// their groups.
 				delete buffer;
-			else {
-				// mark the buffer for deletion
+			} else {
+				// The consumer still has it, BBuffer::Recycle() deletes it.
 				buffer->fFlags |= BUFFER_MARKED_FOR_DELETION;
 			}
 			// Then remove it from the map

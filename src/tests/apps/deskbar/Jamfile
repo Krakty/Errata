@@ -12,3 +12,8 @@ SimpleTest DeskbarTestHelper :
 	DeskbarTestHelper.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest DeskbarIdleTeam :
+	DeskbarIdleTeam.cpp
+	: be [ TargetLibsupc++ ]
+;

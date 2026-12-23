@@ -4,7 +4,7 @@
 
 SubDir HAIKU_TOP src tests kits app bapplication ;
 
-UsePrivateHeaders interface ;
+UsePrivateHeaders app interface ;
 
 SimpleTest ScriptingUnstartedWindowTest
 	: ScriptingUnstartedWindowTest.cpp
@@ -18,5 +18,15 @@ SimpleTest NoAppServerExitTest
 
 SimpleTest AppServerRestartClientTest
 	: AppServerRestartClientTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest AppServerReconnectRaceTest
+	: AppServerReconnectRaceTest.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest AppServerReconnectWriterTest
+	: AppServerReconnectWriterTest.cpp
 	: be [ TargetLibsupc++ ]
 ;

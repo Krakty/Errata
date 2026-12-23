@@ -45,6 +45,8 @@
 
 #define M1 ((double)1000000.0)
 static const bigtime_t kMaxBufferLateness = 20000LL;
+static const bigtime_t kMaxPictureAge = 100000LL;
+	// show a late buffer all the same when nothing has been shown for so long
 
 
 VideoConsumer::VideoConsumer(const char* name, BMediaAddOn* addon,
@@ -63,6 +65,8 @@ VideoConsumer::VideoConsumer(const char* name, BMediaAddOn* addon,
 	  fTargetLock(),
 	  fTarget(target),
 	  fLastBufferIndex(-1),
+	  fLastBuffer(NULL),
+	  fLastShownTime(0),
 	  fTryOverlay(true)
 {
 	FUNCTION("VideoConsumer::VideoConsumer\n");
@@ -283,6 +287,10 @@ VideoConsumer::DeleteBuffers()
 			if (fTarget)
 				fTarget->SetBitmap(NULL);
 			fLastBufferIndex = -1;
+		}
+		if (fLastBuffer != NULL) {
+			fLastBuffer->Recycle();
+			fLastBuffer = NULL;
 		}
 		fTargetLock.Unlock();
 
@@ -589,9 +597,11 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 	bool recycle = true;
 	bigtime_t now = TimeSource()->Now();
 	if (RunMode() == B_OFFLINE
-		|| now < buffer->Header()->start_time + kMaxBufferLateness) {
+		|| now < buffer->Header()->start_time + kMaxBufferLateness
+		|| system_time() - fLastShownTime > kMaxPictureAge) {
 		// Only display the buffer if it's not too late, or if we are
-		// in B_OFFLINE run-mode.
+		// in B_OFFLINE run-mode. When decoding cannot keep up every buffer
+		// is late; then a few late pictures a second are better than none.
 		if (!fOurBuffers) {
 			memcpy(fBitmap[index]->Bits(), buffer->Data(),
 				fBitmap[index]->BitsLength());
@@ -605,10 +615,12 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 			fDeliveredFrames++;
 			fTarget->SetBitmap(fBitmap[index]);
 			fPresentedFrames = fTarget->PresentedFrames();
+			fLastShownTime = system_time();
 			if (fOurBuffers) {
 				// recycle the previous but not the current buffer
-				if (fLastBufferIndex >= 0)
-					fBufferMap[fLastBufferIndex]->Recycle();
+				if (fLastBuffer != NULL)
+					fLastBuffer->Recycle();
+				fLastBuffer = buffer;
 				recycle = false;
 			}
 			fLastBufferIndex = index;
@@ -683,8 +695,10 @@ VideoConsumer::_UnsetTargetBuffer()
 	if (fLastBufferIndex >= 0) {
 		if (fTarget)
 			fTarget->SetBitmap(NULL);
-		if (fOurBuffers)
-			fBufferMap[fLastBufferIndex]->Recycle();
+		if (fLastBuffer != NULL) {
+			fLastBuffer->Recycle();
+			fLastBuffer = NULL;
+		}
 		fLastBufferIndex = -1;
 	}
 	fTargetLock.Unlock();

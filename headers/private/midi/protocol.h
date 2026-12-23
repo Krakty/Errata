@@ -48,8 +48,10 @@
 // Received when an app deletes a local endpoint.
 #define MSG_DELETE_ENDPOINT  'Mdel'
 
-// The midi_server sends this message to itself when an app 
-// dies and its endpoints must be removed from the roster.
+// No longer used: the midi_server used to send this message to itself
+// for every endpoint of an app that had died. A full message port
+// made that fail, or made the server wait for itself. Kept so that the
+// code is not given to another message.
 #define MSG_PURGE_ENDPOINT  'Mdie'
 
 // Sent to all applications when an endpoint is deleted,
