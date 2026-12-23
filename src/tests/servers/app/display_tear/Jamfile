@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests servers app display_tear ;
+
+# Clients whose windows a screen capture can check for partial frames; see
+# check_frames.py.
+SimpleTest directbmp : directbmp.cpp : be game ;
+SimpleTest viewbmp : viewbmp.cpp : be ;
+SimpleTest winloop : winloop.cpp : be ;
+SimpleTest drawbench : drawbench.cpp : be ;
+SimpleTest setcomp : setcomp.cpp : be ;
+SimpleTest teamstat : teamstat.cpp ;
+SimpleTest compcheck : compcheck.cpp : be ;
