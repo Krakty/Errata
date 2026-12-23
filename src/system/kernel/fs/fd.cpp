@@ -943,6 +943,16 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
 			continue;
 
+		// A read returns what there is and waits only if there is nothing.
+		// Each vector is a read of its own here, though, and the one of a
+		// terminal or another device that makes its readers wait would do
+		// that although the vectors before it have got data. So such a
+		// device is asked first whether it has more.
+		if (!write && bytesTransferred > 0 && !descriptor->atomic_pos
+			&& !fd_is_readable(fd, kernel)) {
+			break;
+		}
+
 		size_t length = vecs[i].iov_len;
 		if (write) {
 			status = descriptor->ops->fd_write(descriptor.Get(), pos,
