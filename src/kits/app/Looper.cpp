@@ -1093,6 +1093,46 @@ BLooper::_task0_(void* arg)
 }
 
 
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+/*!	Whether the kernel has _kern_read_port_info_etc().
+
+	That syscall is newer than the others, and the last of the table. After
+	an update of the system packages the libraries are the new ones while
+	the kernel is the old one until the system is restarted. A kernel that
+	does not know a syscall returns something, but does nothing: ask it
+	about a port that cannot exist, and see whether it says so. Without
+	the call the looper reads as it did before, and does not know who has
+	sent a message.
+*/
+static bool
+kernel_reads_port_info()
+{
+	static int32 sState = 0;
+		// 0: not asked yet, 1: it has the call, 2: it has not
+
+	int32 state = atomic_get(&sState);
+	if (state == 0) {
+		state = 1;
+		// (twice: what an unknown syscall returns is left over from
+		// something else, and could be this very value once)
+		for (int32 i = 0; i < 2; i++) {
+			port_message_info info;
+			int32 code;
+			if (_kern_read_port_info_etc(-1, &code, NULL, 0,
+					B_RELATIVE_TIMEOUT, 0, &info, sizeof(info))
+					!= B_BAD_PORT_ID) {
+				state = 2;
+				break;
+			}
+		}
+		atomic_set(&sState, state);
+	}
+
+	return state == 1;
+}
+#endif
+
+
 void*
 BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 {
@@ -1143,10 +1183,16 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	// The sender has to be that of the message that is read, so the read
 	// itself reports it.
 	port_message_info info;
-	do {
-		bufferSize = _kern_read_port_info_etc(fMsgPort, msgCode, buffer,
-			allocated, B_RELATIVE_TIMEOUT, 0, &info, sizeof(info));
-	} while (bufferSize == B_INTERRUPTED);
+	const bool senderKnown = kernel_reads_port_info();
+	if (senderKnown) {
+		do {
+			bufferSize = _kern_read_port_info_etc(fMsgPort, msgCode, buffer,
+				allocated, B_RELATIVE_TIMEOUT, 0, &info, sizeof(info));
+		} while (bufferSize == B_INTERRUPTED);
+	} else {
+		bufferSize = read_port_etc(fMsgPort, msgCode, buffer, allocated,
+			B_RELATIVE_TIMEOUT, 0);
+	}
 #else
 	bufferSize = read_port_etc(fMsgPort, msgCode, buffer, allocated,
 		B_RELATIVE_TIMEOUT, 0);
@@ -1158,16 +1204,18 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	}
 
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
-	if (info.size > allocated) {
-		// Another message than the one the buffer was made for, and a
-		// larger one: the read has cut it off, and what is left of it
-		// is not a message.
-		free(buffer);
-		return NULL;
-	}
+	if (senderKnown) {
+		if (info.size > allocated) {
+			// Another message than the one the buffer was made for, and a
+			// larger one: the read has cut it off, and what is left of it
+			// is not a message.
+			free(buffer);
+			return NULL;
+		}
 
-	*_senderTeam = info.sender_team;
-	*_sender = info.sender;
+		*_senderTeam = info.sender_team;
+		*_sender = info.sender;
+	}
 #endif
 
 	PRINT(("BLooper::ReadRawFromPort() read: %.4s, %p (%d bytes)\n",
