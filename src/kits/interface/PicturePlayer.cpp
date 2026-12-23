@@ -85,7 +85,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 layerIndex);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -499,9 +499,9 @@ CallbackAdapterPlayer::RotateBy(double angleRadians)
 
 
 void
-CallbackAdapterPlayer::BlendLayer(Layer* layer)
+CallbackAdapterPlayer::BlendLayer(int32 layerIndex)
 {
-	fCallbacks->blend_layer(fUserData, layer);
+	fCallbacks->blend_layer(fUserData, layerIndex);
 }
 
 
@@ -1599,11 +1599,11 @@ PicturePlayer::_Play(PicturePlayerCallbacks& callbacks,
 
 			case B_PIC_BLEND_LAYER:
 			{
-				Layer* const* layer;
-				if (!reader.Get<Layer*>(layer))
+				const int32* layerIndex;
+				if (!reader.Get(layerIndex))
 					break;
 
-				callbacks.BlendLayer(*layer);
+				callbacks.BlendLayer(*layerIndex);
 				break;
 			}
 

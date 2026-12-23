@@ -22,6 +22,7 @@
 
 class BFile;
 class Canvas;
+class Layer;
 class ServerApp;
 class ServerFont;
 class View;
@@ -62,6 +63,9 @@ public:
 			void				AppendPicture(ServerPicture* picture);
 			int32				NestPicture(ServerPicture* picture);
 
+			int32				NestLayer(Layer* layer);
+			Layer*				LayerAt(int32 index) const;
+
 			off_t				DataLength() const;
 
 			status_t			ImportData(BPrivate::LinkReceiver& link);
@@ -71,6 +75,7 @@ private:
 	friend class PictureBoundingBoxPlayer;
 
 			typedef BObjectList<ServerPicture> PictureList;
+			typedef BObjectList<Layer> LayerList;
 
 			int32				fToken;
 			ObjectDeleter<BFile>
@@ -79,6 +84,8 @@ private:
 								fData;
 			ObjectDeleter<PictureList>
 								fPictures;
+			ObjectDeleter<LayerList>
+								fLayers;
 			BReference<ServerPicture>
 								fPushed;
 			ServerApp*			fOwner;

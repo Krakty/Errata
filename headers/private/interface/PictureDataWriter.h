@@ -19,7 +19,6 @@
 #include <stack>
 
 
-class Layer;
 class BGradient;
 class BPositionIO;
 class BRegion;
@@ -126,7 +125,7 @@ public:
 			status_t			WriteDrawPicture(const BPoint& where,
 									const int32& token);
 
-			status_t			WriteBlendLayer(Layer* layer);
+			status_t			WriteBlendLayer(int32 layerIndex);
 			status_t			WriteClipToRect(const BRect& rect,
 									bool inverse);
 			status_t			WriteClipToShape(int32 opCount,

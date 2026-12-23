@@ -240,7 +240,8 @@ ShapePainter::Draw(BRect frame, bool filled)
 
 class CanvasCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures);
+	CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
+		BObjectList<ServerPicture>& pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -288,7 +289,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 layerIndex);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -309,13 +310,16 @@ public:
 
 private:
 	Canvas* const fCanvas;
+	ServerPicture* const fPicture;
 	BObjectList<ServerPicture>& fPictures;
 };
 
 
-CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures)
+CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
+	BObjectList<ServerPicture>& pictures)
 	:
 	fCanvas(canvas),
+	fPicture(picture),
 	fPictures(pictures)
 {
 }
@@ -998,9 +1002,13 @@ CanvasCallbacks::RotateBy(double angleRadians)
 
 
 void
-CanvasCallbacks::BlendLayer(Layer* layer)
+CanvasCallbacks::BlendLayer(int32 layerIndex)
 {
-	fCanvas->BlendLayer(layer);
+	// Only a picture that the server recorded itself has layers. In picture
+	// data from a client the index matches nothing and the op is ignored.
+	Layer* layer = fPicture->LayerAt(layerIndex);
+	if (layer != NULL)
+		fCanvas->BlendLayer(layer);
 }
 
 
@@ -1121,6 +1129,11 @@ ServerPicture::~ServerPicture()
 			picture->SetOwner(NULL);
 			picture->ReleaseReference();
 		}
+	}
+
+	if (fLayers.IsSet()) {
+		for (int32 i = fLayers->CountItems(); i-- > 0;)
+			fLayers->ItemAt(i)->ReleaseReference();
 	}
 
 	if (fPushed != NULL)
@@ -1248,7 +1261,7 @@ ServerPicture::Play(Canvas* target)
 	if (mallocIO == NULL)
 		return;
 
-	CanvasCallbacks callbacks(target, *fPictures.Get());
+	CanvasCallbacks callbacks(target, this, *fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), PictureList::Private(fPictures.Get()).AsBList());
@@ -1303,6 +1316,39 @@ ServerPicture::NestPicture(ServerPicture* picture)
 
 	picture->AcquireReference();
 	return index;
+}
+
+
+/*!	Adds \a layer to the layers that this picture blends, and returns the
+	index to record with WriteBlendLayer(), or -1 on failure. The picture
+	keeps a reference to the layer for as long as it lives, so that the
+	picture data never has to hold a pointer.
+*/
+int32
+ServerPicture::NestLayer(Layer* layer)
+{
+	if (!fLayers.IsSet())
+		fLayers.SetTo(new(std::nothrow) LayerList);
+
+	if (!fLayers.IsSet())
+		return -1;
+
+	int32 index = fLayers->CountItems();
+	if (!fLayers->AddItem(layer))
+		return -1;
+
+	layer->AcquireReference();
+	return index;
+}
+
+
+Layer*
+ServerPicture::LayerAt(int32 index) const
+{
+	if (!fLayers.IsSet())
+		return NULL;
+
+	return fLayers->ItemAt(index);
 }
 
 

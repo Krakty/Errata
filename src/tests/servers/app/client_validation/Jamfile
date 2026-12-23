@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src tests servers app client_validation ;
+
+UsePrivateHeaders app interface shared ;
+
+SimpleTest blend_layer_picture_test :
+	BlendLayerPictureTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

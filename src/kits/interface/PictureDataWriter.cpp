@@ -912,11 +912,14 @@ PictureDataWriter::WritePopState()
 
 
 status_t
-PictureDataWriter::WriteBlendLayer(Layer* layer)
+PictureDataWriter::WriteBlendLayer(int32 layerIndex)
 {
+	// The picture data may come from a client, so it must not hold a
+	// pointer: the layer is named by its index in a table that the server
+	// keeps with the picture it recorded.
 	try {
 		BeginOp(B_PIC_BLEND_LAYER);
-		Write<Layer*>(layer);
+		Write<int32>(layerIndex);
 		EndOp();
 	} catch (status_t& status) {
 		return status;

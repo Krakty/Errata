@@ -2601,7 +2601,7 @@ fDesktop->LockSingleWindow();
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> layer(new(std::nothrow) Layer(opacity), true);
 			if (layer == NULL)
 				break;
 
@@ -4365,7 +4365,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
-			Layer* nextLayer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity),
+				true);
 			if (nextLayer == NULL)
 				break;
 
@@ -4383,7 +4384,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_END_LAYER:
 		{
-			Layer* layer = dynamic_cast<Layer*>(picture);
+			BReference<Layer> layer(dynamic_cast<Layer*>(picture));
 			if (layer == NULL)
 				break;
 
@@ -4394,7 +4395,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 			fCurrentView->SetPicture(previousLayer);
 
-			previousLayer->WriteBlendLayer(layer);
+			// The enclosing layer keeps the finished one, and its picture
+			// data names it by index.
+			int32 layerIndex = previousLayer->NestLayer(layer);
+			if (layerIndex >= 0)
+				previousLayer->WriteBlendLayer(layerIndex);
 			break;
 		}
 
