@@ -599,7 +599,10 @@ virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 			return B_BAD_VALUE;
 		uint32 width = rect.width;
 		uint32 height = rect.height;
-		if (!virtio_gpu_fits(info, layout.width + width,
+		// The device names any size: one beyond the longest edge is refused
+		// before it is added, so the sum stays far from wrapping.
+		if (width > VIRTIO_GPU_MAX_MODE_EDGE
+			|| !virtio_gpu_fits(info, layout.width + width,
 				max_c(layout.height, height))) {
 			if (layout.width != 0) {
 				ERROR("no room for output %" B_PRIu32 " (%" B_PRIu32 " x %"
@@ -608,8 +611,8 @@ virtio_gpu_get_layout(virtio_gpu_driver_info* info, virtio_gpu_layout& layout)
 				continue;
 			}
 			while (!virtio_gpu_fits(info, width, height)) {
-				width = (width * 7 / 8) & ~7;
-				height = height * 7 / 8;
+				width = (uint32)((uint64)width * 7 / 8) & ~7;
+				height = (uint32)((uint64)height * 7 / 8);
 			}
 			ERROR("output %" B_PRIu32 " wants %" B_PRIu32 " x %" B_PRIu32
 				", shown as %" B_PRIu32 " x %" B_PRIu32 "\n", i, rect.width,
