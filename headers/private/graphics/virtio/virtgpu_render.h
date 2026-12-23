@@ -30,8 +30,8 @@
  *   queues its commands; Linux queues them once they have signalled.
  * - Syncobj timeouts are absolute, in nanoseconds of system_time() (which
  *   is what CLOCK_MONOTONIC counts), as Linux's are of CLOCK_MONOTONIC.
- * - No buffer sharing between teams (no GEM names, no PRIME), and no sync
- *   object export.
+ * - SHARE grants one other team a GPU-only attachment. No global GEM
+ *   names, PRIME file descriptors or sync object export.
  */
 #ifndef _VIRTGPU_RENDER_H
 #define _VIRTGPU_RENDER_H
@@ -67,6 +67,10 @@ enum {
 	VIRTGPU_RENDER_SYNCOBJ_SIGNAL,
 	VIRTGPU_RENDER_SYNCOBJ_TRANSFER,
 	VIRTGPU_RENDER_SYNCOBJ_QUERY,
+	VIRTGPU_RENDER_SHARE,
+	VIRTGPU_RENDER_IMPORT,
+	VIRTGPU_RENDER_PRESENT,
+	VIRTGPU_RENDER_SHARE_ASYNC,
 };
 
 
@@ -231,6 +235,27 @@ struct virtgpu_render_context_init {
 	uint64	ctx_set_params;	// user pointer to virtgpu_render_context_set_param[]
 };
 
+// SHARE: allow one import by team after the producer has finished its
+// writes. Set team to -1 to withdraw an unused grant. IMPORT: team names
+// the producer. The imported handle is closed like any other handle.
+struct virtgpu_render_share {
+	uint32	handle;
+	int32	team;
+	uint32	acquire;	// optional producer syncobj
+	uint32	ready;		// IMPORT wakeup semaphore for an asynchronous grant
+};
+
+
+// The display owner presents a completed GPU surface, or passes handle 0
+// to return to the framebuffer. B_WOULD_BLOCK arms a one-shot wakeup.
+struct virtgpu_render_present {
+	uint32	handle;
+	uint32	stride;
+	uint32	width;
+	uint32	height;
+	int32	ready;
+};
+
 // VIRTGPU_RENDER_CLOSE_HANDLE: drm_gem_close's layout.
 struct virtgpu_render_close_handle {
 	uint32	handle;
@@ -284,32 +309,38 @@ struct virtgpu_render_syncobj_query {
 
 
 #ifdef __cplusplus
+#if __cplusplus < 201103L
+#	define VIRTGPU_SIZE_CHECK(expr, name) typedef char name[(expr) ? 1 : -1]
+#else
+#	define VIRTGPU_SIZE_CHECK(expr, name) static_assert(expr, #name)
+#endif
 // The Linux sizes, so that the structures stay interchangeable.
-static_assert(sizeof(virtgpu_render_map) == 16, "drm_virtgpu_map");
-static_assert(sizeof(virtgpu_render_execbuffer) == 64,
-	"drm_virtgpu_execbuffer");
-static_assert(sizeof(virtgpu_render_getparam) == 16, "drm_virtgpu_getparam");
-static_assert(sizeof(virtgpu_render_resource_create) == 56,
-	"drm_virtgpu_resource_create");
-static_assert(sizeof(virtgpu_render_resource_info) == 16,
-	"drm_virtgpu_resource_info");
-static_assert(sizeof(virtgpu_render_transfer) == 44,
-	"drm_virtgpu_3d_transfer_to_host");
-static_assert(sizeof(virtgpu_render_wait) == 8, "drm_virtgpu_3d_wait");
-static_assert(sizeof(virtgpu_render_get_caps) == 24, "drm_virtgpu_get_caps");
-static_assert(sizeof(virtgpu_render_resource_create_blob) == 56,
-	"drm_virtgpu_resource_create_blob");
-static_assert(sizeof(virtgpu_render_context_init) == 16,
-	"drm_virtgpu_context_init");
-static_assert(sizeof(virtgpu_render_execbuffer_syncobj) == 16,
-	"drm_virtgpu_execbuffer_syncobj");
-static_assert(sizeof(virtgpu_render_syncobj_wait) == 40, "drm_syncobj_wait");
-static_assert(sizeof(virtgpu_render_syncobj_array) == 16,
-	"drm_syncobj_array");
-static_assert(sizeof(virtgpu_render_syncobj_transfer) == 32,
-	"drm_syncobj_transfer");
-static_assert(sizeof(virtgpu_render_syncobj_query) == 24,
-	"drm_syncobj_timeline_array");
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_map) == 16, check_drm_virtgpu_map);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_execbuffer) == 64,
+	check_drm_virtgpu_execbuffer);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_getparam) == 16, check_drm_virtgpu_getparam);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_resource_create) == 56,
+	check_drm_virtgpu_resource_create);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_resource_info) == 16,
+	check_drm_virtgpu_resource_info);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_transfer) == 44,
+	check_drm_virtgpu_3d_transfer_to_host);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_wait) == 8, check_drm_virtgpu_3d_wait);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_get_caps) == 24, check_drm_virtgpu_get_caps);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_resource_create_blob) == 56,
+	check_drm_virtgpu_resource_create_blob);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_context_init) == 16,
+	check_drm_virtgpu_context_init);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_execbuffer_syncobj) == 16,
+	check_drm_virtgpu_execbuffer_syncobj);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_syncobj_wait) == 40, check_drm_syncobj_wait);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_syncobj_array) == 16,
+	check_drm_syncobj_array);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_syncobj_transfer) == 32,
+	check_drm_syncobj_transfer);
+VIRTGPU_SIZE_CHECK(sizeof(virtgpu_render_syncobj_query) == 24,
+	check_drm_syncobj_timeline_array);
+#undef VIRTGPU_SIZE_CHECK
 #endif
 
 

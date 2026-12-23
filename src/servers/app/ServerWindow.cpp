@@ -47,6 +47,8 @@
 #include <PortLink.h>
 #include <ShapePrivate.h>
 #include <ServerProtocolStructs.h>
+#include <AutoLocker.h>
+#include <SurfaceProtocol.h>
 #include <StackOrHeapArray.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
@@ -191,6 +193,10 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fCurrentDrawingRegionValid(false),
 
 	fIsDirectlyAccessing(false),
+	fDirectlyAccessesScreen(false),
+	fDirectPresented(false),
+	fDirectFramesComplete(false),
+	fDirectSampleAfter(0),
 	fWritesFrontBuffer(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
@@ -218,7 +224,8 @@ ServerWindow::~ServerWindow()
 
 	BPrivate::gDefaultTokens.RemoveToken(fServerToken);
 
-	_SetWritesFrontBuffer(false);
+	_SetDirectlyAccessesScreen(false);
+	_SetDirectPresented(false);
 
 	// Init() may have failed before there was a Window, for example when
 	// the system ran out of ports.
@@ -1132,6 +1139,12 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_DIRECT_WINDOW_FRAME_COMPLETE:
+		{
+			fLink.StartMessage(_CompleteDirectFrame());
+			fLink.Flush();
+			break;
+		}
 		case AS_DIRECT_WINDOW_SET_FULLSCREEN:
 		{
 			// Has the all-window look
@@ -1238,6 +1251,65 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			_DispatchViewMessage(code, link);
 			break;
 	}
+}
+
+
+status_t
+ServerWindow::_CommitSurface(const SurfaceCommit& commit)
+{
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor == NULL || fWindow->BufferInterface() == NULL
+		|| !fWindow->IsVisible() || !fCurrentView->IsVisible()) {
+		return B_NOT_SUPPORTED;
+	}
+
+	port_info info;
+	if (get_port_info(commit.port, &info) != B_OK
+		|| info.team != fServerApp->ClientTeam()) {
+		return B_BAD_PORT_ID;
+	}
+
+	BReference<ServerBitmap> bitmap(fServerApp->GetBitmap(commit.bitmapToken), true);
+	if (bitmap == NULL || bitmap->Overlay() != NULL
+		|| bitmap->ColorSpace() != B_RGB32 || bitmap->Bits() == NULL
+		|| bitmap.Get() == fCurrentView->ViewBitmap()) {
+		return B_BAD_VALUE;
+	}
+
+	BRect bounds = fCurrentView->Bounds();
+	if (bounds.LeftTop() != BPoint(0, 0)
+		|| bounds.IntegerWidth() + 1 != (int32)bitmap->Width()
+		|| bounds.IntegerHeight() + 1 != (int32)bitmap->Height()) {
+		return B_BAD_VALUE;
+	}
+
+	const clipping_rect& rect = commit.damage;
+	BRect update(rect.left, rect.top, rect.right, rect.bottom);
+	if (!update.IsValid() || !bounds.Contains(update))
+		return B_BAD_VALUE;
+
+	// Every buffer contains the whole view. The first commit must establish
+	// every pixel even if the client only reported a small change.
+	if (!fCurrentView->HasSurface())
+		update = bounds;
+	fCurrentView->PenToScreenTransform().Apply(&update);
+	BRegion damage(update);
+	damage.IntersectWith(&fWindow->VisibleContentRegion());
+	if (damage.CountRects() == 0)
+		return B_WOULD_BLOCK;
+
+	AutoLocker<Compositor> locker(compositor);
+	DrawingEngine* engine = fWindow->GetDrawingEngine();
+	if (!locker.IsLocked() || !engine->LockParallelAccess())
+		return B_ERROR;
+
+	fCurrentView->SetViewBitmap(bitmap, bounds, bounds,
+		B_FOLLOW_LEFT | B_FOLLOW_TOP, 0);
+	fCurrentView->SetSurfaceOwner(commit.port, commit.serial);
+	fCurrentView->Draw(engine, &damage, &fWindow->VisibleContentRegion());
+	engine->UnlockParallelAccess();
+	compositor->RequestFrame(commit.port, commit.serial, damage);
+	return B_OK;
 }
 
 
@@ -2062,6 +2134,53 @@ fDesktop->LockSingleWindow();
 			fLink.Attach<int8>(drawingMode);
 			fLink.Flush();
 
+			break;
+		}
+		case AS_VIEW_COMMIT_GPU:
+		{
+			status_t status = B_NOT_SUPPORTED;
+#ifdef HAVE_GPU_COMPOSITOR
+			GPUSurface surface = {};
+			port_info info;
+			Compositor* compositor = fDesktop->GetCompositor();
+			if (link.Read<GPUSurface>(&surface) != B_OK) {
+				status = B_BAD_DATA;
+			} else if (get_port_info(surface.port, &info) != B_OK
+				|| info.team != fServerApp->ClientTeam()) {
+				status = B_BAD_PORT_ID;
+			} else if (!fWindow->IsVisible() || !fCurrentView->IsVisible()) {
+				status = B_CANCELED;
+			} else if (compositor != NULL && fWindow->BufferInterface() != NULL) {
+				BRect rect = fCurrentView->Bounds();
+				fCurrentView->PenToScreenTransform().Apply(&rect);
+				// A swap replaces the whole surface. An outstanding Draw()
+				// restricts immediate drawing, not a complete GPU commit.
+				// Still enforce the window, child view and user clips.
+				BRegion content;
+				fWindow->GetContentRegion(&content);
+				BRegion clip(rect);
+				clip.IntersectWith(
+					&fCurrentView->ScreenAndUserClipping(&content));
+				if (clip.CountRects() == 1 && clip.Frame() == rect
+					&& (uint32)rect.IntegerWidth() + 1 == surface.width
+					&& (uint32)rect.IntegerHeight() + 1 == surface.height) {
+					status = compositor->CommitGPU(fWindow.Get(), rect,
+						fServerApp->ClientTeam(), surface);
+				}
+			}
+#endif
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+		case AS_VIEW_COMMIT_SURFACE:
+		{
+			SurfaceCommit commit;
+			status_t status = link.Read<SurfaceCommit>(&commit);
+			if (status == B_OK)
+				status = _CommitSurface(commit);
+			fLink.StartMessage(status);
+			fLink.Flush();
 			break;
 		}
 		case AS_VIEW_SET_VIEW_BITMAP:
@@ -4531,6 +4650,29 @@ ServerWindow::MakeWindow(BRect frame, const char* name,
 }
 
 
+// Only copy the client's clip, leaving decorations and holes untouched.
+static void
+copy_direct_frame(const RenderingBuffer& source, RenderingBuffer& target,
+	const BRegion& clip)
+{
+	const uint32 srcStride = source.BytesPerRow();
+	const uint32 dstStride = target.BytesPerRow();
+	for (int32 i = 0; i < clip.CountRects(); i++) {
+		clipping_rect rect = clip.RectAtInt(i);
+		size_t bytes = (rect.right - rect.left + 1) * 4;
+		const uint8* src = (const uint8*)source.Bits()
+			+ (size_t)rect.top * srcStride + rect.left * 4;
+		uint8* dst = (uint8*)target.Bits()
+			+ (size_t)rect.top * dstStride + rect.left * 4;
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			memcpy(dst, src, bytes);
+			src += srcStride;
+			dst += dstStride;
+		}
+	}
+}
+
+
 void
 ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 {
@@ -4543,45 +4685,51 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
 	status_t status;
-	bool frontBuffer = false;
-	WindowBuffer* buffer = NULL;
-	if (fWindow->BufferInterface() != NULL) {
-		buffer = const_cast<WindowBuffer*>(
-			&fWindow->BufferInterface()->Buffer());
+	const bool stop = (bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP;
+	HWInterface* screen = fDesktop->HWInterface();
+	WindowBufferHWInterface* interface = fWindow->BufferInterface();
+	RenderingBuffer* target = NULL;
+	if (interface != NULL) {
+		const WindowBuffer& buffer = interface->Buffer();
+		if (buffer.HasScreenLayout() && buffer.Area() >= 0) {
+			target = interface->FrontBuffer();
+			fWindow->GetContentRegion(&fDirectRegion);
+			BRegion bounds(buffer.Frame());
+			fDirectRegion.IntersectWith(&bounds);
+		} else if (!stop)
+			return;
+	} else if (screen->Rotation() != 0 && !stop) {
+		// A window connected before the screen was rotated stays stopped.
+		return;
+	} else if (screen->ShowsUpdatesOnly() && screen->DrawingBufferArea() >= 0) {
+		target = screen->DrawingBuffer();
+		fDirectRegion = fWindow->VisibleContentRegion();
 	}
-	if (buffer != NULL && buffer->HasScreenLayout() && buffer->Area() >= 0) {
-		// When compositing, the application draws to the window's buffer,
-		// which is laid out like the screen, and the compositor puts that on
-		// the screen like everything else. Everything else is as without
-		// compositing, screen coordinates included.
-		BRegion clip;
-		fWindow->GetContentRegion(&clip);
-		BRegion screen(BRect(0, 0, buffer->ScreenWidth() - 1,
-			buffer->ScreenHeight() - 1));
-		clip.IntersectWith(&screen);
 
-		status = fDirectWindowInfo->SetState(
-			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			buffer, fWindow->Frame(), clip, buffer->Area());
-	} else if (buffer != NULL
-		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
-		// There is nothing to draw to yet: the buffer gets its layout when
-		// the clipping is rebuilt, which comes first.
-		return;
-	} else if (fDesktop->HWInterface()->Rotation() != 0
-		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
-		// The frame buffer isn't turned with the screen: a window that
-		// connected before the screen was rotated stays stopped.
-		return;
+	if (target != NULL) {
+		// Start in a private area. Neither an expose nor a compositor
+		// refresh may sample the first frame while it is being drawn.
+		WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
+		if (!stop) {
+			drawing.SetScreenLayout(target->Width(), target->Height());
+			if (drawing.SetFrame(fWindow->Frame()))
+				copy_direct_frame(*target, drawing, fDirectRegion);
+		}
+		status = drawing.InitCheck();
+		if (status == B_OK) {
+			status = fDirectWindowInfo->SetState(
+				(direct_buffer_state)bufferState,
+				(direct_driver_state)driverState, &drawing, fWindow->Frame(),
+				fDirectRegion, drawing.Area());
+		}
 	} else {
 		// app_server can't report to the driver what the application draws:
-		// it does so before the application may start.
-		frontBuffer = true;
+		// it says so before the application may start.
 		if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
 			_SetWritesFrontBuffer(true);
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
+			screen->FrontBuffer(), fWindow->Frame(),
 			fWindow->VisibleContentRegion());
 	}
 
@@ -4596,17 +4744,135 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
 		fDirectWindowInfo.Unset();
-		_SetWritesFrontBuffer(false);
+		_SetDirectlyAccessesScreen(false);
+		_SetDirectPresented(false);
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-		_SetWritesFrontBuffer(frontBuffer);
+		_SetDirectlyAccessesScreen(target == NULL);
+		_SetDirectPresented(target != NULL && interface == NULL);
+		// A legacy writer sends no ready message. Allow one refresh to
+		// start drawing and one to finish before the first legacy STOP.
+		// Explicit completion bypasses this delay and disables polling.
+		if (fDirectSampleAfter == 0)
+			fDirectSampleAfter = system_time() + 2 * 16667;
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
-		_SetWritesFrontBuffer(false);
+		_SetDirectlyAccessesScreen(false);
+		_SetDirectPresented(false);
 	}
 }
 
 
+status_t
+ServerWindow::_CompleteDirectFrame()
+{
+	if (!fDirectWindowInfo.IsSet())
+		return B_BAD_TYPE;
+
+	if (!fDirectFramesComplete)
+		fDirectFramesComplete = true;
+	if (!fIsDirectlyAccessing || fDirectlyAccessesScreen
+		|| fDirectRegion.CountRects() == 0) {
+		return B_OK;
+	}
+
+	return _PresentDirectFrame(true);
+}
+
+
+// A legacy client must hold its DirectConnected lock for the whole draw.
+// Once it acknowledges STOP, snapshot it before allowing it to resume.
+void
+ServerWindow::PresentDirectFrame()
+{
+	ASSERT_MULTI_LOCKED(fDesktop->WindowLocker());
+
+	if (!NeedsDirectSampling() || fDirectlyAccessesScreen
+		|| !fDirectWindowInfo.IsSet() || fDirectRegion.CountRects() == 0
+		|| system_time() < fDirectSampleAfter) {
+		return;
+	}
+
+	if (fDirectWindowInfo->SetDrawingEnabled(false) == B_OK) {
+		_PresentDirectFrame(false);
+		fDirectWindowInfo->SetDrawingEnabled(true);
+	}
+}
+
+
+// The writer is waiting for a FrameComplete reply or has acknowledged STOP.
+// The region was set under the windows write lock by HandleDirectConnection.
+status_t
+ServerWindow::_PresentDirectFrame(bool completed)
+{
+	WindowBuffer& drawing = fDirectWindowInfo->DrawingBuffer();
+	WindowBufferHWInterface* interface = fWindow->BufferInterface();
+	if (interface != NULL) {
+		if (!interface->LockExclusiveAccess())
+			return B_ERROR;
+		copy_direct_frame(drawing, *interface->FrontBuffer(), fDirectRegion);
+		// The legacy presenter is already composing this region.
+		if (completed)
+			interface->InvalidateRegion(fDirectRegion);
+		interface->UnlockExclusiveAccess();
+		return B_OK;
+	}
+
+	HWInterface* screen = fDesktop->HWInterface();
+	if (!fDirectPresented || !screen->ShowsUpdatesOnly()
+		|| screen->DrawingBufferArea() < 0) {
+		return B_OK;
+	}
+
+	DrawingEngine* engine = fDesktop->GetDrawingEngine();
+	if (!engine->LockParallelAccess())
+		return B_ERROR;
+	copy_direct_frame(drawing, *screen->DrawingBuffer(), fDirectRegion);
+	BRegion region(fDirectRegion);
+	engine->CopyToFront(region);
+	engine->UnlockParallelAccess();
+	return B_OK;
+}
+
+
+/*!	A direct window without a compositor draws to the frame buffer: the
+	screen must show it as it is while it does.
+*/
+void
+ServerWindow::_SetDirectlyAccessesScreen(bool accesses)
+{
+	// app_server can't report to the driver what the application draws;
+	// HandleDirectConnection() may have said so already
+	_SetWritesFrontBuffer(accesses);
+	if (accesses == fDirectlyAccessesScreen)
+		return;
+
+	fDirectlyAccessesScreen = accesses;
+	if (accesses)
+		fDesktop->HWInterface()->AddUnmanagedScreenWriter();
+	else
+		fDesktop->HWInterface()->RemoveUnmanagedScreenWriter();
+}
+
+
+void
+ServerWindow::_SetDirectPresented(bool presented)
+{
+	if (presented == fDirectPresented)
+		return;
+
+	fDirectPresented = presented;
+	if (presented)
+		fDesktop->AddDirectPresentedWindow();
+	else
+		fDesktop->RemoveDirectPresentedWindow();
+}
+
+
+/*!	Counts this window among those that write the front buffer themselves,
+	while it does: the changes app_server reports to the driver are not all
+	there are then.
+*/
 void
 ServerWindow::_SetWritesFrontBuffer(bool writes)
 {
@@ -4699,6 +4965,9 @@ bool
 ServerWindow::_MessageNeedsAllWindowsLocked(uint32 code) const
 {
 	switch (code) {
+		case AS_DIRECT_WINDOW_FRAME_COMPLETE:
+			// Serialize the switch away from STOP/START with all readers.
+			return !fDirectFramesComplete;
 		case AS_SET_WINDOW_TITLE:
 		case AS_ADD_TO_SUBSET:
 		case AS_REMOVE_FROM_SUBSET:

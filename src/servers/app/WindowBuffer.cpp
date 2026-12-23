@@ -10,6 +10,7 @@
 #include <syslog.h>
 
 #include <Accelerant.h>
+#include <Autolock.h>
 #include <OS.h>
 #include <Region.h>
 #include <vm_defs.h>
@@ -334,7 +335,9 @@ WindowBufferHWInterface::WindowBufferHWInterface(Compositor* compositor)
 	:
 	HWInterface(),
 	fCompositor(compositor),
-	fWindow(NULL)
+	fWindow(NULL),
+	fRevision(0),
+	fImportLock("window imports")
 {
 }
 
@@ -518,8 +521,48 @@ WindowBufferHWInterface::Invalidate(const BRect& frame)
 }
 
 
+// Imports have native color channels. Keep their window-local coverage
+// until CPU drawing overwrites those pixels, including in direct windows.
+void
+WindowBufferHWInterface::Import(const BRect& local)
+{
+	BAutolock locker(fImportLock);
+	if (local.IsValid())
+		fImported.Include(local);
+	else {
+		fImported.MakeEmpty();
+		fWritten = BRect();
+	}
+}
+
+
+void
+WindowBufferHWInterface::TakeDamage(BRegion& imported, BRect& written)
+{
+	BAutolock locker(fImportLock);
+	imported = fImported;
+	written = fWritten;
+	fWritten = BRect();
+}
+
+
 void
 WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
+	{
+		BAutolock locker(fImportLock);
+		// Damage is in screen coordinates until the window moves. Retain
+		// one bounding box in texture coordinates between uploads.
+		BPoint origin = fBuffer.Frame().LeftTop();
+		BRect frame = region.Frame().OffsetByCopy(-origin);
+		if (frame.IsValid())
+			fWritten = fWritten.IsValid() ? fWritten | frame : frame;
+		if (fImported.CountRects() > 0) {
+			BRegion local(region);
+			local.OffsetBy(-origin.x, -origin.y);
+			fImported.Exclude(&local);
+		}
+		atomic_add(&fRevision, 1);
+	}
 	fCompositor->Composite(region);
 }

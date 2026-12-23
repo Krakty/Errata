@@ -35,7 +35,8 @@ WindowShape::WindowShape()
 	:
 	fHasShadow(false),
 	fIsGlow(false),
-	fGlowColor(make_color(0, 0, 0))
+	fGlowColor(make_color(0, 0, 0)),
+	fShadowRevision(0)
 {
 }
 
@@ -48,6 +49,27 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 	if (shape == fShape && hasShadow == fHasShadow && isGlow == fIsGlow
 		&& glowColor == fGlowColor && fullRegion == fFullRegion) {
 		return false;
+	}
+
+	// Translation leaves the shadow profile unchanged. Each drawing band
+	// owns separate rows of the mask while the window lock pins the shape.
+	bool translated = hasShadow && fHasShadow && !shape.empty()
+		&& shape.size() == fShape.size() && isGlow == fIsGlow
+		&& glowColor == fGlowColor;
+	if (translated) {
+		BPoint delta = shape[0].rect.LeftTop() - fShape[0].rect.LeftTop();
+		for (size_t i = 0; i < shape.size(); i++) {
+			Decorator::ShapeRect old = fShape[i];
+			old.rect.OffsetBy(delta);
+			if (!(old == shape[i])) {
+				translated = false;
+				break;
+			}
+		}
+	}
+	if (!translated) {
+		fShadowRevision++;
+		fMask.clear();
 	}
 
 	fShape = shape;
@@ -122,6 +144,10 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 		}
 		fShadowFrame.InsetBy(-kShadowMargin, -kShadowMargin);
 		fBounds = fBounds | fShadowFrame;
+		int64 size = (int64)(fShadowFrame.IntegerWidth() + 1)
+			* (fShadowFrame.IntegerHeight() + 1);
+		if (!translated && size > 0 && size <= 1024 * 1024)
+			fMask.resize(size, 0);
 	}
 
 	return true;
@@ -131,8 +157,15 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 bool
 WindowShape::Contains(const BPoint& where) const
 {
+	return CoverageAt(where) >= 128;
+}
+
+
+uint8
+WindowShape::CoverageAt(const BPoint& where) const
+{
 	if (!fEdgeRegion.Contains(where))
-		return true;
+		return 255;
 
 	for (size_t i = 0; i < fCorners.size(); i++) {
 		const Corner& corner = fCorners[i];
@@ -141,7 +174,7 @@ WindowShape::Contains(const BPoint& where) const
 
 		const uint8* coverage = CoverageFor(corner.radius);
 		if (coverage == NULL)
-			return true;
+			return 255;
 
 		int32 column = (int32)(where.x - corner.frame.left);
 		int32 row = (int32)(where.y - corner.frame.top);
@@ -150,9 +183,9 @@ WindowShape::Contains(const BPoint& where) const
 		if (corner.kind == LEFT_BOTTOM || corner.kind == RIGHT_BOTTOM)
 			row = corner.radius - 1 - row;
 
-		return coverage[row * corner.radius + column] >= 128;
+		return coverage[row * corner.radius + column];
 	}
-	return true;
+	return 255;
 }
 
 

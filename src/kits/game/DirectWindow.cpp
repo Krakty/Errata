@@ -300,7 +300,13 @@ BDirectWindow::WindowActivated(bool state)
 void
 BDirectWindow::Show()
 {
-	inherited::Show();
+	// Finish the initial DirectConnected callback before a drawing
+	// thread started by the caller can skip the first rows of its frame.
+	if (Lock()) {
+		inherited::Show();
+		Sync();
+		Unlock();
+	}
 }
 
 
@@ -435,6 +441,29 @@ bool
 BDirectWindow::IsFullScreen() const
 {
 	return fIsFullScreen;
+}
+
+
+/*!	Publishes a complete frame on a composited or explicit-update desktop.
+	Call once before Show() to opt in before drawing, then after each whole
+	frame. The server snapshots the clipped pixels before replying. Never
+	hold a lock needed by DirectConnected() while waiting.
+
+	Until the first call the server can only use the legacy STOP/START
+	handshake. Legacy writers must hold their DirectConnected() lock for
+	the whole frame. Releasing it between bands permits a partial snapshot.
+*/
+status_t
+BDirectWindow::FrameComplete()
+{
+	status_t status = B_ERROR;
+	if (Lock()) {
+		fLink->StartMessage(AS_DIRECT_WINDOW_FRAME_COMPLETE);
+		if (fLink->FlushWithReply(status) != B_OK)
+			status = B_ERROR;
+		Unlock();
+	}
+	return status;
 }
 
 

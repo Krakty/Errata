@@ -46,6 +46,9 @@ public:
 			const std::vector<Corner>&
 								Corners() const { return fCorners; }
 
+			uint32				ShadowRevision() const { return fShadowRevision; }
+			uint8*				ShadowMask() const
+									{ return fMask.empty() ? NULL : &fMask[0]; }
 			bool				HasShadow() const { return fHasShadow; }
 			bool				IsGlow() const { return fIsGlow; }
 			rgb_color			GlowColor() const { return fGlowColor; }
@@ -59,6 +62,7 @@ public:
 			// Whether a point of the window counts as part of it. Less than
 			// half of a pixel that is cut off doesn't.
 			bool				Contains(const BPoint& where) const;
+			uint8				CoverageAt(const BPoint& where) const;
 
 	// The share of each pixel of a corner that belongs to the window, 0 - 255.
 	// The radius * radius pixels are for the left top corner.
@@ -85,6 +89,8 @@ private:
 			std::vector<Corner>	fCorners;
 			std::vector<BRect>	fShadowRects;
 			BRect				fShadowFrame;
+			uint32				fShadowRevision;
+	mutable	std::vector<uint8>	fMask;
 			BRect				fBounds;
 };
 

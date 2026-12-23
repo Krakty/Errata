@@ -45,6 +45,8 @@ class ServerPicture;
 class DirectWindowInfo;
 struct window_info;
 
+struct SurfaceCommit;
+
 class ServerWindow : public MessageLooper {
 public:
 								ServerWindow(const char *title, ServerApp *app,
@@ -105,6 +107,10 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			bool				NeedsDirectSampling() const
+									{ return fIsDirectlyAccessing
+										&& !fDirectFramesComplete; }
+			void				PresentDirectFrame();
 
 			void				ResyncDrawState();
 
@@ -122,6 +128,7 @@ private:
 			// message handling methods.
 			void				_DispatchMessage(int32 code,
 									BPrivate::LinkReceiver &link);
+			status_t			_CommitSurface(const SurfaceCommit& commit);
 			void				_DispatchViewMessage(int32 code,
 									BPrivate::LinkReceiver &link);
 			void				_DispatchViewDrawingMessage(int32 code,
@@ -133,6 +140,10 @@ private:
 	virtual void				_GetLooperName(char* name, size_t size);
 
 			void				_ResizeToFullScreen();
+			void				_SetDirectlyAccessesScreen(bool accesses);
+			void				_SetDirectPresented(bool presented);
+			status_t			_CompleteDirectFrame();
+			status_t			_PresentDirectFrame(bool completed);
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 
@@ -174,6 +185,15 @@ private:
 			ObjectDeleter<DirectWindowInfo>
 								fDirectWindowInfo;
 			bool				fIsDirectlyAccessing;
+			bool				fDirectlyAccessesScreen;
+				// the direct access goes to the frame buffer itself
+			bool				fDirectPresented;
+				// the desktop presents this window without a compositor
+			bool				fDirectFramesComplete;
+				// the client signals when it has drawn a frame
+			bigtime_t			fDirectSampleAfter;
+			BRegion				fDirectRegion;
+				// set with the windows write locked, read under the read lock
 			bool				fWritesFrontBuffer;
 				// draws to the front buffer itself
 };

@@ -80,6 +80,13 @@ enum {
 	B_SCREEN_TO_SCREEN_SCALED_FILTERED_BLIT,	/* optional.
 		NOTE: source and dest may NOT overlap */
 
+	/* display updates, for a display that shows a copy of the frame buffer
+	   (a virtual GPU) rather than the frame buffer itself */
+	B_UPDATE_DISPLAY = 0x500,			/* optional */
+	B_SET_DISPLAY_UPDATES,				/* optional, with B_UPDATE_DISPLAY */
+	B_DRAW_ON_DISPLAY_PAGE,				/* optional, with B_UPDATE_DISPLAY */
+	B_GET_DISPLAY_CHANGE,				/* optional, pending host layout */
+
 	/* 3D acceleration */
 
 	/* RenkuOS extensions, kept apart from Haiku's sequential groups */
@@ -324,6 +331,41 @@ typedef bool (*update_connected_displays)(bool* internalPanelOn);
 	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
+
+/* What a display that shows a copy of the frame buffer does with it. Until
+   it is told otherwise, the driver copies the frame buffer to the display
+   on its own, every so often. With explicit updates it copies only what
+   update_display() is given, so that the display never shows a frame that
+   is only partly drawn. */
+enum {
+	B_DISPLAY_UPDATES_AUTOMATIC	= 0,
+	B_DISPLAY_UPDATES_EXPLICIT	= 1
+};
+
+/* The \a count rectangles of frame buffer page \a page are drawn, and that
+   page is to be shown. Page n starts n * timing.v_display rows into the
+   frame buffer; a mode with a virtual_height of twice that, or more, has
+   room for two pages to flip between. The rectangles are relative to the
+   page, inclusive like a clipping_rect. Returns once the update is queued; the driver releases the retrace
+   semaphore once the display shows it, when the page shown before may be
+   drawn into again. */
+typedef struct {
+	int32	left;
+	int32	top;
+	int32	right;
+	int32	bottom;
+} display_update_rect;
+
+typedef status_t (*update_display)(uint32 page,
+	const display_update_rect* rects, uint32 count);
+typedef status_t (*set_display_updates)(uint32 mode);
+
+/* The client is about to draw on page \a page where the display may be
+   copying from it, as the page it shows (\a drawing true), or is done with
+   that (\a drawing false). The driver doesn't copy from a page while it is
+   drawn on, and the call waits while the driver copies from it: the display
+   gets the updates whole, never one being drawn. */
+typedef status_t (*draw_on_display_page)(uint32 page, bool drawing);
 
 typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
 	uint32 count);

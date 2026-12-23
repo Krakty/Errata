@@ -27,6 +27,7 @@ DirectWindowInfo::DirectWindowInfo()
 	fSem(-1),
 	fAcknowledgeSem(-1),
 	fBufferArea(-1),
+	fSyncStatus(B_OK),
 	fOriginalFeel(B_NORMAL_WINDOW_FEEL),
 	fFullScreen(false)
 {
@@ -182,6 +183,17 @@ DirectWindowInfo::SetState(direct_buffer_state bufferState,
 }
 
 
+/*! The compositor holds the window list locked across both calls. The
+	buffer, frame and clipping stay the same while it samples the pixels.
+*/
+status_t
+DirectWindowInfo::SetDrawingEnabled(bool enabled)
+{
+	fBufferInfo->buffer_state = enabled ? B_DIRECT_START : B_DIRECT_STOP;
+	return _SynchronizeWithClient();
+}
+
+
 void
 DirectWindowInfo::EnableFullScreen(const BRect& frame, window_feel feel)
 {
@@ -201,17 +213,22 @@ DirectWindowInfo::DisableFullScreen()
 status_t
 DirectWindowInfo::_SynchronizeWithClient()
 {
+	// A late acknowledgement after a timeout must never authorize a
+	// subsequent read of a buffer that the client may still be writing.
+	if (fSyncStatus != B_OK)
+		return fSyncStatus;
+
 	// Releasing this semaphore causes the client to call
 	// BDirectWindow::DirectConnected()
-	status_t status = release_sem(fSem);
-	if (status != B_OK)
-		return status;
+	fSyncStatus = release_sem(fSem);
+	if (fSyncStatus != B_OK)
+		return fSyncStatus;
 
 	// Wait with a timeout of half a second until the client exits
 	// from its DirectConnected() implementation
 	do {
-		status = acquire_sem_etc(fAcknowledgeSem, 1, B_TIMEOUT, 500000);
-	} while (status == B_INTERRUPTED);
+		fSyncStatus = acquire_sem_etc(fAcknowledgeSem, 1, B_TIMEOUT, 500000);
+	} while (fSyncStatus == B_INTERRUPTED);
 
-	return status;
+	return fSyncStatus;
 }

@@ -99,6 +99,15 @@ local app_server_src =
 	$(font_src)
 	;
 
+if $(TARGET_PACKAGING_ARCH) = x86_64 && [ FIsBuildFeatureEnabled mesa ] {
+	SubDirC++Flags -DHAVE_GPU_COMPOSITOR ;
+	local mesaHeaders = [ BuildFeatureAttribute mesa : headers : path ] ;
+	UseHeaders [ FDirName $(mesaHeaders) .. .. ] : true ;
+	Includes [ FGristFiles GPUCompositor.cpp ] :
+		[ BuildFeatureAttribute mesa : headers ] ;
+	app_server_src += GPUCompositor.cpp ;
+}
+
 UseBuildFeatureHeaders freetype ;
 if [ FIsBuildFeatureEnabled fontconfig ] {
 	SubDirC++Flags -DFONTCONFIG_ENABLED ;

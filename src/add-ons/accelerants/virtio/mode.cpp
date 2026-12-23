@@ -5,6 +5,7 @@
  */
 
 
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,10 +152,34 @@ virtio_gpu_get_mode_list(display_mode* modeList)
 
 
 status_t
+virtio_gpu_get_display_change(display_mode* mode)
+{
+	if (ioctl(gInfo->device, VIRTIO_GPU_GET_LAYOUT, mode, sizeof(*mode)) != 0)
+		return errno;
+
+	status_t status = compute_display_timing(mode->virtual_width,
+		mode->virtual_height, 60, false, &mode->timing);
+	if (status != B_OK)
+		return status;
+	fill_display_mode(mode->virtual_width, mode->virtual_height, mode);
+	mode->space = B_RGB32;
+	return B_OK;
+}
+
+
+status_t
 virtio_gpu_get_preferred_mode(display_mode* _mode)
 {
 	TRACE(("virtio_gpu_get_preferred_mode()\n"));
 	*_mode = gInfo->shared_info->current_mode;
+
+	// A second page belongs to the current framebuffer allocation. A new
+	// workspace must request just the visible mode, or it doubles the
+	// desktop height and scales absolute input to the wrong coordinates.
+	if (_mode->timing.v_display != 0
+		&& _mode->virtual_height == 2 * _mode->timing.v_display + 1) {
+		_mode->virtual_height = _mode->timing.v_display;
+	}
 
 	return B_OK;
 }
