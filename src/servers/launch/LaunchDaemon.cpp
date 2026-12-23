@@ -212,6 +212,13 @@ private:
 			void				_RestartJob(Job* job, bigtime_t delay);
 			void				_RelaunchKilledJobs(Target* target);
 			bool				_IsAnsweredToUs(BMessage* message);
+			bool				_GetSender(BMessage* message, team_id& _team,
+									uid_t& _user);
+			bool				_MayControl(BMessage* message, uid_t owner);
+			bool				_IsFromRegistrar(BMessage* message);
+			bool				_MayChangeEvent(BMessage* message,
+									uid_t user);
+			void				_Refuse(BMessage* message);
 			void				_NoteRefused(BMessage* message,
 									const char* why);
 			void				_HandleInternalMessages();
@@ -1126,6 +1133,117 @@ LaunchDaemon::_IsAnsweredToUs(BMessage* message)
 }
 
 
+/*!	Tells who sent \a message, as the kernel has recorded it when the
+	message was read from the port (see BMessage::Private::GetPortSender();
+	what the message itself says about its origin, like its "user" field,
+	is written by the sender).
+	\return \c true if the daemon has sent the message to itself: one of
+		its threads through the port, or put into the queue directly, which
+		only the daemon's own team can do.
+*/
+bool
+LaunchDaemon::_GetSender(BMessage* message, team_id& _team, uid_t& _user)
+{
+	if (!BMessage::Private(message).GetPortSender(_team, _user)) {
+		_team = Team();
+		_user = geteuid();
+		return true;
+	}
+
+	return _team == Team();
+}
+
+
+/*!	Whether the sender of \a message may start, stop, enable or disable
+	what belongs to \a owner (the user of this daemon for its own jobs and
+	targets, the user of a session for what is passed on to the session's
+	launch_daemon): root, and that user. The system launch_daemon passes
+	requests on as root, which a session's launch_daemon therefore accepts.
+*/
+bool
+LaunchDaemon::_MayControl(BMessage* message, uid_t owner)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user))
+		return true;
+
+	return user == 0 || user == owner;
+}
+
+
+/*!	Whether \a message is from the registrar, which reports the teams that
+	have ended and the applications that were launched, or from the daemon
+	itself (see _CheckTeams() and _WatchRegistrar()).
+
+	The system launch_daemon has launched the registrar and knows its
+	team. A session's launch_daemon does not, and must not wait for an
+	answer to that question here: it takes the word of root.
+*/
+bool
+LaunchDaemon::_IsFromRegistrar(BMessage* message)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user))
+		return true;
+
+	if (fUserMode)
+		return user == 0;
+
+	Job* registrar = FindJob("x-vnd.haiku-registrar");
+	return registrar != NULL && registrar->Team() >= 0
+		&& registrar->Team() == team;
+}
+
+
+/*!	Whether the sender of \a message may register, remove, notify or reset
+	the event the message names, for the session of \a user (0: for the
+	system and every session).
+
+	Like _MayControl(). On top of that, in the system launch_daemon the
+	events of a job that runs are that job's: if the owner the message
+	names is one of the daemon's running jobs, the sender has to be its
+	team.
+*/
+bool
+LaunchDaemon::_MayChangeEvent(BMessage* message, uid_t user)
+{
+	team_id team;
+	uid_t senderUser;
+	if (_GetSender(message, team, senderUser))
+		return true;
+
+	if (user != 0 && !fUserMode) {
+		// only passed on, to the session of that user
+		return senderUser == 0 || senderUser == user;
+	}
+
+	if (senderUser != 0 && (!fUserMode || senderUser != geteuid()))
+		return false;
+
+	if (!fUserMode) {
+		Job* owner = FindJob(get_leaf(message->GetString("owner")));
+		if (owner != NULL && owner->Team() >= 0 && owner->Team() != team)
+			return false;
+	}
+
+	return true;
+}
+
+
+/*!	Answers a request that the sender may not make.
+*/
+void
+LaunchDaemon::_Refuse(BMessage* message)
+{
+	_NoteRefused(message, "a request its sender may not make");
+
+	BMessage reply((uint32)B_PERMISSION_DENIED);
+	message->SendReply(&reply);
+}
+
+
 /*!	Notes a message that is not handled because of who sent it.
 */
 void
@@ -1173,6 +1291,15 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			team_id team = (team_id)message->GetInt32("team", -1);
 			if (opcode != B_TEAM_DELETED || team < 0)
 				break;
+
+			// The end of a team is reported by the registrar, through
+			// which the kernel tells it, and by ourselves. What the old
+			// registrar could not report anymore, _CheckTeams() finds.
+			if (!_IsFromRegistrar(message)) {
+				_NoteRefused(message, "the end of a team reported by "
+					"somebody else");
+				break;
+			}
 
 			MutexLocker locker(fTeamsLock);
 
@@ -1276,6 +1403,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 		}
 		case B_SOME_APP_LAUNCHED:
 		{
+			// (the registrar tells those who watch the roster)
+			if (!_IsFromRegistrar(message)) {
+				_NoteRefused(message, "an application reported by somebody "
+					"else");
+				break;
+			}
+
 			team_id team = (team_id)message->GetInt32("be:team", -1);
 			Job* job = NULL;
 			bool tracked = false;
@@ -1799,6 +1933,12 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	const char* baseName = message->GetString("base target");
 
 	Target* target = FindTarget(name);
+	if ((target != NULL || FindTarget(baseName) != NULL)
+		&& !_MayControl(message, geteuid())) {
+		// one of our targets, or one to be made from ours
+		_Refuse(message);
+		return;
+	}
 	if (target == NULL && baseName != NULL) {
 		Target* baseTarget = FindTarget(baseName);
 		if (baseTarget != NULL) {
@@ -1822,7 +1962,12 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	if (target == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
 			if (session->Daemon().SendMessage(message) == B_OK)
 				return;
 		}
@@ -1857,13 +2002,23 @@ LaunchDaemon::_HandleStopLaunchTarget(BMessage* message)
 	if (target == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
 			if (session->Daemon().SendMessage(message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -1893,12 +2048,39 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
 			if (session->Daemon().SendMessage(message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
+		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		// Anybody else may ask for a service that is enabled to run: the
+		// daemon keeps such a service running anyway, and programs rely
+		// on being able to ask (launch_media_server() of the Media Kit
+		// does, for whoever uses it). Such a request does not enable
+		// anything, does not launch a job that is no service, does not
+		// override the event the service waits for, and does not end a
+		// restart backoff.
+		if (!job->IsService() || !job->IsEnabled()
+			|| job->InitCheck() == B_NO_INIT) {
+			_Refuse(message);
+			return;
+		}
+
+		if (!job->RestartBackoff().IsBackingOff())
+			_LaunchJob(job, TRIGGER_DEMAND);
+
+		BMessage reply((uint32)B_OK);
 		message->SendReply(&reply);
 		return;
 	}
@@ -1944,13 +2126,23 @@ LaunchDaemon::_HandleEnableLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
 			if (session->Daemon().SendMessage(message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -1975,13 +2167,23 @@ LaunchDaemon::_HandleStopLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
 			if (session->Daemon().SendMessage(message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -2005,9 +2207,13 @@ LaunchDaemon::_HandleLaunchSession(BMessage* message)
 	const char* login = message->GetString("login");
 	if (login == NULL)
 		status = B_BAD_VALUE;
-	if (status == B_OK && user != 0) {
-		// Only the root user can start sessions
-		// TODO: we'd actually need to know the uid of the sender
+	team_id senderTeam;
+	uid_t sender;
+	if (status == B_OK && (user != 0
+			|| (!_GetSender(message, senderTeam, sender) && sender != 0))) {
+		// Only the root user can start sessions: whoever sent this, not
+		// whoever it says it is for
+		_NoteRefused(message, "a request its sender may not make");
 		status = B_PERMISSION_DENIED;
 	}
 	if (status == B_OK)
@@ -2031,11 +2237,31 @@ LaunchDaemon::_HandleRegisterSessionDaemon(BMessage* message)
 	if (message->FindMessenger("daemon", &target) != B_OK)
 		status = B_BAD_VALUE;
 
+	// The launch_daemon of a session is a program of the session's user
+	// that registers itself: requests for that user are passed on to it,
+	// and its answers to the clients. Nobody registers one for somebody
+	// else, or names another team than its own, least of all this one.
+	team_id senderTeam;
+	uid_t sender;
+	if (status == B_OK && (_GetSender(message, senderTeam, sender)
+			|| sender != user || target.Team() != senderTeam)) {
+		_NoteRefused(message, "a request its sender may not make");
+		status = B_PERMISSION_DENIED;
+	}
+
 	if (status == B_OK) {
 		Session* session = new (std::nothrow) Session(user, target);
-		if (session != NULL)
-			fSessions.insert(std::make_pair(user, session));
-		else
+		if (session != NULL) {
+			// (the launch_daemon of a session that has ended is replaced)
+			SessionMap::iterator found = fSessions.find(user);
+			if (found != fSessions.end()
+				&& !found->second->Daemon().IsValid()) {
+				delete found->second;
+				fSessions.erase(found);
+			}
+			if (!fSessions.insert(std::make_pair(user, session)).second)
+				delete session;
+		} else
 			status = B_NO_MEMORY;
 
 		// Send registration messages for all already-known events.
@@ -2071,6 +2297,11 @@ LaunchDaemon::_HandleRegisterLaunchEvent(BMessage* message)
 	uid_t user = _GetUserID(message);
 	if (user < 0)
 		return;
+
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
 
 	if (user == 0 || fUserMode) {
 		status_t status = B_OK;
@@ -2118,6 +2349,11 @@ LaunchDaemon::_HandleUnregisterLaunchEvent(BMessage* message)
 	if (user < 0)
 		return;
 
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
+
 	if (user == 0 || fUserMode) {
 		status_t status = B_OK;
 
@@ -2155,6 +2391,11 @@ LaunchDaemon::_HandleNotifyLaunchEvent(BMessage* message)
 	if (user < 0)
 		return;
 
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
+
 	if (user == 0 || fUserMode) {
 		// Trigger events
 		const char* name = message->GetString("name");
@@ -2178,6 +2419,11 @@ LaunchDaemon::_HandleResetStickyLaunchEvent(BMessage* message)
 	uid_t user = _GetUserID(message);
 	if (user < 0)
 		return;
+
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
 
 	if (user == 0 || fUserMode) {
 		// Reset sticky events

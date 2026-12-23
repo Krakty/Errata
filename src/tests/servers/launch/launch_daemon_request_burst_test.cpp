@@ -15,8 +15,9 @@
 	- the list of jobs, with the user launch_daemon running;
 	- the same with the user launch_daemon stopped;
 	- the note that an application was launched, with the registrar
-	  stopped (the registrar sends that note; the team named in it is this
-	  one, which is no application, so that nothing is learned from it).
+	  stopped (the registrar sends that note, and the launch_daemon takes
+	  it from the registrar only: sent by this program it is refused, and
+	  must not cost a thread either).
 
 	Run it in a desktop session of a test system: it stops the user
 	launch_daemon and the registrar for a few seconds each.
@@ -217,7 +218,8 @@ main()
 		2000000);
 	kill(userDaemon, SIGCONT);
 
-	// 3. launched applications, which the registrar is asked about
+	// 3. launched applications, which the registrar would be asked about
+	// if it had reported them
 	BMessage launched(B_SOME_APP_LAUNCHED);
 	launched.AddInt32("be:team", getpid());
 	launched.AddString("be:signature", "application/x-vnd.haiku-registrar");

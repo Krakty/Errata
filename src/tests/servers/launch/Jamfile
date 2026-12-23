@@ -64,6 +64,11 @@ SimpleTest launch_daemon_internal_message_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest launch_daemon_sender_test :
+	launch_daemon_sender_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SimpleTest launch_daemon_request_burst_test :
 	launch_daemon_request_burst_test.cpp
 	: be [ TargetLibsupc++ ]
