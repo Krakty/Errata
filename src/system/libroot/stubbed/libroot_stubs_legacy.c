@@ -1149,6 +1149,7 @@ void _kern_read_index_stat() {}
 void _kern_read_kernel_image_symbols() {}
 void _kern_read_link() {}
 void _kern_read_port_etc() {}
+void _kern_read_port_info_etc() {}
 void _kern_read_stat() {}
 void _kern_readv() {}
 void _kern_realtime_sem_close() {}

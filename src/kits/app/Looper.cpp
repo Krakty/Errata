@@ -33,6 +33,7 @@
 #include <DirectMessageTarget.h>
 #include <LooperList.h>
 #include <MessagePrivate.h>
+#include <syscalls.h>
 #include <TokenSpace.h>
 
 
@@ -1104,8 +1105,8 @@ BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 
 
 /*!	Reads the next message from the port.
-	\param _senderTeam Set to the team that wrote the message, as the kernel
-		reports it, or to -1 if that is not known for certain.
+	\param _senderTeam Set to the team that wrote the message that was read,
+		as the kernel reports it, or to -1 if that is not known.
 	\param _sender Set to the effective user of that team, or to -1.
 */
 void*
@@ -1119,20 +1120,16 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	uint8* buffer = NULL;
 	ssize_t bufferSize;
 
-	// (port_buffer_size_etc() is this without the sender)
-	port_message_info info;
 	do {
-		bufferSize = get_port_message_info_etc(fMsgPort, &info,
-			B_RELATIVE_TIMEOUT, timeout);
+		bufferSize = port_buffer_size_etc(fMsgPort, B_RELATIVE_TIMEOUT, timeout);
 	} while (bufferSize == B_INTERRUPTED);
-	if (bufferSize == B_OK)
-		bufferSize = info.size;
 
 	if (bufferSize < B_OK) {
 		PRINT(("BLooper::ReadRawFromPort(): failed: %ld\n", bufferSize));
 		return NULL;
 	}
 
+	const size_t allocated = bufferSize;
 	if (bufferSize > 0)
 		buffer = (uint8*)malloc(bufferSize);
 
@@ -1140,25 +1137,41 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	// that someone else has read our message and our bufferSize
 	// is now probably wrong
 	PRINT(("read_port()...\n"));
-	bufferSize = read_port_etc(fMsgPort, msgCode, buffer, bufferSize,
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	// Any team can read from a port: the message that was first when its
+	// size was asked for may be gone, and this reads the next one then.
+	// The sender has to be that of the message that is read, so the read
+	// itself reports it.
+	port_message_info info;
+	do {
+		bufferSize = _kern_read_port_info_etc(fMsgPort, msgCode, buffer,
+			allocated, B_RELATIVE_TIMEOUT, 0, &info, sizeof(info));
+	} while (bufferSize == B_INTERRUPTED);
+#else
+	bufferSize = read_port_etc(fMsgPort, msgCode, buffer, allocated,
 		B_RELATIVE_TIMEOUT, 0);
+#endif
 
 	if (bufferSize < B_OK) {
 		free(buffer);
 		return NULL;
 	}
 
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	if (info.size > allocated) {
+		// Another message than the one the buffer was made for, and a
+		// larger one: the read has cut it off, and what is left of it
+		// is not a message.
+		free(buffer);
+		return NULL;
+	}
+
+	*_senderTeam = info.sender_team;
+	*_sender = info.sender;
+#endif
+
 	PRINT(("BLooper::ReadRawFromPort() read: %.4s, %p (%d bytes)\n",
 		(char*)msgCode, buffer, bufferSize));
-
-	// The sender was that of the first message in the port. Any team can
-	// read from a port: had one taken that message since, we have read the
-	// next one, which then is from somebody we don't know. Its size tells
-	// that, unless it is the same.
-	if ((size_t)bufferSize == info.size) {
-		*_senderTeam = info.sender_team;
-		*_sender = info.sender;
-	}
 
 	*_bufferSize = bufferSize;
 	return buffer;

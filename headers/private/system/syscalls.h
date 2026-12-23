@@ -485,6 +485,10 @@ extern int32		_kern_port_count(port_id port);
 extern ssize_t		_kern_read_port_etc(port_id port, int32 *msgCode,
 						void *msgBuffer, size_t bufferSize, uint32 flags,
 						bigtime_t timeout);
+extern ssize_t		_kern_read_port_info_etc(port_id port, int32 *msgCode,
+						void *msgBuffer, size_t bufferSize, uint32 flags,
+						bigtime_t timeout, port_message_info *info,
+						size_t infoSize);
 extern status_t		_kern_set_port_owner(port_id port, team_id team);
 extern status_t		_kern_write_port_etc(port_id port, int32 msgCode,
 						const void *msgBuffer, size_t bufferSize, uint32 flags,

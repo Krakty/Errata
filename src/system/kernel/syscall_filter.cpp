@@ -353,6 +353,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_port_count", PORT, kCheckNone },
 	{ "_kern_set_port_owner", PORT, kCheckNone },
 	{ "_kern_read_port_etc", PORT, kCheckNone },
+	{ "_kern_read_port_info_etc", PORT, kCheckNone },
 	{ "_kern_write_port_etc", PORT, kCheckNone },
 	{ "_kern_writev_port_etc", PORT, kCheckNone },
 	{ "_kern_get_port_message_info_etc", PORT, kCheckNone },

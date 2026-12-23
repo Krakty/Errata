@@ -139,6 +139,9 @@ SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
 SimpleTest LooperExitTest : LooperExitTest.cpp : be ;
 
+SimpleTest LooperPortSenderTest : LooperPortSenderTest.cpp
+	: be [ TargetLibsupc++ ] ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp

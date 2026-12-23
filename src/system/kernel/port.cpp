@@ -1435,9 +1435,15 @@ read_port(port_id port, int32* msgCode, void* buffer, size_t bufferSize)
 }
 
 
-ssize_t
-read_port_etc(port_id id, int32* _code, void* buffer, size_t bufferSize,
-	uint32 flags, bigtime_t timeout)
+/*!	Reads the first message of the port, like read_port_etc().
+	\param _info If not \c NULL, set to the size and the sender of the
+		message that was read (or peeked at): of that very message. What
+		get_port_message_info_etc() reports beforehand is the message that
+		is first at that time, which another reader of the port may take.
+*/
+static ssize_t
+read_port_message(port_id id, int32* _code, void* buffer, size_t bufferSize,
+	uint32 flags, bigtime_t timeout, port_message_info* _info)
 {
 	if (!sPortsActive || id < 0)
 		return B_BAD_PORT_ID;
@@ -1504,6 +1510,13 @@ read_port_etc(port_id id, int32* _code, void* buffer, size_t bufferSize,
 		return B_ERROR;
 	}
 
+	if (_info != NULL) {
+		_info->size = message->size;
+		_info->sender = message->sender;
+		_info->sender_group = message->sender_group;
+		_info->sender_team = message->sender_team;
+	}
+
 	if (peekOnly) {
 		size_t size = copy_port_message(message, _code, buffer, bufferSize,
 			userCopy);
@@ -1533,6 +1546,15 @@ read_port_etc(port_id id, int32* _code, void* buffer, size_t bufferSize,
 
 	put_port_message(message);
 	return size;
+}
+
+
+ssize_t
+read_port_etc(port_id id, int32* _code, void* buffer, size_t bufferSize,
+	uint32 flags, bigtime_t timeout)
+{
+	return read_port_message(id, _code, buffer, bufferSize, flags, timeout,
+		NULL);
 }
 
 
@@ -1895,6 +1917,46 @@ _user_read_port_etc(port_id port, int32 *userCode, void *userBuffer,
 	if (bytesRead >= 0 && userCode != NULL
 		&& user_memcpy(userCode, &messageCode, sizeof(int32)) < B_OK)
 		return B_BAD_ADDRESS;
+
+	return syscall_restart_handle_timeout_post(bytesRead, timeout);
+}
+
+
+/*!	read_port_etc() that also reports who wrote the message it has read:
+	a reader that asks with get_port_message_info_etc() first learns the
+	sender of the message that is first then, and any other team may read
+	that one from the port in between.
+*/
+ssize_t
+_user_read_port_info_etc(port_id port, int32 *userCode, void *userBuffer,
+	size_t bufferSize, uint32 flags, bigtime_t timeout,
+	port_message_info *userInfo, size_t infoSize)
+{
+	int32 messageCode;
+	ssize_t	bytesRead;
+
+	if (userInfo == NULL || infoSize != sizeof(port_message_info))
+		return B_BAD_VALUE;
+
+	syscall_restart_handle_timeout_pre(flags, timeout);
+
+	if (userBuffer == NULL && bufferSize != 0)
+		return B_BAD_VALUE;
+	if ((userCode != NULL && !IS_USER_ADDRESS(userCode))
+		|| (userBuffer != NULL && !IS_USER_ADDRESS(userBuffer))
+		|| !IS_USER_ADDRESS(userInfo))
+		return B_BAD_ADDRESS;
+
+	port_message_info info;
+	bytesRead = read_port_message(port, &messageCode, userBuffer, bufferSize,
+		flags | PORT_FLAG_USE_USER_MEMCPY | B_CAN_INTERRUPT, timeout, &info);
+
+	// (the message is gone from the port by now, also if this fails)
+	if (bytesRead >= 0 && ((userCode != NULL
+				&& user_memcpy(userCode, &messageCode, sizeof(int32)) < B_OK)
+			|| user_memcpy(userInfo, &info, sizeof(info)) < B_OK)) {
+		return B_BAD_ADDRESS;
+	}
 
 	return syscall_restart_handle_timeout_post(bytesRead, timeout);
 }
