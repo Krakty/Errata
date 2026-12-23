@@ -135,7 +135,21 @@ private:
 			unsigned	fCapacity;
 
 			utility::vector<unsigned>	fFreeDSOs;
+
+			// The blocks in the static TLS, in the order they were
+			// assigned. The space of an unloaded image can be used again
+			// once all blocks assigned after it are free, too.
+			struct StaticBlock {
+				size_t	base;	// fStaticSize before the block was assigned
+				size_t	offset;	// the block's StaticOffset()
+				bool	free;
+			};
+			utility::vector<StaticBlock>	fStaticBlocks;
+
 			size_t		fStaticSize;
+			size_t		fStaticLowWater;
+								// lowest fStaticSize since what the kernel
+								// has was installed
 			size_t		fInstalledStaticSize;
 			size_t		fStaticReserve;
 								// 0 until InstallStaticBlocks()
