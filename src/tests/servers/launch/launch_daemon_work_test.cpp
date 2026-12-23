@@ -9,7 +9,7 @@
 	after its launch is launched again with growing delays.
 
 	The test runs a launch_daemon of its own (test_launch_daemon, which
-	reads /boot/home/test_launch) and checks two things with it:
+	reads /boot/home/test_launch) and checks three things with it:
 
 	updates	40 applications with the names of 40 of its jobs register
 			while the daemon is stopped; then the registrar is stopped and
@@ -21,6 +21,11 @@
 			registrar is stopped. No application may get a signal; once
 			the registrar runs again each of the 20 must have been asked
 			to quit (B_QUIT_REQUESTED).
+	crash	a job of a target kills itself at once whenever it is launched;
+			the event of the target is notified twice, after which such a
+			job is launched again. In the 12 seconds after that it must
+			have been launched again at least twice and at most 4 times
+			(after 1, 2, 4 seconds), not as fast as it can end.
 
 	Stops the registrar for a few seconds, twice: run it in a test system
 	only. A child continues it after 90 seconds whatever happens.
@@ -29,6 +34,7 @@
 		With the library, the daemon runs with the guarded heap.
 	Used by the test itself:
 		launch_daemon_work_test --app <signature> <directory>
+		launch_daemon_work_test --crash <file>
 */
 
 
@@ -142,6 +148,19 @@ app_main(const char* signature, const char* directory)
 }
 
 
+static int
+crash_main(const char* file)
+{
+	FILE* out = fopen(file, "a");
+	if (out != NULL) {
+		fprintf(out, "%" B_PRId64 "\n", system_time());
+		fclose(out);
+	}
+	kill(getpid(), SIGKILL);
+	return 1;
+}
+
+
 // #pragma mark - helpers
 
 
@@ -246,7 +265,11 @@ write_launch_file(const char* self)
 		fprintf(file, "\tjob %s {\n\t\tlaunch %s --app application/%s %s\n"
 			"\t}\n", name, self, name, kWorkDirectory);
 	}
-	fprintf(file, "}\n");
+	fprintf(file, "}\n\n");
+
+	fprintf(file, "target work_test_crash {\n\ton work_test_event\n"
+		"\tjob x-vnd.test-work-crash {\n\t\tlaunch %s --crash %s/launches\n"
+		"\t}\n}\n", self, kWorkDirectory);
 
 	fclose(file);
 	return true;
@@ -462,6 +485,96 @@ test_stop(team_id registrar)
 }
 
 
+// #pragma mark - crash
+
+
+static int32
+read_launches(bigtime_t* times, int32 max)
+{
+	char path[B_PATH_NAME_LENGTH];
+	snprintf(path, sizeof(path), "%s/launches", kWorkDirectory);
+	FILE* file = fopen(path, "r");
+	if (file == NULL)
+		return 0;
+
+	int32 count = 0;
+	char line[64];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		if (count < max)
+			times[count] = strtoll(line, NULL, 10);
+		count++;
+	}
+	fclose(file);
+	return count;
+}
+
+
+static void
+test_crash()
+{
+	BMessage event(B_REGISTER_LAUNCH_EVENT);
+	event.AddString("name", "work_test_event");
+	event.AddString("owner", "x-vnd.test-work-owner");
+	event.AddMessenger("source", BMessenger());
+	BMessage reply;
+	status_t status = request(event, reply);
+	check(status == B_OK, "the event was registered: %s", strerror(status));
+
+	BMessage launch(B_LAUNCH_TARGET);
+	launch.AddString("target", "work_test_crash");
+	status = request(launch, reply);
+	check(status == B_OK, "the target was asked for: %s", strerror(status));
+
+	bigtime_t times[64];
+	snooze(1000000);
+	check(read_launches(times, 64) == 0, "its job is not launched before "
+		"the event");
+
+	// the event: the job is launched, and kills itself
+	BMessage notify(B_NOTIFY_LAUNCH_EVENT);
+	notify.AddString("name", "work_test_event");
+	notify.AddString("owner", "x-vnd.test-work-owner");
+	notify.AddMessenger("source", BMessenger());
+	notify.AddInt32("user", getuid());
+	sDaemon.SendMessage(&notify);
+
+	int32 count = 0;
+	for (int32 tries = 0; tries < 100 && count < 1; tries++) {
+		snooze(100000);
+		count = read_launches(times, 64);
+	}
+	snooze(2000000);
+	count = read_launches(times, 64);
+	check(count == 1, "the job was launched %" B_PRId32 " times after the "
+		"event (once: nothing launches a job again that was killed)",
+		count);
+
+	// the event again, as after a restart of the app_server: the job that
+	// was killed is launched again, and again when it is killed again
+	const bigtime_t again = system_time();
+	sDaemon.SendMessage(&notify);
+	snooze(12000000);
+
+	count = read_launches(times, 64);
+	const int32 after = count - 1;
+	bigtime_t shortest = B_INFINITE_TIMEOUT;
+	for (int32 i = 2; i < count && i < 64; i++) {
+		if (times[i] - times[i - 1] < shortest)
+			shortest = times[i] - times[i - 1];
+	}
+	printf("launches after the second event:");
+	for (int32 i = 1; i < count && i < 64; i++)
+		printf(" +%.1f s", (times[i] - again) / 1000000.0);
+	printf("\n");
+	check(after >= 3 && after <= 5, "the job was launched %" B_PRId32
+		" times in the 12 s after the event came again (3 to 5: at once, "
+		"and after 1, 2 and 4 s)", after);
+	check(count < 3 || shortest >= 800000, "the shortest time between two "
+		"of these launches is %.2f s (at least 0.8 s)",
+		shortest / 1000000.0);
+}
+
+
 // #pragma mark -
 
 
@@ -470,6 +583,8 @@ main(int argc, char** argv)
 {
 	if (argc == 4 && strcmp(argv[1], "--app") == 0)
 		return app_main(argv[2], argv[3]);
+	if (argc == 3 && strcmp(argv[1], "--crash") == 0)
+		return crash_main(argv[2]);
 	if (argc < 2 || argc > 3 || argv[1][0] == '-') {
 		fprintf(stderr, "Usage: %s <test_launch_daemon> "
 			"[ <libroot_debug.so> ]\n", argv[0]);
@@ -546,6 +661,8 @@ main(int argc, char** argv)
 	test_updates(self, registrar);
 	printf("stop:\n");
 	test_stop(registrar);
+	printf("crash:\n");
+	test_crash();
 
 	check(team_exists(daemon), "the launch_daemon of the test still runs");
 

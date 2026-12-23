@@ -1253,7 +1253,22 @@ LaunchDaemon::MessageReceived(BMessage* message)
 					if (target != NULL && target->EventRepeated() != 0
 						&& system_time() - target->EventRepeated()
 							< kRelaunchKilledJobsTime) {
-						_RelaunchKilledJobs(target);
+						// One that is killed again and again right after
+						// its launch (it crashes) is launched again after
+						// longer and longer delays, like a service, not as
+						// fast as it can crash.
+						const bigtime_t delay = job->RestartBackoff().Exited(
+							system_time() - job->LastLaunchTime());
+						if (delay == 0)
+							_RelaunchKilledJobs(target);
+						else {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" was "
+								"killed %.1f s after its launch, launching "
+								"it again in %d s\n", job->Name(),
+								(system_time() - job->LastLaunchTime())
+									/ 1000000.0, (int)(delay / 1000000));
+							_RestartJob(job, delay);
+						}
 					}
 				}
 			}
@@ -1404,6 +1419,13 @@ LaunchDaemon::_HandleInternal(BMessage* message)
 				// explicit start, is stale)
 				// The thread that sent this has made sure that no shutdown
 				// is in progress.
+				if (!job->IsService()) {
+					// a job that was killed, see B_SYSTEM_OBJECT_UPDATE:
+					// unless it has been launched again since
+					if (!job->WasKilled() || job->IsLaunching())
+						break;
+					job->SetWasKilled(false);
+				}
 				_LaunchJob(job);
 			}
 			break;
