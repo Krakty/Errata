@@ -35,3 +35,7 @@ SimpleTest fat_longname_test :
 	msdosfs_conv.c
 	: libkernelland_emu.so [ TargetLibstdc++ ]
 ;
+
+SimpleTest fat_volume_rename_test :
+	fat_volume_rename_test.cpp
+;

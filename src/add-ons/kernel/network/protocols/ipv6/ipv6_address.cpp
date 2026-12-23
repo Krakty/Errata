@@ -244,6 +244,8 @@ ipv6_first_mask_bit(const sockaddr *_mask)
 	if (_mask == NULL)
 		return 0;
 
+	// the mask is contiguous (see ipv6_check_mask()), so the least significant
+	// set bit follows from the prefix length
 	const uint8 *pmask = ((const sockaddr_in6 *)_mask)->sin6_addr.s6_addr;
 	for (uint8 i = 0; i < sizeof(in6_addr); ++i) {
 		if (pmask[i] == 0xff)

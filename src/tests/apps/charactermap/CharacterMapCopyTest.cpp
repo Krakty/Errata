@@ -11,9 +11,9 @@
 
 	The test launches CharacterMap (the given binary, or the installed one),
 	puts the mouse over the character grid, and sends Alt-C and Shift-Alt-C
-	key presses to the window's focus view, as the app_server does. Alt-C must put a single character on the
-	clipboard, and it must be the character that Shift-Alt-C copies as an
-	escaped byte string.
+	key presses to the window's focus view. Alt-C must copy the same single
+	character that Shift-Alt-C copies as an escaped byte string.
+	Run on a test desktop. The test moves the pointer and uses the clipboard.
 */
 
 
@@ -25,11 +25,11 @@
 #include <Clipboard.h>
 #include <Entry.h>
 #include <InterfaceDefs.h>
-#include <WindowScreen.h>
 #include <Messenger.h>
 #include <OS.h>
 #include <Roster.h>
 #include <String.h>
+#include <WindowScreen.h>
 
 #include <MessengerPrivate.h>
 #include <TokenSpace.h>
@@ -114,8 +114,12 @@ press_c(BMessenger& focus, uint32 modifiers)
 	keyDown.AddInt32("raw_char", 'c');
 	keyDown.AddString("bytes", bytes);
 	keyDown.AddInt8("byte", bytes[0]);
-	focus.SendMessage(&keyDown);
-	snooze(500000);
+	uint32 count = be_clipboard->SystemCount();
+	if (focus.SendMessage(&keyDown, (BHandler*)NULL, 2000000) != B_OK)
+		return;
+	bigtime_t deadline = system_time() + 2000000;
+	while (be_clipboard->SystemCount() == count && system_time() < deadline)
+		snooze(10000);
 }
 
 
@@ -179,18 +183,23 @@ main(int argc, char** argv)
 		fprintf(stderr, "could not launch %s: %s\n", path, strerror(status));
 		return 2;
 	}
-	snooze(1500000);
-
-	BMessenger characterMap(NULL, team);
-
-	BMessage getFrame(B_GET_PROPERTY);
-	getFrame.AddSpecifier("Frame");
-	BMessage reply;
+	BMessenger characterMap;
 	BRect frame;
-	if (send_to_window(characterMap, getFrame, &reply) != B_OK
-		|| reply.FindRect("result", &frame) != B_OK) {
+	bigtime_t deadline = system_time() + 10000000;
+	do {
+		characterMap = BMessenger(NULL, team);
+		BMessage getFrame(B_GET_PROPERTY);
+		getFrame.AddSpecifier("Frame");
+		BMessage reply;
+		if (send_to_window(characterMap, getFrame, &reply) == B_OK
+			&& reply.FindRect("result", &frame) == B_OK && frame.IsValid()) {
+			break;
+		}
+		snooze(20000);
+	} while (system_time() < deadline);
+	if (!frame.IsValid()) {
 		fprintf(stderr, "could not get the window frame\n");
-		kill_team(team);
+		characterMap.SendMessage(B_QUIT_REQUESTED);
 		return 2;
 	}
 
@@ -210,9 +219,16 @@ main(int argc, char** argv)
 	BMessenger focus = focus_messenger(characterMap);
 	if (!focus.IsValid()) {
 		fprintf(stderr, "could not get a messenger to the window\n");
-		kill_team(team);
+		characterMap.SendMessage(B_QUIT_REQUESTED);
 		return 2;
 	}
+
+	if (!be_clipboard->Lock()) {
+		characterMap.SendMessage(B_QUIT_REQUESTED);
+		return 2;
+	}
+	BMessage savedClipboard(*be_clipboard->Data());
+	be_clipboard->Unlock();
 
 	set_clipboard("sentinel");
 	press_c(focus, B_COMMAND_KEY | B_LEFT_COMMAND_KEY);
@@ -223,7 +239,13 @@ main(int argc, char** argv)
 		B_COMMAND_KEY | B_LEFT_COMMAND_KEY | B_SHIFT_KEY | B_LEFT_SHIFT_KEY);
 	BString escaped = get_clipboard();
 
-	kill_team(team);
+	if (be_clipboard->Lock()) {
+		*be_clipboard->Data() = savedClipboard;
+		be_clipboard->Commit();
+		be_clipboard->Unlock();
+	}
+
+	characterMap.SendMessage(B_QUIT_REQUESTED);
 
 	printf("Alt-C copied \"%s\", Shift-Alt-C copied \"%s\"\n",
 		character.String(), escaped.String());
