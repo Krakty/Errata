@@ -100,6 +100,8 @@ private:
 
 	typedef DoublyLinkedList<DatagramEntry> DatagramList;
 
+	void _TakeAncillaryData(size_t size, UnixRequest* request);
+
 	ring_buffer*		fBuffer;
 	size_t				fCapacity;
 	AncillaryDataList	fAncillaryData;
