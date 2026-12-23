@@ -25,18 +25,18 @@ MessageEvent::MessageEvent(bigtime_t time, BHandler* handler,
 }
 
 
-MessageEvent::MessageEvent(bigtime_t time, const BMessenger& messenger)
-	: Event(time),
-	  AbstractLOAdapter(messenger)
-{
-}
-
-
 MessageEvent::MessageEvent(bigtime_t time, const BMessenger& messenger,
 		const BMessage& message)
 	: Event(time),
 	  AbstractLOAdapter(messenger),
 	  fMessage(message)
+{
+}
+
+
+MessageEvent::MessageEvent(bigtime_t time, const BMessenger& messenger)
+	: Event(time),
+	  AbstractLOAdapter(messenger)
 {
 }
 

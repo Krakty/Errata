@@ -64,6 +64,7 @@ image_t*	create_image(const char* name, const char* path, int regionCount);
 void		delete_image_struct(image_t* image);
 void		delete_image(image_t* image);
 void		put_image(image_t* image);
+void		put_image_dependencies(image_t* image);
 void		put_images_kept_for_threads();
 
 status_t	map_image(int fd, char const* path, image_t* image, bool fixed);

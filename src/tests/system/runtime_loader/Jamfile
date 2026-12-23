@@ -35,6 +35,10 @@ Depends tls_reload_test : tls_reload_module.so tls_reload_ie_module.so ;
 # static_tls_debugged_team_test.sh: run on Haiku with a C compiler; starts
 # programs under a team debugger and checks they set up their static TLS.
 
+# test_tls_stress.sh builds these with the native gcc, too
+SimpleTest tls_stress_test : tls_stress_test.c ;
+Addon tls_stress_module.so : tls_stress_module.c ;
+
 # thread_local objects of a library that is dlclose()d before the thread that
 # has them exits. The two copies of the module must be next to the program,
 # or their directory given as the first argument. Not for gcc 2.

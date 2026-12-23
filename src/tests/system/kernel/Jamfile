@@ -9,6 +9,7 @@ SimpleTest unmount_after_mount_test : unmount_after_mount_test.c ;
 SimpleTest file_disk_device_busy_test : file_disk_device_busy_test.c ;
 SimpleTest file_disk_device_dir_test : file_disk_device_dir_test.c ;
 SimpleTest concurrent_mount_test : concurrent_mount_test.cpp ;
+SimpleTest forced_unmount_fd_race_test : forced_unmount_fd_race_test.c ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;

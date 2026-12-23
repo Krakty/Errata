@@ -981,6 +981,13 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		update_image_ids();
 	}
 
+	// Only process images made disposable by this unload_library() call.
+	// If invoked recursively from a destructor of an outer unload, leave any
+	// images already queued by the outer unload untouched. (The list is empty
+	// when the outermost call starts, and nothing leaves it before that call
+	// is done with all terminators, so the entry stays valid.)
+	image_t* prevTail = get_disposable_images().tail;
+
 	// we only check images that have been already initialized
 
 	// An image that threads still have hooks in is kept. Those that were
@@ -1011,16 +1018,6 @@ unload_library(void* handle, image_id imageID, bool addOn)
 	bind_lock_write_lock();
 	put_image(image);
 	put_images_kept_for_threads();
-
-	// Images that stay loaded, but were loaded together with an image that
-	// goes away, from now on bind lazily in their own scope.
-	for (image_t* otherImage = get_loaded_images().head; otherImage != NULL;
-			otherImage = otherImage->next) {
-		if (otherImage->lazy_root != NULL
-			&& otherImage->lazy_root->ref_count <= 0) {
-			otherImage->lazy_root = otherImage;
-		}
-	}
 	bind_lock_write_unlock();
 
 	// Run the terminators of all images that go away before unmapping any of
@@ -1028,13 +1025,18 @@ unload_library(void* handle, image_id imageID, bool addOn)
 	// PLT entry it binds lazily is looked up in the scope of the image's load
 	// root (the dlopen()ed library), which goes away in the same call: all of
 	// them have to stay mapped until the last terminator has run. The images
-	// stay in the disposable list meanwhile. A terminator that unloads
-	// another library runs the terminators of the images that adds to the
-	// list, but only the outermost call unmaps them: the terminator that
-	// called it is still running in an image of the list.
+	// stay in the disposable list meanwhile. An image gives up its
+	// dependencies only after its own terminators have run, so a dependency's
+	// terminators never run before those of an image that needs it. A
+	// terminator that unloads another library runs the terminators of the
+	// images that adds to the list, and of those only (the images an outer
+	// call queued are left to that call), but only the outermost call unmaps
+	// them: the terminator that called it is still running in an image of
+	// the list.
 	sUnloadDepth++;
 	for (;;) {
-		image = get_disposable_images().head;
+		image = prevTail != NULL
+			? prevTail->next : get_disposable_images().head;
 		while (image != NULL && (image->flags & RFLAG_TERMINATED) != 0)
 			image = image->next;
 		if (image == NULL)
@@ -1066,9 +1068,33 @@ unload_library(void* handle, image_id imageID, bool addOn)
 
 			call_term_functions(image);
 		}
+
+		// Now the images it needs may go, too: they join the end of the
+		// list, if this was their last reference, unless threads still have
+		// hooks in them. The terminators may have taken a while, so libroot
+		// is asked again (not with the bind lock held, see above).
+		update_images_needed_by_threads();
+		bind_lock_write_lock();
+		put_image_dependencies(image);
+		bind_lock_write_unlock();
 	}
 	if (--sUnloadDepth > 0)
 		return B_OK;
+
+	// Images that stay loaded, but were loaded together with an image that
+	// goes away, from now on bind lazily in their own scope. Only now is it
+	// known which images stay: until its terminators have run, an image that
+	// goes away keeps the images it needs in the loaded list, and their
+	// terminators still have to bind in the scope they were loaded in.
+	bind_lock_write_lock();
+	for (image_t* otherImage = get_loaded_images().head; otherImage != NULL;
+			otherImage = otherImage->next) {
+		if (otherImage->lazy_root != NULL
+			&& otherImage->lazy_root->ref_count <= 0) {
+			otherImage->lazy_root = otherImage;
+		}
+	}
+	bind_lock_write_unlock();
 
 	while ((image = get_disposable_images().head) != NULL) {
 		bind_lock_write_lock();

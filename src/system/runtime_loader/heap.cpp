@@ -148,8 +148,7 @@ realloc(void* oldBuffer, size_t newSize)
 
 	void* newBuffer = sAllocator.Reallocate(oldBuffer, newSize);
 	if (newBuffer == NULL && newSize != 0) {
-		// Like memalign(), enlarge the heap when no free chunk is large
-		// enough. The old buffer is still intact.
+		// try to enlarge heap, as memalign() does
 		if (grow_heap(newSize) != B_OK)
 			return NULL;
 		newBuffer = sAllocator.Reallocate(oldBuffer, newSize);
