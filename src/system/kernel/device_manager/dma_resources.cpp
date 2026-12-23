@@ -443,6 +443,35 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	if (dmaBuffer == NULL)
 		return B_BUSY;
 
+	// Unless the operation gets it, the buffer goes back to the list: the
+	// caller cannot recycle what it was not given. (Its bounce buffer stays
+	// in its list until the end of this function.)
+	struct BufferReturner {
+		BufferReturner(DMABufferList& list, DMABuffer* buffer)
+			:
+			fList(list),
+			fBuffer(buffer)
+		{
+		}
+
+		~BufferReturner()
+		{
+			if (fBuffer != NULL) {
+				fBuffer->SetBounceBuffer(NULL);
+				fList.Add(fBuffer);
+			}
+		}
+
+		void Detach()
+		{
+			fBuffer = NULL;
+		}
+
+	private:
+		DMABufferList&	fList;
+		DMABuffer*		fBuffer;
+	} bufferReturner(fDMABuffers, dmaBuffer);
+
 	dmaBuffer->SetVecCount(0);
 
 	generic_io_vec* vecs = NULL;
@@ -759,9 +788,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 
 
 	status_t error = operation->Prepare(request);
-	if (error != B_OK)
+	if (error != B_OK) {
+		if (operation->UsesBounceBuffer())
+			fBounceBuffers.Add(bounceBuffer);
+		operation->SetBuffer(NULL);
 		return error;
+	}
 
+	bufferReturner.Detach();
 	request->Advance(operation->OriginalLength());
 
 	return B_OK;
