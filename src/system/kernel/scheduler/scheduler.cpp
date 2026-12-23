@@ -80,7 +80,7 @@ static int32* sCPUToCore;
 static int32* sCPUToPackage;
 
 
-static void enqueue(Thread* thread, bool newOne);
+static void enqueue(Thread* thread, bool newOne, bool rescheduling = false);
 
 
 void
@@ -97,8 +97,11 @@ scheduler_dump_thread_data(Thread* thread)
 }
 
 
+/*!	\a rescheduling: called by reschedule() on this CPU for the thread it has
+	just taken off the CPU, after it has chosen the next one.
+*/
 static void
-enqueue(Thread* thread, bool newOne)
+enqueue(Thread* thread, bool newOne, bool rescheduling)
 {
 	SCHEDULER_ENTER_FUNCTION();
 
@@ -135,6 +138,22 @@ enqueue(Thread* thread, bool newOne)
 	const int32 heapPriority = CPUPriorityHeap::GetKey(targetCPU);
 	bool reschedule = threadPriority > heapPriority
 		|| (threadPriority == heapPriority && rescheduleNeeded);
+	if (reschedule && rescheduling
+		&& targetCPU->ID() == smp_get_current_cpu()) {
+		// This CPU has just chosen its next thread with this one at hand.
+		// It can only look as if the thread should preempt that one when
+		// the next thread was chosen for its long wait and has a lower
+		// priority (CPUEntry::ChooseNextThread()): this thread waits then.
+		// Asking for another choice would do worse than cut the turn of
+		// the next thread short. invoke_scheduler would stay set until the
+		// next interrupt on this CPU, since nothing looks at it on the way
+		// out of reschedule(), and as long as it is set no other CPU sends
+		// this one a message for a thread it puts into its run queue: a
+		// thread of any priority, real-time included, that woke up
+		// meanwhile waited here until the next interrupt, which could be
+		// the end of the quantum.
+		reschedule = false;
+	}
 	if (reschedule) {
 		// the thread is to run there now, see CPUEntry::ChooseNextThread()
 		targetCPU->ThreadPreempts();
@@ -575,7 +594,7 @@ reschedule(int32 nextState)
 	if (nextThread != oldThread) {
 		if (enqueueOldThread) {
 			if (putOldThreadAtBack)
-				enqueue(oldThread, false);
+				enqueue(oldThread, false, true);
 			else
 				oldThreadData->PutBack();
 		}
