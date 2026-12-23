@@ -259,7 +259,8 @@ test_runner_refused(Receiver* receiver, const char* what, team_id namedTeam,
 	BMessenger::Private(target).SetTo(namedTeam, port, B_PREFERRED_TOKEN);
 
 	BMessage message(kMsgNothing);
-	BMessageRunner runner(target, &message, 200000, 1, BMessenger(receiver));
+	BMessenger replyTo(receiver);
+	BMessageRunner runner(target, &message, 200000, 1, replyTo);
 	const status_t status = runner.InitCheck();
 	check(status == B_NOT_ALLOWED, "a message runner for %s (port %" B_PRId32
 		", named team %" B_PRId32 "): %s", what, port, namedTeam,
@@ -276,7 +277,8 @@ test_registrar(Receiver* receiver, team_id systemDaemon, port_id systemPort,
 	// a runner for ourselves, as every application has them
 	{
 		BMessage tick(kMsgTick);
-		BMessageRunner runner(BMessenger(receiver), &tick, 100000, 3);
+		BMessenger own(receiver);
+		BMessageRunner runner(own, &tick, 100000, 3);
 		check(runner.InitCheck() == B_OK, "a message runner for a looper of "
 			"this program: %s", strerror(runner.InitCheck()));
 		snooze(2000000);
@@ -352,6 +354,41 @@ test_registrar(Receiver* receiver, team_id systemDaemon, port_id systemPort,
 	}
 	check(inRoster > 0, "%" B_PRId32 " launch_daemon in the roster, which a "
 		"broadcast would reach", inRoster);
+
+	// The registrar goes by the port: the looper port of an application
+	// has to be the application's, also of one a launch_daemon has
+	// launched and made the port for, or its message runners would be
+	// refused.
+	BList all;
+	be_roster->GetAppList(&all);
+	int32 applications = 0;
+	int32 ownPort = 0;
+	int32 daemonsPort = 0;
+	for (int32 i = 0; i < all.CountItems(); i++) {
+		const team_id team = (team_id)(addr_t)all.ItemAt(i);
+		port_info info;
+		app_info appInfo;
+		if (is_daemon_team(team)
+			|| be_roster->GetRunningAppInfo(team, &appInfo) != B_OK
+			|| get_port_info(appInfo.port, &info) != B_OK) {
+			continue;
+		}
+		applications++;
+		if (info.team == team)
+			ownPort++;
+		else if (is_daemon_team(info.team)) {
+			printf("  (the port of %s is owned by the launch_daemon team %"
+				B_PRId32 ")\n", appInfo.signature, info.team);
+			daemonsPort++;
+		} else {
+			printf("  (the port of %s, team %" B_PRId32 ", is owned by team %"
+				B_PRId32 ")\n", appInfo.signature, team, info.team);
+		}
+	}
+	check(applications > 3 && daemonsPort == 0, "%" B_PRId32 " other "
+		"applications in the roster: %" B_PRId32 " own their looper port, "
+		"a launch_daemon owns that of %" B_PRId32, applications, ownPort,
+		daemonsPort);
 
 	const int32 fromDaemons = atomic_get(&receiver->fFromDaemons);
 	BMessage question(B_GET_LAUNCH_TARGETS);
