@@ -26,6 +26,7 @@ public:
 	static bool CheckCommandSize(int32 dataSize);
 
 	void InitHeader();
+	int32 Adopt(sem_id lockSem, sem_id counterSem);
 
 	bool Lock();
 	void Unlock();
@@ -72,6 +73,8 @@ public:
 		const messaging_target *targets, int32 targetCount);
 
 private:
+	bool _HasServer() const;
+	int32 _AdoptAreas(sem_id lockSem, sem_id counterSem);
 	status_t _AllocateCommand(int32 commandWhat, int32 size,
 		MessagingArea *&area, void *&data, bool &wasEmpty);
 
@@ -81,6 +84,8 @@ private:
 	sem_id			fCounterSem;
 	MessagingArea	*fFirstArea;
 	MessagingArea	*fLastArea;
+	int32			fAreaCount;
+	int32			fDroppedCommands;
 };
 
 }	// namespace BPrivate

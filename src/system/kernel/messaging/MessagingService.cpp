@@ -36,6 +36,11 @@ static MessagingService *sMessagingService = NULL;
 
 static const int32 kMessagingAreaSize = B_PAGE_SIZE * 4;
 
+// The commands that are queued while there is no server to fetch them are
+// kept for the next one (the registrar is restarted when it ends), but only
+// in this many areas: nobody empties them in the meantime.
+static const int32 kMaxAreasWithoutServer = 256;
+
 
 // #pragma mark - MessagingArea
 
@@ -90,6 +95,59 @@ MessagingArea::InitHeader()
 	fHeader->command_count = 0;
 	fHeader->first_command = 0;
 	fHeader->last_command = 0;
+}
+
+
+/*!	Prepares the area for a new server, after the previous one has gone.
+	That one may have ended at any point, also while it held the lock or
+	was removing a command: the lock is reset, and the command list is
+	checked and counted again. A list that can't be followed is dropped.
+	The service must be locked, and no server may know the area.
+	\return The number of commands in the area.
+*/
+int32
+MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
+{
+	fLockSem = lockSem;
+	fCounterSem = counterSem;
+
+	int32 count = 0;
+	bool valid = true;
+	if (fHeader->command_count > 0) {
+		// The previous server takes a command off the list by decrementing
+		// the count first and setting first_command afterwards. Had it only
+		// got to the first step, the first command is delivered again: it
+		// had not been handled yet.
+		int32 offset = fHeader->first_command;
+		int32 lastOffset = fHeader->last_command;
+		const int32 maxCount = fSize / (int32)sizeof(messaging_command);
+		while (true) {
+			int32 size;
+			messaging_command *command = _CheckCommand(offset, size);
+			if (command == NULL || ++count > maxCount) {
+				valid = false;
+				break;
+			}
+			if (offset == lastOffset)
+				break;
+			offset = command->next_command;
+		}
+	}
+
+	if (!valid) {
+		dprintf("messaging service: dropping the commands of area %" B_PRId32
+			": its command list is damaged\n", fID);
+		count = 0;
+	}
+
+	fHeader->lock_counter = 0;
+	fHeader->size = fSize;
+	fHeader->kernel_area = fID;
+	fHeader->command_count = count;
+	if (count == 0)
+		fHeader->first_command = fHeader->last_command = 0;
+
+	return count;
 }
 
 
@@ -266,8 +324,13 @@ MessagingArea::_CheckCommand(int32 offset, int32 &size)
 
 MessagingService::MessagingService()
 	:
+	fServerTeam(-1),
+	fLockSem(-1),
+	fCounterSem(-1),
 	fFirstArea(NULL),
-	fLastArea(NULL)
+	fLastArea(NULL),
+	fAreaCount(0),
+	fDroppedCommands(0)
 {
 	recursive_lock_init(&fLock, "messaging service");
 }
@@ -353,12 +416,66 @@ is_registrar_team()
 }
 
 
+/*!	Whether the team that registered as the server still has the semaphores
+	it registered with, that is, whether it still runs.
+*/
+bool
+MessagingService::_HasServer() const
+{
+	if (fServerTeam < 0)
+		return false;
+
+	sem_info info;
+	return get_sem_info(fCounterSem, &info) == B_OK
+		&& info.team == fServerTeam;
+}
+
+
+/*!	Hands the areas to a new server, or takes them from the one that
+	unregisters (with invalid semaphores). The commands in them stay queued;
+	areas without commands are deleted, save one.
+	\return The number of queued commands.
+*/
+int32
+MessagingService::_AdoptAreas(sem_id lockSem, sem_id counterSem)
+{
+	int32 commandCount = 0;
+	MessagingArea *area = fFirstArea;
+	MessagingArea *previous = NULL;
+	fFirstArea = fLastArea = NULL;
+	fAreaCount = 0;
+
+	while (area != NULL) {
+		MessagingArea *next = area->NextArea();
+		area->SetNextArea(NULL);
+
+		int32 count = area->Adopt(lockSem, counterSem);
+		if (count == 0 && (next != NULL || previous != NULL)) {
+			delete area;
+		} else {
+			if (previous != NULL)
+				previous->SetNextArea(area);
+			else
+				fFirstArea = area;
+			previous = area;
+			fAreaCount++;
+			commandCount += count;
+		}
+
+		area = next;
+	}
+
+	fLastArea = previous;
+	return commandCount;
+}
+
+
 status_t
 MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 	area_id &areaID)
 {
 	// check, if a service is already registered
-	if (fFirstArea) {
+	if (fServerTeam >= 0) {
 		// A server (the registrar) that died never unregistered: let its
 		// successor take over instead of leaving the kernel without one.
 		team_info teamInfo;
@@ -367,12 +484,6 @@ MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 
 		dprintf("messaging service: server team %" B_PRId32 " is gone, "
 			"replacing it\n", fServerTeam);
-		while (fFirstArea) {
-			MessagingArea *area = fFirstArea;
-			fFirstArea = area->NextArea();
-			delete area;
-		}
-		fLastArea = NULL;
 		fLockSem = -1;
 		fCounterSem = -1;
 		fServerTeam = -1;
@@ -400,18 +511,39 @@ MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 		return B_BAD_VALUE;
 	}
 
-	// create an area
-	fFirstArea = fLastArea = MessagingArea::Create(lockSem, counterSem);
-	if (!fFirstArea)
-		return B_NO_MEMORY;
+	// The commands that were queued while there was no server, and those
+	// the previous server had not fetched yet, are for the new one.
+	int32 commandCount = 0;
+	if (fFirstArea != NULL) {
+		commandCount = _AdoptAreas(lockSem, counterSem);
+		if (commandCount > 0 || fDroppedCommands > 0) {
+			dprintf("messaging service: %" B_PRId32 " queued commands in %"
+				B_PRId32 " areas for the new server, %" B_PRId32
+				" were dropped\n", commandCount, fAreaCount,
+				fDroppedCommands);
+		}
+	} else {
+		// create an area
+		fFirstArea = fLastArea = MessagingArea::Create(lockSem, counterSem);
+		if (!fFirstArea)
+			return B_NO_MEMORY;
+		fAreaCount = 1;
+		fFirstArea->Unlock();
+	}
+	fDroppedCommands = 0;
 
 	areaID = fFirstArea->ID();
-	fFirstArea->Unlock();
 
 	// store the server team and the semaphores
 	fServerTeam = threadInfo.team;
 	fLockSem = lockSem;
 	fCounterSem = counterSem;
+
+	// The server fetches the commands when the counter semaphore is
+	// released, which is otherwise done for a command that is added to an
+	// empty area. It follows the areas from the first one by itself.
+	if (commandCount > 0)
+		release_sem(fCounterSem);
 
 	return B_OK;
 }
@@ -426,16 +558,11 @@ MessagingService::UnregisterService()
 	if (error != B_OK)
 		return error;
 
-	if (threadInfo.team != fServerTeam)
+	if (fServerTeam < 0 || threadInfo.team != fServerTeam)
 		return B_BAD_VALUE;
 
-	// delete all areas
-	while (fFirstArea) {
-		MessagingArea *area = fFirstArea;
-		fFirstArea = area->NextArea();
-		delete area;
-	}
-	fLastArea = NULL;
+	// keep the commands that have not been fetched for the next server
+	_AdoptAreas(-1, -1);
 
 	// unset the other members
 	fLockSem = -1;
@@ -493,11 +620,17 @@ status_t
 MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 	MessagingArea *&area, void *&data, bool &wasEmpty)
 {
-	if (!fFirstArea)
-		return B_NO_INIT;
-
 	if (!MessagingArea::CheckCommandSize(size))
 		return B_BAD_VALUE;
+
+	if (!fFirstArea) {
+		// There has not been a server yet: queue the command for it.
+		fFirstArea = fLastArea = MessagingArea::Create(fLockSem, fCounterSem);
+		if (!fFirstArea)
+			return B_NO_MEMORY;
+		fAreaCount = 1;
+		fFirstArea->Unlock();
+	}
 
 	// delete the discarded areas (save one)
 	ObjectDeleter<MessagingArea> discardedAreaDeleter;
@@ -518,6 +651,7 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 		area->SetNextArea(NULL);
 		discardedArea = area;
 		discardedAreaDeleter.SetTo(area);
+		fAreaCount--;
 	}
 
 	// allocate space for the command in the last area
@@ -533,6 +667,15 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 			area->InitHeader();
 			PRINT(("MessagingService::_AllocateCommand(): Not enough space "
 				"left in current area. Recycling discarded one: %p\n", area));
+		} else if (fAreaCount >= kMaxAreasWithoutServer && !_HasServer()) {
+			// Nobody fetches the commands: don't queue without limit.
+			if (fDroppedCommands++ == 0) {
+				dprintf("messaging service: no server, and %" B_PRId32
+					" areas of commands are queued for the next one: "
+					"dropping further commands\n", fAreaCount);
+			}
+			fLastArea->Unlock();
+			return B_NO_MEMORY;
 		} else {
 			area = MessagingArea::Create(fLockSem, fCounterSem);
 			PRINT(("MessagingService::_AllocateCommand(): Not enough space "
@@ -547,6 +690,7 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 		fLastArea->SetNextArea(area);
 		fLastArea->Unlock();
 		fLastArea = area;
+		fAreaCount++;
 
 		// allocate space for the command
 		data = area->AllocateCommand(commandWhat, size, wasEmpty);

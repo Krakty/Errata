@@ -301,14 +301,16 @@ MessagingService::Init()
 		return error;
 	}
 
-	// resume the command processor
-	resume_thread(fCommandProcessor);
-
-	// install the default send message command handler
+	// install the default send message command handler, before the command
+	// processor runs: the kernel may have commands queued for us already,
+	// from the time without a registrar
 	MessagingCommandHandler *handler = new(nothrow) DefaultSendCommandHandler;
 	if (!handler)
 		return B_NO_MEMORY;
 	SetCommandHandler(MESSAGING_COMMAND_SEND_MESSAGE, handler);
+
+	// resume the command processor
+	resume_thread(fCommandProcessor);
 
 	return B_OK;
 }
