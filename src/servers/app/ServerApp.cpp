@@ -3097,8 +3097,17 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint32>(&flags);
 			link.Read<font_metric_mode>(&mode);
 
+			// Each string takes at least its length and its delta in the
+			// message: a count that the message cannot hold is refused
+			// before anything is allocated for it.
 			int32 numStrings;
-			link.Read<int32>(&numStrings);
+			status_t status = link.ReadCount(&numStrings,
+				sizeof(int32) + sizeof(escapement_delta), INT32_MAX, false);
+			if (status != B_OK) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
+				break;
+			}
 
 			BStackOrHeapArray<escapement_delta, 64> deltaArray(numStrings);
 			BStackOrHeapArray<char*, 64> stringArray(numStrings);
@@ -3113,15 +3122,26 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			for (int32 i = 0; i < numStrings; i++) {
 				// This version of ReadString allocates the strings, we free
-				// them below
-				link.ReadString(&stringArray[i], &lengthArray[i]);
+				// them below. It leaves the string alone when it fails.
+				stringArray[i] = NULL;
+				lengthArray[i] = 0;
+				if (link.ReadString(&stringArray[i], &lengthArray[i])
+						!= B_OK) {
+					stringArray[i] = NULL;
+					lengthArray[i] = 0;
+					status = B_BAD_VALUE;
+				}
 			}
-			for (int32 i = 0; i < numStrings; i++)
-				link.Read<escapement_delta>(&deltaArray[i]);
+			for (int32 i = 0; i < numStrings; i++) {
+				if (link.Read<escapement_delta>(&deltaArray[i]) != B_OK)
+					status = B_BAD_VALUE;
+			}
 
 			ServerFont font;
-			status_t status = font.SetFamilyAndStyle(familyID, styleID,
-				fAppFontManager);
+			if (status == B_OK) {
+				status = font.SetFamilyAndStyle(familyID, styleID,
+					fAppFontManager);
+			}
 
 			if (status == B_OK) {
 				font.SetSize(ptsize);

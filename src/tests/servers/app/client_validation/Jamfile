@@ -21,3 +21,8 @@ SimpleTest draw_string_locations_test :
 	DrawStringLocationsTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest bounding_boxes_strings_test :
+	BoundingBoxesStringsTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
