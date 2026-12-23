@@ -425,10 +425,12 @@ BMidiStore::Stop()
 	// off", and a Start() right after would find the object still running
 	// and do nothing. Not from the file hook, though: that is the run
 	// thread itself, which is done by then.
-	if (_WaitForRunThread(kStopTimeout)) {
-		// silence what may have gone out after the first "all notes off"
-		AllNotesOff();
-	}
+	_WaitForRunThread(kStopTimeout);
+
+	// Silence what may have gone out after the first "all notes off".
+	// Always: the run thread may have ended on its own between
+	// BMidi::Stop() and the wait, after sending one more event.
+	AllNotesOff();
 }
 
 
