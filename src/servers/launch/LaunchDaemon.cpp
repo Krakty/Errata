@@ -1132,7 +1132,12 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				fLog.EventTriggered(target, event);
 				// The event only starts targets the session asked for;
 				// the run block picks one of first_boot and desktop.
-				if (target->IsRequested())
+				// And it starts them once: the app_server notifies
+				// desktop_available again whenever it has been restarted,
+				// and the jobs of the session (the first boot prompt, the
+				// user's boot script) are not to run again then. Services
+				// that ended with the app_server are restarted as such.
+				if (target->IsRequested() && !target->HasLaunched())
 					_LaunchJobs(target);
 				break;
 			}
