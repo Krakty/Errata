@@ -78,6 +78,7 @@ SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_iovec_test : empty_iovec_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest receive_fault_test : receive_fault_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_datagram_poll_test : empty_datagram_poll_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_datagram_fault_test : unix_datagram_fault_test.c

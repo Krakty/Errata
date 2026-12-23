@@ -1437,9 +1437,16 @@ socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
 		for (int i = 1; i < header->msg_iovlen && bytesCopied < bytesReceived; i++) {
 			iovec& vec = header->msg_iov[i];
 			toRead = min_c(bytesReceived - bytesCopied, vec.iov_len);
-			if (gNetBufferModule.read(buffer, bytesCopied, vec.iov_base,
-					toRead) < B_OK) {
-				break;
+			status = gNetBufferModule.read(buffer, bytesCopied, vec.iov_base,
+				toRead);
+			if (status != B_OK) {
+				if (bytesCopied > 0)
+					break;
+
+				// Only empty vectors came before this one. Returning 0 would
+				// look like the end of the stream or an empty datagram.
+				gNetBufferModule.free(buffer);
+				return status == B_BAD_ADDRESS ? status : ENOBUFS;
 			}
 
 			bytesCopied += toRead;
