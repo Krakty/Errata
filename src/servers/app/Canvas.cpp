@@ -79,7 +79,7 @@ Canvas::PushState()
 void
 Canvas::PopState()
 {
-	if (fDrawState->PreviousState() == NULL)
+	if (fDrawState->PopIgnoredPush() || fDrawState->PreviousState() == NULL)
 		return;
 
 	bool rebuildClipping = fDrawState->HasAdditionalClipping();

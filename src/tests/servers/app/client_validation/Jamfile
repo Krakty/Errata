@@ -41,3 +41,8 @@ SimpleTest gradient_picture_test :
 	GradientPictureTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest nesting_depth_test :
+	NestingDepthTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

@@ -967,19 +967,33 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			STRACE(("ServerApp %s: Create Picture\n", Signature()));
 			status_t status = B_NO_MEMORY;
 
-			BReference<ServerPicture> picture(CreatePicture());
+			BReference<ServerPicture> picture(CreatePicture(), true);
 			if (picture != NULL) {
+				// as many tokens as the message holds, at most
 				int32 subPicturesCount = 0;
-				link.Read<int32>(&subPicturesCount);
-				for (int32 i = 0; i < subPicturesCount; i++) {
+				status = link.ReadCount(&subPicturesCount, sizeof(int32),
+					INT32_MAX, false);
+				for (int32 i = 0; status == B_OK && i < subPicturesCount;
+						i++) {
 					int32 token = -1;
-					link.Read<int32>(&token);
+					status = link.Read<int32>(&token);
+					if (status != B_OK)
+						break;
 
 					BAutolock _(fMapLocker);
-					if (ServerPicture* subPicture = _FindPicture(token))
-						picture->NestPicture(subPicture);
+					ServerPicture* subPicture = _FindPicture(token);
+					if (subPicture != NULL
+						&& picture->NestPicture(subPicture) < 0) {
+						// no memory, or nested too deep
+						status = B_BAD_VALUE;
+					}
 				}
-				status = picture->ImportData(link);
+				if (status == B_OK)
+					status = picture->ImportData(link);
+				if (status != B_OK) {
+					// the client gets no token for it
+					picture->SetOwner(NULL);
+				}
 			}
 			if (status == B_OK) {
 				fLink.StartMessage(B_OK);

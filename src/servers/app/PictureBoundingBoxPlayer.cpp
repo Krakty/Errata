@@ -81,6 +81,9 @@ public:
 
 	void PopDrawState()
 	{
+		if (fDrawState->PopIgnoredPush())
+			return;
+
 		if (fDrawState->PreviousState() != NULL)
 			fDrawState.SetTo(fDrawState->PopState());
 	}

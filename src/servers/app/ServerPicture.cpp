@@ -15,6 +15,7 @@
 #include <new>
 #include <stdio.h>
 #include <syslog.h>
+#include <TLS.h>
 #include <stack>
 
 #include "AlphaMask.h"
@@ -1126,7 +1127,8 @@ CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 ServerPicture::ServerPicture()
 	:
 	fFile(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 	fData.SetTo(new(std::nothrow) BMallocIO());
@@ -1139,7 +1141,8 @@ ServerPicture::ServerPicture(const ServerPicture& picture)
 	:
 	fFile(NULL),
 	fData(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 
@@ -1164,7 +1167,8 @@ ServerPicture::ServerPicture(const char* fileName, int32 offset)
 	:
 	fFile(NULL),
 	fData(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 
@@ -1204,8 +1208,23 @@ ServerPicture::~ServerPicture()
 			fLayers->ItemAt(i)->ReleaseReference();
 	}
 
-	if (fPushed != NULL)
-		fPushed->SetOwner(NULL);
+	// The picture that this one was pushed onto, and the one that that one
+	// was pushed onto, and so on: a client that begins a picture in a view
+	// for every redraw and never ends one makes this chain as long as it
+	// likes. Release it in a loop; left to the destructors, it would be
+	// released recursively.
+	BReference<ServerPicture> pushed(fPushed.Detach(), true);
+	while (pushed != NULL) {
+		pushed->SetOwner(NULL);
+
+		BReference<ServerPicture> next;
+		if (pushed->CountReferences() == 1) {
+			// This is the last reference, the picture is deleted when we
+			// let go of it: take its chain over.
+			next.SetTo(pushed->fPushed.Detach(), true);
+		}
+		pushed = next;
+	}
 }
 
 
@@ -1320,6 +1339,51 @@ ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
 }
 
 
+static const int32 kPlayDepthSlot = tls_allocate();
+static const int32 kPlayCountSlot = tls_allocate();
+
+
+/*!	Counts the pictures that the current thread is playing inside of each
+	other, and all the pictures played since the outermost one began.
+	Pictures play their nested pictures, layers and clipping pictures from
+	several places and into different canvases, so this is kept per thread.
+*/
+class PlayNesting {
+public:
+	PlayNesting()
+		:
+		fAllowed(true)
+	{
+		if (kPlayDepthSlot < 0 || kPlayCountSlot < 0)
+			return;
+
+		addr_t depth = (addr_t)tls_get(kPlayDepthSlot);
+		addr_t count = depth == 0 ? 0 : (addr_t)tls_get(kPlayCountSlot);
+		fAllowed = depth < (addr_t)ServerPicture::kMaxNestingDepth
+			&& count <= (addr_t)ServerPicture::kMaxNestedPlays;
+		tls_set(kPlayDepthSlot, (void*)(depth + 1));
+		tls_set(kPlayCountSlot, (void*)(count + 1));
+	}
+
+	~PlayNesting()
+	{
+		if (kPlayDepthSlot < 0 || kPlayCountSlot < 0)
+			return;
+
+		tls_set(kPlayDepthSlot,
+			(void*)((addr_t)tls_get(kPlayDepthSlot) - 1));
+	}
+
+	bool IsAllowed() const
+	{
+		return fAllowed;
+	}
+
+private:
+	bool	fAllowed;
+};
+
+
 void
 ServerPicture::Play(Canvas* target)
 {
@@ -1327,6 +1391,12 @@ ServerPicture::Play(Canvas* target)
 	// to accept a BPositionIO object
 	BMallocIO* mallocIO = dynamic_cast<BMallocIO*>(fData.Get());
 	if (mallocIO == NULL)
+		return;
+
+	// How pictures are nested is up to the client: neither play them
+	// deeper than the stack allows, nor more often than is of any use.
+	PlayNesting nesting;
+	if (!nesting.IsAllowed())
 		return;
 
 	CanvasCallbacks callbacks(target, this, fPictures.Get());
@@ -1378,9 +1448,17 @@ ServerPicture::NestPicture(ServerPicture* picture)
 	if (!fPictures.IsSet())
 		return -1;
 
+	// Pictures nested too deep are refused: they are played, and deleted,
+	// recursively.
+	if (picture->fNestingDepth >= kMaxNestingDepth)
+		return -1;
+
 	int32 index = fPictures->CountItems();
 	if (!fPictures->AddItem(picture))
 		return -1;
+
+	if (picture->fNestingDepth + 1 > fNestingDepth)
+		fNestingDepth = picture->fNestingDepth + 1;
 
 	picture->AcquireReference();
 	return index;

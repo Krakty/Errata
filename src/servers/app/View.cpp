@@ -1002,6 +1002,9 @@ View::PushState()
 void
 View::PopState()
 {
+	if (fDrawState->PopIgnoredPush())
+		return;
+
 	if (fDrawState->PreviousState() == NULL) {
 		fprintf(stderr, "WARNING: User called BView(%s)::PopState(), "
 			"but there is NO state on stack!\n", Name());

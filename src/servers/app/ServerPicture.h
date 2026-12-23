@@ -36,6 +36,14 @@ class BList;
 
 class ServerPicture : public BReferenceable, public PictureDataWriter {
 public:
+		// How deep pictures can be nested in each other, and how many
+		// nested pictures the playback of one picture draws in all. A
+		// picture that draws its nested picture twice, nested in one that
+		// does the same, and so on, would otherwise be played for ever.
+		static const int32	kMaxNestingDepth = 64;
+		static const int32	kMaxNestedPlays = 1 << 20;
+
+public:
 								ServerPicture();
 								ServerPicture(const ServerPicture& other);
 								ServerPicture(const char* fileName,
@@ -62,6 +70,8 @@ public:
 
 			void				AppendPicture(ServerPicture* picture);
 			int32				NestPicture(ServerPicture* picture);
+			int32				NestingDepth() const
+									{ return fNestingDepth; }
 
 			int32				NestLayer(Layer* layer);
 			Layer*				LayerAt(int32 index) const;
@@ -89,6 +99,8 @@ private:
 			BReference<ServerPicture>
 								fPushed;
 			ServerApp*			fOwner;
+			int32				fNestingDepth;
+									// levels of pictures nested in this one
 };
 
 
