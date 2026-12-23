@@ -37,6 +37,7 @@ public:
 									int* httpStatus = nullptr);
 
 private:
+			status_t			_WaitForExchange(bool read, bigtime_t deadline);
 			status_t			_ExchangeFailed(status_t error);
 };
 

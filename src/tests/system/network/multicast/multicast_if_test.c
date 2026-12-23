@@ -13,6 +13,10 @@
 
 	The receiver exits with 0 once a datagram arrived from the address the
 	sender named, or with 1 after 15 seconds without one.
+
+	"send-bound" instead of "send" binds the sending socket to the group and
+	port first, as mDNS responders do. The datagrams must still come from
+	the interface's address: the group is not a valid source address.
 */
 
 
@@ -33,14 +37,14 @@ static const unsigned short kPort = 7777;
 static int
 usage(void)
 {
-	fprintf(stderr, "usage: multicast_if_test send|receive <interface "
-		"address>\n");
+	fprintf(stderr, "usage: multicast_if_test send|send-bound|receive "
+		"<interface address>\n");
 	return 2;
 }
 
 
 static int
-send_datagrams(struct in_addr interface)
+send_datagrams(struct in_addr interface, int bound)
 {
 	unsigned char ttl = 1;
 	struct sockaddr_in group;
@@ -51,6 +55,19 @@ send_datagrams(struct in_addr interface)
 	if (fd < 0) {
 		perror("socket");
 		return 1;
+	}
+	if (bound) {
+		int on = 1;
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+		memset(&group, 0, sizeof(group));
+		group.sin_family = AF_INET;
+		group.sin_port = htons(kPort);
+		group.sin_addr.s_addr = inet_addr(kGroup);
+		if (bind(fd, (struct sockaddr*)&group, sizeof(group)) < 0) {
+			perror("bind to the group");
+			return 1;
+		}
 	}
 	if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &interface,
 			sizeof(interface)) < 0) {
@@ -153,7 +170,9 @@ main(int argc, char** argv)
 		return usage();
 
 	if (strcmp(argv[1], "send") == 0)
-		return send_datagrams(interface);
+		return send_datagrams(interface, 0);
+	if (strcmp(argv[1], "send-bound") == 0)
+		return send_datagrams(interface, 1);
 	if (strcmp(argv[1], "receive") == 0)
 		return receive_datagram(interface);
 	return usage();

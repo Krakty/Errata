@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src tests system kernel vm ;
 
 UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
 
 local architectureObject ;
 for architectureObject in [ ModernCompilerTestSubDirSetup ] {
@@ -29,8 +30,10 @@ SimpleTest resize_area_tests : resize_area_tests.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;
 SimpleTest fork-mprotect-cow : fork-mprotect-cow.c hugetlbfs-testutils.c ;
+SimpleTest fork_device_area_test : fork_device_area_test.c ;
 
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
+SimpleTest private_write_protection_test : private_write_protection_test.c ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
 	}

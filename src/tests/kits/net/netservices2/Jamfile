@@ -19,6 +19,13 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		[ BuildFeatureAttribute nghttp2 : library ]
 		[ TargetLibstdc++ ]
 		;
+
+	# The test server of these tests, not the older one of the service kit
+	# tests, which has the same file name. The files are given with their
+	# grist, so that each Jamfile installs the script of its own directory.
+	local destDir = [ FDirName kits netservices2 ] ;
+	UnitTestResources [ FGristFiles proxy.py testserver.py ] : $(destDir)
+		: isExec ;
 }
 
 # The programs do not need the unit test library, so they can be built with
@@ -30,6 +37,27 @@ local architecture = $(TARGET_PACKAGING_ARCH) ;
 
 SimpleTest http_session_fetch :
 	http_session_fetch.cpp
+	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ BuildFeatureAttribute nghttp2 : library ]
+	[ TargetLibstdc++ ]
+	;
+
+SimpleTest HttpSessionHttp2Test :
+	HttpSessionHttp2Test.cpp
+	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ BuildFeatureAttribute nghttp2 : library ]
+	[ TargetLibstdc++ ]
+	;
+
+SimpleTest HttpSessionConnectTimeoutTest :
+	HttpSessionConnectTimeoutTest.cpp
+	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ BuildFeatureAttribute nghttp2 : library ]
+	[ TargetLibstdc++ ]
+	;
+
+SimpleTest HttpSessionRedirectCredentialsTest :
+	HttpSessionRedirectCredentialsTest.cpp
 	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 	[ BuildFeatureAttribute nghttp2 : library ]
 	[ TargetLibstdc++ ]

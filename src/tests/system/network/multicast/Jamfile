@@ -21,5 +21,8 @@ for architectureObject in [ ModernCompilerTestSubDirSetup ] {
 	on $(architectureObject) {
 SimpleTest multicast_loop_test : multicast_loop_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest multicast_port_test : multicast_port_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 	}
 }

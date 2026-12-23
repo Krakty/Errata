@@ -1994,14 +1994,15 @@ BHttpSession::Request::OpenConnection()
 			fSocket = std::make_unique<BSocket>();
 		}
 
-		// Set timeout
-		fSocket->SetTimeout(fRequest.Timeout());
-
-		// Open connection (to the proxy for http with a proxy). Connect() opens the socket and
-		// sets its timeout anew, so the proxy's must be given here to hold while connecting.
-		if (auto status = fSocket->Connect(fRemoteAddress,
-				fProxy ? fRequest.Timeout() : B_INFINITE_TIMEOUT);
+		// Open connection (to the proxy for http with a proxy). The request's timeout holds
+		// while connecting and for every read and write of the TLS handshake. It must be given
+		// to Connect(): that opens the socket and sets its timeout, so there is no socket to
+		// set one on before, and one set before would be replaced.
+		if (auto status = fSocket->Connect(fRemoteAddress, fRequest.Timeout());
 			status != B_OK) {
+			// The socket blocks: when connect() "would block", it has waited for the timeout
+			if (status == B_WOULD_BLOCK)
+				status = B_TIMED_OUT;
 			// TODO: inform listeners that the connection failed
 			throw BNetworkRequestError(
 				"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
