@@ -183,9 +183,17 @@ mkdir -p /tmp/e /tmp/f
 check "mkfs" mkfs -q -t bfs $E Errors
 check "mount" mount -t bfs $E /tmp/e
 check "small file" sh -c 'echo hello > /tmp/e/small && sync'
-note "fill 215 MiB over the failing blocks" \
-	dd if=/dev/zero of=/tmp/e/fill bs=1M count=215
-note "fsync of a file with failed blocks" $T /tmp/e/fill fsync any 0 4096 1 1
+# The writer of data that did not reach the disk must be told, by write(),
+# fsync() or close(). Here it is fsync(): write() only fills the file cache
+# and close() does not write it back. fsync() reports the error because it
+# writes the modified pages itself; pages the page writer has failed on
+# before stay modified, so they are written, and fail, again. Nothing
+# records a failed write-back with the file, though: a later fsync() of a
+# file whose pages got through at another attempt would not know.
+check "a file before the failing blocks: no error, reads back" \
+	$T /tmp/e/good file ok $((2 * M))
+check "a file over the failing blocks: the writer gets EIO" \
+	$T /tmp/e/fill file eio $((215 * M))
 note "sync" sync
 check "small file still reads" grep -q hello /tmp/e/small
 note "read the filled file" sh -c 'cat /tmp/e/fill > /dev/null'
@@ -197,8 +205,11 @@ note "checkfs" checkfs -c $E
 echo "### BFS on the disk whose flush fails"
 note "mkfs" mkfs -q -t bfs $F Flush
 note "mount" mount -t bfs $F /tmp/f
-note "write a file" dd if=/dev/zero of=/tmp/f/file bs=1M count=16
-note "fsync" $T /tmp/f/file fsync any 0 4096 1 1
+# Only the flush fails on this disk, the data arrives. BFS does not flush
+# the drive in fsync() at present; once it does, fsync() has to fail here.
+# Either is accepted, but data whose fsync() succeeded must read back.
+check "a file: fsync ok or EIO, and what was acknowledged reads back" \
+	$T /tmp/f/file file any $((16 * M))
 note "sync" sync
 note "unmount" unmount /tmp/f
 

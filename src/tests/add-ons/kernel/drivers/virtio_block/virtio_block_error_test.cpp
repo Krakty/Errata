@@ -16,6 +16,14 @@
  * the B_FLUSH_DRIVE_CACHE ioctl; fsync: a write followed by fsync(), the
  * result of fsync() is what counts). The exit status is 0 if every request
  * ended as expected ("any": succeeded or failed with EIO).
+ *
+ *	virtio_block_error_test <path> file <ok|eio|any> <size>
+ *
+ * Creates the file <path>, writes <size> bytes of a pattern to it, and calls
+ * fsync() and close(). "eio": at least one of write(), fsync() and close()
+ * must fail with EIO, so that the writer learns its data did not reach the
+ * disk. "ok": none of them may fail. "any": either. Whenever none of them
+ * failed, the file must read back as written.
  */
 
 
@@ -134,12 +142,106 @@ worker(void* cookie)
 }
 
 
+static uint8_t
+pattern_at(off_t position)
+{
+	return (uint8_t)(position * 131 + (position >> 12) * 7 + 3);
+}
+
+
+static int
+file_test(const char* path, const char* expected, off_t size)
+{
+	static uint8_t buffer[64 * 1024];
+	static uint8_t readBuffer[64 * 1024];
+
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		printf("FAIL: file %s: open: %s\n", path, strerror(errno));
+		return 1;
+	}
+
+	int writeError = 0;
+	off_t written = 0;
+	while (written < size && writeError == 0) {
+		size_t length = sizeof(buffer);
+		if ((off_t)length > size - written)
+			length = size - written;
+		for (size_t i = 0; i < length; i++)
+			buffer[i] = pattern_at(written + i);
+
+		ssize_t bytes = write(fd, buffer, length);
+		if (bytes < 0)
+			writeError = errno;
+		else if (bytes == 0)
+			writeError = ENOSPC;
+		else
+			written += bytes;
+	}
+
+	int syncError = fsync(fd) != 0 ? errno : 0;
+	int closeError = close(fd) != 0 ? errno : 0;
+
+	bool anyError = writeError != 0 || syncError != 0 || closeError != 0;
+	bool onlyIOErrors = (writeError == 0 || writeError == EIO)
+		&& (syncError == 0 || syncError == EIO)
+		&& (closeError == 0 || closeError == EIO);
+
+	// what was acknowledged must be there
+	bool intact = true;
+	if (!anyError) {
+		fd = open(path, O_RDONLY);
+		off_t position = 0;
+		while (fd >= 0 && position < size && intact) {
+			ssize_t bytes = read(fd, readBuffer, sizeof(readBuffer));
+			if (bytes <= 0) {
+				intact = false;
+				break;
+			}
+			for (ssize_t i = 0; i < bytes; i++) {
+				if (readBuffer[i] != pattern_at(position + i)) {
+					intact = false;
+					break;
+				}
+			}
+			position += bytes;
+		}
+		if (fd < 0)
+			intact = false;
+		else
+			close(fd);
+	}
+
+	bool passed = onlyIOErrors && intact;
+	if (strcmp(expected, "eio") == 0)
+		passed = passed && anyError;
+	else if (strcmp(expected, "ok") == 0)
+		passed = passed && !anyError;
+
+	printf("%s: file %s size %lld: write: %s (%lld bytes), fsync: %s, "
+		"close: %s%s, expected %s\n", passed ? "PASS" : "FAIL", path,
+		(long long)size, writeError != 0 ? strerror(writeError) : "ok",
+		(long long)written, syncError != 0 ? strerror(syncError) : "ok",
+		closeError != 0 ? strerror(closeError) : "ok",
+		anyError ? "" : intact ? ", read back intact" : ", READ BACK DIFFERS",
+		expected);
+	return passed ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
+	if (argc == 5 && strcmp(argv[2], "file") == 0
+		&& (strcmp(argv[3], "ok") == 0 || strcmp(argv[3], "eio") == 0
+			|| strcmp(argv[3], "any") == 0)) {
+		return file_test(argv[1], argv[3], strtoll(argv[4], NULL, 0));
+	}
+
 	if (argc != 8) {
 		fprintf(stderr, "usage: %s <path> <read|write|flush|fsync> "
-			"<ok|eio|any> <offset> <length> <count> <threads>\n", argv[0]);
+			"<ok|eio|any> <offset> <length> <count> <threads>\n"
+			"       %s <path> file <ok|eio|any> <size>\n", argv[0], argv[0]);
 		return 2;
 	}
 
