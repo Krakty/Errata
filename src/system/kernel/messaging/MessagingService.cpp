@@ -263,10 +263,18 @@ MessagingArea::Size() const
 }
 
 
+/*!	Whether the area has no command. A server that ended while it was
+	taking the only command off the list has decremented the count, but
+	not advanced first_command: that command has not been handled, and
+	Adopt() will hand it to the next server. Until then the area is not
+	empty either, or the command would be overwritten, or discarded with
+	the area.
+*/
 bool
 MessagingArea::IsEmpty() const
 {
-	return atomic_get(&fHeader->command_count) <= 0;
+	return atomic_get(&fHeader->command_count) <= 0
+		&& atomic_get(&fHeader->first_command) == 0;
 }
 
 
@@ -291,7 +299,10 @@ MessagingArea::AllocateCommand(uint32 commandWhat, int32 dataSize,
 	int32 commandOffset;
 	// The server can write to the area: every field is read once only, and
 	// checked before it is used.
-	wasEmpty = (atomic_get(&fHeader->command_count) <= 0);
+	// (a count of 0 with a first command is the only command of a server
+	// that ended while taking it, see IsEmpty(): the new command goes
+	// behind it, and Adopt() counts both)
+	wasEmpty = IsEmpty();
 	if (wasEmpty) {
 		commandOffset = startOffset;
 

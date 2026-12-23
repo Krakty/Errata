@@ -218,8 +218,70 @@ public:
 		fArea->Unlock();
 
 		// a count that is negative is no command
-		_SetList(-1, kFirstOffset, kFirstOffset);
+		_SetList(-1, 0, 0);
 		TEST_ASSERT(fArea->IsEmpty());
+
+		return true;
+	}
+
+	/*!	The only command of a server that ended while it was taking it
+		(the count is 0, the command still first) is kept until the next
+		server registers, whatever is sent in between: a new command goes
+		behind it, the area does not count as empty, and Adopt() finds both.
+	*/
+	bool TestOnlyCommandKept(TestContext& context)
+	{
+		_SetList(0, 0, 0);
+		TEST_ASSERT(fArea->Adopt(-1, -1) == 0);
+
+		const int32 firstSize = 48;
+		_InitCommand(kFirstOffset, firstSize, 0);
+		messaging_command* first
+			= (messaging_command*)((uint8*)fHeader + kFirstOffset);
+		first->command = 0x4b454550;
+		memset(first + 1, 0xa5, firstSize - sizeof(messaging_command));
+		_SetList(0, kFirstOffset, kFirstOffset);
+
+		TEST_ASSERT_PRINT(!fArea->IsEmpty(), "an area with a count of 0 and "
+			"a first command at %d counts as empty", (int)kFirstOffset);
+
+		// no server: the lock can't be had, and the kernel goes on anyway
+		bool wasEmpty = true;
+		void* data = fArea->AllocateCommand(1, 16, wasEmpty);
+		const int32 secondOffset = kFirstOffset + firstSize;
+		TEST_ASSERT_PRINT(data != NULL && !wasEmpty
+				&& (addr_t)data == (addr_t)fHeader + secondOffset
+					+ sizeof(messaging_command),
+			"AllocateCommand() with a count of 0 and a first command: %p "
+			"(the area is at %p), was empty: %d", data, fHeader,
+			(int)wasEmpty);
+		TEST_ASSERT_PRINT(fHeader->first_command == (int32)kFirstOffset
+				&& fHeader->last_command == secondOffset
+				&& first->next_command == secondOffset
+				&& first->command == 0x4b454550
+				&& first->size == firstSize,
+			"the first command afterwards: first %" B_PRId32 ", last %"
+			B_PRId32 ", next %" B_PRId32 ", command %#" B_PRIx32,
+			fHeader->first_command, fHeader->last_command,
+			first->next_command, first->command);
+		const uint8* bytes = (const uint8*)(first + 1);
+		for (size_t i = 0; i < firstSize - sizeof(messaging_command); i++) {
+			TEST_ASSERT_PRINT(bytes[i] == 0xa5, "byte %d of the data of the "
+				"first command is %#x", (int)i, bytes[i]);
+		}
+
+		// a second command sent meanwhile
+		data = fArea->AllocateCommand(2, 16, wasEmpty);
+		TEST_ASSERT(data != NULL && !wasEmpty);
+		TEST_ASSERT(!fArea->IsEmpty());
+
+		// the next server gets all three, the kept one first
+		int32 count = fArea->Adopt(-1, -1);
+		TEST_ASSERT_PRINT(count == 3 && fHeader->command_count == 3
+				&& fHeader->first_command == (int32)kFirstOffset,
+			"Adopt() after two commands were added to the kept one: %"
+			B_PRId32 " commands, first at %" B_PRId32, count,
+			fHeader->first_command);
 
 		return true;
 	}
@@ -422,6 +484,7 @@ create_messaging_area_test_suite()
 	ADD_STANDARD_TEST(suite, MessagingAreaTest, TestCommandOffsets);
 	ADD_STANDARD_TEST(suite, MessagingAreaTest, TestCommandSizes);
 	ADD_STANDARD_TEST(suite, MessagingAreaTest, TestCommandLists);
+	ADD_STANDARD_TEST(suite, MessagingAreaTest, TestOnlyCommandKept);
 	ADD_STANDARD_TEST(suite, MessagingAreaTest, TestDataSizes);
 
 	return suite;
