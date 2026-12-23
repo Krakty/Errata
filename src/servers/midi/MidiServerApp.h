@@ -31,6 +31,7 @@ public:
 
 	virtual	void				AboutRequested();
 	virtual	void				MessageReceived(BMessage* msg);
+	virtual	void				Pulse();
 
 private:
 	typedef BServer super;
@@ -38,12 +39,12 @@ private:
 			void				_OnRegisterApp(BMessage* msg);
 			void				_OnCreateEndpoint(BMessage* msg);
 			void				_OnDeleteEndpoint(BMessage* msg);
-			void				_OnPurgeEndpoint(BMessage* msg);
 			void				_OnChangeEndpoint(BMessage* msg);
 			void				_OnConnectDisconnect(BMessage* msg);
+			void				_OnTeamDeleted(BMessage* msg);
 
-			bool				_SendAllEndpoints(app_t* app);
-			bool				_SendAllConnections(app_t* app);
+			void				_SendAllEndpoints(app_t* app);
+			void				_SendAllConnections(app_t* app);
 
 			void				_AddEndpoint(BMessage* msg, endpoint_t* endp);
 			void				_RemoveEndpoint(app_t* app, endpoint_t* endp);
@@ -62,10 +63,13 @@ private:
 
 			void				_NotifyAll(BMessage* msg, app_t* except);
 			bool				_SendNotification(app_t* app, BMessage* msg);
-			bool				_SendReply(app_t* app, BMessage* msg,
-									BMessage* reply);
+			bool				_FlushPending(app_t* app);
+			bool				_SendReply(BMessage* msg, BMessage* reply);
 
-			void				_DeliveryError(app_t* app);
+			void				_CheckApps();
+			void				_ReapDeadApps();
+			void				_WatchTeam(team_id team, bool watch);
+			void				_UpdatePulse();
 
 			int32				_CountApps();
 			app_t*				_AppAt(int32 index);
@@ -90,6 +94,9 @@ private:
 
 	//! The ID we will assign to the next new endpoint.
 			int32				fNextID;
+
+	//! Whether we get pulses, to retry pending notifications.
+			bool				fPulsing;
 
 	//! Watch endpoints from /dev/midi drivers.
 			DeviceWatcher*		fDeviceWatcher;

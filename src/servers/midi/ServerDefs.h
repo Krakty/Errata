@@ -31,8 +31,36 @@
 // Describes an application that registered with the midi_server.
 struct app_t
 {
+	app_t()
+		:
+		team(-1),
+		dead(false),
+		blockedSince(0)
+	{
+	}
+
+	~app_t()
+	{
+		for (int32 t = 0; t < pending.CountItems(); ++t)
+			delete (BMessage*) pending.ItemAt(t);
+	}
+
 	// For sending notifications to the app.
 	BMessenger messenger;
+
+	// The team that registered, which is the messenger's team.
+	team_id team;
+
+	// We cannot or may not talk to this app any more. It stays on
+	// the roster only until the server has removed its endpoints.
+	bool dead;
+
+	// Notifications (BMessage*) that did not fit into the app's
+	// port yet, oldest first.
+	BList pending;
+
+	// Since when the app has not taken anything from "pending".
+	bigtime_t blockedSince;
 };
 
 // Describes a MIDI endpoint. The endpoint_t structure is

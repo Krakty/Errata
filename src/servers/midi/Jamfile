@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src servers midi ;
 
 UsePrivateHeaders app interface locale midi shared storage ;
+UsePrivateSystemHeaders ;
 
 Application midi_server :
 	MidiServerApp.cpp
