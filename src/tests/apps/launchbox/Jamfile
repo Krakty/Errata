@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps launchbox ;
+
+UsePrivateHeaders interface locale shared ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps launchbox ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps launchbox ] ;
+
+SimpleTest LaunchBoxToolTipLocaleTest :
+	ToolTipLocaleTest.cpp
+	App.cpp
+	LaunchButton.cpp
+	MainWindow.cpp
+	NamePanel.cpp
+	PadView.cpp
+	Panel.cpp
+	support.cpp
+	: be translation shared localestub [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
