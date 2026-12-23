@@ -20,6 +20,7 @@ SimpleTest forced_unmount_fd_race_test : forced_unmount_fd_race_test.c ;
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
 SimpleTest unreaped_children_test : unreaped_children_test.c ;
+SimpleTest wait_sigchld_ignored_test : wait_sigchld_ignored_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
 SimpleTest system_profiler_stop_test : system_profiler_stop_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;

@@ -2294,15 +2294,19 @@ thread_exit(void)
 
 		state = disable_interrupts();
 
-		// Whether the parent may still wait for its children. Its signal
-		// actions are protected by its signal_lock, which must not be acquired
-		// with gThreadCreationLock held (cf. wait_for_child()).
-		bool parentReaps = false;
-		if (deleteTeam && team->parent != kernelTeam) {
+		// A child that dies while its parent ignores SIGCHLD or has
+		// SA_NOCLDWAIT set leaves no wait status (POSIX). This is decided now:
+		// what the parent does with SIGCHLD later neither discards the entry
+		// of a child that is already dead nor brings one back. The parent's
+		// signal actions are protected by its signal_lock, which must not be
+		// acquired with gThreadCreationLock held (cf. wait_for_child()).
+		bool discardDeathEntry = false;
+		if (deleteTeam) {
 			SpinLocker parentSignalLocker(team->parent->signal_lock);
-			struct sigaction& handler = team->parent->SignalActionFor(SIGCHLD);
-			parentReaps = (handler.sa_flags & SA_NOCLDWAIT) == 0
-				&& handler.sa_handler != SIG_IGN;
+			const struct sigaction& action
+				= team->parent->SignalActionFor(SIGCHLD);
+			discardDeathEntry = (action.sa_flags & SA_NOCLDWAIT) != 0
+				|| action.sa_handler == SIG_IGN;
 		}
 
 		// swap address spaces, to make sure we're running on the kernel's pgdir
@@ -2365,13 +2369,15 @@ thread_exit(void)
 				death->InitDeadState();
 
 				// team_set_job_control_state() already moved our entry
-				// into the parent's list. A parent that may still wait for
-				// its children keeps every entry (POSIX: a child that has
-				// not been waited for stays waitable). The soft limit only
-				// applies to the kernel team, which adopts orphans and never
-				// waits, and to parents that ignore SIGCHLD or set
-				// SA_NOCLDWAIT.
-				if (!parentReaps
+				// into the parent's list. Take it out again, if the parent
+				// doesn't want it. Otherwise the entry stays until it is
+				// waited for (POSIX: a child that has not been waited for
+				// stays waitable). Only the kernel team, which adopts orphans
+				// and never waits, has a soft limit of death entries.
+				if (discardDeathEntry) {
+					parent->dead_children.entries.Remove(death);
+					parent->dead_children.count--;
+				} else if (parent == kernelTeam
 					&& parent->dead_children.count > MAX_DEAD_CHILDREN) {
 					death = parent->dead_children.entries.RemoveHead();
 					parent->dead_children.count--;
