@@ -2295,8 +2295,17 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
 		if (missing)
 			return B_ENTRY_NOT_FOUND;
-		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+		status_t status = get_vnode(dir->device, id, _vnode, true, false);
+		if (status == B_OK)
 			return B_OK;
+
+		// A mount that is being unmounted doesn't give out references to its
+		// vnodes anymore (see get_vnode()). The file system's lookup() would
+		// get one all the same, as it may: a path could then still be opened
+		// on a volume whose descriptors a forced unmount has disconnected
+		// already, and fs_unmount() would wait for that vnode forever.
+		if (dir->mount->unmounting)
+			return status;
 
 		// The entry may have been removed, and its node deleted, after we
 		// found it in the cache (then get_vnode() fails with B_BUSY, or the
