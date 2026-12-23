@@ -204,7 +204,16 @@ static pthread_mutex_t sGuardLock = PTHREAD_MUTEX_INITIALIZER;
 static bool
 is_guarded_size(size_t size)
 {
+#if __GNUC__ < 3
+	// An object allocated here can be deleted in a gcc 2 library (the
+	// destructor of a base class there frees the memory), and that does
+	// not call the operator delete of this program but free() with the
+	// address of the area: "bogus pointer (double free?)". No guarded
+	// allocations with gcc 2, the phases themselves run all the same.
+	return false;
+#else
 	return size != 0 && (size == sGuardedSizes[0] || size == sGuardedSizes[1]);
+#endif
 }
 
 
