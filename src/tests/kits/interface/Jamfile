@@ -89,6 +89,11 @@ SimpleTest AlertArchiveTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest SystemIconThreadsTest :
+	SystemIconThreadsTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ColorControlScreenChangeTest :
 	ColorControlScreenChangeTest.cpp
 	: be [ TargetLibsupc++ ]
