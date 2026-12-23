@@ -14,6 +14,7 @@
 #include <launch.h>
 #include <syslog_daemon.h>
 #include <TLS.h>
+#include <TokenSpace.h>
 #include <util/KMessage.h>
 
 
@@ -32,6 +33,17 @@ static syslog_context sTeamContext = {
 };
 static int32 sThreadContextSlot = -1;
 static port_id sSystemLoggerPort = -1;
+static bool sSystemLoggerLost = false;
+	// the syslog daemon we knew has gone
+static bigtime_t sSystemLoggerAsked = 0;
+	// when the launch_daemon did not tell us the port of its successor
+
+static bigtime_t sSystemLoggerRetryTime = 0;
+	// how long it is not asked again after that
+
+static const bigtime_t kLoggerLookupTimeout = 1000000;
+static const bigtime_t kLoggerMinRetryTime = 1000000;
+static const bigtime_t kLoggerMaxRetryTime = 32000000;
 
 
 static syslog_context *
@@ -120,9 +132,49 @@ get_system_logger_port()
 	if (sSystemLoggerPort >= 0)
 		return sSystemLoggerPort;
 
+	if (!sSystemLoggerLost) {
+		BPrivate::KMessage data;
+		if (BPrivate::get_launch_data(B_SYSTEM_LOGGER_SIGNATURE, data)
+				== B_OK) {
+			sSystemLoggerPort = data.GetInt32("logger_port", -1);
+		}
+		return sSystemLoggerPort;
+	}
+
+	// The syslog daemon we knew is gone, and we are in the middle of
+	// whatever the program does, maybe with its locks held: the
+	// launch_daemon, which answers when it has launched the daemon again,
+	// is not waited for longer than a moment, and after it didn't answer
+	// not asked again right away, and later each time it doesn't: a
+	// program that logs all the time waits for a second every now and
+	// then, however long there is no daemon. The messages are lost
+	// meanwhile (or go to the console).
+	const bigtime_t now = system_time();
+	if (sSystemLoggerAsked != 0
+		&& now - sSystemLoggerAsked < sSystemLoggerRetryTime) {
+		return -1;
+	}
+
+	BPrivate::KMessage request(BPrivate::B_GET_LAUNCH_DATA);
 	BPrivate::KMessage data;
-	if (BPrivate::get_launch_data(B_SYSTEM_LOGGER_SIGNATURE, data) == B_OK)
+	if (request.AddString("name", B_SYSTEM_LOGGER_SIGNATURE) == B_OK
+		&& request.SendTo(BPrivate::get_launch_daemon_port(),
+			B_PREFERRED_TOKEN, &data, kLoggerLookupTimeout,
+			kLoggerLookupTimeout) == B_OK
+		&& (status_t)data.What() == B_OK) {
 		sSystemLoggerPort = data.GetInt32("logger_port", -1);
+	}
+
+	if (sSystemLoggerPort >= 0) {
+		sSystemLoggerAsked = 0;
+		sSystemLoggerRetryTime = 0;
+	} else {
+		sSystemLoggerAsked = system_time();
+		if (sSystemLoggerRetryTime < kLoggerMinRetryTime)
+			sSystemLoggerRetryTime = kLoggerMinRetryTime;
+		else if (sSystemLoggerRetryTime < kLoggerMaxRetryTime)
+			sSystemLoggerRetryTime *= 2;
+	}
 
 	return sSystemLoggerPort;
 }
@@ -194,11 +246,13 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 		// The syslog daemon we knew is gone. It is a service, and has a
 		// new port when it has been launched again: ask for that once.
 		sSystemLoggerPort = -1;
+		sSystemLoggerLost = true;
 		port = get_system_logger_port();
 		if (port >= 0) {
 			do {
-				status = write_port(port, SYSLOG_MESSAGE, &message,
-					sizeof(syslog_message) + length);
+				status = write_port_etc(port, SYSLOG_MESSAGE, &message,
+					sizeof(syslog_message) + length, B_RELATIVE_TIMEOUT,
+					kLoggerLookupTimeout);
 			} while (status == B_INTERRUPTED);
 		}
 	}
