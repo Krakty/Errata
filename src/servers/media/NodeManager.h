@@ -125,6 +125,7 @@ public:
 			void				InvalidateDormantFlavorInfo(media_addon_id id);
 			void				RemoveDormantFlavorInfo(media_addon_id id);
 			void				CleanupDormantFlavorInfos();
+			void				AddOnServerQuit();
 
 			status_t			IncrementFlavorInstancesCount(
 									media_addon_id addOnID, int32 flavorID,

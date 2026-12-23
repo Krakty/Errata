@@ -51,6 +51,11 @@ static mutex sBitmapListLock = MUTEX_INITIALIZER("BBitmap list");
 void
 reconnect_bitmaps_to_app_server()
 {
+	// The connection to the app_server has to be locked before the list:
+	// BBitmap::_InitObject() and _CleanUp() lock the list while they hold
+	// the connection, and a thread that creates or deletes a bitmap at
+	// this moment and this one would wait for each other forever.
+	BPrivate::AppServerLink link;
 	MutexLocker _(sBitmapListLock);
 	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
 		BBitmap::Private bitmap(sBitmapList.ItemAt(i));
@@ -1160,7 +1165,13 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 					link.Attach<int32>(area);
 					link.Attach<size_t>(areaOffset);
 
-					if (link.FlushWithReply(error) == B_OK && error == B_OK) {
+					// No reply at all (the app_server is gone, or is being
+					// restarted) is a failure as well.
+					status_t linkStatus = link.FlushWithReply(error);
+					if (linkStatus != B_OK)
+						error = linkStatus;
+
+					if (error == B_OK) {
 						link.Read<int32>(&fServerToken);
 						link.Read<area_id>(&fServerArea);
 
@@ -1194,7 +1205,13 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 				link.Attach<int32>(bytesPerRow);
 				link.Attach<int32>(screenID.id);
 
-				if (link.FlushWithReply(error) == B_OK && error == B_OK) {
+				// No reply at all (the app_server is gone, or is being
+				// restarted) is a failure as well.
+				status_t linkStatus = link.FlushWithReply(error);
+				if (linkStatus != B_OK)
+					error = linkStatus;
+
+				if (error == B_OK) {
 					// server side success
 					// Get token
 					link.Read<int32>(&fServerToken);
@@ -1233,7 +1250,11 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 
 
 			if (error < B_OK) {
+				// The bitmap has no data: BitsLength() must not promise
+				// any (the server's area could not be cloned, for
+				// example, after the size had been set).
 				fBasePointer = NULL;
+				fSize = 0;
 				fServerToken = -1;
 				fArea = -1;
 				fServerArea = -1;

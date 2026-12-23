@@ -52,12 +52,15 @@ All rights reserved.
 #include <IconUtils.h>
 #include <Locale.h>
 #include <Message.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <Path.h>
 #include <Roster.h>
+#include <Screen.h>
 
 #include <DeskbarPrivate.h>
+#include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include "tracker_private.h"
 
@@ -79,6 +82,19 @@ BList TBarApp::sWindowIconCache;
 BList TBarApp::sSubscribers;
 
 
+// When the registrar has been restarted, the list of teams is compared with
+// the roster after these times: the applications register with the new
+// registrar one after the other.
+static const bigtime_t kTeamSyncDelays[] = { 1000000, 5000000, 20000000 };
+
+// watching the roster is tried again if the registrar was not there
+static const bigtime_t kWatchRosterInterval = 2000000;
+static const int32 kWatchRosterTries = 60;
+
+// team icons that could not be created (no app_server) are tried again
+static const bigtime_t kIconRefreshInterval = 2000000;
+static const int32 kIconRefreshTries = 30;
+
 const uint32 kShowDeskbarMenu		= 'BeMn';
 const uint32 kShowTeamMenu			= 'TmMn';
 
@@ -99,7 +115,11 @@ TBarApp::TBarApp()
 	BServer(kDeskbarSignature, true, NULL),
 	fSettingsFile(NULL),
 	fClockSettingsFile(NULL),
-	fPreferencesWindow(NULL)
+	fPreferencesWindow(NULL),
+	fIconRefreshTries(0),
+	fPlaceBarLater(false),
+	fWatchingRoster(false),
+	fWatchRosterTries(0)
 {
 	InitSettings();
 	InitIconPreloader();
@@ -107,25 +127,21 @@ TBarApp::TBarApp()
 	fBarWindow = new TBarWindow();
 	fBarView = fBarWindow->BarView();
 
-	be_roster->StartWatching(this);
+	fWatchingRoster = be_roster->StartWatching(this) == B_OK;
+	if (!fWatchingRoster) {
+		// The registrar is not there (it is being restarted): without this
+		// no team that starts or quits would ever be noticed. Try again.
+		fWatchRosterTries = kWatchRosterTries;
+		BMessage message(kSyncTeams);
+		BMessageRunner::StartSending(this, &message, kWatchRosterInterval, 1);
+	}
 
 	gLocalizedNamePreferred
 		= BLocaleRoster::Default()->IsFilesystemTranslationPreferred();
 
 	sBarTeamInfoList.MakeEmpty();
 
-	BList teamList;
-	int32 numTeams;
-	be_roster->GetAppList(&teamList);
-	numTeams = teamList.CountItems();
-	for (int32 i = 0; i < numTeams; i++) {
-		app_info appInfo;
-		team_id tID = (addr_t)teamList.ItemAt(i);
-		if (be_roster->GetRunningAppInfo(tID, &appInfo) == B_OK) {
-			AddTeam(appInfo.team, appInfo.flags, appInfo.signature,
-				&appInfo.ref);
-		}
-	}
+	_AddTeamsFromRoster();
 
 	sWindowIconCache.MakeEmpty();
 	for (int32 id = R_WindowShownIcon; id <= R_WindowHiddenSwitchIcon; id++) {
@@ -647,6 +663,22 @@ TBarApp::MessageReceived(BMessage* message)
 			fBarWindow->Unlock();
 			break;
 
+		case kRefreshTeamIcons:
+			_RefreshTeamIcons();
+			break;
+
+		case kSyncTeams:
+			if (!fWatchingRoster) {
+				fWatchingRoster = be_roster->StartWatching(this) == B_OK;
+				if (!fWatchingRoster && --fWatchRosterTries > 0) {
+					BMessage again(kSyncTeams);
+					BMessageRunner::StartSending(this, &again,
+						kWatchRosterInterval, 1);
+				}
+			}
+			_SyncTeamsWithRoster();
+			break;
+
 		case kResizeTeamIcons:
 		{
 			int32 oldIconSize = fSettings.iconSize;
@@ -897,6 +929,78 @@ TBarApp::FetchWindowIcon(bool local, bool minimized)
 }
 
 
+/*!	Also sees the message that tells the application that the registrar
+	has been restarted (BApplication handles it, and registers the
+	application and what it watches with the new registrar). Everything that
+	happened while there was no registrar, or before the new one knew this
+	watcher, was not announced: an application that quit then would stay in
+	the list of teams for good, and one that started would never get into
+	it. So the list is compared with the roster afterwards.
+*/
+void
+TBarApp::DispatchMessage(BMessage* message, BHandler* handler)
+{
+	bool registrarRestarted = message->what == B_REG_REGISTRAR_RESTARTED
+		&& handler == this;
+
+	BServer::DispatchMessage(message, handler);
+
+	if (registrarRestarted) {
+		BMessage sync(kSyncTeams);
+		for (size_t i = 0; i < B_COUNT_OF(kTeamSyncDelays); i++)
+			BMessageRunner::StartSending(this, &sync, kTeamSyncDelays[i], 1);
+	}
+}
+
+
+//!	Adds the teams of the roster that are not in the list of teams yet.
+void
+TBarApp::_AddTeamsFromRoster()
+{
+	BList teamList;
+	be_roster->GetAppList(&teamList);
+	int32 numTeams = teamList.CountItems();
+	for (int32 i = 0; i < numTeams; i++) {
+		app_info appInfo;
+		team_id tID = (addr_t)teamList.ItemAt(i);
+		if (be_roster->GetRunningAppInfo(tID, &appInfo) == B_OK) {
+			AddTeam(appInfo.team, appInfo.flags, appInfo.signature,
+				&appInfo.ref);
+		}
+	}
+}
+
+
+/*!	Removes the teams that do not exist anymore from the list of teams, and
+	adds those of the roster that are missing. A team that the roster does
+	not know (yet) is kept as long as it exists: after a restart of the
+	registrar the applications register again one after the other.
+*/
+void
+TBarApp::_SyncTeamsWithRoster()
+{
+	BList gone;
+	if (sSubscriberLock.Lock()) {
+		int32 teamCount = sBarTeamInfoList.CountItems();
+		for (int32 i = 0; i < teamCount; i++) {
+			BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+			for (int32 j = 0; j < barInfo->teams->CountItems(); j++) {
+				team_id team = (addr_t)barInfo->teams->ItemAt(j);
+				team_info info;
+				if (get_team_info(team, &info) != B_OK)
+					gone.AddItem((void*)(addr_t)team);
+			}
+		}
+		sSubscriberLock.Unlock();
+	}
+
+	for (int32 i = 0; i < gone.CountItems(); i++)
+		RemoveTeam((addr_t)gone.ItemAt(i));
+
+	_AddTeamsFromRoster();
+}
+
+
 void
 TBarApp::AddTeam(team_id team, uint32 flags, const char* sig, entry_ref* ref)
 {
@@ -1093,39 +1197,60 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	if (barInfo->icon != NULL)
 		return B_OK;
 
+	// icon wasn't in cache, create it and cache it
+	BBitmap* icon = _CreateTeamIcon(barInfo, size);
+	barInfo->iconCache[index] = barInfo->icon = icon;
+	if (icon->InitCheck() != B_OK) {
+		// The bitmap is kept anyway, since a team is expected to have one,
+		// and is replaced when the app_server creates bitmaps again.
+		_RefreshTeamIconsLater();
+		return icon->InitCheck();
+	}
+
+	return B_OK;
+}
+
+
+/*!	Creates the icon of a team in the given size. The bitmap that is
+	returned is not valid if the app_server did not create it, which is what
+	happens while the app_server is restarted (after a crash): there is
+	nothing to write the icon to then.
+*/
+BBitmap*
+TBarApp::_CreateTeamIcon(BarTeamInfo* barInfo, int32 size)
+{
 	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
+	if (icon->InitCheck() != B_OK)
+		return icon;
 
-	// icon wasn't in cache, get it from be_roster and cache it
+	// get the icon from be_roster
 	app_info appInfo;
 	if (be_roster->GetAppInfo(barInfo->sig, &appInfo) == B_OK) {
 		// fetch the app icon
 		BFile file(&appInfo.ref, B_READ_ONLY);
 		BAppFileInfo appMime(&file);
-		if (appMime.GetIcon(icon, (icon_size)size) == B_OK) {
-			barInfo->iconCache[index] = barInfo->icon = icon;
-
-			return B_OK;
-		}
+		if (appMime.GetIcon(icon, (icon_size)size) == B_OK)
+			return icon;
 	}
 
 	// couldn't find the app icon
-	// fetch the generic 3 boxes icon and cache it
+	// fetch the generic 3 boxes icon
 	BMimeType defaultAppMime;
 	defaultAppMime.SetTo(B_APP_MIME_TYPE);
-	if (defaultAppMime.GetIcon(icon, (icon_size)size) == B_OK) {
-		barInfo->iconCache[index] = barInfo->icon = icon;
-
-		return B_OK;
-	}
+	if (defaultAppMime.GetIcon(icon, (icon_size)size) == B_OK)
+		return icon;
 
 	// couldn't find generic 3 boxes icon
 	// fill with transparent
 	uint8* iconBits = (uint8*)icon->Bits();
+	if (iconBits == NULL)
+		return icon;
+
 	if (icon->ColorSpace() == B_RGBA32) {
 		size_t i = 0;
-		while (i < icon->BitsLength()) {
+		while (i + 3 < (size_t)icon->BitsLength()) {
 			iconBits[i++] = B_TRANSPARENT_32_BIT.red;
 			iconBits[i++] = B_TRANSPARENT_32_BIT.green;
 			iconBits[i++] = B_TRANSPARENT_32_BIT.blue;
@@ -1133,13 +1258,123 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 		}
 	} else {
 		// Assume B_CMAP8
-		for (size_t i = 0; i < icon->BitsLength(); i++)
+		for (size_t i = 0; i < (size_t)icon->BitsLength(); i++)
 			iconBits[i] = B_TRANSPARENT_MAGIC_CMAP8;
 	}
 
-	barInfo->iconCache[index] = barInfo->icon = icon;
+	return icon;
+}
 
-	return B_OK;
+
+/*!	The bar could not be sized and placed, because there is no screen to
+	place it on (no app_server): has that done when there is one again,
+	together with the team icons that could not be created.
+*/
+void
+TBarApp::PlaceBarLater()
+{
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked())
+		return;
+
+	fPlaceBarLater = true;
+	_RefreshTeamIconsLater();
+}
+
+
+/*!	Has the team icons that could not be created tried again in a while.
+	The caller holds sSubscriberLock.
+*/
+void
+TBarApp::_RefreshTeamIconsLater()
+{
+	if (fIconRefreshTries > 0)
+		return;
+
+	fIconRefreshTries = kIconRefreshTries;
+	BMessage message(kRefreshTeamIcons);
+	BMessageRunner::StartSending(be_app_messenger, &message,
+		kIconRefreshInterval, 1);
+}
+
+
+/*!	Replaces the team icons that could not be created when they were needed
+	(the app_server was being restarted), and has the application bar and
+	the switcher take the new ones. Tries again later if there still are
+	such icons, a limited number of times.
+*/
+void
+TBarApp::_RefreshTeamIcons()
+{
+	bool replaced = false;
+	bool missing = false;
+
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked())
+		return;
+
+	for (int32 i = sBarTeamInfoList.CountItems() - 1; i >= 0; i--) {
+		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+		for (int32 index = 0; index < kIconCacheCount; index++) {
+			BBitmap* old = barInfo->iconCache[index];
+			if (old == NULL || old->InitCheck() == B_OK)
+				continue;
+
+			BBitmap* icon = _CreateTeamIcon(barInfo,
+				kMinimumIconSize + index * kIconSizeInterval);
+			if (icon->InitCheck() != B_OK) {
+				delete icon;
+				missing = true;
+				continue;
+			}
+
+			// The switcher keeps pointers to the icons it fetched: the
+			// old one has to stay until the team is gone.
+			if (!barInfo->retiredIcons.AddItem(old)) {
+				delete icon;
+				continue;
+			}
+			barInfo->iconCache[index] = icon;
+			if (barInfo->icon == old)
+				barInfo->icon = icon;
+			replaced = true;
+		}
+	}
+
+	// the bar is placed once there is a screen again
+	bool place = false;
+	if (fPlaceBarLater) {
+		BRect screenFrame = BScreen(fBarWindow).Frame();
+		if (screenFrame.IsValid() && screenFrame.Width() >= 1)
+			place = true;
+		else
+			missing = true;
+	}
+
+	fIconRefreshTries = missing ? fIconRefreshTries - 1 : 0;
+	if (fIconRefreshTries > 0) {
+		BMessage message(kRefreshTeamIcons);
+		BMessageRunner::StartSending(be_app_messenger, &message,
+			kIconRefreshInterval, 1);
+	} else
+		fPlaceBarLater = false;
+
+	autolock.Unlock();
+		// the application bar subscribes again, with its window locked
+
+	if (replaced)
+		fSwitcherMessenger.SendMessage(kRefreshTeamIcons);
+
+	if (!replaced && !place)
+		return;
+
+	if (fBarWindow->Lock()) {
+		if (place)
+			fBarView->UpdatePlacement();
+		else if (!fBarView->MiniState())
+			fBarView->PlaceApplicationBar();
+		fBarWindow->Unlock();
+	}
 }
 
 
@@ -1230,6 +1465,8 @@ BarTeamInfo::~BarTeamInfo()
 	free(name);
 	for (int32 i = 0; i < kIconCacheCount; i++)
 		delete iconCache[i];
+	for (int32 i = retiredIcons.CountItems() - 1; i >= 0; i--)
+		delete (BBitmap*)retiredIcons.ItemAt(i);
 }
 
 

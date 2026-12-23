@@ -143,9 +143,12 @@ run_test(void*)
 		printf("ok: the waiting thread got an error\n");
 
 	// wait for the restarted app_server and for the window to come back
+	// (the launch_daemon restarts a service that keeps ending after a delay
+	// that doubles each time, up to a minute: allow for that, so that the
+	// test can be repeated back to back)
 	start = system_time();
 	bool back = false;
-	while (system_time() - start < 30000000) {
+	while (system_time() - start < 90000000) {
 		snooze(500000);
 		team_id restarted = app_server_team();
 		if (restarted >= 0 && restarted != server

@@ -52,6 +52,8 @@ public:
 
 			void 				CleanupTeam(team_id team);
 
+			void 				AddOnServerQuit();
+
 private:
 			static int32		rescan_thread(void *arg);
 			void				_RescanThread();
