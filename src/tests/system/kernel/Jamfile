@@ -38,6 +38,7 @@ if $(TARGET_ARCH) = arm64 {
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
+SimpleTest pipe_readv_test : pipe_readv_test.cpp ;
 SimpleTest team_exit_pipe_eof_test : team_exit_pipe_eof_test.cpp ;
 SimpleTest exec_args_test : exec_args_test.c ;
 SimpleTest exec_under_memory_pressure_test : exec_under_memory_pressure_test.c ;

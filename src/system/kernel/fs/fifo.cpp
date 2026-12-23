@@ -184,7 +184,8 @@ public:
 			status_t			Write(const void* data,
 									size_t* _length, bool nonBlocking,
 									bool isUser);
-			status_t			ReadDataFromBuffer(void* data, size_t* _length,
+			status_t			ReadDataFromBuffer(const iovec* vecs,
+									size_t count, size_t* _length,
 									bool nonBlocking, bool isUser,
 									ReadRequest& request);
 			size_t				BytesAvailable() const
@@ -606,12 +607,25 @@ Inode::Write(const void* _data, size_t* _length, bool nonBlocking,
 }
 
 
+/*!	Reads into the given vectors what the ring buffer holds, as one read:
+	waits (unless \a nonBlocking) only as long as the buffer is empty and
+	nothing has been copied, then copies what is there and returns, also if
+	that fills only a part of the vectors. Vectors without a base or a length
+	are skipped.
+	If copying fails after something has been copied, the bytes copied are
+	returned in \a _length and B_OK; the bytes of the failed copy are lost.
+*/
 status_t
-Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
-	bool isUser, ReadRequest& request)
+Inode::ReadDataFromBuffer(const iovec* vecs, size_t count, size_t* _length,
+	bool nonBlocking, bool isUser, ReadRequest& request)
 {
-	size_t dataSize = *_length;
 	*_length = 0;
+
+	size_t dataSize = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (vecs[i].iov_base != NULL)
+			dataSize += vecs[i].iov_len;
+	}
 
 	// wait until our request is first in queue: RingBuffer::Read() supports
 	// only one reader at a time
@@ -636,6 +650,10 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 		if (error != B_OK)
 			return error;
 	}
+
+	size_t index = 0;
+	size_t offset = 0;
+		// in vecs[index]
 
 	while (dataSize > 0) {
 		// wait until data are available
@@ -667,22 +685,38 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 				return error;
 		}
 
-		// read as much as we can
-		size_t toRead = fBuffer.Readable();
-		if (toRead > dataSize)
-			toRead = dataSize;
+		// read as much as we can, into as many vectors as that takes
+		while (index < count) {
+			const iovec& vec = vecs[index];
+			if (vec.iov_base == NULL || offset == vec.iov_len) {
+				index++;
+				offset = 0;
+				continue;
+			}
 
-		bool wasFull = false;
-		ssize_t bytesRead = fBuffer.Read(data, toRead, isUser, &wasFull);
-		if (bytesRead < 0)
-			return bytesRead;
-		if (bytesRead == 0)
-			continue;
+			size_t toRead = fBuffer.Readable();
+			if (toRead > vec.iov_len - offset)
+				toRead = vec.iov_len - offset;
+			if (toRead == 0)
+				break;
 
-		NotifyBytesRead(wasFull, bytesRead);
+			bool wasFull = false;
+			ssize_t bytesRead = fBuffer.Read((uint8*)vec.iov_base + offset,
+				toRead, isUser, &wasFull);
+			if (bytesRead < 0)
+				return *_length > 0 ? B_OK : bytesRead;
+			if (bytesRead == 0)
+				break;
 
-		*_length = bytesRead;
-		break;
+			NotifyBytesRead(wasFull, bytesRead);
+
+			*_length += bytesRead;
+			offset += bytesRead;
+		}
+
+		// A read does not wait for more once it has got something.
+		if (*_length > 0)
+			break;
 	}
 
 	return B_OK;
@@ -1186,14 +1220,14 @@ fifo_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 
 
 static status_t
-fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
-	off_t /*pos*/, void* buffer, size_t* _length)
+fifo_read_vectors(fs_vnode* _node, void* _cookie, const iovec* vecs,
+	size_t count, size_t* _length)
 {
 	file_cookie* cookie = (file_cookie*)_cookie;
 	Inode* inode = (Inode*)_node->private_node;
 
-	TRACE("fifo_read(vnode = %p, cookie = %p, length = %lu, mode = %d)\n",
-		inode, cookie, *_length, cookie->open_mode);
+	TRACE("fifo_read_vectors(vnode = %p, cookie = %p, count = %lu, mode = %d)\n",
+		inode, cookie, count, cookie->open_mode);
 
 	ReadLocker _(inode->ChangeLock());
 
@@ -1217,8 +1251,8 @@ fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	TRACE("  issue read request %p\n", &request);
 
-	size_t length = *_length;
-	status_t status = inode->ReadDataFromBuffer(buffer, &length,
+	size_t length = 0;
+	status_t status = inode->ReadDataFromBuffer(vecs, count, &length,
 		(cookie->open_mode & O_NONBLOCK) != 0, is_called_via_syscall(),
 		request);
 
@@ -1232,6 +1266,15 @@ fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	*_length = length;
 	return status;
+}
+
+
+static status_t
+fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	off_t /*pos*/, void* buffer, size_t* _length)
+{
+	iovec vec = { buffer, *_length };
+	return fifo_read_vectors(_node, _cookie, &vec, 1, _length);
 }
 
 
@@ -1547,6 +1590,26 @@ create_fifo_vnode(fs_volume* superVolume, fs_vnode* vnode)
 	vnode->ops = &sFIFOVnodeOps;
 
 	return B_OK;
+}
+
+
+/*!	Reads from a FIFO into several vectors in one read.
+	Returns B_UNSUPPORTED, if \a vnode is not a FIFO, or if the vectors are
+	to be transferred one by one, as they are for a write.
+*/
+ssize_t
+fifo_vector_io(fs_vnode* vnode, void* cookie, const iovec* vecs, size_t count,
+	bool write)
+{
+	if (vnode->ops != &sFIFOVnodeOps || write)
+		return B_UNSUPPORTED;
+
+	size_t length = 0;
+	status_t status = fifo_read_vectors(vnode, cookie, vecs, count, &length);
+	if (status != B_OK)
+		return status;
+
+	return length;
 }
 
 
