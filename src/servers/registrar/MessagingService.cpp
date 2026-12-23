@@ -30,6 +30,40 @@ MessagingService *MessagingService::sService = NULL;
 	the area.
 */
 
+/*!	Whether the kernel has _kern_clone_messaging_area().
+
+	After an update of the system packages a registrar that is started again
+	before the next boot is the new one, on the kernel that was booted. A
+	kernel that does not know a syscall returns something, but does nothing:
+	ask with an address that no kernel which knows the call accepts, and
+	see whether it says so. The kernels without the call are the ones whose
+	messaging areas can be cloned by their ID.
+*/
+static bool
+kernel_clones_messaging_areas()
+{
+	static int32 sState = 0;
+		// 0: not asked yet, 1: it has the call, 2: it has not
+
+	int32 state = atomic_get(&sState);
+	if (state == 0) {
+		state = 1;
+		// (twice: what an unknown syscall returns is left over from
+		// something else, and could be this very value once)
+		for (int32 i = 0; i < 2; i++) {
+			if (_kern_clone_messaging_area(-1, (void**)~(addr_t)0)
+					!= B_BAD_ADDRESS) {
+				state = 2;
+				break;
+			}
+		}
+		atomic_set(&sState, state);
+	}
+
+	return state == 1;
+}
+
+
 // constructor
 MessagingArea::MessagingArea()
 	:
@@ -62,7 +96,14 @@ MessagingArea::Create(area_id kernelAreaID, sem_id lockSem, sem_id counterSem,
 	// Have the kernel map its area for us: nobody can clone it, as nobody
 	// else is to see or change what is in it.
 	void *address = NULL;
-	area_id areaID = _kern_clone_messaging_area(kernelAreaID, &address);
+	area_id areaID;
+	if (kernel_clones_messaging_areas())
+		areaID = _kern_clone_messaging_area(kernelAreaID, &address);
+	else {
+		// a kernel from before that syscall: its areas can be cloned
+		areaID = clone_area("messaging", &address, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA, kernelAreaID);
+	}
 	if (areaID < 0) {
 		delete area;
 		return areaID;
