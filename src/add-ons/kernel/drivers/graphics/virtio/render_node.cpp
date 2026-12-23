@@ -1427,7 +1427,7 @@ render_present(render_client* client, void* buffer, size_t length)
 
 	virtio_gpu_driver_info* info = client->info;
 	MutexLocker open(&info->openLock);
-	if (info->openCount == 0 || info->displayTeam != client->team)
+	if (info->openCount == 0 || atomic_get(&info->displayTeam) != client->team)
 		return B_NOT_ALLOWED;
 	MutexLocker command(&info->commandLock);
 	if (request.handle == 0)

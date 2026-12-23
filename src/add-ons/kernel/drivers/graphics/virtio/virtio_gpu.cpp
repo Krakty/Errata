@@ -2477,8 +2477,9 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
 			return status;
 		}
 	}
+	handle->team = team_get_current_team_id();
 	if (info->openCount == 0)
-		info->displayTeam = team_get_current_team_id();
+		atomic_set(&info->displayTeam, handle->team);
 	info->openCount++;
 
 	*_cookie = handle;
@@ -2513,6 +2514,21 @@ virtio_gpu_free(void* cookie)
 	return B_OK;
 }
 
+
+
+/*!	The display belongs to the team that sets its mode and gives it its
+	updates, app_server: only that team may put a render target on it. The
+	first to open the device isn't enough to go by, since others keep it
+	open (accelerant clones, the host display watcher) while app_server is
+	restarted, and the new app_server is then neither the first nor the
+	only one.
+*/
+static void
+virtio_gpu_set_display_team(virtio_gpu_driver_info* info,
+	virtio_gpu_handle* handle)
+{
+	atomic_set(&info->displayTeam, handle->team);
+}
 
 
 static status_t
@@ -2623,7 +2639,10 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 			MutexLocker commandLocker(&info->commandLock);
 
-			return virtio_gpu_set_display_mode(info, &mode);
+			status_t status = virtio_gpu_set_display_mode(info, &mode);
+			if (status == B_OK)
+				virtio_gpu_set_display_team(info, handle);
+			return status;
 		}
 
 		case VIRTIO_GPU_UPDATE_DISPLAY:
@@ -2665,7 +2684,11 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&mode, buffer, sizeof(mode)) != B_OK) {
 				return B_BAD_ADDRESS;
 			}
-			return virtio_gpu_set_display_updates(info, handle, mode);
+			status_t status = virtio_gpu_set_display_updates(info, handle,
+				mode);
+			if (status == B_OK && mode == B_DISPLAY_UPDATES_EXPLICIT)
+				virtio_gpu_set_display_team(info, handle);
+			return status;
 		}
 
 		case VIRTIO_GPU_DRAW_ON_PAGE:

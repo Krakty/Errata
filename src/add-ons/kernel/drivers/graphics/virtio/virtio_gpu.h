@@ -254,6 +254,7 @@ typedef struct {
 
 typedef struct virtio_gpu_handle {
 	virtio_gpu_driver_info*		info;
+	team_id						team;
 } virtio_gpu_handle;
 
 
