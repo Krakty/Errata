@@ -971,6 +971,7 @@ Volume::_Allocate(Ref& ref, const void* data, unsigned radix)
 	if (!tail) {
 		size_t units = (bytes + kUnit - 1) / kUnit;
 		size_t scanned = 0;
+		size_t first = fCursor;
 		for (; scanned < limit; scanned += units) {
 			fCursor = ((fCursor + units - 1) & ~(units - 1)) % limit;
 			size_t index = fCursor;
@@ -988,8 +989,13 @@ Volume::_Allocate(Ref& ref, const void* data, unsigned radix)
 			fChanged[pos / kGiB] = true;
 			break;
 		}
-		if (scanned >= limit)
+		if (scanned >= limit) {
+			// The cursor is also the end of what the open batch has
+			// reserved: the tail test above would take the units the
+			// search has stepped over for its own, whoever they belong to.
+			fCursor = first;
 			return B_DEVICE_FULL;
+		}
 	}
 	if (fBatch) {
 		if (!fBatchSize)
