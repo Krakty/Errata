@@ -394,6 +394,19 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 	// blocks or has used up its quantum. Only a thread that has waited for
 	// twice as long by then does not let the newcomer pass, so that
 	// wake-ups cannot hold it up forever.
+	// That is where wake-ups stop counting, not how long a thread waits at
+	// most: only one waiting thread is taken per choice, the oldest one
+	// first, and never at two choices in a row. A thread with n threads of
+	// its core (or pinned to its CPU) that have waited longer is run
+	// after about
+	//   8 * maximum latency + n * (base quantum + Q) / CPUs of the core,
+	// where the base quantum is what a thread chosen here gets at most
+	// (StartQuantumTimer()) and Q is the quantum of the thread chosen by
+	// priority in between: the longest one of the mode at most (5 ms in
+	// low latency mode, 20 ms in power saving mode), less when that
+	// thread blocks first. So the wait grows with the number of threads
+	// that are kept from running; with a handful of them it stays close
+	// to the first term.
 	const bool preempted = atomic_get_and_set(&fThreadPreempts, 0) != 0;
 	if (gStarvationGuard && !fRunsStarvingThread
 		&& std::max(oldPriority, rest) < B_FIRST_REAL_TIME_PRIORITY) {
@@ -486,6 +499,16 @@ CPUEntry::StartQuantumTimer(ThreadData* thread, bool wasPreempted)
 
 	if (!thread->IsIdle()) {
 		bigtime_t quantum = thread->GetQuantumLeft();
+		// A thread that was chosen for its long wait runs for a base
+		// quantum at most. Its own quantum can be several times that (it
+		// is not shortened to the maximum latency when the core has 20 or
+		// more threads per CPU, see ThreadData::ComputeQuantum()), and the
+		// threads that were ready when it was chosen, some of a higher
+		// priority, wait until it is over. The timer ends its quantum:
+		// what is left of it comes back as stolen time, a minimal quantum
+		// at a time (ThreadData::GetQuantumLeft()).
+		if (fRunsStarvingThread)
+			quantum = std::min(quantum, gCurrentMode->base_quantum);
 		add_timer(&cpu->quantum_timer, &CPUEntry::_RescheduleEvent, quantum,
 			B_ONE_SHOT_RELATIVE_TIMER);
 	} else if (gTrackCoreLoad) {

@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-/*!	scheduler_starvation_test [seconds [limit-ms]]: threads that use the CPU
-	without a break must not be kept from running by threads of the same or
-	a higher priority that never earn a penalty.
+/*!	scheduler_starvation_test [--chatty <n>] [--hogs <n>] [seconds
+	[limit-ms]]: threads that use the CPU without a break must not be kept
+	from running by threads of the same or a higher priority that never earn
+	a penalty.
 
 	Load: eight threads per CPU that work for 1 ms, sleep for 0.6 ms, and so
 	on. Such a thread has short bursts, and each sleep is long enough to
@@ -65,6 +66,19 @@
 	above, and one victim at B_LOW_PRIORITY that never sleeps. Without the
 	driver this part is skipped, and the result says so.
 
+	--chatty and --hogs set the number of threads per CPU of the load (8)
+	and of the victims at B_NORMAL_PRIORITY (2). With "--hogs 22" a core has
+	more than 25 ready threads per CPU: from 20 on the scheduler no longer
+	shortens the quantum of a thread to the maximum latency, and that many
+	threads are kept from running that the oldest of them has always waited
+	long enough to be chosen before a thread that just woke up. A thread
+	chosen for its long wait must not run for its whole quantum (up to
+	5 ms) then: the display priority thread waits for it. It still waits
+	for one such thread at about every third wake-up, for a base quantum
+	(1 ms) and now and then for two, so the limit for the 99th percentile
+	of its wake-up latency is 3 ms in this case (CROWDED_LIMIT below), and
+	the victims count as load: they get more than half of the CPUs.
+
 	Prints PASS, FAIL or INCONCLUSIVE and exits with status 0, 1 or 2.
 	INCONCLUSIVE: the load could not be started, or did not use at least
 	60% of the CPUs (all of them, or CPU 0 for the pinned threads), so that
@@ -96,6 +110,7 @@ enum {
 };
 
 static const int32 kChattyPerCPU = 8;
+	// in the pinned case; the other one has sChattyPerCPU
 static const bigtime_t kChattyWork = 1000;
 static const bigtime_t kChattySleep = 600;
 static const bigtime_t kSampleInterval = 25000;
@@ -109,11 +124,19 @@ static const int32 kMaxIdleClassPermille = 10;
 // wake-ups up to 0.8 ms late; behind a thread that was chosen for its long
 // wait: 370 to 470 us)
 static const bigtime_t kMaxProbeLatency99 = 200;
+// CROWDED_LIMIT: the same with 20 or more threads per CPU (measured with 8
+// and 24: 1.9 ms, a third of the wake-ups 1.0 ms late; 4.7 ms when a thread
+// chosen for its long wait runs for its whole quantum)
+static const bigtime_t kMaxCrowdedProbeLatency99 = 3000;
+static const int32 kCrowdedThreadsPerCPU = 20;
 static const bigtime_t kMaxProbeLatency = 20000;
 static const int32 kMaxProbeSamples = 65536;
 
 // how much of the run the main thread may miss, in percent
 static const int32 kMaxMissedPercent = 20;
+
+static int32 sChattyPerCPU = kChattyPerCPU;
+static int32 sHogsPerCPU = 2;
 
 static int64 sLoopsPerMillisecond;
 static int64 sSleeperDue;
@@ -352,9 +375,12 @@ stop_probe(Probe* data)
 static int
 run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 {
-	const int32 normalCount = 2 * cpuCount;
+	const int32 normalCount = sHogsPerCPU * cpuCount;
 	const int32 victimCount = normalCount + 2;
-	const int32 chattyCount = kChattyPerCPU * cpuCount;
+	const int32 chattyCount = sChattyPerCPU * cpuCount;
+	const bool crowded = sChattyPerCPU + sHogsPerCPU >= kCrowdedThreadsPerCPU;
+	const bigtime_t maxProbeLatency99
+		= crowded ? kMaxCrowdedProbeLatency99 : kMaxProbeLatency99;
 
 	int64* progress = new int64[victimCount];
 	int64* last = new int64[victimCount];
@@ -477,7 +503,7 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	// later than the control.
 	const bool heldUp = controlProbe->latency99 > kMaxProbeLatency99 / 2
 		|| controlProbe->worst > kMaxProbeLatency / 2;
-	const bool late99 = displayProbe->latency99 > kMaxProbeLatency99;
+	const bool late99 = displayProbe->latency99 > maxProbeLatency99;
 	const bool lateWorst = displayProbe->worst > kMaxProbeLatency;
 	if (!heldUp && (lateWorst || (late99
 			&& controlProbe->latency99 * 5 <= displayProbe->latency99 * 2))) {
@@ -539,7 +565,8 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 	} else if (!failed && heldUpStall) {
 		text = "INCONCLUSIVE (the virtual machine was held up)";
 		result = kInconclusive;
-	} else if (!failed && load < 0.6 * cpuCount) {
+	} else if (!failed && load + (crowded
+			? normalProgress * 100e-6 / elapsed : 0) < 0.6 * cpuCount) {
 		text = "INCONCLUSIVE (too little load)";
 		result = kInconclusive;
 	}
@@ -549,7 +576,8 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		text = "PASS (latency not judged, the virtual machine was held up)";
 	}
 
-	printf("%s: %d CPUs, %d s, the load used %.2f CPUs; longest time "
+	printf("%s: %d CPUs, %d s, %d and %d threads per CPU, the load used "
+		"%.2f CPUs; longest time "
 		"without progress: normal priority %.3f s, low priority %.3f s, "
 		"sleeping %.3f s; latest wake-up %.3f s; normal priority threads "
 		"got %.2f CPUs; lowest priority thread %.3f s, page scrubber "
@@ -557,7 +585,8 @@ run_core_case(int32 cpuCount, int32 seconds, bigtime_t limit)
 		"priority %lld and %lld us, real-time (control) %lld and %lld us, "
 		"normal priority %lld and %lld us; not counted, as the main thread "
 		"did not run either: %.3f s, at most %.3f s at a time\n",
-		text, (int)cpuCount, (int)seconds, load, longestNormal / 1e6,
+		text, (int)cpuCount, (int)seconds, (int)sChattyPerCPU,
+		(int)sHogsPerCPU, load, longestNormal / 1e6,
 		longestStall[normalCount] / 1e6, longestStall[normalCount + 1] / 1e6,
 		latestWakeup / 1e6, normalProgress * 100e-6 / elapsed,
 		idleClassTime[0] / 1e6, idleClassTime[1] / 1e6,
@@ -725,11 +754,27 @@ run_pinned_case(int32 seconds, bigtime_t limit)
 int
 main(int argc, char** argv)
 {
-	int32 seconds = argc > 1 ? atoi(argv[1]) : 15;
-	bigtime_t limit = (argc > 2 ? atoi(argv[2]) : 250) * 1000LL;
-	if (seconds < 3) {
-		fprintf(stderr, "usage: %s [seconds [limit-ms]], 3 s or more\n",
-			argv[0]);
+	int32 seconds = 15;
+	bigtime_t limit = 250 * 1000LL;
+	bool usage = false;
+	int32 positional = 0;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--chatty") == 0 && i + 1 < argc)
+			sChattyPerCPU = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--hogs") == 0 && i + 1 < argc)
+			sHogsPerCPU = atoi(argv[++i]);
+		else if (argv[i][0] == '-')
+			usage = true;
+		else if (positional++ == 0)
+			seconds = atoi(argv[i]);
+		else
+			limit = atoi(argv[i]) * 1000LL;
+	}
+	if (usage || seconds < 3 || sChattyPerCPU < 1 || sHogsPerCPU < 1
+		|| sChattyPerCPU > 64 || sHogsPerCPU > 64) {
+		fprintf(stderr, "usage: %s [--chatty <threads per CPU>] "
+			"[--hogs <threads per CPU>] [seconds [limit-ms]], 3 s or more, "
+			"1 to 64 threads\n", argv[0]);
 		return kInconclusive;
 	}
 
