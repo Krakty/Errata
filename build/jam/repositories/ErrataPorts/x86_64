@@ -27,11 +27,8 @@
 # fetches <url>/packages/<file> for each package below and builds the
 # repository's index from them. Without the variable the image is built as
 # before: the ffmpeg plugin against ffmpeg6, decoding in software.
-# Use a build directory of its own for either case, or remove
-# objects/haiku/x86_64/release/add-ons/media/plugins/ffmpeg when the variable
-# goes away: jam goes by time stamps and does not rebuild the plugin when its
-# FFmpeg changes back to the older headers, and a plugin linked against
-# FFmpeg 8 finds no library in an image that only has ffmpeg6.
+# The variable can be switched in a build directory: the ffmpeg plugin's
+# Jamfile rebuilds the plugin when its FFmpeg package changes.
 if $(HAIKU_ERRATA_PORTS_URL) {
 	RemotePackageRepository ErrataPorts
 		: x86_64
