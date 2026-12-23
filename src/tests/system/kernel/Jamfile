@@ -53,6 +53,7 @@ Addon oom_killer_test_deskbar : oom_killer_test_deskbar.cpp : be ;
 Depends oom_killer_test : oom_killer_test_deskbar ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
 
 SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.c ;
 
@@ -167,6 +168,7 @@ SubInclude HAIKU_TOP src tests system kernel messaging ;
 SubInclude HAIKU_TOP src tests system kernel swap ;
 SubInclude HAIKU_TOP src tests system kernel util ;
 SubInclude HAIKU_TOP src tests system kernel vm ;
+SubInclude HAIKU_TOP src tests system kernel x86_fpu ;
 
 # These are, or are linked against, code that has to be built with the
 # compiler of the kernel: kernel add-ons, libkernelland_emu.so and the unit
