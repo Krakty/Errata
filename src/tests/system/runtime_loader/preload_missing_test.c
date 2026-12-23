@@ -58,12 +58,15 @@ run_true(const char* preload)
 int
 main()
 {
+	// libbsd.so by its name, not its path: in the x86_gcc2 hybrid /bin/true
+	// is a program of the secondary architecture, and
+	// /boot/system/lib/libbsd.so is not a library it can load.
 	static const char* kPreloads[] = {
 		"/nonexistent.so",
-		"/boot/system/lib/libbsd.so /nonexistent.so",
-		"/nonexistent.so /boot/system/lib/libbsd.so",
+		"libbsd.so /nonexistent.so",
+		"/nonexistent.so libbsd.so",
 		"/nonexistent.so /nonexistent2.so",
-		"/boot/system/lib/libbsd.so",
+		"libbsd.so",
 	};
 
 	int failures = 0;
