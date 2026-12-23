@@ -16,3 +16,8 @@ SimpleTest view_bitmap_tile_test :
 	ViewBitmapTileTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
+
+SimpleTest draw_string_locations_test :
+	DrawStringLocationsTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

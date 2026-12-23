@@ -453,8 +453,18 @@ BoundingBoxCallbacks::DrawString(const char* string, size_t length,
 
 	ServerFont font = fState->GetDrawState()->Font();
 
+	// see CanvasCallbacks::DrawString()
+	if (length > INT32_MAX)
+		return;
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	if (!terminated.IsValid())
+		return;
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+	char* terminatedString = terminated;
+
 	BRect rect;
-	font.GetBoundingBoxesForStrings((char**)&string, &length, 1, &rect,
+	font.GetBoundingBoxesForStrings(&terminatedString, &length, 1, &rect,
 		B_SCREEN_METRIC, &delta);
 
 	BPoint location = fState->GetDrawState()->PenLocation();

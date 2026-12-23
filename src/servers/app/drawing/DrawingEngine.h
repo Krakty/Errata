@@ -176,7 +176,7 @@ public:
 								const BPoint& pt,
 								escapement_delta* delta = NULL);
 	virtual	BPoint			DrawString(const char* string, int32 length,
-								const BPoint* offsets);
+								const BPoint* offsets, int32 offsetCount);
 
 			float			StringWidth(const char* string, int32 length,
 								escapement_delta* delta = NULL);
@@ -191,7 +191,7 @@ public:
 								const BPoint& pt,
 								escapement_delta* delta = NULL);
 			BPoint			DrawStringDry(const char* string, int32 length,
-								const BPoint* offsets);
+								const BPoint* offsets, int32 offsetCount);
 
 
 	// software rendering backend invoked by CopyRegion() for the sorted

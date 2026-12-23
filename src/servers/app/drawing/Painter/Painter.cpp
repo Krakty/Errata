@@ -1549,7 +1549,8 @@ Painter::DrawString(const char* utf8String, uint32 length, BPoint baseLine,
 // DrawString
 BRect
 Painter::DrawString(const char* utf8String, uint32 length,
-	const BPoint* offsets, FontCacheReference* cacheReference)
+	const BPoint* offsets, int32 offsetCount,
+	FontCacheReference* cacheReference)
 {
 	CHECK_CLIPPING
 
@@ -1560,7 +1561,7 @@ Painter::DrawString(const char* utf8String, uint32 length,
 	SolidPatternGuard _(this);
 
 	bounds = fTextRenderer.RenderString(utf8String, length,
-		offsets, fClippingRegion->Frame(), false, NULL,
+		offsets, offsetCount, fClippingRegion->Frame(), false, NULL,
 		cacheReference);
 
 	return _Clipped(bounds);
@@ -1587,14 +1588,14 @@ Painter::BoundingBox(const char* utf8String, uint32 length, BPoint baseLine,
 // BoundingBox
 BRect
 Painter::BoundingBox(const char* utf8String, uint32 length,
-	const BPoint* offsets, BPoint* penLocation,
+	const BPoint* offsets, int32 offsetCount, BPoint* penLocation,
 	FontCacheReference* cacheReference) const
 {
 	// TODO: Round offsets to device pixel grid if !fSubpixelPrecise?
 
 	static BRect dummy;
 	return fTextRenderer.RenderString(utf8String, length,
-		offsets, dummy, true, penLocation, cacheReference);
+		offsets, offsetCount, dummy, true, penLocation, cacheReference);
 }
 
 

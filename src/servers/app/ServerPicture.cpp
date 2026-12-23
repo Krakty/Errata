@@ -21,6 +21,7 @@
 #include "DrawingEngine.h"
 #include "DrawState.h"
 #include "GlobalFontManager.h"
+#include "GlyphLayoutEngine.h"
 #include "Layer.h"
 #include "ServerApp.h"
 #include "ServerBitmap.h"
@@ -600,8 +601,18 @@ CanvasCallbacks::DrawString(const char* string, size_t length, const escapement_
 	// use PenLocation()
 	BPoint location = fCanvas->CurrentState()->PenLocation();
 
+	// The glyph layout reads up to the end of the last character, which in
+	// damaged picture data lies behind the string: terminate it.
+	if (length > INT32_MAX)
+		return;
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	if (!terminated.IsValid())
+		return;
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+
 	fCanvas->PenToScreenTransform().Apply(&location);
-	location = fCanvas->GetDrawingEngine()->DrawString(string, length,
+	location = fCanvas->GetDrawingEngine()->DrawString(terminated, length,
 		location, const_cast<escapement_delta*>(&delta));
 
 	fCanvas->PenToScreenTransform().Apply(&location);
@@ -616,9 +627,25 @@ void
 CanvasCallbacks::DrawStringLocations(const char* string, size_t length,
 	const BPoint* _locations, size_t locationsCount)
 {
-	BStackOrHeapArray<BPoint, 200> locations(locationsCount);
-	if (!locations.IsValid())
+	// The string and the count are picture data: there may be fewer
+	// locations than glyphs, and the string is not terminated, which the
+	// glyph layout relies on.
+	if (length == 0 || length > INT32_MAX || locationsCount == 0
+		|| locationsCount > INT32_MAX) {
 		return;
+	}
+
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	BStackOrHeapArray<BPoint, 200> locations(locationsCount);
+	if (!terminated.IsValid() || !locations.IsValid())
+		return;
+
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+	if (GlyphLayoutEngine::CountChars(terminated, length)
+			> (int32)locationsCount) {
+		return;
+	}
 
 	const SimpleTransform transform = fCanvas->PenToScreenTransform();
 	for (size_t i = 0; i < locationsCount; i++) {
@@ -626,8 +653,8 @@ CanvasCallbacks::DrawStringLocations(const char* string, size_t length,
 		transform.Apply(&locations[i]);
 	}
 
-	BPoint location = fCanvas->GetDrawingEngine()->DrawString(string, length,
-		locations);
+	BPoint location = fCanvas->GetDrawingEngine()->DrawString(terminated,
+		length, locations, locationsCount);
 
 	fCanvas->PenToScreenTransform().Apply(&location);
 	fCanvas->CurrentState()->SetPenLocation(location);

@@ -56,6 +56,7 @@
 
 #include "clipping.h"
 #include "utf8_functions.h"
+#include "GlyphLayoutEngine.h"
 
 #include "AlphaMask.h"
 #include "AppServer.h"
@@ -3383,14 +3384,16 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
-			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			// Terminate the string: the glyph layout relies on it.
+			string[stringLength] = '\0';
+			// Count the glyphs as the layout does, and make sure we have
+			// enough locations
+			if (GlyphLayoutEngine::CountChars(string, stringLength)
+					> glyphCount) {
 				break;
+			}
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string, if nothing else, it's important
-			// for the DTRACE call below...
-			string[stringLength] = '\0';
 
 			DTRACE(("ServerWindow %s: Message AS_DRAW_STRING_WITH_OFFSETS, View: %s "
 				"-> %s\n", Title(), fCurrentView->Name(), string));
@@ -3401,7 +3404,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				transform.Apply(&locations[i]);
 
 			BPoint penLocation = drawingEngine->DrawString(string,
-				stringLength, locations);
+				stringLength, locations, glyphCount);
 
 			fCurrentView->ScreenToPenTransform().Apply(&penLocation);
 			fCurrentView->CurrentState()->SetPenLocation(penLocation);
@@ -4132,13 +4135,16 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
-			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			// Terminate the string: the glyph layout relies on it.
+			string[stringLength] = '\0';
+			// Count the glyphs as the layout does, and make sure we have
+			// enough locations
+			if (GlyphLayoutEngine::CountChars(string, stringLength)
+					> glyphCount) {
 				break;
+			}
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string
-			string[stringLength] = '\0';
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
@@ -4152,7 +4158,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (drawingEngine->LockParallelAccess()) {
 				// Update pen location
 				BPoint penLocation = drawingEngine->DrawStringDry(
-					string, stringLength, locations);
+					string, stringLength, locations, glyphCount);
 
 				fCurrentView->ScreenToPenTransform().Apply(&penLocation);
 				fCurrentView->CurrentState()->SetPenLocation(penLocation);

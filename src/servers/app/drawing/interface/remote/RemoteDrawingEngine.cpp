@@ -910,7 +910,7 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 
 BPoint
 RemoteDrawingEngine::DrawString(const char* string, int32 length,
-	const BPoint* offsets)
+	const BPoint* offsets, int32 offsetCount)
 {
 	// Guaranteed to have at least one point.
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -918,7 +918,8 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 	message.Start(RP_DRAW_STRING_WITH_OFFSETS);
 	message.Add(fToken);
 	message.AddString(string, length);
-	message.AddList(offsets, UTF8CountChars(string, length));
+	message.AddList(offsets, min_c((int32)UTF8CountChars(string, length),
+		offsetCount));
 
 	status_t result = _AddCallback();
 	if (message.Flush() != B_OK)
