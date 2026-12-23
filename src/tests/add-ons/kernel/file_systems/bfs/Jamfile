@@ -1,5 +1,7 @@
 SubDir HAIKU_TOP src tests add-ons kernel file_systems bfs ;
 
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems bfs ] ;
+
 SimpleTest bfs_allocator_invalidate_largest :
 	bfs_allocator_invalidate_largest.cpp
 ;
@@ -56,6 +58,10 @@ SimpleTest bfs_stat_notify_test :
 
 SimpleTest bfs_corrupt_read_test :
 	bfs_corrupt_read_test.c
+;
+
+SimpleTest bfs_log_write_failure_test :
+	bfs_log_write_failure_test.c
 ;
 
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;

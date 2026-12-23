@@ -784,10 +784,17 @@ Journal::_WriteTransactionToLog(int32 injectedFailure)
 		}
 	}
 
+	// If the transaction cannot be written, it is still the block cache's
+	// as it was, with its sub-transaction: only that one is the caller's to
+	// abort, the earlier transactions that are batched in it are done, and
+	// what their inodes hold in memory depends on their blocks.
+	const bool hadSubTransaction = fHasSubtransaction;
 	fHasSubtransaction = false;
 
-	if (injectedFailure == BFS_FAIL_LOG_WRITE_NO_MEMORY)
+	if (injectedFailure == BFS_FAIL_LOG_WRITE_NO_MEMORY) {
+		fHasSubtransaction = hadSubTransaction;
 		return B_NO_MEMORY;
+	}
 
 	int32 blockShift = fVolume->BlockShift();
 	off_t logOffset = fVolume->ToBlock(fVolume->Log()) << blockShift;
@@ -807,6 +814,7 @@ Journal::_WriteTransactionToLog(int32 injectedFailure)
 		status = runArrays.Insert(blockNumber);
 		if (status < B_OK) {
 			FATAL(("filling log entry failed!"));
+			fHasSubtransaction = hadSubTransaction;
 			return status;
 		}
 	}
@@ -845,6 +853,7 @@ Journal::_WriteTransactionToLog(int32 injectedFailure)
 	BStackOrHeapArray<iovec, 8> vecs(maxVecs);
 	if (!vecs.IsValid()) {
 		// TODO: write back log entries directly?
+		fHasSubtransaction = hadSubTransaction;
 		return B_NO_MEMORY;
 	}
 
@@ -879,8 +888,10 @@ Journal::_WriteTransactionToLog(int32 injectedFailure)
 				// make blocks available in the cache
 				const void* data = block_cache_get(fVolume->BlockCache(),
 					blockNumber + j);
-				if (data == NULL)
+				if (data == NULL) {
+					fHasSubtransaction = hadSubTransaction;
 					return B_IO_ERROR;
+				}
 
 				add_to_iovec(vecs, index, maxVecs, data, fVolume->BlockSize());
 				count++;
@@ -916,6 +927,7 @@ Journal::_WriteTransactionToLog(int32 injectedFailure)
 		runArrays.LogEntryLength());
 	if (logEntry == NULL) {
 		FATAL(("no memory to allocate log entries!"));
+		fHasSubtransaction = hadSubTransaction;
 		return B_NO_MEMORY;
 	}
 
@@ -1178,9 +1190,9 @@ Journal::_TransactionDone(bool success)
 		return B_OK;
 	}
 
-	fVolume->Allocator().TransactionDone(true);
-
-	// a test may ask for the transaction to fail in the log write
+	// The allocator only forgets which allocation groups the transaction
+	// changed once it cannot be aborted anymore: if writing it to the log
+	// fails, Unlock() is called again, without success.
 	int32 injectedFailure = atomic_get_and_set(&fFailNextLogWrite, 0);
 
 	// Up to a maximum size, we will just batch several
@@ -1193,10 +1205,14 @@ Journal::_TransactionDone(bool success)
 			cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
 
 		fUnwrittenTransactions++;
+		fVolume->Allocator().TransactionDone(true);
 		return B_OK;
 	}
 
-	return _WriteTransactionToLog(injectedFailure);
+	status_t status = _WriteTransactionToLog(injectedFailure);
+	if (status == B_OK)
+		fVolume->Allocator().TransactionDone(true);
+	return status;
 }
 
 
