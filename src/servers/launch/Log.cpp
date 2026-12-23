@@ -130,7 +130,7 @@ private:
 
 class EventLogItem : public AbstractJobLogItem {
 public:
-								EventLogItem(BaseJob* job, Event* event);
+								EventLogItem(BaseJob* job, const char* event);
 	virtual						~EventLogItem();
 
 	virtual	LogItemType			Type() const;
@@ -140,7 +140,9 @@ public:
 									const char* eventName);
 
 private:
-			Event*				fEvent;
+			BString				fEvent;
+				// its description: the event may be gone when the log
+				// is read
 };
 
 
@@ -323,14 +325,14 @@ Log::JobStopped(BaseJob* job, bool force)
 
 
 void
-Log::EventTriggered(BaseJob* job, Event* event)
+Log::EventTriggered(BaseJob* job, const char* event)
 {
 	LogItem* item = new(std::nothrow) EventLogItem(job, event);
 	if (item != NULL)
 		Add(item);
 	else {
 		debug_printf("Event triggered for \"%s\": %s\n", job->Name(),
-			event->ToString().String());
+			event);
 	}
 }
 
@@ -709,7 +711,7 @@ JobStoppedLogItem::GetParameter(BMessage& parameter) const
 // #pragma mark - EventLogItem
 
 
-EventLogItem::EventLogItem(BaseJob* job, Event* event)
+EventLogItem::EventLogItem(BaseJob* job, const char* event)
 	:
 	AbstractJobLogItem(job),
 	fEvent(event)
@@ -733,7 +735,7 @@ status_t
 EventLogItem::GetMessage(BString& target) const
 {
 	target.SetToFormat("Event triggered \"%s\": \"%s\"", fJob->Name(),
-		fEvent->ToString().String());
+		fEvent.String());
 	return B_OK;
 }
 
@@ -743,7 +745,7 @@ EventLogItem::GetParameter(BMessage& parameter) const
 {
 	status_t status = AbstractJobLogItem::GetParameter(parameter);
 	if (status == B_OK)
-		status = parameter.AddString("event", fEvent->ToString());
+		status = parameter.AddString("event", fEvent);
 	return status;
 }
 
@@ -751,7 +753,7 @@ EventLogItem::GetParameter(BMessage& parameter) const
 bool
 EventLogItem::Matches(const char* jobName, const char* eventName)
 {
-	if (eventName != NULL && strstr(fEvent->ToString(), eventName) == NULL)
+	if (eventName != NULL && strstr(fEvent.String(), eventName) == NULL)
 		return false;
 
 	return AbstractJobLogItem::Matches(jobName, NULL);

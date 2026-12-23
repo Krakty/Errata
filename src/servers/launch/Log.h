@@ -81,7 +81,8 @@ public:
 			void				JobEnabled(Job* job, bool enabled);
 			void				JobStopped(BaseJob* job, bool force);
 
-			void				EventTriggered(BaseJob* job, Event* event);
+			void				EventTriggered(BaseJob* job,
+									const char* event);
 
 			void				ExternalEventTriggered(const char* name);
 			void				ExternalEventRegistered(const char* name);

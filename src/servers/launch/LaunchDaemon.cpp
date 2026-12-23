@@ -21,6 +21,7 @@
 
 #include <Directory.h>
 #include <driver_settings.h>
+#include <MessageQueue.h>
 #include <Entry.h>
 #include <File.h>
 #include <OS.h>
@@ -197,6 +198,9 @@ public:
 			};
 	static	status_t			_WatchRegistrar(void* data);
 
+			status_t			PostInternal(const BMessage& message);
+			status_t			WakeForInternal();
+
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				DispatchMessage(BMessage* message,
@@ -206,8 +210,11 @@ private:
 			void				_CheckTeams();
 			void				_RestartJob(Job* job, bigtime_t delay);
 			void				_RelaunchKilledJobs(Target* target);
-			bool				_IsPostedByUs(BMessage* message);
-			bool				_IsInternal(BMessage* message);
+			bool				_IsAnsweredToUs(BMessage* message);
+			void				_NoteRefused(BMessage* message,
+									const char* why);
+			void				_HandleInternalMessages();
+			void				_HandleInternal(BMessage* message);
 			void				_HandleSessionReply(BMessage* message);
 			void				_ExpireSessionRequests();
 			status_t			_SendSessionRequest(Session* session,
@@ -296,6 +303,8 @@ private:
 			SessionRequestMap	fSessionRequests;
 			int32				fNextSessionRequest;
 			int32				fRefusedMessages;
+			BMessageQueue		fInternalQueue;
+			int32				fInternalWakePending;
 			MainWorker*			fMainWorker;
 			Target*				fInitTarget;
 			TeamMap				fTeams;
@@ -419,6 +428,7 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 	fJobQueue(false),
 	fNextSessionRequest(0),
 	fRefusedMessages(0),
+	fInternalWakePending(0),
 	fInitTarget(userMode ? NULL : new Target("init")),
 #ifdef TEST_MODE
 	fUserMode(true)
@@ -759,15 +769,18 @@ static ThreadLimit sDefaultPortUpdateThreads = { 0, 8 };
 static ThreadLimit sStopJobThreads = { 0, 8 };
 
 
-/*!	Posts a message of the launch_daemon to itself. With the daemon as the
-	handler, the message is put into the queue of the looper directly; it
-	does not go through the port, where LaunchDaemon::_IsInternal() would
-	take it for a message of somebody else.
+/*!	Hands a message of the launch_daemon to itself: what one of its
+	threads has found out, or an event that was triggered. See
+	LaunchDaemon::PostInternal().
 */
-static status_t
-post_internal_message(LaunchDaemon* daemon, BMessage& message)
+status_t
+post_internal_message(const BMessage& message)
 {
-	return daemon->PostMessage(&message, daemon);
+	LaunchDaemon* daemon = dynamic_cast<LaunchDaemon*>(be_app);
+	if (daemon == NULL)
+		return B_NO_INIT;
+
+	return daemon->PostInternal(message);
 }
 
 
@@ -785,7 +798,7 @@ deferred_restart_thread(void* data)
 		BMessage message(kMsgRestartJob);
 		message.AddString("name", restart->name);
 		message.AddUInt32("generation", restart->generation);
-		status_t status = post_internal_message(restart->daemon, message);
+		status_t status = restart->daemon->PostInternal(message);
 		if (status != B_OK) {
 			fprintf(stderr, "launch_daemon: could not post deferred restart "
 				"for \"%s\": %s\n", restart->name.String(),
@@ -823,7 +836,7 @@ default_port_update_thread(void* data)
 		message.AddInt32("team", update->team);
 		message.AddInt32("port", info.port);
 		message.AddBool("tracked", update->tracked);
-		post_internal_message(update->daemon, message);
+		update->daemon->PostInternal(message);
 	}
 
 	delete update;
@@ -900,10 +913,16 @@ session_request_thread(void* data)
 	// not be posted (for lack of memory). After that the looper gives up
 	// on the request by itself when the next one arrives, see
 	// LaunchDaemon::_ExpireSessionRequests().
-	for (int32 tries = 0; tries < 100; tries++) {
-		if (post_internal_message(request->daemon, message) == B_OK)
-			break;
-		snooze(100000);
+	status_t posted = B_NO_MEMORY;
+	for (int32 tries = 0; tries < 100 && posted != B_OK; tries++) {
+		if (posted == B_NO_MEMORY)
+			posted = request->daemon->PostInternal(message);
+		else {
+			// it is in the queue, the looper has not been told
+			posted = request->daemon->WakeForInternal();
+		}
+		if (posted != B_OK)
+			snooze(100000);
 	}
 
 	delete request;
@@ -915,6 +934,17 @@ session_request_thread(void* data)
 void
 LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
 {
+	if (_IsAnsweredToUs(message)) {
+		// Nothing of this is looked at, and nothing is sent to the address
+		// it names (when a message that asks for a reply is deleted, it
+		// tells that address so).
+		_NoteRefused(message, "a message whose reply would go to the "
+			"launch_daemon");
+		BMessage::Private messagePrivate(message);
+		messagePrivate.GetMessageHeader()->flags |= MESSAGE_FLAG_REPLY_DONE;
+		return;
+	}
+
 	// (the message may be gone when it has been handled: a request for
 	// launch data is deleted when it has been answered)
 	const bool registrarRestarted
@@ -925,6 +955,63 @@ LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
 	// (BApplication handles this message itself)
 	if (registrarRestarted)
 		_CheckTeams();
+}
+
+
+/*!	Puts a copy of \a message, one of the messages of LaunchDaemon.h, into
+	the daemon's own queue, and tells the looper to handle it. May be called
+	by any thread of the daemon.
+
+	That queue is how the daemon tells itself something. It is filled by
+	this method only, which is called within this program: nothing that
+	arrives from outside, through the port of the looper or as a reply to
+	whatever the daemon has sent, gets into it. The looper's queue is not
+	used for that: replies to the daemon's own team are put into it
+	directly, as the daemon's own messages are, and can't be told apart
+	from them there.
+	\return \c B_NO_MEMORY if the message is not in the queue; another
+		error if it is, but the looper could not be told, see
+		WakeForInternal().
+*/
+status_t
+LaunchDaemon::PostInternal(const BMessage& message)
+{
+	BMessage* copy = new(std::nothrow) BMessage(message);
+	if (copy == NULL)
+		return B_NO_MEMORY;
+
+	fInternalQueue.AddMessage(copy);
+	status_t status = WakeForInternal();
+	return status == B_NO_MEMORY ? B_ERROR : status;
+}
+
+
+/*!	Tells the looper to handle what is in the daemon's own queue. The
+	message for that says nothing: it does not matter who sends it.
+*/
+status_t
+LaunchDaemon::WakeForInternal()
+{
+	if (atomic_get_and_set(&fInternalWakePending, 1) != 0)
+		return B_OK;
+
+	BMessage wake(kMsgInternalWake);
+	status_t status = PostMessage(&wake, this);
+	if (status != B_OK)
+		atomic_set(&fInternalWakePending, 0);
+	return status;
+}
+
+
+void
+LaunchDaemon::_HandleInternalMessages()
+{
+	atomic_set(&fInternalWakePending, 0);
+
+	while (BMessage* message = fInternalQueue.NextMessage()) {
+		_HandleInternal(message);
+		delete message;
+	}
 }
 
 
@@ -956,46 +1043,81 @@ LaunchDaemon::_CheckTeams()
 }
 
 
-/*!	Whether the launch_daemon has posted \a message to itself.
+/*!	Whether \a message was sent by another team, and names the
+	launch_daemon as the one to reply to.
 
-	Its port is known to everybody, and whoever writes a message to it
-	fills in the header of the message as well: neither the code of a
-	message nor what it says about its origin tells who sent it. But BLooper
-	records for each message it reads from the port who wrote it, as the
-	kernel reports it. The messages the daemon's own threads post to it
-	don't go through the port at all, and have no such record. The
-	messages that only those threads may send (they carry what the daemon
-	has found out by itself, like the port of a service, or the answer of
-	a session's daemon) are ignored when they have one.
+	The address a reply goes to is written by the sender of a message. A
+	reply the daemon sends to its own team is put into the queue of its
+	looper directly, and one sent to its own port is written by the daemon
+	itself: either way it would arrive as a message from the daemon, with
+	a code and with fields that depend on the request. The same goes for
+	the ports the daemon has created for its services, which would get a
+	message from the launch_daemon. Nobody has a reason to ask for that;
+	such a message is not handled at all.
+
+	(Whether the port belongs to the daemon's team does not tell: whoever
+	waits for a reply gives the port it waits at to the team it asks, until
+	the reply has arrived.)
 */
 bool
-LaunchDaemon::_IsPostedByUs(BMessage* message)
+LaunchDaemon::_IsAnsweredToUs(BMessage* message)
 {
-	team_id team;
+	team_id sender;
 	uid_t user;
-	return !BMessage::Private(message).GetPortSender(team, user);
+	if (!BMessage::Private(message).GetPortSender(sender, user)
+		|| sender == Team()) {
+		return false;
+	}
+
+	BMessage::Private messagePrivate(message);
+	if (messagePrivate.GetMessageHeader() == NULL)
+		return false;
+	const team_id replyTeam = messagePrivate.GetMessageHeader()->reply_team;
+	const port_id replyPort = messagePrivate.GetMessageHeader()->reply_port;
+	if (replyTeam == Team())
+		return true;
+	if (replyPort < 0)
+		return false;
+	if (replyPort == BMessenger::Private(be_app_messenger).Port())
+		return true;
+
+	for (JobMap::const_iterator iterator = fJobs.begin();
+			iterator != fJobs.end(); iterator++) {
+		Job* job = iterator->second;
+		if (job->DefaultPort() == replyPort)
+			return true;
+
+		for (PortMap::const_iterator portIterator = job->Ports().begin();
+				portIterator != job->Ports().end(); portIterator++) {
+			if (portIterator->second.GetInt32("port", -1) == replyPort)
+				return true;
+		}
+	}
+
+	return false;
 }
 
 
-/*!	Like _IsPostedByUs(), and notes a message that was not.
+/*!	Notes a message that is not handled because of who sent it.
 */
-bool
-LaunchDaemon::_IsInternal(BMessage* message)
+void
+LaunchDaemon::_NoteRefused(BMessage* message, const char* why)
 {
-	if (_IsPostedByUs(message))
-		return true;
+	// don't let them fill the log either
+	if (fRefusedMessages++ >= 16)
+		return;
 
 	team_id team = -1;
 	uid_t user = (uid_t)-1;
-	BMessage::Private(message).GetPortSender(team, user);
-
-	// don't let them fill the log either
-	if (fRefusedMessages++ < 16) {
-		syslog(LOG_WARNING, "launch_daemon: ignoring internal message %#"
-			B_PRIx32 " sent by team %" B_PRId32 " (user %d)\n",
-			message->what, team, (int)user);
+	if (BMessage::Private(message).GetPortSender(team, user)) {
+		syslog(LOG_WARNING, "launch_daemon: ignoring %s (%#" B_PRIx32
+			") sent by team %" B_PRId32 " (user %d)\n", why, message->what,
+			team, (int)user);
+	} else {
+		syslog(LOG_WARNING, "launch_daemon: ignoring %s (%#" B_PRIx32
+			") that did not come through the port%s\n", why, message->what,
+			message->IsReply() ? ", a reply" : "");
 	}
-	return false;
 }
 
 
@@ -1003,6 +1125,20 @@ void
 LaunchDaemon::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case kMsgInternalWake:
+			_HandleInternalMessages();
+			break;
+
+		case kMsgUpdateDefaultPort:
+		case kMsgRestartJob:
+		case kMsgSessionReply:
+		case kMsgEventTriggered:
+			// The daemon passes these to itself in a queue of its own,
+			// see PostInternal(): one that is in the looper's queue,
+			// however it got there, is not ours.
+			_NoteRefused(message, "an internal message");
+			break;
+
 		case B_SYSTEM_OBJECT_UPDATE:
 		{
 			int32 opcode = message->GetInt32("opcode", 0);
@@ -1151,31 +1287,6 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 			break;
 		}
-		case kMsgUpdateDefaultPort:
-		{
-			if (!_IsInternal(message))
-				break;
-
-			Job* job = FindJob(message->GetString("name"));
-			port_id port = message->GetInt32("port", -1);
-			if (job == NULL || port < 0)
-				break;
-
-			// (the job of a team we launched may have been launched again
-			// since the registrar was asked)
-			if (message->GetBool("tracked")
-				&& job->Team() != message->GetInt32("team", -1)) {
-				break;
-			}
-
-			if (port != job->DefaultPort()) {
-				TRACE("Update default port for %s to %d\n", job->Name(),
-					(int)port);
-				job->SetDefaultPort(port);
-			}
-			break;
-		}
-
 		case B_GET_LAUNCH_DATA:
 			_HandleGetLaunchData(message);
 			break;
@@ -1233,13 +1344,45 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			_HandleGetLaunchLog(message);
 			break;
 
+		default:
+			BServer::MessageReceived(message);
+			break;
+	}
+}
+
+
+/*!	Handles a message from the daemon's own queue, see PostInternal().
+*/
+void
+LaunchDaemon::_HandleInternal(BMessage* message)
+{
+	switch (message->what) {
+		case kMsgUpdateDefaultPort:
+		{
+			Job* job = FindJob(message->GetString("name"));
+			port_id port = message->GetInt32("port", -1);
+			if (job == NULL || port < 0)
+				break;
+
+			// (the job of a team we launched may have been launched again
+			// since the registrar was asked)
+			if (message->GetBool("tracked")
+				&& job->Team() != message->GetInt32("team", -1)) {
+				break;
+			}
+
+			if (port != job->DefaultPort()) {
+				TRACE("Update default port for %s to %d\n", job->Name(),
+					(int)port);
+				job->SetDefaultPort(port);
+			}
+			break;
+		}
+
 		case kMsgRestartJob:
 		{
 			// A service restart (see B_SYSTEM_OBJECT_UPDATE above) is now
 			// due.
-			if (!_IsInternal(message))
-				break;
-
 			const char* name = message->GetString("name");
 			if (name == NULL)
 				break;
@@ -1258,23 +1401,18 @@ LaunchDaemon::MessageReceived(BMessage* message)
 		}
 
 		case kMsgSessionReply:
-			if (_IsInternal(message))
-				_HandleSessionReply(message);
+			_HandleSessionReply(message);
 			break;
 
 		case kMsgEventTriggered:
 		{
 			// An internal event has been triggered.
 			// Check if its job(s) can be launched now.
-			// (the message carries a pointer)
-			if (!_IsInternal(message))
-				break;
-
 			const char* name = message->GetString("owner");
 			if (name == NULL)
 				break;
 
-			Event* event = (Event*)message->GetPointer("event");
+			const char* event = message->GetString("event", "");
 
 			Job* job = FindJob(name);
 			if (job != NULL) {
@@ -1307,10 +1445,6 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 			break;
 		}
-
-		default:
-			BServer::MessageReceived(message);
-			break;
 	}
 }
 
@@ -1477,6 +1611,29 @@ LaunchDaemon::_ExpireSessionRequests()
 }
 
 
+/*!	Copies the strings \a name of \a from to \a to, and nothing else.
+*/
+static status_t
+copy_strings(const BMessage& from, const char* name, BMessage& to)
+{
+	const char* string;
+	for (int32 index = 0; from.FindString(name, index, &string) == B_OK;
+			index++) {
+		status_t status = to.AddString(name, string);
+		if (status != B_OK)
+			return status;
+	}
+	return B_OK;
+}
+
+
+/*!	Answers the request that waited for the launch_daemon of its session.
+
+	That daemon is a program of the session's user, and what it has sent is
+	whatever it likes. The reply to the client is made here: of the answer
+	only the fields the request asks for are copied, and its code is taken
+	as an error code or not at all. The answer itself is not passed on.
+*/
 void
 LaunchDaemon::_HandleSessionReply(BMessage* message)
 {
@@ -1488,28 +1645,42 @@ LaunchDaemon::_HandleSessionReply(BMessage* message)
 	PendingSessionRequest* pending = found->second;
 	fSessionRequests.erase(found);
 
-	BMessage reply;
+	BMessage answer;
 	status_t status = message->GetInt32("status", B_ERROR);
 	if (status == B_OK)
-		status = message->FindMessage("reply", &reply);
+		status = message->FindMessage("reply", &answer);
+	if (status == B_OK) {
+		// (error codes are negative)
+		status = (status_t)answer.what <= 0 ? (status_t)answer.what
+			: B_ERROR;
+	}
 
+	BMessage reply;
 	switch (pending->message->what) {
 		case B_GET_LAUNCH_TARGETS:
 			if (status == B_OK)
-				status = reply.what;
+				status = copy_strings(answer, "target", reply);
 			_SendLaunchTargets(pending->message, status, reply);
 			break;
 
 		case B_GET_LAUNCH_JOBS:
 			if (status == B_OK)
-				status = reply.what;
+				status = copy_strings(answer, "job", reply);
 			_SendLaunchJobs(pending->message, status, reply);
 			break;
 
 		case B_GET_LAUNCH_LOG:
 			// the log comes without the user part on error
-			if (status == B_OK)
+			if (status == B_OK) {
+				reply.what = (uint32)B_OK;
+				BMessage item;
+				for (int32 index = 0; answer.FindMessage("item", index,
+						&item) == B_OK; index++) {
+					if (reply.AddMessage("item", &item) != B_OK)
+						break;
+				}
 				pending->partialReply.AddMessage("user", &reply);
+			}
 			pending->message->SendReply(&pending->partialReply);
 			break;
 	}
