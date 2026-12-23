@@ -220,6 +220,9 @@ private:
 			bool				_MayControl(BMessage* message, uid_t owner);
 			bool				_IsFromRegistrar(BMessage* message);
 			bool				_IsRegistrarTeam(team_id team);
+			bool				_IsOwnPort(port_id port) const;
+			status_t			_SendToSession(Session* session,
+									BMessage* message);
 			bool				_MayChangeEvent(BMessage* message,
 									uid_t user);
 			void				_Refuse(BMessage* message);
@@ -1324,6 +1327,43 @@ LaunchDaemon::_MayChangeEvent(BMessage* message, uid_t user)
 }
 
 
+/*!	Whether \a port is one this daemon reads from, or one it has created
+	for one of its jobs.
+*/
+bool
+LaunchDaemon::_IsOwnPort(port_id port) const
+{
+	if (port < 0)
+		return false;
+	if (port == BMessenger::Private(be_app_messenger).Port())
+		return true;
+
+	for (JobMap::const_iterator iterator = fJobs.begin();
+			iterator != fJobs.end(); iterator++) {
+		if (iterator->second->HasPort(port))
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Passes \a message on to the launch_daemon of \a session, unless that
+	would be to a port of our own: a session is not registered with such a
+	port (see _HandleRegisterSessionDaemon()), but a port we create later
+	could get the number of one that is gone.
+*/
+status_t
+LaunchDaemon::_SendToSession(Session* session, BMessage* message)
+{
+	BMessenger daemon(session->Daemon());
+	if (_IsOwnPort(BMessenger::Private(daemon).Port()))
+		return B_NOT_ALLOWED;
+
+	return daemon.SendMessage(message);
+}
+
+
 /*!	Answers a request that the sender may not make.
 */
 void
@@ -1788,6 +1828,11 @@ LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
 {
 	_ExpireSessionRequests();
 
+	// (see _SendToSession())
+	BMessenger sessionDaemon(session->Daemon());
+	if (_IsOwnPort(BMessenger::Private(sessionDaemon).Port()))
+		return B_NOT_ALLOWED;
+
 	// Each request has a thread that waits for the answer, for some
 	// seconds if the session's launch_daemon does not answer: when there
 	// are too many, the caller answers with what it has.
@@ -1962,7 +2007,7 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 		Session* session = FindSession(user);
 		if (session != NULL) {
 			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 		reply.what = B_NAME_NOT_FOUND;
@@ -2067,7 +2112,7 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 				_Refuse(message);
 				return;
 			}
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -2107,7 +2152,7 @@ LaunchDaemon::_HandleStopLaunchTarget(BMessage* message)
 				_Refuse(message);
 				return;
 			}
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -2153,7 +2198,7 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 				_Refuse(message);
 				return;
 			}
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -2231,7 +2276,7 @@ LaunchDaemon::_HandleEnableLaunchJob(BMessage* message)
 				_Refuse(message);
 				return;
 			}
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -2272,7 +2317,7 @@ LaunchDaemon::_HandleStopLaunchJob(BMessage* message)
 				_Refuse(message);
 				return;
 			}
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -2349,6 +2394,24 @@ LaunchDaemon::_HandleRegisterSessionDaemon(BMessage* message)
 			|| _IsRegistrarTeam(senderTeam))) {
 		_NoteRefused(message, "a request its sender may not make");
 		status = B_PERMISSION_DENIED;
+	}
+
+	// The team in a messenger is what the sender has written there: where
+	// the requests go is its port. That has to be a port of the sender,
+	// and never one of ours: what we pass on to our own port, or to the
+	// port of one of our jobs, would arrive there as a message of the
+	// launch_daemon (and a request for a job we don't know would be passed
+	// on to ourselves again and again). The owner of a port can be
+	// changed by any team, so the second check does not rely on it.
+	if (status == B_OK) {
+		const port_id port = BMessenger::Private(target).Port();
+		port_info portInfo;
+		if (_IsOwnPort(port) || get_port_info(port, &portInfo) != B_OK
+			|| portInfo.team != senderTeam || portInfo.team == Team()) {
+			_NoteRefused(message, "a session daemon whose port is not its "
+				"own");
+			status = B_PERMISSION_DENIED;
+		}
 	}
 
 	if (status == B_OK) {
@@ -3430,13 +3493,13 @@ LaunchDaemon::_ForwardEventMessage(uid_t user, BMessage* message)
 		for (SessionMap::iterator iterator = fSessions.begin();
 				iterator != fSessions.end(); iterator++) {
 			Session* session = iterator->second;
-			session->Daemon().SendMessage(message);
+			_SendToSession(session, message);
 				// ignore reply
 		}
 	} else {
 		Session* session = FindSession(user);
 		if (session != NULL)
-			session->Daemon().SendMessage(message);
+			_SendToSession(session, message);
 	}
 }
 

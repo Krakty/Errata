@@ -226,14 +226,25 @@ test_register_session()
 		"session is registered: the system launch_daemon passes a request "
 		"for %s on to it", kSessionJob);
 
+	// ports that are not the child's: one of this program, and one of a
+	// job that runs
+	const port_id parentPort = create_port(1, "sender test parent");
+	BMessage running;
+	job_info(kRunningService, running);
+	const port_id jobPort = running.GetInt32("default port", -1);
+	check(parentPort >= 0 && jobPort >= 0, "ports to try: %" B_PRId32
+		" of this program, %" B_PRId32 " of the job %s", parentPort, jobPort,
+		kRunningService);
+
+	const int kResults = 9;
 	int fds[2];
 	if (pipe(fds) != 0)
 		return;
 	fflush(stdout);
 	pid_t child = fork();
 	if (child == 0) {
-		status_t results[5];
-		for (int i = 0; i < 5; i++)
+		status_t results[kResults];
+		for (int i = 0; i < kResults; i++)
 			results[i] = B_ERROR;
 
 		if (setgid(sOtherUser) == 0 && setuid(sOtherUser) == 0) {
@@ -268,6 +279,24 @@ test_register_session()
 			third.AddMessenger("daemon", parent);
 			results[3] = send(third);
 
+			// A messenger that names the child's own team, as it must, with
+			// a port that is not the child's: the system launch_daemon's,
+			// one of the parent, one of a running job, and one that does
+			// not exist.
+			port_id gone = create_port(1, "sender test gone");
+			delete_port(gone);
+			const port_id ports[4] = { sDaemonPort, parentPort, jobPort,
+				gone };
+			for (int i = 0; i < 4; i++) {
+				BMessenger foreign;
+				BMessenger::Private(foreign).SetTo(getpid(), ports[i],
+					B_PREFERRED_TOKEN);
+				BMessage request(B_REGISTER_SESSION_DAEMON);
+				request.AddInt32("user", sOtherUser);
+				request.AddMessenger("daemon", foreign);
+				results[5 + i] = send(request);
+			}
+
 			// itself, for its own user
 			BMessage self(B_REGISTER_SESSION_DAEMON);
 			self.AddInt32("user", sOtherUser);
@@ -278,7 +307,9 @@ test_register_session()
 		_exit(0);
 	}
 	close(fds[1]);
-	status_t results[5] = { B_ERROR, B_ERROR, B_ERROR, B_ERROR, B_ERROR };
+	status_t results[kResults];
+	for (int i = 0; i < kResults; i++)
+		results[i] = B_ERROR;
 	read(fds[0], results, sizeof(results));
 	close(fds[0]);
 	while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
@@ -294,8 +325,37 @@ test_register_session()
 	check(results[3] == B_PERMISSION_DENIED, "user %d registers another "
 		"team as the one of its session: %s", (int)sOtherUser,
 		denied(results[3]));
+	static const char* const kForeign[4] = {
+		"the port of the system launch_daemon", "a port of another program",
+		"a port of a running job", "a port that does not exist"
+	};
+	for (int i = 0; i < 4; i++) {
+		check(results[5 + i] == B_PERMISSION_DENIED, "user %d registers its "
+			"own team with %s: %s", (int)sOtherUser, kForeign[i],
+			denied(results[5 + i]));
+	}
 	check(results[4] == B_OK, "user %d registers itself for its own "
 		"session: %s", (int)sOtherUser, strerror(results[4]));
+	delete_port(parentPort);
+
+	// A request for a job nobody knows is passed on to the session's
+	// launch_daemon, and answered: by the one of this session for root, and
+	// not at all (the daemon that has just registered is gone) for the
+	// other user. Either way the system launch_daemon answers the next
+	// question at once: it has not passed anything on to itself.
+	BMessage unknown(B_GET_LAUNCH_DATA);
+	unknown.AddInt32("user", sOtherUser);
+	unknown.AddString("name", "x-vnd.test-sender-no-such-job");
+	const status_t unknownStatus = send(unknown);
+	const bigtime_t asked = system_time();
+	BMessage answered;
+	const status_t infoStatus = job_info(kRunningService, answered);
+	check(unknownStatus == B_NAME_NOT_FOUND && infoStatus == B_OK
+			&& system_time() - asked < 10000000,
+		"launch data of a job nobody knows, for user %d: %s; the next "
+		"question is answered (%s) after %.2f s", (int)sOtherUser,
+		strerror(unknownStatus), strerror(infoStatus),
+		(system_time() - asked) / 1000000.0);
 
 	// root for somebody else
 	BLooper* looper = new BLooper("test session daemon");
