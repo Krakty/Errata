@@ -230,6 +230,8 @@ private:
 			VulkanReadbackBuffers* fReadbackBuffers;
 			VulkanReadback*		fVulkanReadback;
 			bool				fVulkanEndOfStream;
+			int64				fVulkanFramesRead;
+									// frames read back, for the test fault
 };
 
 #endif // AVCODEC_DECODER_H

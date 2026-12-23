@@ -149,7 +149,8 @@ AVCodecDecoder::AVCodecDecoder()
 	fDownloadedFrame(NULL),
 	fReadbackBuffers(NULL),
 	fVulkanReadback(NULL),
-	fVulkanEndOfStream(false)
+	fVulkanEndOfStream(false),
+	fVulkanFramesRead(0)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }

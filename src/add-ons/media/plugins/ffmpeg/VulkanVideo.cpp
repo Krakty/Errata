@@ -55,6 +55,7 @@ static const int32 kReadbackDepth = 4;
 static const int32 kReadbackWorkers = 2;
 
 static int32 readback_depth();
+static bool readback_fault(int64 frame);
 
 
 static pthread_mutex_t sDeviceLock = PTHREAD_MUTEX_INITIALIZER;
@@ -762,6 +763,10 @@ AVCodecDecoder::_DownloadVulkanFrame()
 	int error = read_back_vulkan_frame(fDownloadedFrame, fRawDecodedPicture,
 		*fReadbackBuffers);
 	av_frame_unref(fRawDecodedPicture);
+	if (error >= 0 && readback_fault(++fVulkanFramesRead)) {
+		av_frame_unref(fDownloadedFrame);
+		error = AVERROR(EIO);
+	}
 	if (error < 0) {
 		fVulkanFailed = true;
 		return B_ERROR;
@@ -783,6 +788,18 @@ readback_depth()
 		return depth < 0 ? 0 : (depth > 16 ? 16 : depth);
 	}
 	return kReadbackDepth;
+}
+
+
+/*!	Whether reading back the \a frame'th frame of a stream (from 1) is to
+	fail, for tests of the fallback to software in the middle of a stream:
+	MEDIA_VULKAN_VIDEO_FAIL_AT names the frame.
+*/
+static bool
+readback_fault(int64 frame)
+{
+	const char* value = getenv("MEDIA_VULKAN_VIDEO_FAIL_AT");
+	return value != NULL && value[0] != '\0' && atoll(value) == frame;
 }
 
 
@@ -829,7 +846,12 @@ AVCodecDecoder::_DecodeNextVulkanVideoFrame()
 	if (fVulkanReadback->Count() == 0)
 		return B_LAST_BUFFER_ERROR;
 
-	if (fVulkanReadback->Pop(fRawDecodedPicture) != B_OK) {
+	status_t popStatus = fVulkanReadback->Pop(fRawDecodedPicture);
+	if (popStatus == B_OK && readback_fault(++fVulkanFramesRead)) {
+		av_frame_unref(fRawDecodedPicture);
+		popStatus = B_ERROR;
+	}
+	if (popStatus != B_OK) {
 		fVulkanFailed = true;
 		if (_FallBackToSoftwareDecoding("Vulkan frame download failed")
 				!= B_OK)
