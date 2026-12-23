@@ -35,6 +35,10 @@ SimpleTest ipv6_socket_options_test : ipv6_socket_options_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv6_fragment_exthdr_test : ipv6_fragment_exthdr_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs ipv6_dad_own_solicitation_test.cpp
+	: [ FDirName $(HAIKU_TOP) src servers net ] ;
+SimpleTest ipv6_dad_own_solicitation_test
+	: ipv6_dad_own_solicitation_test.cpp : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs ipv6_multicast_loop_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
 SimpleTest ipv6_multicast_loop_test : ipv6_multicast_loop_test.c
