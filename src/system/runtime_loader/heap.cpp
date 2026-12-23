@@ -147,13 +147,6 @@ realloc(void* oldBuffer, size_t newSize)
 	RecursiveLocker _(sLock);
 
 	void* newBuffer = sAllocator.Reallocate(oldBuffer, newSize);
-	if (newBuffer == NULL && newSize != 0) {
-		// Like memalign(), enlarge the heap when no free chunk is large
-		// enough. The old buffer is still intact.
-		if (grow_heap(newSize) != B_OK)
-			return NULL;
-		newBuffer = sAllocator.Reallocate(oldBuffer, newSize);
-	}
 	if (oldBuffer == newBuffer) {
 		TRACE(("realloc(%p, %lu) old buffer is large enough\n",
 			oldBuffer, newSize));
