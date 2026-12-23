@@ -18,6 +18,7 @@ SimpleTest concurrent_mount_test : concurrent_mount_test.cpp ;
 SimpleTest forced_unmount_fd_race_test : forced_unmount_fd_race_test.c ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
+SimpleTest exec_arg_counts_test : exec_arg_counts_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
 SimpleTest unreaped_children_test : unreaped_children_test.c ;
 SimpleTest wait_sigchld_ignored_test : wait_sigchld_ignored_test.cpp ;
