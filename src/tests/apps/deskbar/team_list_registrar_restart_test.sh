@@ -45,9 +45,11 @@ deskbar_list()
 # the applications that are not B_BACKGROUND_APP (4), without Deskbar
 roster_list()
 {
+	# (the flags are printed in hexadecimal: bit 2 is in the last digit;
+	# no strtonum() or and(), which only gawk has)
 	timeout 20 roster 2>&1 | awk '$1 ~ /^[0-9]+$/ {
-			flags = strtonum("0x" $(NF-1))
-			if (and(flags, 4) == 0) {
+			flags = $(NF-1)
+			if (substr(flags, length(flags), 1) !~ /[4-7c-fC-F]/) {
 				n = split($2, path, "/")
 				if (path[n] != "Deskbar")
 					print path[n]
