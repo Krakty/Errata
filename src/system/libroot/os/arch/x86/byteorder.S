@@ -43,8 +43,13 @@ FUNCTION_END(__swap_int64)
 FUNCTION(__swap_float):
 	movl	4(%esp), %eax
 	bswap	%eax
+#ifdef _KERNEL_MODE
+	/* The kernel is built without x87 instructions; its functions return
+	   float and double in %eax and %edx:%eax. */
+#else
 	movl	%eax, 4(%esp)
 	flds	4(%esp)
+#endif
 	ret
 FUNCTION_END(__swap_float)
 
@@ -54,8 +59,10 @@ FUNCTION(__swap_double):
 	movl	8(%esp), %eax
 	bswap	%eax
 	bswap	%edx
+#ifndef _KERNEL_MODE
 	movl	%eax, 4(%esp)
 	movl	%edx, 8(%esp)
 	fldl	4(%esp)
+#endif
 	ret
 FUNCTION_END(__swap_double)
