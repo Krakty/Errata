@@ -164,6 +164,7 @@ fork(void)
 		__gRuntimeLoader->reinit_after_fork();
 		__heap_after_fork_child();
 		__aio_after_fork_child();
+		__thread_atexit_after_fork_child();
 		__env_after_fork_child();
 		__reinit_pwd_backend_after_fork();
 
@@ -203,6 +204,7 @@ vfork(void)
 	if (thread == 0) {
 		// we are the child
 		__heap_after_fork_child();
+		__thread_atexit_after_fork_child();
 		__env_after_fork_child();
 	} else {
 		// we are the parent
