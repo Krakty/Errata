@@ -12,6 +12,7 @@ TARGET_WARNING_C++FLAGS_$(TARGET_PACKAGING_ARCH)
 SimpleTest abort_test : abort_test.cpp ;
 SimpleTest abort_signal_test : abort_signal_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
+SimpleTest syslog_daemon_restart_test : syslog_daemon_restart_test.c ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest nofile_limit_test : nofile_limit_test.c ;
