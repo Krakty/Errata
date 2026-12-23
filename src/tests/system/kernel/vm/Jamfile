@@ -35,6 +35,7 @@ SimpleTest fork_device_area_test : fork_device_area_test.c ;
 
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
 SimpleTest private_write_protection_test : private_write_protection_test.c ;
+SimpleTest private_protection_cow_test : private_protection_cow_test.cpp ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
 	}

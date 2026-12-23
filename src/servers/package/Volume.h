@@ -175,7 +175,7 @@ private:
 			void				_HandlePackagesAddedBeforeWatching(
 									const PackageFSGetPackageInfosRequest*
 										request);
-			void				_RunQueuedScripts(); // TODO: Never called, fix?
+			void				_RunQueuedScripts(bool run);
 			bool				_CheckActivePackagesMatchLatestState(
 									PackageFSGetPackageInfosRequest* request);
 			void				_SetLatestState(VolumeState* state,
