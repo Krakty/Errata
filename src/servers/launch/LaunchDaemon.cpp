@@ -721,6 +721,34 @@ is_shutdown_in_progress()
 }
 
 
+/*!	Limits the number of threads of a kind. The threads that wait for
+	somebody else on behalf of a request (for the registrar, which may not
+	run, or for a session's launch_daemon, which may not answer) are
+	started by messages anybody can send, as often as they like.
+*/
+struct ThreadLimit {
+	int32	count;
+	int32	max;
+
+	bool Acquire()
+	{
+		if (atomic_add(&count, 1) < max)
+			return true;
+		atomic_add(&count, -1);
+		return false;
+	}
+
+	void Release()
+	{
+		atomic_add(&count, -1);
+	}
+};
+
+static ThreadLimit sSessionRequestThreads = { 0, 16 };
+static ThreadLimit sDefaultPortUpdateThreads = { 0, 8 };
+static ThreadLimit sStopJobThreads = { 0, 8 };
+
+
 /*!	Posts a message of the launch_daemon to itself. With the daemon as the
 	handler, the message is put into the queue of the looper directly; it
 	does not go through the port, where LaunchDaemon::_IsInternal() would
@@ -789,6 +817,7 @@ default_port_update_thread(void* data)
 	}
 
 	delete update;
+	sDefaultPortUpdateThreads.Release();
 	return B_OK;
 }
 
@@ -822,6 +851,7 @@ stop_job_thread(void* data)
 	}
 
 	delete stop;
+	sStopJobThreads.Release();
 	return B_OK;
 }
 
@@ -858,6 +888,7 @@ session_request_thread(void* data)
 	post_internal_message(request->daemon, message);
 
 	delete request;
+	sSessionRequestThreads.Release();
 	return B_OK;
 }
 
@@ -1048,11 +1079,19 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 
 			if (job != NULL) {
-				// Update port info: a thread asks the registrar for it
+				// Update port info: a thread asks the registrar for it.
+				// While the registrar does not answer, these threads stay:
+				// when there are enough of them, more would not learn
+				// anything else.
+				if (!sDefaultPortUpdateThreads.Acquire())
+					break;
+
 				_DefaultPortUpdate* update
 					= new (std::nothrow) _DefaultPortUpdate;
-				if (update == NULL)
+				if (update == NULL) {
+					sDefaultPortUpdateThreads.Release();
 					break;
+				}
 
 				update->daemon = this;
 				update->name = job->Name();
@@ -1061,8 +1100,12 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 				thread_id thread = spawn_thread(default_port_update_thread,
 					"default port update", B_NORMAL_PRIORITY, update);
-				if (thread < 0 || resume_thread(thread) != B_OK)
+				if (thread < 0 || resume_thread(thread) != B_OK) {
+					if (thread >= 0)
+						kill_thread(thread);
 					delete update;
+					sDefaultPortUpdateThreads.Release();
+				}
 			}
 			break;
 		}
@@ -1267,12 +1310,19 @@ status_t
 LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
 	const BMessage* partialReply)
 {
+	// Each request has a thread that waits for the answer, for some
+	// seconds if the session's launch_daemon does not answer: when there
+	// are too many, the caller answers with what it has.
+	if (!sSessionRequestThreads.Acquire())
+		return B_BUSY;
+
 	_SessionRequest* sessionRequest = new (std::nothrow) _SessionRequest;
 	PendingSessionRequest* pending
 		= new (std::nothrow) PendingSessionRequest;
 	if (sessionRequest == NULL || pending == NULL) {
 		delete sessionRequest;
 		delete pending;
+		sSessionRequestThreads.Release();
 		return B_NO_MEMORY;
 	}
 
@@ -1288,6 +1338,7 @@ LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
 	if (thread < 0) {
 		delete sessionRequest;
 		delete pending;
+		sSessionRequestThreads.Release();
 		return thread;
 	}
 
@@ -2549,8 +2600,15 @@ LaunchDaemon::_StopJob(Job* job, bool force)
 		return;
 
 	// A thread asks an application to quit, and sends a signal to anything
-	// else: only the registrar knows which it is.
-	_StopRequest* stop = new (std::nothrow) _StopRequest;
+	// else: only the registrar knows which it is. While the registrar does
+	// not answer, these threads stay: when there are too many of them, the
+	// job gets the signal right away.
+	_StopRequest* stop = NULL;
+	if (sStopJobThreads.Acquire()) {
+		stop = new (std::nothrow) _StopRequest;
+		if (stop == NULL)
+			sStopJobThreads.Release();
+	}
 	if (stop != NULL) {
 		stop->team = job->Team();
 		stop->defaultPort = job->DefaultPort();
@@ -2561,7 +2619,10 @@ LaunchDaemon::_StopJob(Job* job, bool force)
 		if (thread >= 0 && resume_thread(thread) == B_OK)
 			return;
 
+		if (thread >= 0)
+			kill_thread(thread);
 		delete stop;
+		sStopJobThreads.Release();
 	}
 
 	send_signal(job->Team(), SIGTERM);
