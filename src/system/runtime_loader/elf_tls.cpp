@@ -156,6 +156,28 @@ TLSBlockTemplates::Unregister(unsigned dso)
 	fTemplates[dso].SetGeneration(generation);
 	tls_store_release(&fGeneration, generation);
 
+	// Give back its static TLS. Only the end of what is in use can shrink,
+	// so the block stays until the ones assigned after it are free as well.
+	// The template must not keep the offset: the image it would be copied
+	// from is gone.
+	size_t staticOffset = fTemplates[dso].StaticOffset();
+	if (staticOffset != 0) {
+		fTemplates[dso].SetStaticOffset(0);
+
+		for (size_t i = fStaticBlocks.size(); i-- > 0;) {
+			if (fStaticBlocks[i].offset == staticOffset) {
+				fStaticBlocks[i].free = true;
+				break;
+			}
+		}
+		while (!fStaticBlocks.empty() && fStaticBlocks.back().free) {
+			fStaticSize = fStaticBlocks.back().base;
+			fStaticBlocks.pop_back();
+		}
+		if (fStaticSize < fStaticLowWater)
+			fStaticLowWater = fStaticSize;
+	}
+
 	fFreeDSOs.push_back(dso);
 }
 
@@ -215,6 +237,12 @@ TLSBlockTemplates::AssignStaticBlock(unsigned dso, size_t maxStaticSize)
 	if (((offset + 15) & ~(size_t)15) > limit || offset > maxStaticSize)
 		return false;
 
+	StaticBlock staticBlock;
+	staticBlock.base = fStaticSize;
+	staticBlock.offset = offset;
+	staticBlock.free = false;
+	fStaticBlocks.push_back(staticBlock);
+
 	block.SetStaticOffset(offset);
 	fStaticSize = offset;
 	return true;
@@ -248,7 +276,7 @@ create_static_image(const TLSBlockTemplate* templates, unsigned count,
 
 	for (unsigned dso = 0; dso < count; dso++) {
 		size_t offset = templates[dso].StaticOffset();
-		if (offset != 0)
+		if (offset != 0 && offset <= size)
 			templates[dso].CopyInitialData(image + size - offset);
 	}
 	return image;
@@ -291,6 +319,7 @@ TLSBlockTemplates::InstallStaticBlocks()
 	}
 
 	fInstalledStaticSize = size;
+	fStaticLowWater = size;
 	fStaticReserve = reserve;
 
 	if (size != 0) {
@@ -306,13 +335,39 @@ TLSBlockTemplates::InstallStaticBlocks()
 	reserve, has the kernel put their initial contents into the static TLS of
 	every existing thread and of those created later. Called after relocating
 	them, before any of their code runs.
+
+	The kernel gives the existing threads what was added to the size it has.
+	Where unloaded libraries gave back static TLS that is now in use again,
+	the threads still have what the unloaded libraries left there: the kernel
+	is first told how far the static TLS had shrunk, so that all of what is
+	above that counts as added.
 */
 status_t
 TLSBlockTemplates::UpdateStaticBlocks()
 {
 #if USER_STATIC_TLS_MAX_SIZE > 0
 	size_t size = fStaticSize;
-	if (fStaticReserve == 0 || size == fInstalledStaticSize)
+	if (fStaticReserve == 0)
+		return B_OK;
+
+	if (fStaticLowWater < fInstalledStaticSize) {
+		uint8* image = NULL;
+		if (fStaticLowWater != 0) {
+			image = create_static_image(fTemplates, fCount, fStaticLowWater);
+			if (image == NULL)
+				return B_NO_MEMORY;
+		}
+
+		status_t status = _kern_set_static_tls(image, fStaticLowWater,
+			fStaticReserve);
+		if (status != B_OK) {
+			free(image);
+			return status;
+		}
+		fInstalledStaticSize = fStaticLowWater;
+	}
+
+	if (size == fInstalledStaticSize)
 		return B_OK;
 
 	uint8* image = create_static_image(fTemplates, fCount, size);
@@ -328,6 +383,7 @@ TLSBlockTemplates::UpdateStaticBlocks()
 	// The previous image stays allocated: a thread being created right now
 	// may still be copying it.
 	fInstalledStaticSize = size;
+	fStaticLowWater = size;
 #endif
 	return B_OK;
 }
@@ -340,6 +396,7 @@ TLSBlockTemplates::TLSBlockTemplates()
 	fCount(0),
 	fCapacity(0),
 	fStaticSize(0),
+	fStaticLowWater(0),
 	fInstalledStaticSize(0),
 	fStaticReserve(0)
 {
