@@ -440,6 +440,14 @@ _user_set_cpu_enabled(int32 cpu, bool enabled)
 {
 	if (geteuid() != 0 || team_current_is_jailed())
 		return B_PERMISSION_DENIED;
+
+	return cpu_set_enabled(cpu, enabled);
+}
+
+
+status_t
+cpu_set_enabled(int32 cpu, bool enabled)
+{
 	if (cpu < 0 || cpu >= smp_get_num_cpus())
 		return B_BAD_VALUE;
 

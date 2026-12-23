@@ -1,4 +1,5 @@
 /*
+ * Copyright 2026, Thomas Lindell <tlindell@gmail.com>.
  * SPDX-License-Identifier: MIT
  */
 
@@ -15,18 +16,23 @@ int
 main(void)
 {
 	const size_t page = sysconf(_SC_PAGESIZE);
-	char* data = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+	char* data;
+	int fd, failures = 0;
+	struct sockaddr_in address = { 0 };
+	socklen_t length = sizeof(address);
+	size_t size;
+	ssize_t result;
+
+	data = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
 		MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 	if (data == MAP_FAILED || mprotect(data + page, page, PROT_NONE) != 0) {
 		perror("map test pages");
 		return 1;
 	}
 
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	struct sockaddr_in address = { 0 };
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
 	address.sin_family = AF_INET;
 	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	socklen_t length = sizeof(address);
 	if (bind(fd, (struct sockaddr*)&address, length) != 0
 		|| getsockname(fd, (struct sockaddr*)&address, &length) != 0) {
 		perror("bind test socket");
@@ -34,13 +40,12 @@ main(void)
 	}
 
 	// Exercise both a contiguous copy and a fault after a full page.
-	int failures = 0;
-	for (size_t size = 1; size <= page + 1; size += page) {
-		ssize_t result = sendto(fd, data + page + 1 - size, size, 0,
+	for (size = 1; size <= page + 1; size += page) {
+		result = sendto(fd, data + page + 1 - size, size, 0,
 			(struct sockaddr*)&address, length);
 		if (result != -1 || errno != EFAULT) {
-			fprintf(stderr, "%zu-byte send returned %zd, errno %d, expected "
-				"EFAULT\n", size, result, errno);
+			fprintf(stderr, "%lu-byte send returned %ld, errno %d, expected "
+				"EFAULT\n", (unsigned long)size, (long)result, errno);
 			failures++;
 		}
 	}
