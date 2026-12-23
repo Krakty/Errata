@@ -982,6 +982,29 @@ virtio_gpu_drop_scanout(virtio_gpu_driver_info* info, uint32 handle)
 }
 
 
+// the pace of automatic updates, when no client gives its own
+static const bigtime_t kAutomaticInterval = 20000;
+
+
+/*!	Records for the accelerant's present feedback that the host has shown an
+	update: when, the how manyth, and the pace updates are shown at. Only
+	the update thread calls this, so the generation count has one writer;
+	it is odd while the values change.
+*/
+static void
+virtio_gpu_note_present(virtio_gpu_driver_info* info, bool explicitUpdates)
+{
+	virtio_gpu_shared_info* shared = info->sharedInfo;
+	const bigtime_t flipTime = system_time();
+	atomic_add(&shared->present_gen, 1);
+	shared->present_sequence++;
+	shared->present_time = flipTime;
+	shared->refresh_interval = explicitUpdates
+		? info->frameInterval : kAutomaticInterval;
+	atomic_add(&shared->present_gen, 1);
+}
+
+
 /*!	Tells whoever waits for the retrace that the display shows the last
 	update, and that the next one may be drawn. Never more than one release
 	is pending, like a vertical blank that is either due or not.
@@ -1183,6 +1206,8 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 	const virtio_gpu_pending_update* updates, uint32 count, bool mirror,
 	const uint32* drawStarts = NULL)
 {
+	// with a display copy asked for, the updates are a client's own
+	const bool explicitUpdates = mirror;
 	MutexLocker commandLocker(&info->commandLock);
 	if (info->displayResourceId == 0 || info->scanout != 0)
 		return true;
@@ -1289,9 +1314,11 @@ virtio_gpu_show_updates(virtio_gpu_driver_info* info,
 			break;
 		if (entry.Wait(B_ABSOLUTE_TIMEOUT, timeout) == B_TIMED_OUT) {
 			ERROR("display update not done after 1 s\n");
-			break;
+			return true;
 		}
 	}
+	// the host answered the flush: the update is on the display
+	virtio_gpu_note_present(info, explicitUpdates);
 	return true;
 }
 
@@ -1475,6 +1502,9 @@ virtio_update_thread(void *arg)
 	// and reported nothing
 	virtio_gpu_damage_state damage
 		= { atomic_get(&info->sharedInfo->damage_sequence), false };
+	// Present feedback names the pace of automatic updates until the first
+	// update is shown; see virtio_gpu_note_present().
+	info->sharedInfo->refresh_interval = kAutomaticInterval;
 
 	bigtime_t lastUpdate = 0;
 	bigtime_t lastFlip = 0;
@@ -1501,8 +1531,8 @@ virtio_update_thread(void *arg)
 			}
 			virtio_gpu_release_retrace(info);
 			bigtime_t delay = system_time() - start;
-			if (delay < 20000)
-				snooze(20000 - delay);
+			if (delay < kAutomaticInterval)
+				snooze(kAutomaticInterval - delay);
 			continue;
 		}
 

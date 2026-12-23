@@ -17,6 +17,7 @@
 
 #include "Desktop.h"
 #include "HWInterface.h"
+#include "PresentPacing.h"
 #include "RenderingBuffer.h"
 #include "ServerWindow.h"
 #include "Window.h"
@@ -531,6 +532,23 @@ Compositor::_WaitForFrame()
 	bigtime_t now = system_time();
 	if (now < fNextFrame)
 		snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
+
+	if (!fUsesRetrace) {
+		// Without a retrace to wait for, a driver that tells when it last
+		// showed a frame has the timer follow its refreshes. A display with
+		// explicit updates is paced by its retrace above instead, which
+		// the driver releases once an update is shown.
+		accelerant_present_feedback feedback;
+		memset(&feedback, 0, sizeof(feedback));
+		feedback.size = sizeof(feedback);
+		if (fDesktop->HWInterface()->GetPresentFeedback(&feedback) == B_OK) {
+			now = system_time();
+			fNextFrame = present_next_deadline(now, feedback.flip_time,
+				present_sanitize_interval(feedback.refresh_interval,
+					kFrameInterval));
+			return;
+		}
+	}
 	fNextFrame = max_c(now, fNextFrame) + interval;
 }
 
