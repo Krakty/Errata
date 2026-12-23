@@ -1,0 +1,49 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+#
+# Stand-in for gcc, g++ and readelf on a system without the development
+# packages, for the regression tests that are shell scripts compiling their
+# own programs. build/scripts/prebuild_shell_tests has built the programs of
+# a script on the build host; this gives the script, run unmodified, the
+# file its compiler call would have written, and readelf the output it had.
+#
+# Usage, with <prebuilt> being the directory prebuild_shell_tests wrote for
+# the script:
+#	mkdir tools
+#	for tool in gcc g++ readelf; do ln -s .../prebuilt_tools tools/$tool; done
+#	PREBUILT=<prebuilt> PATH=$PWD/tools:$PATH sh the_test.sh
+#
+# A real compiler earlier in the PATH is not replaced: put the tools
+# directory first only when there is none.
+
+if [ -z "${PREBUILT:-}" ] || [ ! -d "$PREBUILT" ]; then
+	echo "$0: PREBUILT is not set to a directory of prebuilt files" >&2
+	exit 1
+fi
+
+case $(basename "$0") in
+	readelf)
+		file=${!#}
+		exec cat "$PREBUILT/readelf.$(basename "$file").out"
+		;;
+	*)
+		out=a.out; previous=
+		for arg in "$@"; do
+			[ "$previous" = -o ] && out=$arg
+			previous=$arg
+		done
+		# as collected: an output in a subdirectory keeps its relative path
+		case "$out" in
+			/*) source=$PREBUILT/$(basename "$out");;
+			*) source=$PREBUILT/$out;;
+		esac
+		if [ ! -f "$source" ]; then
+			echo "$0: no prebuilt $source" >&2
+			exit 1
+		fi
+		cp "$source" "$out" && chmod 755 "$out"
+		;;
+esac

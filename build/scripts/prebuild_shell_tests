@@ -1,0 +1,137 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+#
+# prebuild_shell_tests <haiku sourcedir> <build dir> <architecture>
+#	<output dir> <test script> [<test script arguments>] ...
+#
+# Some regression tests are shell scripts that compile their programs with
+# gcc before they run them (e.g. src/tests/system/runtime_loader/*.sh). An
+# image without the development packages cannot run them. This builds the
+# programs of such scripts on the build host instead: every script is run
+# once with a "gcc" and "g++" that are the cross compiler of <architecture>
+# (a packaging architecture of <build dir> with a modern compiler) set up for
+# the headers of <haiku sourcedir> and the libraries built in <build dir>
+# (build the image first), and a "readelf" that is the cross readelf. All
+# files the compiler writes, and the output of every readelf call, are
+# collected in <output dir>/<script name without .sh>/. The script itself
+# fails on the build host as soon as it runs one of its programs (they are
+# left without execute permission); that is expected and ignored.
+#
+# On the target, run the unmodified script with the tools of
+# src/tests/prebuilt_tools first in the PATH and PREBUILT set to that
+# directory; see there.
+#
+# Several scripts are separated by "--"; arguments after a script are passed
+# to it (the runtime_loader tests take a build directory).
+
+set -u
+
+if [ $# -lt 5 ]; then
+	sed -n '6,27p' "$0" >&2
+	exit 1
+fi
+
+sourceDir=$(cd "$1" && pwd)
+buildDir=$(cd "$2" && pwd)
+architecture=$3
+mkdir -p "$4"
+outputDir=$(cd "$4" && pwd)
+shift 4
+
+compiler=$(sed -n "s/^HAIKU_CC_$architecture ?= \(.*\) ;\$/\1/p" \
+	"$buildDir/build/BuildConfig")
+if [ -z "$compiler" ] || [ ! -x "$compiler" ]; then
+	echo "prebuild_shell_tests: no compiler for $architecture in $buildDir" >&2
+	exit 1
+fi
+toolPrefix=${compiler%gcc}
+objects=$buildDir/objects/haiku/$architecture/release/system
+if [ ! -f "$objects/libroot/libroot.so" ]; then
+	echo "prebuild_shell_tests: $objects/libroot/libroot.so is not built" >&2
+	exit 1
+fi
+
+tools=$(mktemp -d)
+trap 'rm -rf "$tools"' EXIT
+
+archHeaders=x86
+case $architecture in
+	x86_64) archHeaders=x86_64;;
+	arm64) archHeaders=arm64;;
+	riscv64) archHeaders=riscv64;;
+esac
+
+includes=
+for dir in build/config_headers headers/posix headers/gnu headers/bsd headers \
+	headers/os headers/os/kernel headers/os/support headers/os/storage \
+	headers/os/app headers/os/interface headers/os/net headers/os/drivers \
+	headers/os/add-ons/file_system headers/private/shared \
+	headers/private/system headers/private/system/arch/$archHeaders; do
+	includes="$includes -idirafter $sourceDir/$dir"
+done
+libraries="-B$objects/glue/ -B$objects/glue/arch/$archHeaders/
+	-L$objects/libroot -L$objects/libnetwork"
+for dir in "$buildDir"/build_packages/gcc_*syslibs*/lib \
+	"$buildDir"/build_packages/gcc_*syslibs*/lib/$architecture \
+	"$buildDir"/build_packages/gcc_*syslibs*/develop/lib \
+	"$buildDir"/build_packages/gcc_*syslibs*/develop/lib/$architecture; do
+	[ -d "$dir" ] && libraries="$libraries -L$dir"
+done
+
+for tool in gcc g++; do
+	cat > "$tools/$tool" <<END
+#!/bin/bash
+# the rpath a script passes is a path of the build host
+args=(); out=a.out; previous=
+for arg in "\$@"; do
+	case "\$arg" in
+		-Wl,-rpath,*) arg='-Wl,-rpath,\$ORIGIN';;
+		-lpthread) continue;;
+	esac
+	[ "\$previous" = -o ] && out=\$arg
+	previous=\$arg
+	args+=("\$arg")
+done
+"$toolPrefix$tool" $(echo $includes) $(echo $libraries) "\${args[@]}" || exit \$?
+# an output in a subdirectory keeps its relative path
+case "\$out" in
+	/*) collected=\$PREBUILT/\$(basename "\$out");;
+	*) collected=\$PREBUILT/\$out;;
+esac
+mkdir -p "\$(dirname "\$collected")"
+[ -f "\$out" ] && cp "\$out" "\$collected"
+# a program for another system is not to be run here
+[ -f "\$out" ] && chmod a-x "\$out"
+exit 0
+END
+done
+cat > "$tools/readelf" <<END
+#!/bin/bash
+file=\${!#}
+"${toolPrefix}readelf" "\$@" | tee "\$PREBUILT/readelf.\$(basename "\$file").out"
+END
+chmod 755 "$tools"/*
+
+status=0
+while [ $# -gt 0 ]; do
+	script=$1; shift
+	arguments=()
+	while [ $# -gt 0 ] && [ "$1" != "--" ]; do arguments+=("$1"); shift; done
+	[ $# -gt 0 ] && shift
+
+	name=$(basename "$script" .sh)
+	export PREBUILT=$outputDir/$name
+	rm -rf "$PREBUILT"; mkdir -p "$PREBUILT"
+	work=$(mktemp -d)
+	scriptPath=$(cd "$(dirname "$script")" && pwd)/$(basename "$script")
+	(cd "$work" && PATH=$tools:$PATH bash "$scriptPath" "${arguments[@]}") \
+		> "$PREBUILT/prebuild.log" 2>&1
+	rm -rf "$work"
+	count=$(ls "$PREBUILT" | grep -v -c -e '^prebuild.log$' -e '^readelf\.')
+	echo "$name: $count files"
+	[ "$count" -gt 0 ] || status=1
+done
+exit $status
