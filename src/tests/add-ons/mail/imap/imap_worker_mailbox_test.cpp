@@ -204,12 +204,31 @@ static pthread_mutex_t sGuardLock = PTHREAD_MUTEX_INITIALIZER;
 static bool
 is_guarded_size(size_t size)
 {
+#if __GNUC__ < 3
+	// An object allocated here can be deleted in a gcc 2 library (the
+	// destructor of a base class there frees the memory), and that does
+	// not call the operator delete of this program but free() with the
+	// address of the area: "bogus pointer (double free?)". No guarded
+	// allocations with gcc 2, the phases themselves run all the same.
+	return false;
+#else
 	return size != 0 && (size == sGuardedSizes[0] || size == sGuardedSizes[1]);
+#endif
 }
 
 
+// gcc 2 knows neither noexcept nor an operator new without a specification
+#if __GNUC__ < 3
+#	define NEW_THROWS throw(std::bad_alloc)
+#	define DELETE_THROWS throw()
+#else
+#	define NEW_THROWS
+#	define DELETE_THROWS noexcept
+#endif
+
+
 void*
-operator new(size_t size)
+operator new(size_t size) NEW_THROWS
 {
 	if (is_guarded_size(size)) {
 		pthread_mutex_lock(&sGuardLock);
@@ -237,7 +256,7 @@ operator new(size_t size)
 
 
 void
-operator delete(void* address) noexcept
+operator delete(void* address) DELETE_THROWS
 {
 	if (address == NULL)
 		return;
@@ -259,7 +278,7 @@ operator delete(void* address) noexcept
 
 
 void
-operator delete(void* address, size_t size) noexcept
+operator delete(void* address, size_t size) DELETE_THROWS
 {
 	operator delete(address);
 }

@@ -383,7 +383,7 @@ BTranslatorRoster::Private::AddPaths(const char* paths)
 		BString path;
 
 		if (end != NULL) {
-			path.SetTo(paths, end - 1 - paths);
+			path.SetTo(paths, end - paths);
 			paths = end + 1;
 		} else {
 			path.SetTo(paths);
@@ -393,7 +393,7 @@ BTranslatorRoster::Private::AddPaths(const char* paths)
 		// Keep the last error that occured, and return it
 		// but don't overwrite it, if the last path was
 		// added successfully.
-		int32 count;
+		int32 count = 0;
 		status_t error = AddPath(path.String(), &count);
 		if (error != B_NO_ERROR)
 			status = error;
@@ -409,7 +409,8 @@ BTranslatorRoster::Private::AddPaths(const char* paths)
 
 
 /*!
-	Adds a new directory to the roster.
+	Adds a new directory to the roster, or the single translator \a path
+	names, if it is a file.
 
 	Note, the order in which these directories are added to actually matters,
 	see AddPaths().
@@ -417,6 +418,27 @@ BTranslatorRoster::Private::AddPaths(const char* paths)
 status_t
 BTranslatorRoster::Private::AddPath(const char* path, int32* _added)
 {
+	if (_added != NULL)
+		*_added = 0;
+
+	BEntry file(path, true);
+	if (file.InitCheck() == B_OK && file.IsFile()) {
+		// a single translator
+		entry_ref ref;
+		status_t status = file.GetRef(&ref);
+		if (status != B_OK)
+			return status;
+
+		int32 count = 0;
+		status = CreateTranslators(ref, count);
+		if (status != B_OK)
+			return status;
+
+		if (_added != NULL)
+			*_added = count;
+		return B_OK;
+	}
+
 	BDirectory directory(path);
 	status_t status = directory.InitCheck();
 	if (status != B_OK)

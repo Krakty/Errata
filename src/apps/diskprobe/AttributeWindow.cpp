@@ -142,6 +142,10 @@ AttributeWindow::AttributeWindow(BRect _rect, entry_ref *ref,
 
 	fProbeView = new ProbeView(ref, attribute, settings);
 	fProbeView->AddSaveMenuItems(menu, 0);
+	// The probe view makes itself the target of "Save", but it is not
+	// attached to the window yet, and never is while the type editor tab
+	// is shown: the item would have no target. Save from here instead.
+	menu->ItemAt(0)->SetTarget(this);
 	fProbeView->AddPrintMenuItems(menu, menu->CountItems() - 2);
 
 	fTypeEditorView = GetTypeEditorFor(fProbeView->Editor());
@@ -190,6 +194,14 @@ AttributeWindow::MessageReceived(BMessage *message)
 			}
 			break;
 		}
+
+		case B_SAVE_REQUESTED:
+			// from the "Save" item: take over what the type editor has
+			// not passed on yet, then save
+			if (fTypeEditorView != NULL)
+				fTypeEditorView->CommitChanges();
+			fProbeView->Save();
+			break;
 
 		default:
 			ProbeWindow::MessageReceived(message);

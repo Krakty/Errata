@@ -16,7 +16,14 @@
 	--repeat N decodes the file N times in the same process (--bench
 	implied) and prints the team's memory after each pass, for soak tests.
 
-	Usage: media_video_md5 [--bench] [--frames N] [--repeat N] [--yuv] <file>
+	--seek F1,F2,... decodes --frames N frames (default 8) from the start,
+	then seeks to the key frame at or before each frame number in turn and
+	decodes N frames from there.  The lines carry the frame's index in the
+	stream, so they can be compared with those of a plain run
+	(run_media_seek.sh does that).
+
+	Usage: media_video_md5 [--bench] [--frames N] [--repeat N] [--yuv]
+		[--seek F1,F2,...] <file>
 */
 
 
@@ -183,7 +190,7 @@ team_memory()
 
 
 static int decode_file(const char* path, bool bench, bool yuv,
-	int64 maxFrames);
+	int64 maxFrames, const char* seeks);
 
 
 int
@@ -194,6 +201,7 @@ main(int argc, char** argv)
 	int64 maxFrames = -1;
 	int64 repeat = 0;
 	const char* path = NULL;
+	const char* seeks = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--bench") == 0)
 			bench = true;
@@ -203,20 +211,22 @@ main(int argc, char** argv)
 			maxFrames = atoll(argv[++i]);
 		else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc)
 			repeat = atoll(argv[++i]);
+		else if (strcmp(argv[i], "--seek") == 0 && i + 1 < argc)
+			seeks = argv[++i];
 		else
 			path = argv[i];
 	}
 	if (path == NULL) {
 		fprintf(stderr, "usage: %s [--bench] [--frames N] [--repeat N] [--yuv] "
-			"<file>\n", argv[0]);
+			"[--seek F1,F2,...] <file>\n", argv[0]);
 		return 2;
 	}
 
 	if (repeat <= 0)
-		return decode_file(path, bench, yuv, maxFrames);
+		return decode_file(path, bench, yuv, maxFrames, seeks);
 
 	for (int64 pass = 0; pass < repeat; pass++) {
-		int result = decode_file(path, true, yuv, maxFrames);
+		int result = decode_file(path, true, yuv, maxFrames, seeks);
 		printf("pass=%" B_PRId64 " time=%" B_PRIdBIGTIME " team_memory=%zu "
 			"result=%d\n", pass, system_time(), team_memory(), result);
 		fflush(stdout);
@@ -228,7 +238,8 @@ main(int argc, char** argv)
 
 
 static int
-decode_file(const char* path, bool bench, bool yuv, int64 maxFrames)
+decode_file(const char* path, bool bench, bool yuv, int64 maxFrames,
+	const char* seeks)
 {
 
 	entry_ref ref;
@@ -281,12 +292,46 @@ decode_file(const char* path, bool bench, bool yuv, int64 maxFrames)
 	bigtime_t startReal = system_time();
 	bigtime_t startCPU = cpu_time();
 	int64 frames = 0;
-	while (maxFrames < 0 || frames < maxFrames) {
+	int64 index = 0;
+		// of the next frame in the stream
+	int64 inRun = 0;
+		// frames decoded since the start or the last seek
+	if (seeks != NULL && maxFrames < 0)
+		maxFrames = 8;
+	while (true) {
+		if (maxFrames >= 0 && inRun >= maxFrames) {
+			if (seeks == NULL || *seeks == '\0')
+				break;
+			// the next seek target
+			char* end;
+			int64 target = strtoll(seeks, &end, 10);
+			seeks = *end == ',' ? end + 1 : end;
+			int64 landed = target;
+			status = track->SeekToFrame(&landed,
+				B_MEDIA_SEEK_CLOSEST_BACKWARD);
+			if (status != B_OK) {
+				fprintf(stderr, "%s: seek to frame %" B_PRId64 ": %s\n", path,
+					target, strerror(status));
+				free(buffer);
+				file.ReleaseTrack(track);
+				return 1;
+			}
+			fprintf(stderr, "seek %" B_PRId64 " landed %" B_PRId64 "\n",
+				target, landed);
+			index = landed;
+			inRun = 0;
+		}
+
 		int64 count = 1;
 		media_header header;
 		status = track->ReadFrames(buffer, &count, &header);
-		if (status != B_OK || count < 1)
-			break;
+		if (status != B_OK || count < 1) {
+			if (seeks == NULL || *seeks == '\0')
+				break;
+			// the end of the stream: go on with the next seek
+			inRun = maxFrames;
+			continue;
+		}
 		if (!bench) {
 			md5_context context;
 			md5_init(&context);
@@ -296,10 +341,12 @@ decode_file(const char* path, bool bench, bool yuv, int64 maxFrames)
 				md5_update(&context, buffer + (size_t)y * bytesPerRow, rowBytes);
 			char hex[33];
 			md5_final(&context, hex);
-			printf("%" B_PRId64 " %" B_PRId64 " %s\n", frames,
+			printf("%" B_PRId64 " %" B_PRId64 " %s\n", index,
 				header.start_time, hex);
 		}
 		frames++;
+		index++;
+		inRun++;
 	}
 	bigtime_t real = system_time() - startReal;
 	bigtime_t cpu = cpu_time() - startCPU;

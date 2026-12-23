@@ -146,12 +146,12 @@ AVCodecDecoder::AVCodecDecoder()
 	fVulkanChosen(false),
 	fVulkanFailed(false),
 	fVulkanErrors(0),
-	fDownloadedFrame(NULL)
+	fDownloadedFrame(NULL),
+	fReadbackBuffers(NULL),
+	fVulkanReadback(NULL),
+	fVulkanEndOfStream(false),
+	fVulkanFramesRead(0)
 {
-	for (int i = 0; i < 2; i++) {
-		fVulkanFramePools[i] = NULL;
-		fVulkanFramePoolSizes[i] = 0;
-	}
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
 
@@ -159,6 +159,9 @@ AVCodecDecoder::AVCodecDecoder()
 AVCodecDecoder::~AVCodecDecoder()
 {
 	TRACE("[%c] AVCodecDecoder::~AVCodecDecoder()\n", fIsAudio ? 'a' : 'v');
+
+	// the read-back threads hold frames of the codec context
+	_FreeVulkanReadback();
 
 #if DO_PROFILING
 	if (profileCounter > 0) {
@@ -188,8 +191,6 @@ AVCodecDecoder::~AVCodecDecoder()
 	avfilter_graph_free(&fFilterGraph);
 
 	av_frame_free(&fDownloadedFrame);
-	for (int i = 0; i < 2; i++)
-		av_buffer_pool_uninit(&fVulkanFramePools[i]);
 	release_vulkan_video_device(&fVulkanDevice);
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
@@ -311,6 +312,7 @@ AVCodecDecoder::SeekedTo(int64 frame, bigtime_t time)
 	status_t ret = B_OK;
 	// Reset the FFmpeg codec to flush buffers, so we keep the sync
 	if (fCodecInitDone) {
+		_ClearVulkanReadback();
 		avcodec_flush_buffers(fCodecContext);
 		_ResetTempPacket();
 	}
@@ -1509,14 +1511,10 @@ AVCodecDecoder::_UpdateMediaHeaderForAudioFrame()
 	\returns Other Errors
 */
 status_t
-AVCodecDecoder::_DecodeNextVideoFrame()
+AVCodecDecoder::_ReceiveVideoFrame()
 {
 	int error;
 	int send_error;
-
-#if DO_PROFILING
-	bigtime_t startTime = system_time();
-#endif
 
 	error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 
@@ -1527,8 +1525,15 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 		do {
 			status_t loadingChunkStatus
 				= _LoadNextChunkIfNeededAndAssignStartTime();
-			if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
-				return _FlushOneVideoFrameFromDecoderBuffer();
+			if (loadingChunkStatus == B_LAST_BUFFER_ERROR) {
+				// no data left: take the frames the decoder still holds
+				avcodec_send_packet(fCodecContext, NULL);
+				error = avcodec_receive_frame(fCodecContext,
+					fRawDecodedPicture);
+				if (error != 0)
+					return B_LAST_BUFFER_ERROR;
+				return B_OK;
+			}
 			if (loadingChunkStatus != B_OK) {
 				TRACE("[v] AVCodecDecoder::_DecodeNextVideoFrame(): error from "
 					"GetNextChunk(): %s\n", strerror(loadingChunkStatus));
@@ -1572,6 +1577,32 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 		} while (error != 0);
 	}
 
+	return B_OK;
+}
+
+
+/*! \brief Decodes next video frame.
+	Like _ReceiveVideoFrame(), but also reads Vulkan frames back and
+	converts the frame.
+
+	\returns B_OK when we successfully decoded one video frame
+	\returns B_LAST_BUFFER_ERROR when there are no more video frames available.
+	\returns Other Errors
+*/
+status_t
+AVCodecDecoder::_DecodeNextVideoFrame()
+{
+#if DO_PROFILING
+	bigtime_t startTime = system_time();
+#endif
+
+	if (_UseVulkanReadback())
+		return _DecodeNextVulkanVideoFrame();
+
+	status_t receiveStatus = _ReceiveVideoFrame();
+	if (receiveStatus != B_OK)
+		return receiveStatus;
+
 #if DO_PROFILING
 	bigtime_t formatConversionStart = system_time();
 #endif
@@ -1603,7 +1634,7 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 		profileCounter = 0;
 	}
 #endif
-	return error;
+	return B_OK;
 }
 
 
@@ -1829,44 +1860,6 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 	fFrame++;
 
 	return B_OK;
-}
-
-
-/*! \brief Flushes one video frame - if any - still buffered by the decoder.
-
-	Some FFMPEG decoder are buffering video frames. To retrieve those buffered
-	frames the decoder needs to be told so.
-
-	The intended use of this method is to call it, once there are no more data
-	chunks for decoding left. Reframed in other words: Once GetNextChunk()
-	returns with status B_LAST_BUFFER_ERROR it is time to start flushing.
-
-	\returns B_OK Retrieved one video frame, handled it accordingly and updated
-		the system state accordingly.
-		There maybe more video frames left. So it is valid for the client of
-		AVCodecDecoder to call it one more time.
-
-	\returns B_LAST_BUFFER_ERROR No video frame left.
-		The client of the AVCodecDecoder should stop calling it now.
-
-	\returns B_NO_MEMORY No memory left for correct operation.
-*/
-status_t
-AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
-{
-	// Tell the decoder there is nothing to send anymore
-	avcodec_send_packet(fCodecContext, NULL);
-
-	// Get any remaining frame
-	int error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
-
-	if (error != 0 && error != AVERROR(EAGAIN)) {
-		// video buffer is flushed successfully
-		// (or there is an error, not much we can do about it)
-		return B_LAST_BUFFER_ERROR;
-	}
-
-	return _HandleNewVideoFrameAndUpdateSystemState();
 }
 
 

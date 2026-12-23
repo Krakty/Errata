@@ -627,8 +627,17 @@ getaddrinfo(const char *hostname, const char *servname,
 	for (ex = explore; ex->e_af >= 0; ex++) {
 		*pai = ai0;
 
-		/* ADDRCONFIG check */
-		if ((((uint64_t)1 << ex->e_af) & mask) == 0)
+		/*
+		 * ADDRCONFIG check. Not for a numeric address: the caller
+		 * names the address itself, there is no family to choose,
+		 * and no query is saved. Filtered, "127.0.0.1" could not be
+		 * resolved on a machine without an IPv4 address on another
+		 * interface than the loopback, nor "::1" on one without a
+		 * global IPv6 address; the name was then looked up in the
+		 * DNS and the call failed with EAI_AGAIN.
+		 */
+		if (hostname == NULL
+			&& (((uint64_t)1 << ex->e_af) & mask) == 0)
 			continue;
 
 		/* PF_UNSPEC entries are prepared for DNS queries only */
@@ -1911,10 +1920,11 @@ addrconfig(uint64_t *mask)
 #ifdef INET6
 			/*
 			 * Every interface with IPv6 has a link-local address,
-			 * which cannot reach anything beyond the link: it does
-			 * not make IPv6 a configured family (RFC 3493 6.1, as in
-			 * glibc). Otherwise a host without IPv6 connectivity is
-			 * handed AAAA records first and fails to connect.
+			 * which cannot reach anything beyond the link: like the
+			 * loopback address (RFC 3493 6.1), it does not make IPv6
+			 * a configured family. Otherwise a host without IPv6
+			 * connectivity is handed AAAA records and fails to
+			 * connect to them.
 			 */
 			if (ifa->ifa_addr->sa_family == AF_INET6
 				&& IN6_IS_ADDR_LINKLOCAL(

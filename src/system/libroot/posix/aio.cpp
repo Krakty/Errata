@@ -1414,6 +1414,9 @@ __aio_after_fork_child()
 		pthread_setspecific(sSuspendKey, NULL);
 
 	sLockWord = 0;
-	undefer_signals();
-		// balances aio_lock() in __aio_before_fork()
+		// The deferral of aio_lock() in __aio_before_fork() is not undone
+		// here: the kernel does not copy the parent's count to the forked
+		// thread, it starts it with the one deferral that fork() undoes.
+		// One more undefer_signals() left every child with a count of -1,
+		// and the next defer_signals() deferred nothing.
 }

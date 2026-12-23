@@ -561,15 +561,26 @@ BlockAllocator::Initialize(bool full)
 	if (!full)
 		return B_OK;
 
+	// _Initialize() may have to start a transaction, to reserve the block
+	// bitmap and the log area if they are not: the journal is always locked
+	// before the allocator, so it has to be locked from the start. Both
+	// locks are handed to the thread that scans the bitmap.
+	Journal* journal = fVolume->GetJournal(0);
+	status_t status = journal->Lock(NULL, true);
+	if (status != B_OK)
+		return status;
+
 	recursive_lock_lock(&fLock);
 		// the lock will be released by the _Initialize() method
 
-	thread_id id = spawn_kernel_thread((thread_func)BlockAllocator::_Initialize,
+	thread_id id = spawn_kernel_thread(
+		(thread_func)BlockAllocator::_InitializeAndUnlockJournal,
 		"bfs block allocator", B_LOW_PRIORITY, this);
 	if (id < B_OK)
-		return _Initialize(this);
+		return _InitializeAndUnlockJournal(this);
 
 	recursive_lock_transfer_lock(&fLock, id);
+	journal->TransferLock(id);
 
 	return resume_thread(id);
 }
@@ -653,10 +664,10 @@ BlockAllocator::Reinitialize()
 	recursive_lock_lock(&fLock);
 		// the lock will be unlocked by _Initialize()
 
-	fVolume->GetJournal(0)->Unlock(NULL, true);
-		// unlock the journal here: we only need to make sure that no one
-		// starts a transaction before we get the allocator lock, as that
-		// would cause a deadlock
+	// The journal stays locked until _Initialize() is done: no one must
+	// start a transaction before we have the allocator lock, and
+	// _Initialize() may start one itself, to reserve the block bitmap and
+	// the log area. The journal is always locked before the allocator.
 
 	// Initialize() would lock again before handing the lock to its thread,
 	// which a recursive lock can't do; scan the bitmap here instead, still
@@ -666,10 +677,11 @@ BlockAllocator::Reinitialize()
 	if (status != B_OK) {
 		fGroups = NULL;
 		recursive_lock_unlock(&fLock);
+		fVolume->GetJournal(0)->Unlock(NULL, true);
 		return status;
 	}
 
-	return _Initialize(this);
+	return _InitializeAndUnlockJournal(this);
 }
 
 
@@ -696,6 +708,23 @@ BlockAllocator::RescanGroups()
 }
 
 
+/*!	Scans the block bitmap with _Initialize(), and unlocks the journal,
+	which the caller has locked for it (or handed over, if this is the
+	entry of the thread Initialize() started).
+*/
+status_t
+BlockAllocator::_InitializeAndUnlockJournal(BlockAllocator* allocator)
+{
+	status_t status = _Initialize(allocator);
+	allocator->fVolume->GetJournal(0)->Unlock(NULL, true);
+	return status;
+}
+
+
+/*!	The allocator lock must be held, and is released, and the journal must
+	be locked: reserving the block bitmap and the log area starts a
+	transaction.
+*/
 status_t
 BlockAllocator::_Initialize(BlockAllocator* allocator)
 {
@@ -798,6 +827,7 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 
 					status = groups[group].Allocate(transaction, groupStart,
 						length);
+					allocator->_GroupChanged(group);
 					if (status == B_OK) {
 						freeBlocks -= length;
 						block += length;

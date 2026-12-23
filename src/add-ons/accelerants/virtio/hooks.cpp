@@ -30,6 +30,14 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)virtio_gpu_get_accelerant_device_info;
 		case B_ACCELERANT_RETRACE_SEMAPHORE:
 			return (void*)virtio_gpu_accelerant_retrace_semaphore;
+		case B_UPDATE_DISPLAY:
+			return (void*)virtio_gpu_accelerant_update_display;
+		case B_SET_DISPLAY_UPDATES:
+			return (void*)virtio_gpu_accelerant_set_display_updates;
+		case B_GET_DISPLAY_CHANGE:
+			return (void*)virtio_gpu_get_display_change;
+		case B_DRAW_ON_DISPLAY_PAGE:
+			return (void*)virtio_gpu_accelerant_draw_on_display_page;
 		case B_ACCELERANT_FLUSH_REGION:
 			return (void*)virtio_gpu_flush_region;
 		case B_ACCELERANT_SET_DAMAGE_REPORTING:

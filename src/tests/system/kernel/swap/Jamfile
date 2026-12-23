@@ -1,4 +1,9 @@
 SubDir HAIKU_TOP src tests system kernel swap ;
 
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest swap_test_heap : swap_test_heap.cpp ;
 SimpleTest swap_leak_test : swap_leak_test.cpp ;
+	}
+}

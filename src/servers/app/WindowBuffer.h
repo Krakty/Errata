@@ -6,7 +6,9 @@
 #define WINDOW_BUFFER_H
 
 
+#include <Locker.h>
 #include <OS.h>
+#include <Region.h>
 
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
@@ -110,6 +112,9 @@ public:
 			void				SetScreenLayout(int32 width, int32 height);
 			void				ReleaseBuffer() { fBuffer.Release(); }
 			const WindowBuffer&	Buffer() const { return fBuffer; }
+			void				Import(const BRect& local);
+			void				TakeDamage(BRegion& imported, BRect& written);
+			int32				Revision() { return atomic_get(&fRevision); }
 
 	virtual	status_t			Shutdown();
 
@@ -151,6 +156,10 @@ private:
 			Compositor*			fCompositor;
 			Window*				fWindow;
 	mutable	WindowBuffer		fBuffer;
+			int32				fRevision;
+			BLocker				fImportLock;
+			BRegion				fImported;
+			BRect				fWritten;
 };
 
 

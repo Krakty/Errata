@@ -23,7 +23,7 @@
 
 	Without a global IPv6 address (QEMU user networking: fe80:: and fec0::
 	only) IPv4 must come first. To test the other case:
-		ifconfig /dev/net/virtio/0 inet6 2001:db8:1::15 prefixlen 64 alias
+		ifconfig /dev/net/virtio/0 inet6 2001:db8:1::15 prefixlen 64
 	then IPv6 must come first.
 
 	Build: gcc -o getaddrinfo_rfc6724_order_test \

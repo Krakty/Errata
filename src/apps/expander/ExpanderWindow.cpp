@@ -45,6 +45,9 @@ const uint32 MSG_SOURCETEXT		= 'mSTX';
 const uint32 MSG_DESTTEXT		= 'mDTX';
 const uint32 MSG_SHOWCONTENTS	= 'mSCT';
 
+// exit status of the shell when it does not find the command
+const int32 kShellCommandNotFound = 127;
+
 
 class StatusView : public BStringView {
 public:
@@ -482,9 +485,38 @@ ExpanderWindow::MessageReceived(BMessage* message)
 		}
 
 		case 'exit':
+		{
 			// thread has finished
 			// (finished, quit, killed, we don't know)
 			// reset window state
+			int32 status = 0;
+			if (message->FindInt32("status", &status) == B_OK
+				&& status == kShellCommandNotFound
+				&& (fExpandingStarted || fListingStarted)) {
+				// Nothing was expanded or listed: the program that
+				// handles this kind of archive is not installed.
+				if (fExpandingStarted)
+					StopExpanding();
+				else
+					StopListing();
+
+				fStatusView->SetStatus(
+					B_TRANSLATE("Error when expanding archive"));
+
+				BString text(B_TRANSLATE("A program that is needed for "
+					"this kind of archive was not found:\n\n%error%\n"
+					"Install the package that provides it and try "
+					"again."));
+				text.ReplaceFirst("%error%",
+					message->GetString("error", "\n"));
+				BAlert* alert = new BAlert("missingCommandAlert", text,
+					B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL,
+					B_EVEN_SPACING, B_WARNING_ALERT);
+				alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+				alert->Go(NULL);
+				break;
+			}
+
 			if (fExpandingStarted) {
 				fStatusView->SetStatus(B_TRANSLATE("File expanded"));
 				StopExpanding();
@@ -497,6 +529,7 @@ ExpanderWindow::MessageReceived(BMessage* message)
 			} else
 				fStatusView->SetStatus("");
 			break;
+		}
 
 		case 'exrr':
 			// thread has finished

@@ -111,6 +111,8 @@ public:
 			status_t			SetFullScreen(bool enable);
 			bool				IsFullScreen() const;
 
+			status_t			FrameComplete();
+
 	static	bool				SupportsWindowMode(
 									screen_id id = B_MAIN_SCREEN_ID);
 private:

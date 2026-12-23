@@ -3655,9 +3655,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			BReference<ServerBitmap> bitmap(GetBitmap(token), true);
 			if (bitmap != NULL) {
+				// A frame the GPU composited is read back to the front
+				// buffer; the drawing buffer doesn't have it.
+				bool gpuFrame = false;
 				if (Compositor* compositor = fDesktop->GetCompositor())
-					compositor->Flush();
-				bool preferBackBuffer = !fDesktop->HasDirectFrontBufferAccess();
+					gpuFrame = compositor->Flush();
+				bool preferBackBuffer = !gpuFrame
+					&& !fDesktop->HasDirectFrontBufferAccess();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
 					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
 						drawCursor, bounds, preferBackBuffer) == B_OK;

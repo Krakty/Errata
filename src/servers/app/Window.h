@@ -545,6 +545,12 @@ private:
 			BLocker				fUpdatingLock;
 			BRegion				fUpdatingRegion;
 			bigtime_t			fUpdatingSince;
+			// What the window gained when its size changed, until its border
+			// and background are drawn there: its buffer has nothing to show
+			// for it yet. Protected by fUpdatingLock as well.
+			BRegion				fUndrawnRegion;
+			bigtime_t			fUndrawnSince;
+			BRect				fCompositedFrame;
 			// The background drawn to newly exposed parts, which has to
 			// reach the screen at once.
 			BRegion				fExposedRegion;

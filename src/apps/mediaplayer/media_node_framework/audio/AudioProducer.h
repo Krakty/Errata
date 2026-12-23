@@ -10,6 +10,7 @@
 
 
 #include <BufferProducer.h>
+#include <Locker.h>
 #include <MediaEventLooper.h>
 #include <Messenger.h>
 
@@ -131,9 +132,10 @@ private:
 
 			AudioSupplier*		fSupplier;
 
+			// Set on the window thread, read by the producer thread. The
+			// messenger is made while the view is still there.
+			BLocker				fPeakListenerLock;
 			BMessenger			fPeakListener;
-				// A messenger, not the handler: peak events wait in the
-				// global EventQueue and may fire after the view is gone.
 };
 
 #endif // AUDIO_PRODUCER_H

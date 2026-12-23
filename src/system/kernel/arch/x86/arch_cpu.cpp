@@ -1437,6 +1437,26 @@ x86_double_fault_get_cpu()
 //	#pragma mark -
 
 
+static bool
+has_kvm_clock()
+{
+	cpuid_info info;
+	if (get_current_cpuid(&info, 1, 0) != B_OK
+		|| (info.regs.ecx & IA32_FEATURE_EXT_HYPERVISOR) == 0) {
+		return false;
+	}
+
+	// KVM signature followed by the stable clock feature bit.
+	if (get_current_cpuid(&info, 0x40000000, 0) != B_OK
+		|| info.regs.eax < 0x40000001 || info.regs.ebx != 0x4b4d564b
+		|| info.regs.ecx != 0x564b4d56 || info.regs.edx != 0x0000004d) {
+		return false;
+	}
+	return get_current_cpuid(&info, 0x40000001, 0) == B_OK
+		&& (info.regs.eax & (1 << 24)) != 0;
+}
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 {
@@ -1467,8 +1487,10 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 		while (sTSCSyncRendezvous != -1) {
 		}
 
-		// reset TSC to 0
-		x86_write_msr(IA32_MSR_TSC, 0);
+		// KVM can deschedule a vCPU between the rendezvous and WRMSR.
+		// Resetting its virtual TSC then introduces a permanent skew.
+		if (!has_kvm_clock())
+			x86_write_msr(IA32_MSR_TSC, 0);
 	}
 
 	x86_descriptors_preboot_init_percpu(args, cpu);

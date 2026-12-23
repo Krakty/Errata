@@ -23,10 +23,16 @@ status_t virtio_gpu_clone_accelerant(void *data);
 void virtio_gpu_uninit_accelerant(void);
 status_t virtio_gpu_get_accelerant_device_info(accelerant_device_info *adi);
 sem_id virtio_gpu_accelerant_retrace_semaphore(void);
+status_t virtio_gpu_accelerant_update_display(uint32 page,
+	const display_update_rect* rects, uint32 count);
+status_t virtio_gpu_accelerant_set_display_updates(uint32 mode);
+status_t virtio_gpu_accelerant_draw_on_display_page(uint32 page,
+	bool drawing);
 void virtio_gpu_flush_region(const fill_rect_params* rects, uint32 count);
 void virtio_gpu_set_damage_reporting(bool complete);
 
 // modes & constraints
+status_t virtio_gpu_get_display_change(display_mode* mode);
 uint32 virtio_gpu_accelerant_mode_count(void);
 status_t virtio_gpu_get_mode_list(display_mode *dm);
 status_t virtio_gpu_get_preferred_mode(display_mode *mode);

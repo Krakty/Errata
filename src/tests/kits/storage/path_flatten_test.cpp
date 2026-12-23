@@ -51,7 +51,8 @@ main()
 		"/boot/system/lib/libbe.so",
 	};
 
-	for (const char* path : paths) {
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		const char* path = paths[i];
 		// BPath flattened, read as entry_ref
 		BPath original(path);
 		BMessage message;

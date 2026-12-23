@@ -724,6 +724,27 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			volume->GetJournal(0)->FailNextTransaction();
 			return B_OK;
 
+		case BFS_IOCTL_FAIL_NEXT_LOG_WRITE:
+		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
+			uint32 how;
+			if (buffer == NULL
+				|| user_memcpy(&how, buffer, sizeof(how)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (how != BFS_FAIL_LOG_WRITE_TOO_LARGE
+				&& how != BFS_FAIL_LOG_WRITE_NO_MEMORY) {
+				return B_BAD_VALUE;
+			}
+
+			volume->GetJournal(0)->FailNextLogWrite(how);
+			return B_OK;
+		}
+
 		case BFS_IOCTL_VERSION:
 		{
 			uint32 version = 0x10000;
@@ -1088,32 +1109,6 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 }
 
 
-/*!	Truncates the file for an open() with O_TRUNC. Like bfs_write_stat(),
-	it keeps writers out while it does (see Inode::WriteAt()): a write racing
-	the truncation could come back short, or land beyond the file's end.
-	The gap lock comes before the transaction, so that can't be done in
-	Inode::Create(), which runs in its caller's transaction.
-*/
-static status_t
-truncate_on_open(Volume* volume, Inode* inode)
-{
-	WriteLocker gapLocker(inode->GapLock());
-
-	Transaction transaction(volume, inode->BlockNumber());
-	inode->WriteLockInTransaction(transaction);
-
-	status_t status = inode->SetFileSize(transaction, 0);
-	if (status == B_OK) {
-		inode->Node().last_modified_time = HOST_ENDIAN_TO_BFS_INT64(
-			bfs_inode::ToInode(real_time_clock_usecs()));
-		status = inode->WriteBack(transaction);
-	}
-	if (status == B_OK)
-		status = transaction.Done();
-	return status;
-}
-
-
 status_t
 bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	int openMode, int mode, void** _cookie, ino_t* _vnodeID)
@@ -1143,13 +1138,10 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	Transaction transaction(volume, directory->BlockNumber());
 
-	// An existing file is truncated afterwards, outside of this transaction
-	// (see truncate_on_open()).
 	Inode* inode;
 	bool created;
 	status_t status = Inode::Create(transaction, directory, name,
-		S_FILE | (mode & S_IUMSK), openMode & ~O_TRUNC, 0, &created, _vnodeID,
-		&inode);
+		S_FILE | (mode & S_IUMSK), openMode, 0, &created, _vnodeID, &inode);
 	bool haveVnode = status == B_OK;
 		// the reference goes to the caller only if we succeed
 
@@ -1163,16 +1155,6 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if (status == B_OK)
 		status = transaction.Done();
-
-	if (status == B_OK && !created && (openMode & O_TRUNC) != 0
-		&& !inode->IsDirectory()) {
-		const off_t oldSize = inode->Size();
-		status = truncate_on_open(volume, inode);
-		if (status == B_OK && oldSize != 0) {
-			notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
-				B_STAT_SIZE);
-		}
-	}
 
 	if (status == B_OK) {
 		// register the cookie
@@ -1540,7 +1522,23 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
 
-		status_t status = truncate_on_open(volume, inode);
+		// Like a size change through bfs_write_stat(), this waits for the
+		// writes in progress: one that is cut while it copies its data into
+		// the file cache returns a short count. It comes before the
+		// transaction.
+		WriteLocker gapLocker(inode->GapLock());
+
+		Transaction transaction(volume, inode->BlockNumber());
+		inode->WriteLockInTransaction(transaction);
+
+		status_t status = inode->SetFileSize(transaction, 0);
+		if (status == B_OK) {
+			inode->Node().last_modified_time = HOST_ENDIAN_TO_BFS_INT64(
+				bfs_inode::ToInode(real_time_clock_usecs()));
+			status = inode->WriteBack(transaction);
+		}
+		if (status == B_OK)
+			status = transaction.Done();
 		if (status != B_OK)
 			return status;
 

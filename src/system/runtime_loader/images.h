@@ -36,8 +36,15 @@ enum {
 	RFLAG_BIND_NOW				= 0x80000,
 		// the image asks for its PLT to be bound at load time
 		// (DT_BIND_NOW, DF_BIND_NOW, DF_1_NOW)
-	RFLAG_BIND_LAZILY			= 0x100000
+	RFLAG_BIND_LAZILY			= 0x100000,
 		// set while relocating: PLT entries may be bound on first call
+	RFLAG_NEEDED_BY_THREADS		= 0x200000,
+		// threads have yet to call hooks in the image (the destructors of
+		// thread_local objects); valid only right after
+		// update_images_needed_by_threads() in elf.cpp
+	RFLAG_KEPT_FOR_THREADS		= 0x400000
+		// the last reference was given up while RFLAG_NEEDED_BY_THREADS
+		// was set; put_images_kept_for_threads() really gives it up
 };
 
 
@@ -57,6 +64,8 @@ image_t*	create_image(const char* name, const char* path, int regionCount);
 void		delete_image_struct(image_t* image);
 void		delete_image(image_t* image);
 void		put_image(image_t* image);
+void		put_image_dependencies(image_t* image);
+void		put_images_kept_for_threads();
 
 status_t	map_image(int fd, char const* path, image_t* image, bool fixed);
 void		unmap_image(image_t* image);

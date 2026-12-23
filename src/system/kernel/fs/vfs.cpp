@@ -69,7 +69,6 @@
 #include "vfs_tracing.h"
 #include "Vnode.h"
 #include "../cache/vnode_store.h"
-#include "../vm/ModifiedPageQueue.h"
 
 
 //#define TRACE_VFS
@@ -988,6 +987,26 @@ create_new_vnode_and_lock(dev_t mountID, ino_t vnodeID, struct vnode*& _vnode,
 }
 
 
+/*!	Frees the pages of a removed vnode that is about to be freed. They are
+	never written back, but until they are freed, its modified pages count
+	toward the device's modified page quota, and a writer can wait for that
+	while holding a lock that the file system's remove_vnode() needs.
+	The vnode must be busy, have no references, and the caller must not hold
+	the sVnodeLock, the vnode's lock or its cache's lock.
+*/
+static void
+discard_removed_vnode_pages(struct vnode* vnode)
+{
+	if (!vnode->IsRemoved() || vnode->cache == NULL)
+		return;
+
+	VMCache* cache = vnode->cache;
+	cache->Lock();
+	cache->Discard(0, cache->virtual_end);
+	cache->Unlock();
+}
+
+
 /*!	Frees the vnode and all resources it has acquired, and removes
 	it from the vnode hash as well as from its mount structure.
 	Will also make sure that any cache modifications are written back.
@@ -1027,6 +1046,9 @@ free_vnode(struct vnode* vnode, bool reenter)
 		}
 	}
 
+	// Free the pages of a removed node before the file system removes it.
+	discard_removed_vnode_pages(vnode);
+
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
 	// itself (cf. vfs_get_vnode_cache()) and one belongs to the node's file
@@ -1039,26 +1061,6 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// other consumers will acquire this vnode in the meantime, we make the
 	// vnode's ref count negative.
 	vnode->ref_count = -1;
-
-	if (vnode->IsRemoved() && vnode->cache != NULL) {
-		// The file's data is gone with it, so are its modified pages: drop
-		// them now. Left to the file system's remove_vnode(), they count
-		// against the modified page quota until then, and the file system
-		// may first have to wait for a lock that a writer holds while it
-		// waits for that quota (BFS's journal lock, held by a write that
-		// grows a file): nobody would ever get on. No one else can get at
-		// the cache anymore: its areas and the file cache's users would have
-		// held references to the vnode.
-		VMCache* cache = vnode->cache;
-		cache->Lock();
-		cache->Discard(0, cache->virtual_end);
-		cache->Unlock();
-
-		ModifiedPageQueue* queue = cache->ModifiedQueue();
-		if (queue == NULL)
-			queue = vm_page_default_modified_queue();
-		queue->NotifyWriter();
-	}
 
 	if (!vnode->IsUnpublished()) {
 		if (vnode->IsRemoved())
@@ -1158,6 +1160,11 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 		if (alwaysFree || reenter) {
 			free_vnode(vnode, reenter);
 		} else {
+			// The undertaker frees one node at a time, and it can wait in a
+			// file system for a writer that waits for the modified page quota.
+			// Free the pages now, so that queued nodes do not count toward it.
+			discard_removed_vnode_pages(vnode);
+
 			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
 			sToBeFreedVnodes.Add(vnode);
 			locker.Unlock();
@@ -2119,20 +2126,33 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 
 		for (uint32 i = 0; i < context->table_size; i++) {
 			struct file_descriptor* descriptor = context->fds[i];
-			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
+			if (descriptor == NULL)
 				continue;
 
-			inc_fd_ref_count(descriptor);
+			if ((atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+				// Disconnected through another slot or team that shares it
+				// (dup(), fork()): the select infos of this slot still have
+				// to be deselected.
+				if (context->select_infos[i] != NULL)
+					disconnect_fd(context, i, descriptor);
+				continue;
+			}
+
+			if (!inc_fd_ref_count(descriptor)) {
+				// disconnected and closed via another team in the meantime
+				put_fd(descriptor);
+				continue;
+			}
 
 			// if this descriptor points at this mount, we
 			// need to disconnect it to be able to unmount
 			struct vnode* vnode = fd_vnode(descriptor);
 			if (vnodeToDisconnect != NULL) {
 				if (vnode == vnodeToDisconnect)
-					disconnect_fd(descriptor);
+					disconnect_fd(context, i, descriptor);
 			} else if ((vnode != NULL && vnode->mount == mount)
 				|| (vnode == NULL && descriptor->u.mount == mount))
-				disconnect_fd(descriptor);
+				disconnect_fd(context, i, descriptor);
 
 			put_fd(descriptor);
 		}
@@ -6693,9 +6713,11 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 				status = B_UNSUPPORTED;
 
 			if (status == B_OK) {
-				// update this descriptor's open_mode field
-				descriptor->open_mode = (descriptor->open_mode
-					& ~modifiableFlags) | argument;
+				// update this descriptor's open_mode field, and keep the other
+				// flags: disconnect_fd() may set one at the same time
+				atomic_and(&descriptor->open_mode,
+					~modifiableFlags | (int32)argument);
+				atomic_or(&descriptor->open_mode, (int32)argument);
 			}
 
 			break;

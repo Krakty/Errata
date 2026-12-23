@@ -144,15 +144,13 @@ struct DefaultWindowBehaviour::MouseTrackingState : State {
 
 	virtual void MouseMoved(BMessage* message, BPoint where, bool isFake)
 	{
-		// Limit the rate at which "mouse moved" events are handled that move
-		// or resize the window. At the moment this affects also tab sliding,
-		// but 1/75 s is a pretty fine granularity anyway, so don't bother.
+		// Window::MouseMoved already skips pointer history. The compositor
+		// paces presentation, so keep the latest position even if it arrives
+		// just after the last one. There may be no further event before up.
 		bigtime_t now = system_time();
-		if (now - fLastMoveTime < 13333) {
-			// TODO: add a "timed event" to query for
-			// the then current mouse position
+		if (now - fLastMoveTime < 13333 && fDesktop->GetCompositor() == NULL)
 			return;
-		}
+
 		if (fWindowActionOnMouseUp || fMinimizeCheckOnMouseUp) {
 			if (now - fLastMoveTime >= kWindowActivationTimeout) {
 				// This click is too long already for window activation/

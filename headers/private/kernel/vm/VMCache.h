@@ -236,6 +236,10 @@ public:
 			uint32				page_count;
 			uint32				temporary : 1;
 			uint32				type : 6;
+			uint32				grown_beyond_source : 1;
+				// resize_area() has grown the cache while it had a source:
+				// what it has past the end of a file below it is memory of
+				// its own (the program break, see vm_resize_area())
 
 #if DEBUG_CACHE_LIST
 			VMCache*			debug_previous;

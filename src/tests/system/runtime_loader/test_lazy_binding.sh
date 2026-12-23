@@ -4,6 +4,17 @@
 # directory (on the target system, with its compiler).
 set -eu
 
+# Only x86_64 binds PLT entries lazily. The other architectures resolve all
+# of them when an image is loaded, which is what most of these checks would
+# report as a failure.
+case $(getarch 2> /dev/null || uname -m) in
+	x86_64) ;;
+	*)
+		echo "test_lazy_binding: SKIPPED, no lazy binding on this architecture"
+		exit 0
+		;;
+esac
+
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 build_dir=${1:?usage: test_lazy_binding.sh build-directory}
 mkdir -p "$build_dir"

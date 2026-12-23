@@ -41,6 +41,19 @@ local webPositiveSources =
 local webPositiveDir = [ FDirName $(HAIKU_TOP) src apps webpositive ] ;
 local webPositiveTestLibraries ;
 
+rule WebPositiveInProcessTest
+{
+	# WebPositiveInProcessTest <target> : <sources> ;
+	if $(webPositiveTestLibraries) {
+		SimpleTest $(1) : $(2) : $(webPositiveTestLibraries) ;
+	}
+}
+
+# WebKit needs a modern compiler: in the x86_gcc2 hybrid WebPositive, and so
+# these tests, are built for the secondary architecture.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 if [ FIsBuildFeatureEnabled webkit ] {
 	UseBuildFeatureHeaders webkit ;
 	UseLibraryHeaders icon ;
@@ -71,11 +84,11 @@ if [ FIsBuildFeatureEnabled webkit ] {
 		;
 }
 
-rule WebPositiveInProcessTest
-{
-	# WebPositiveInProcessTest <target> : <sources> ;
-	if $(webPositiveTestLibraries) {
-		SimpleTest $(1) : $(2) : $(webPositiveTestLibraries) ;
+WebPositiveInProcessTest TabLabelTest : TabLabelTest.cpp ;
+
+WebPositiveInProcessTest ZoomShortcutTest : ZoomShortcutTest.cpp ;
+
+WebPositiveInProcessTest TabScrollButtonsTest : TabScrollButtonsTest.cpp ;
 	}
 }
 
@@ -85,14 +98,8 @@ SimpleTest TabMenuKeepsWindowRunningTest : TabMenuKeepsWindowRunningTest.cpp
 SimpleTest SessionKeepsFailedURLTest : SessionKeepsFailedURLTest.cpp
 	: be [ TargetLibsupc++ ] ;
 
-WebPositiveInProcessTest TabLabelTest : TabLabelTest.cpp ;
-
 SimpleTest RestartDownloadTest : RestartDownloadTest.cpp
 	: be network [ TargetLibstdc++ ] ;
-
-WebPositiveInProcessTest ZoomShortcutTest : ZoomShortcutTest.cpp ;
-
-WebPositiveInProcessTest TabScrollButtonsTest : TabScrollButtonsTest.cpp ;
 
 SimpleTest WindowsAnswerScriptingTest : WindowsAnswerScriptingTest.cpp
 	: be [ TargetLibsupc++ ] ;

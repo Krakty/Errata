@@ -7,6 +7,9 @@ SubDir HAIKU_TOP src tests system kernel messaging ;
 UsePrivateHeaders app ;
 UsePrivateSystemHeaders ;
 
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest messaging_service_takeover_test :
 	messaging_service_takeover_test.cpp
 	: be [ TargetLibsupc++ ]
@@ -31,3 +34,5 @@ SimpleTest messaging_service_stopped_server_test :
 	messaging_service_stopped_server_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+	}
+}

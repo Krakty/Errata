@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -131,6 +132,7 @@ ExpanderThread::ExecuteUnit(void)
 	if (fgets(fExpanderOutputBuffer, LINE_MAX, fExpanderError) != NULL) {
 		readSomething = true;
 		if (strcmp(fExpanderOutputBuffer, "\n") != 0) {
+			fLastErrorLine = fExpanderOutputBuffer;
 			BMessage error('errp');
 			error.AddString("error", fExpanderOutputBuffer);
 			fWindowMessenger->SendMessage(&error);
@@ -171,6 +173,31 @@ ExpanderThread::_SendOutput(BMessage& message)
 }
 
 
+bool
+ExpanderThread::_GetCommandExitStatus(int32& _status)
+{
+	// The command usually exits right after closing its output. Don't
+	// wait long for one that does not: this thread must go on.
+	for (int32 tries = 0; tries < 10; tries++) {
+		int status;
+		pid_t pid = waitpid(fThreadId, &status, WNOHANG);
+		if (pid == fThreadId) {
+			if (!WIFEXITED(status))
+				return false;
+
+			_status = WEXITSTATUS(status);
+			return true;
+		}
+		if (pid < 0)
+			return false;
+
+		snooze(100000);
+	}
+
+	return false;
+}
+
+
 void
 ExpanderThread::PushInput(BString text)
 {
@@ -205,7 +232,25 @@ ExpanderThread::ExecuteUnitFailed(status_t status)
 {
 	if (status == EOF) {
 		// thread has finished, been quit or killed, we don't know
-		fWindowMessenger->SendMessage(new BMessage('exit'));
+		BMessage message('exit');
+
+		// The command has closed its output. Say how it ended, so that
+		// the window can tell when the shell did not find the command,
+		// and give it the last line the shell or the command wrote to
+		// the error stream, which may not have been read yet.
+		while (fgets(fExpanderOutputBuffer, LINE_MAX, fExpanderError)
+				!= NULL) {
+			if (strcmp(fExpanderOutputBuffer, "\n") != 0)
+				fLastErrorLine = fExpanderOutputBuffer;
+		}
+
+		int32 exitStatus;
+		if (_GetCommandExitStatus(exitStatus)) {
+			message.AddInt32("status", exitStatus);
+			message.AddString("error", fLastErrorLine);
+		}
+
+		fWindowMessenger->SendMessage(&message);
 	} else {
 		// explicit error - communicate error to Window
 		fWindowMessenger->SendMessage(new BMessage('exrr'));

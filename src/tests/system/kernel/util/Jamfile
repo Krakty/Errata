@@ -9,24 +9,32 @@ UseHeaders [ FDirName $(HAIKU_TOP) src tests kits app ] ;
 
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src system kernel util ] ;
 
-UnitTestLib libkernelutilstest.so
-	: KernelUtilsTestAddon.cpp
-#	  AVLTreeMapTest.cpp
-	  ConvertUTFTest.cpp
-	  OpenHashTableTest.cpp
-	  BitmapTest.cpp
-	  SinglyLinkedListTest.cpp
-	  DoublyLinkedListTest.cpp
-	  VectorMapTest.cpp
-	  VectorSetTest.cpp
-	  VectorTest.cpp
+# Not written for the legacy compiler.
+if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+	UnitTestLib libkernelutilstest.so
+		: KernelUtilsTestAddon.cpp
+	#	  AVLTreeMapTest.cpp
+		  ConvertUTFTest.cpp
+		  OpenHashTableTest.cpp
+		  BitmapTest.cpp
+		  SinglyLinkedListTest.cpp
+		  DoublyLinkedListTest.cpp
+		  VectorMapTest.cpp
+		  VectorSetTest.cpp
+		  VectorTest.cpp
 
-	  Bitmap.cpp
-	  convertutf.cpp
-	: [ TargetLibstdc++ ] be
-;
+		  Bitmap.cpp
+		  convertutf.cpp
+		: [ TargetLibstdc++ ] be
+	;
+}
 
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest iteratable_treap_test
 	: iteratable_treap_test.cpp
 	: [ TargetLibstdc++ ]
 ;
+	}
+}

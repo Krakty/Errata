@@ -28,6 +28,9 @@
 	  rename  give the file, whose inode is full of attributes, a longer
 	          name, which moves an attribute into a file. A page was written
 	          to the file before.
+	  replace as "rename", but the longer name is that of another file,
+	          which the rename replaces, and the page was written to that
+	          one: it is locked in the transaction because it is removed.
 	  large   add an attribute of four times the quota
 	  kept    as "large", but written behind the start of an attribute in the
 	          inode, whose value moves into the attribute file first
@@ -36,12 +39,13 @@
 	Neither does it if the calls returned when most of the flood had been
 	written back.
 
-	In "data" and "rename", the page writer got stuck at the file's page,
-	with the run of pages it had collected, 256 at most. So the wait never
-	ended on a device with a quota below that, one that writes less than
-	340 KiB/s. On a faster one, these variants are inconclusive. In "large"
-	and "kept", the page writer got stuck at the attribute's own pages, and
-	the call that kept adding to them waited at any speed.
+	In "data", "rename" and "replace", the page writer got stuck at the
+	file's page, with the run of pages it had collected, 256 at most. So
+	the wait never ended on a device with a quota below that, one that
+	writes less than 340 KiB/s. On a faster one, these variants are
+	inconclusive. In "large" and "kept", the page writer got stuck at the
+	attribute's own pages, and the call that kept adding to them waited at
+	any speed.
 
 	Every call has a deadline far beyond what writing back all pages takes.
 	A call that does not return by then is reported, and the test fails.
@@ -117,13 +121,14 @@
 enum variant {
 	VARIANT_DATA,
 	VARIANT_RENAME,
+	VARIANT_REPLACE,
 	VARIANT_LARGE,
 	VARIANT_KEPT,
 	VARIANT_COUNT
 };
 
 static const char* const kVariantNames[VARIANT_COUNT]
-	= { "data", "rename", "large", "kept" };
+	= { "data", "rename", "replace", "large", "kept" };
 static const char* kAttribute = "test:quota";
 
 struct caller {
@@ -328,12 +333,26 @@ caller_thread(void* _caller)
 		caller->index);
 	int fd = create_file(caller, path);
 
-	if (variant == VARIANT_RENAME)
+	int replacedFile = -1;
+	if (variant == VARIANT_RENAME || variant == VARIANT_REPLACE)
 		fill_inode(caller, fd, path);
 	if (variant == VARIANT_DATA || variant == VARIANT_RENAME) {
 		// the page that the page writer needs the file's lock for
 		enter_call(caller, "write(\"%s\", %d bytes)", path, (int)B_PAGE_SIZE);
 		written = write(fd, sData, B_PAGE_SIZE);
+		leave_call(caller, written != B_PAGE_SIZE);
+	}
+	if (variant == VARIANT_REPLACE) {
+		// the file that the rename replaces has that page
+		size_t length = strlen(path);
+		memcpy(newPath, path, length);
+		memset(newPath + length, 'x', NAME_GROWTH);
+		newPath[length + NAME_GROWTH] = '\0';
+		replacedFile = create_file(caller, newPath);
+
+		enter_call(caller, "write(\"%.20s...\", %d bytes)", newPath,
+			(int)B_PAGE_SIZE);
+		written = write(replacedFile, sData, B_PAGE_SIZE);
 		leave_call(caller, written != B_PAGE_SIZE);
 	}
 	if (variant == VARIANT_KEPT) {
@@ -357,14 +376,16 @@ caller_thread(void* _caller)
 			break;
 
 		case VARIANT_RENAME:
+		case VARIANT_REPLACE:
 		{
 			size_t length = strlen(path);
 			memcpy(newPath, path, length);
 			memset(newPath + length, 'x', NAME_GROWTH);
 			newPath[length + NAME_GROWTH] = '\0';
 
-			enter_call(caller, "rename(\"%s\", %d characters longer)", path,
-				NAME_GROWTH);
+			enter_call(caller, "rename(\"%s\", %d characters longer%s)", path,
+				NAME_GROWTH,
+				variant == VARIANT_REPLACE ? ", replacing a file" : "");
 			int result = rename(path, newPath);
 			leave_call(caller, result != 0);
 			if (result == 0)
@@ -402,6 +423,7 @@ caller_thread(void* _caller)
 			check_attribute(caller, fd, path, kAttribute, sData, SMALL_SIZE);
 			break;
 		case VARIANT_RENAME:
+		case VARIANT_REPLACE:
 			// the attributes that filled the inode, wherever they are now
 			check_attribute(caller, fd, path, "f:0", sFill, FILL_SIZE);
 			check_attribute(caller, fd, path, "f:1", sFill, FILL_SIZE);
@@ -411,6 +433,8 @@ caller_thread(void* _caller)
 			break;
 	}
 
+	if (replacedFile >= 0)
+		close(replacedFile);
 	remove_file(caller, fd, path);
 	atomic_set(&caller->state, 3);
 	return NULL;

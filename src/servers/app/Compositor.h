@@ -17,6 +17,7 @@
 #include "GlassBlur.h"
 
 
+struct GPUSurface;
 class Desktop;
 class RenderingBuffer;
 class Window;
@@ -52,6 +53,8 @@ public:
 
 			// The frame that will show what is passed to Composite() from now
 			// on. Windows hear about each frame through FramePresented().
+			void				RequestFrame(port_id port, uint32 serial,
+									const BRegion& damage);
 			uint32				NextFrame();
 
 			// Held while a frame is drawn: what is changed with it held is
@@ -60,8 +63,10 @@ public:
 			void				Unlock() { fLock.Unlock(); }
 
 			// Draws what is due right now, for reading back what is on the
-			// screen. No window lock may be held.
-			void				Flush();
+			// screen. No window lock may be held. Returns whether the GPU
+			// drew it: what the screen shows is then in the front buffer
+			// only, where the frame was read back to.
+			bool				Flush();
 
 			// An application has taken over the screen, and this returns when
 			// nothing will touch it anymore. What happens from now on is drawn
@@ -100,7 +105,30 @@ public:
 			// is turned to glass is laid over the blur.
 			void				SetGlass(uint8 glass, uint8 opacity);
 
+#ifdef HAVE_GPU_COMPOSITOR
+			status_t			CommitGPU(Window* window, BRect rect,
+									team_id team, const GPUSurface& surface);
+#endif
+
 private:
+#ifdef HAVE_GPU_COMPOSITOR
+			struct GPU;
+			void				_InitGPU();
+			void				_ShutdownGPU();
+			bool				_DrawGPU(const BRegion& damage);
+			status_t			_CompleteGPU();
+			void				_ReadGPU();
+			void				_IncludeCursor(BRegion& damage);
+			void				_CollectGPU();
+			bool				_HasPendingGPU() const;
+			void				_RetireGPU();
+			void				_StopScanout();
+			BRegion				fPageBehind;
+			std::vector<sem_id>	fSnapshots;
+			bool				fScanning;
+			bool				fSubmitted;
+#endif
+
 			struct Wobble;
 			struct SceneEntry {
 				const Window*	window;
@@ -132,6 +160,7 @@ private:
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
+			void				_FinishFrame(status_t status = B_OK);
 			void				_Present(const BRegion& region);
 
 	static	status_t			_HelperEntry(void* data);
@@ -153,10 +182,11 @@ private:
 									uint8 alpha);
 			void				_BlendEdges(RenderingBuffer* target,
 									Window* window, const BRegion& region,
-									uint8 alpha);
+									uint8 alpha, bool mask = false);
 			void				_DrawShadow(RenderingBuffer* target,
 									Window* window, const BRegion& region,
-									std::vector<uint8>& columns);
+									std::vector<uint8>& columns,
+									bool mask = false);
 
 			void				_ScheduleFrame();
 			bool				_StepWobbles();
@@ -215,9 +245,19 @@ private:
 									const std::vector<uint32>& sharp);
 
 private:
+#ifdef HAVE_GPU_COMPOSITOR
+			GPU*				fGPU;
+#endif
 			Desktop*			fDesktop;
 			BLocker				fLock;
 
+			struct FrameRequest {
+				port_id			port;
+				uint32			serial;
+				void			Notify(status_t status, bigtime_t time) const;
+			};
+			std::vector<FrameRequest> fRequests;
+			std::vector<FrameRequest> fInFrame;
 			BLocker				fDamageLock;
 			BRegion				fDamage;
 			// What changed because windows moved, appeared or went away

@@ -11,6 +11,8 @@
 #include <string.h>
 
 #include <Autolock.h>
+#include <PrivateScreen.h>
+#include <SurfaceProtocol.h>
 #include <ByteOrder.h>
 
 #include "Desktop.h"
@@ -41,7 +43,7 @@ static const bigtime_t kFrameInterval = 16667;
 static const int32 kMaxDrawThreads = 8;
 static const int32 kBandsPerThread = 2;
 static const int32 kMinBandHeight = 16;
-static const int64 kMinBandedPixels = 256 * 256;
+static const int64 kMinBandedPixels = 512 * 512;
 
 // How long to wait for an application to zoom its window
 static const bigtime_t kZoomTimeout = 500000;
@@ -53,6 +55,35 @@ static const bigtime_t kRestoreTimeout = 500000;
 // A wobbling window is drawn as a mesh of cells about this many pixels wide.
 static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
+
+
+// Take exclusive access during software composition or texture upload.
+// Legacy writers only need to stop while their snapshot is copied.
+class WindowBufferReader {
+public:
+	~WindowBufferReader()
+	{
+		while (!fWindows.empty()) {
+			Window* window = fWindows.back();
+			fWindows.pop_back();
+			window->BufferInterface()->UnlockExclusiveAccess();
+		}
+	}
+
+	bool Acquire(Window* window)
+	{
+		ServerWindow* server = window->ServerWindow();
+		if (server->NeedsDirectSampling())
+			server->PresentDirectFrame();
+		if (!window->BufferInterface()->LockExclusiveAccess())
+			return false;
+		fWindows.push_back(window);
+		return true;
+	}
+
+private:
+	std::vector<Window*> fWindows;
+};
 
 
 /*!	A window that wobbles. Its pixels are drawn along the springs as they are
@@ -117,6 +148,11 @@ static const int32 kBlurReach = GlassBlur::kReach;
 
 Compositor::Compositor(Desktop* desktop)
 	:
+#ifdef HAVE_GPU_COMPOSITOR
+	fScanning(false),
+	fSubmitted(false),
+	fGPU(NULL),
+#endif
 	fDesktop(desktop),
 	fLock("compositor"),
 	fDamageLock("compositor damage"),
@@ -213,6 +249,47 @@ Compositor::Composite(const BRegion& damage)
 }
 
 
+void
+Compositor::FrameRequest::Notify(status_t status, bigtime_t time) const
+{
+	SurfaceEvent event = { time, serial, status };
+	write_port_etc(port, AS_SURFACE_FRAME, &event, sizeof(event),
+		B_RELATIVE_TIMEOUT, 0);
+}
+
+
+void
+Compositor::RequestFrame(port_id port, uint32 serial, const BRegion& damage)
+{
+	BAutolock _(fDamageLock);
+	// One callback port per surface. Superseded commits cannot be presented.
+	FrameRequest request = { port, serial };
+	for (size_t i = 0; i < fRequests.size(); i++) {
+		if (fRequests[i].port == port) {
+			fRequests[i].Notify(B_CANCELED, system_time());
+			fRequests[i] = request;
+			Composite(damage);
+			return;
+		}
+	}
+	fRequests.push_back(request);
+	Composite(damage);
+}
+
+
+void
+Compositor::_FinishFrame(status_t status)
+{
+#ifdef HAVE_GPU_COMPOSITOR
+	_RetireGPU();
+#endif
+	bigtime_t time = system_time();
+	for (size_t i = 0; i < fInFrame.size(); i++)
+		fInFrame[i].Notify(status, time);
+	fInFrame.clear();
+}
+
+
 uint32
 Compositor::NextFrame()
 {
@@ -221,13 +298,32 @@ Compositor::NextFrame()
 }
 
 
-void
+bool
 Compositor::Flush()
 {
+#ifdef HAVE_GPU_COMPOSITOR
+	{
+		BAutolock locker(fLock);
+		if (fGPU != NULL) {
+			sem_id ready = create_sem(0, "compositor screenshot");
+			if (ready < 0)
+				return true;
+			fSnapshots.push_back(ready);
+			_ScheduleFrame();
+			locker.Unlock();
+			while (acquire_sem_etc(ready, 1, B_RELATIVE_TIMEOUT, 1000000)
+					== B_INTERRUPTED) {
+			}
+			delete_sem(ready);
+			return true;
+		}
+	}
+#endif
 	if (fDesktop->LockSingleWindow()) {
 		_CompositeDamage();
 		fDesktop->UnlockSingleWindow();
 	}
+	return false;
 }
 
 
@@ -237,6 +333,9 @@ Compositor::ScreenTaken()
 	{
 		// _Composite() looks at the owner of the screen with this held.
 		BAutolock _(fLock);
+#ifdef HAVE_GPU_COMPOSITOR
+		_StopScanout();
+#endif
 	}
 
 	// The application draws to the first page.
@@ -270,14 +369,84 @@ Compositor::_ThreadEntry(void* data)
 void
 Compositor::_Run()
 {
+#ifdef HAVE_GPU_COMPOSITOR
+	{
+		BAutolock locker(fLock);
+		_InitGPU();
+	}
+#endif
+	bigtime_t nextCheck = 0;
 	while (!fQuit) {
-		status_t status = acquire_sem(fWakeSem);
-		if (status == B_INTERRUPTED)
+		// Only hot-pluggable displays need an idle wakeup. Change modes
+		// between presentations, outside the desktop and damage locks.
+		if (system_time() >= nextCheck) {
+			nextCheck = system_time() + 250000;
+#ifdef HAVE_GPU_COMPOSITOR
+			if (!fSubmitted)
+#endif
+			{
+				display_mode mode;
+				status_t change = fDesktop->HWInterface()->GetDisplayChange(&mode);
+				if (change == B_NOT_SUPPORTED)
+					nextCheck = B_INFINITE_TIMEOUT;
+				else if (change == B_OK) {
+					fDesktop->SetScreenMode(B_CURRENT_WORKSPACE_INDEX,
+						B_MAIN_SCREEN_ID.id, mode, false);
+				}
+			}
+		}
+		status_t status = acquire_sem_etc(fWakeSem, 1, B_ABSOLUTE_TIMEOUT,
+			nextCheck);
+		if (status == B_INTERRUPTED || status == B_TIMED_OUT)
 			continue;
 		if (status != B_OK)
 			break;
 
-		if (!fUsesRetrace) {
+#ifdef HAVE_GPU_COMPOSITOR
+		if (fSubmitted) {
+			status_t completion = _CompleteGPU();
+			if (completion == B_WOULD_BLOCK)
+				continue;
+			_FinishFrame(completion);
+			BAutolock locker(fLock);
+			BAutolock damage(fDamageLock);
+			if (!fWakePending && !_HasPendingGPU())
+				continue;
+		}
+		if (fGPU != NULL) {
+			// Gather the input handler's cursor and window invalidations
+			// before starting an otherwise idle frame.
+			bigtime_t now = system_time();
+			if (now < fNextFrame)
+				snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
+			else
+				snooze(900);
+			bigtime_t started = system_time();
+			if (fDesktop->LockSingleWindow()) {
+				BAutolock locker(fLock);
+				_CollectGPU();
+				bool wobbling = _StepWobbles();
+				_CompositeDamage();
+				if (!fSnapshots.empty()) {
+					for (size_t i = 0; i < fSnapshots.size(); i++)
+						release_sem(fSnapshots[i]);
+					fSnapshots.clear();
+				}
+				if (fSubmitted)
+					fNextFrame = started + kFrameInterval;
+				status_t completion = fSubmitted ? _CompleteGPU() : B_OK;
+				locker.Unlock();
+				fDesktop->UnlockSingleWindow();
+				if (completion != B_WOULD_BLOCK)
+					_FinishFrame(completion);
+				if (wobbling)
+					_ScheduleFrame();
+			}
+			continue;
+		}
+#endif
+		const bool explicitUpdates = fDesktop->HWInterface()->ShowsUpdatesOnly();
+		if (!fUsesRetrace && !explicitUpdates) {
 			_WaitForFrame();
 
 			bool wobbling = false;
@@ -285,6 +454,7 @@ Compositor::_Run()
 				wobbling = _StepWobbles();
 				_CompositeDamage();
 				fDesktop->UnlockSingleWindow();
+				_FinishFrame();
 			}
 
 			// The springs move on in the next frame.
@@ -293,7 +463,10 @@ Compositor::_Run()
 			continue;
 		}
 
-		// With a retrace, the frame is built first and only copied to the
+		if (explicitUpdates)
+			_WaitForFrame();
+
+		// With a hardware retrace, the frame is built first and copied to the
 		// screen in the vertical blank. Building it takes longer than the
 		// blank lasts, so building it after the retrace left the top of the
 		// screen to tear; the copy alone runs ahead of the scanout.
@@ -304,12 +477,18 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
-		_WaitForFrame();
+		if (!explicitUpdates && (present.CountRects() > 0 || wobbling))
+			_WaitForFrame();
 		_Present(present);
+		_FinishFrame();
 
 		if (wobbling)
 			_ScheduleFrame();
 	}
+#ifdef HAVE_GPU_COMPOSITOR
+	BAutolock locker(fLock);
+	_ShutdownGPU();
+#endif
 }
 
 
@@ -330,11 +509,29 @@ Compositor::_WaitForFrame()
 		fReportedPacing = true;
 	}
 
-	if (!fUsesRetrace) {
-		if (system_time() < fNextFrame)
-			snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
-		fNextFrame = system_time() + kFrameInterval;
+	// On an explicit-update display the retrace acknowledges the last
+	// transfer. It can arrive long before the next refresh. Gather damage
+	// until that refresh before composing once, so a small independent
+	// update cannot consume the frame ahead of a moving window.
+	bigtime_t interval = kFrameInterval;
+	if (fUsesRetrace) {
+		if (!fDesktop->HWInterface()->ShowsUpdatesOnly())
+			return;
+
+		display_mode mode = {};
+		fDesktop->HWInterface()->GetMode(&mode);
+		const display_timing& timing = mode.timing;
+		if (timing.pixel_clock > 0 && timing.h_total > 0 && timing.v_total > 0) {
+			interval = (bigtime_t)timing.h_total * timing.v_total * 1000
+				/ timing.pixel_clock;
+			interval = max_c(4000, min_c(interval, 50000));
+		}
 	}
+
+	bigtime_t now = system_time();
+	if (now < fNextFrame)
+		snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
+	fNextFrame = max_c(now, fNextFrame) + interval;
 }
 
 
@@ -352,17 +549,20 @@ Compositor::_CompositeDamage(BRegion* present)
 		fMoved.MakeEmpty();
 		fWakePending = false;
 		frame = ++fFrame;
+		if (find_thread(NULL) == fThread) {
+			fInFrame.insert(fInFrame.end(), fRequests.begin(), fRequests.end());
+			fRequests.clear();
+		}
 	}
 
-	// A window with direct access draws to its buffer on its own, and doesn't
-	// say when: while it may, its contents are put on the screen every frame.
+	// Only poll direct writers that do not signal completed frames.
 	BRegion direct;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.FirstWindow(); window != NULL;
 			window = window->NextWindow(workspace)) {
 		if (!window->IsHidden()
-			&& window->ServerWindow()->IsDirectlyAccessing()) {
+			&& window->ServerWindow()->NeedsDirectSampling()) {
 			// We only hold the window lock for reading: use the region
 			// SetClipping() stored, not the lazily rebuilt one.
 			direct.Include(&window->CompositeContentRegion());
@@ -370,7 +570,26 @@ Compositor::_CompositeDamage(BRegion* present)
 	}
 	damage.Include(&direct);
 
+#ifdef HAVE_GPU_COMPOSITOR
+	BRegion current;
+	if (fGPU != NULL && find_thread(NULL) == fThread
+		&& (damage.CountRects() > 0 || !fSnapshots.empty())) {
+		if (!fScanning && fGlass == 0) {
+			// Initialize both pages after a direct-screen or software frame.
+			RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+			if (target != NULL)
+				damage.Include((BRect)target->Bounds());
+		}
+		_IncludeCursor(damage);
+		current = damage;
+		damage.Include(&fPageBehind);
+	}
+#endif
 	_Composite(damage, moved, present);
+#ifdef HAVE_GPU_COMPOSITOR
+	if (find_thread(NULL) == fThread && fSubmitted)
+		fPageBehind = current;
+#endif
 
 	WindowList& all = fDesktop->AllWindows();
 	for (Window* window = all.FirstWindow(); window != NULL;
@@ -457,6 +676,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		_SavePixels(target, keep, fSavedPixels);
 
 	BRegion screenDamage(remaining);
+
+	WindowBufferReader reader;
 
 	// What windows are drawing again right now is left as it is on the screen
 	BRegion held;
@@ -577,6 +798,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			continue;
 		}
 
+		if (layer->region.CountRects() != 0 && !reader.Acquire(window))
+			continue;
+
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
 		layer->wobble = wobble;
@@ -660,6 +884,17 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// once on its way to the frame: the cursor, drawn from here, would show
 	// what is in between, like the desktop or a shadow.
 	bool cursorLocked = interface->LockFloatingOverlays();
+#ifdef HAVE_GPU_COMPOSITOR
+	if (_DrawGPU(screenDamage)) {
+		interface->NotifyScreenChanged(changed);
+		if (cursorLocked)
+			interface->UnlockFloatingOverlays();
+		interface->UnlockParallelAccess();
+		Composite(held);
+		return;
+	}
+	_StopScanout();
+#endif
 	_DrawBands(screenDamage);
 
 	if (keep.CountRects() > 0)
@@ -1422,7 +1657,7 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 */
 void
 Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
-	const BRegion& region, uint8 alpha)
+	const BRegion& region, uint8 alpha, bool mask)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
 	if (buffer.InitCheck() != B_OK)
@@ -1465,6 +1700,13 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
+					if (mask) {
+						memcpy(dst, src, 3);
+						dst[3] = cover;
+						src += 4;
+						dst += 4;
+						continue;
+					}
 					uint32 inverse = 255 - cover;
 					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
 					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
@@ -1483,7 +1725,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 */
 void
 Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
-	const BRegion& region, std::vector<uint8>& columns)
+	const BRegion& region, std::vector<uint8>& columns, bool mask)
 {
 	const WindowShape& shape = window->Shape();
 	const std::vector<BRect>& rects = shape.ShadowRects();
@@ -1561,6 +1803,8 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 		}
 	}
 
+	uint8* cache = shape.ShadowMask();
+	int32 pitch = shape.ShadowFrame().IntegerWidth() + 1;
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
 		clipping_rect rect = region.RectAtInt(i);
@@ -1591,51 +1835,64 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
 			for (int32 x = 0; x < width; x++) {
 				const int32 px = rect.left + x;
-				uint32 alpha = 0;
-				for (size_t k = 0; k < rects.size(); k++) {
-					int32 top = (int32)rects[k].top;
-					int32 bottom = (int32)rects[k].bottom;
-					uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
-					uint32 value = columns[k * width + x] * rowValue;
+				uint8* cached = cache != NULL ? cache
+					+ (y - (int32)shape.ShadowFrame().top) * pitch
+					+ px - (int32)shape.ShadowFrame().left : NULL;
+				uint32 keep = cached != NULL ? *cached : 0;
+				if (keep == 0) {
+					uint32 alpha = 0;
+					for (size_t k = 0; k < rects.size(); k++) {
+						int32 top = (int32)rects[k].top;
+						int32 bottom = (int32)rects[k].bottom;
+						uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
+						uint32 value = columns[k * width + x] * rowValue;
 
-					bool rounded = false;
-					for (int32 c = 0; c < rowCornerCount; c++) {
-						const ShadowCorner& corner
-							= shadowCorners[rowCorners[c]];
-						int32 dx = corner.left
-							? corner.centerX - px : px - corner.centerX;
-						if (corner.rect != k || dx < 0)
-							continue;
+						bool rounded = false;
+						for (int32 c = 0; c < rowCornerCount; c++) {
+							const ShadowCorner& corner
+								= shadowCorners[rowCorners[c]];
+							int32 dx = corner.left
+								? corner.centerX - px : px - corner.centerX;
+							if (corner.rect != k || dx < 0)
+								continue;
 
-						int32 dy = corner.top
-							? corner.centerY - y : y - corner.centerY;
-						// Between two steps of the profile, or the curve
-						// would come out in steps.
-						float distance = corner.radius
-							- sqrtf((float)(dx * dx + dy * dy));
-						int32 below = (int32)floorf(distance);
-						uint32 fraction = (uint32)((distance - below) * 256);
-						uint32 edge = (EDGE(below) * (256 - fraction)
-							+ EDGE(below + 1) * fraction) >> 8;
-						int32 alongX = corner.left
-							? (int32)rects[k].right - px
-							: px - (int32)rects[k].left;
-						int32 alongY = corner.top
-							? bottom - y : y - top;
-						uint32 cornerValue
-							= corner.edgeAtRadius * EDGE(alongX) / 255
-							* (edge * EDGE(alongY) / 255);
-						if (!rounded || cornerValue < value)
-							value = cornerValue;
-						rounded = true;
+							int32 dy = corner.top
+								? corner.centerY - y : y - corner.centerY;
+							// Between two steps of the profile, or the curve
+							// would come out in steps.
+							float distance = corner.radius
+								- sqrtf((float)(dx * dx + dy * dy));
+							int32 below = (int32)floorf(distance);
+							uint32 fraction = (uint32)((distance - below) * 256);
+							uint32 edge = (EDGE(below) * (256 - fraction)
+								+ EDGE(below + 1) * fraction) >> 8;
+							int32 alongX = corner.left
+								? (int32)rects[k].right - px
+								: px - (int32)rects[k].left;
+							int32 alongY = corner.top
+								? bottom - y : y - top;
+							uint32 cornerValue
+								= corner.edgeAtRadius * EDGE(alongX) / 255
+								* (edge * EDGE(alongY) / 255);
+							if (!rounded || cornerValue < value)
+								value = cornerValue;
+							rounded = true;
+						}
+
+						if (value > alpha)
+							alpha = value;
 					}
 
-					if (value > alpha)
-						alpha = value;
+					keep = 255 - (alpha / 255) * strength / 255;
+					if (cached != NULL)
+						*cached = keep;
 				}
-
-				uint32 keep = 255 - (alpha / 255) * strength / 255;
-				if (isGlow) {
+				if (mask) {
+					dst[0] = isGlow ? glow.blue : 0;
+					dst[1] = isGlow ? glow.green : 0;
+					dst[2] = isGlow ? glow.red : 0;
+					dst[3] = 255 - keep;
+				} else if (isGlow) {
 					// Rounded, or the faint end of it comes out darker than
 					// what is behind it.
 					const uint32 give = 255 - keep;
@@ -1776,6 +2033,10 @@ Compositor::StartMinimizeLamp(Window* window, BPoint point)
 
 	{
 		BAutolock _(fWobbleLock);
+
+		WindowBufferReader reader;
+		if (!reader.Acquire(window))
+			return;
 
 		// What it was doing before is over: what it last drew has to go.
 		Wobble* wobble = _WobbleFor(window);

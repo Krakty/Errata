@@ -1857,18 +1857,19 @@ TermWindow::_MakeFontSizeMenu(uint32 command, uint8 defaultSize)
 	}
 
 	if (!found) {
-		for (uint32 i = 0; sizes[i]; i++) {
-			if (sizes[i] > defaultSize) {
-				BString string;
-				string << defaultSize;
-				BMessage* message = new BMessage(command);
-				message->AddString("font_size", string);
-				BMenuItem* item = new BMenuItem(string.String(), message);
-				item->SetMarked(true);
-				menu->AddItem(item, i);
-				break;
-			}
-		}
+		// A size that is not in the list goes before the first larger
+		// one, or at the end if it is larger than all of them.
+		uint32 index = 0;
+		while (sizes[index] != 0 && sizes[index] < defaultSize)
+			index++;
+
+		BString string;
+		string << defaultSize;
+		BMessage* message = new BMessage(command);
+		message->AddString("font_size", string);
+		BMenuItem* item = new BMenuItem(string.String(), message);
+		item->SetMarked(true);
+		menu->AddItem(item, index);
 	}
 
 	return menu;

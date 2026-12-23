@@ -139,6 +139,9 @@ Application TextDocumentTest :
 Application TextDocumentViewKeyTest :
 	TextDocumentViewKeyTest.cpp
 
+	# util
+	StringUtils.cpp
+
 	# edits_generic
 	CompoundEdit.cpp
 	EditContext.cpp
