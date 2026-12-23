@@ -341,6 +341,16 @@ MessagingService::Init()
 	if (fCommandProcessor < 0)
 		return fCommandProcessor;
 
+	// install the default send message command handler, before the command
+	// processor runs: the kernel may have commands queued for us already,
+	// from the time without a registrar. And before we register: nothing
+	// that can fail may come after that without unregistering again, or
+	// the kernel has a server that does not serve.
+	MessagingCommandHandler *handler = new(nothrow) DefaultSendCommandHandler;
+	if (!handler)
+		return B_NO_MEMORY;
+	SetCommandHandler(MESSAGING_COMMAND_SEND_MESSAGE, handler);
+
 	// register with the kernel
 	area_id areaID = _kern_register_messaging_service(fLockSem, fCounterSem);
 	if (areaID < 0)
@@ -353,14 +363,6 @@ MessagingService::Init()
 		_kern_unregister_messaging_service();
 		return error;
 	}
-
-	// install the default send message command handler, before the command
-	// processor runs: the kernel may have commands queued for us already,
-	// from the time without a registrar
-	MessagingCommandHandler *handler = new(nothrow) DefaultSendCommandHandler;
-	if (!handler)
-		return B_NO_MEMORY;
-	SetCommandHandler(MESSAGING_COMMAND_SEND_MESSAGE, handler);
 
 	// resume the command processor
 	resume_thread(fCommandProcessor);
