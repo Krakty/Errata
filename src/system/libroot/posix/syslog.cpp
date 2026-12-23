@@ -334,8 +334,11 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 	if (status == B_BAD_PORT_ID) {
 		// The syslog daemon we knew is gone. It is a service, and has a
 		// new port when it has been launched again: ask for that once.
-		sSystemLoggerPort = -1;
+		// (the flag first: with the port already unknown and the flag not
+		// yet set, another thread would look for the daemon as if for the
+		// first time, which waits for the launch_daemon without a limit)
 		sSystemLoggerLost = true;
+		sSystemLoggerPort = -1;
 		port = get_system_logger_port();
 		if (port >= 0) {
 			report_dropped_messages(port, message);
