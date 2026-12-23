@@ -64,6 +64,10 @@ SimpleTest bfs_log_write_failure_test :
 	bfs_log_write_failure_test.c
 ;
 
+SimpleTest bfs_freeze_grow_check_test :
+	bfs_freeze_grow_check_test.c
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs btree ;
