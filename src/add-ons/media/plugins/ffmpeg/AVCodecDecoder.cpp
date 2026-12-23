@@ -2151,8 +2151,8 @@ AVCodecDecoder::_CreateSwsContext(int width, int height, AVPixelFormat format)
 }
 
 
-/*!	\brief Tells fSwsContext whether the samples of fRawDecodedPicture use
-	the full range.
+/*!	\brief Tells fSwsContext the range and the matrix of the samples in
+	fRawDecodedPicture.
 
 	libswscale takes the range from the pixel format alone when the context
 	is made: full for the "J" formats, which the H.264 and HEVC software
@@ -2162,6 +2162,12 @@ AVCodecDecoder::_CreateSwsContext(int width, int height, AVPixelFormat format)
 	and the full range streams of the decoders that have no "J" format
 	(VP9, AV1, more than 8 bits). They were converted as limited range, with
 	the shadows and highlights clipped.
+
+	The matrix it takes to be BT.601 always. A stream that names another one
+	is converted to RGB with that; one that names none stays with BT.601.
+	For YCbCr output the matrix is left alone: the consumer converts it as
+	BT.601 whatever the stream says, and libswscale would go through RGB to
+	get from one matrix to the other.
 */
 void
 AVCodecDecoder::_UpdateSwsColorDetails()
@@ -2179,7 +2185,28 @@ AVCodecDecoder::_UpdateSwsColorDetails()
 			break;
 	}
 
-	int details = fullRange ? 1 : 0;
+	int matrix = SWS_CS_ITU601;
+	if (fOutputColorSpace != B_YCbCr422) {
+		switch (fRawDecodedPicture->colorspace) {
+			case AVCOL_SPC_BT709:
+				matrix = SWS_CS_ITU709;
+				break;
+			case AVCOL_SPC_FCC:
+				matrix = SWS_CS_FCC;
+				break;
+			case AVCOL_SPC_SMPTE240M:
+				matrix = SWS_CS_SMPTE240M;
+				break;
+			case AVCOL_SPC_BT2020_NCL:
+			case AVCOL_SPC_BT2020_CL:
+				matrix = SWS_CS_BT2020;
+				break;
+			default:
+				break;
+		}
+	}
+
+	int details = matrix * 2 + (fullRange ? 1 : 0);
 	if (details == fSwsColorDetails)
 		return;
 	fSwsColorDetails = details;
@@ -2196,8 +2223,9 @@ AVCodecDecoder::_UpdateSwsColorDetails()
 			&saturation) < 0) {
 		return;
 	}
-	sws_setColorspaceDetails(fSwsContext, sourceTable, fullRange ? 1 : 0,
-		targetTable, targetRange, brightness, contrast, saturation);
+	sws_setColorspaceDetails(fSwsContext, sws_getCoefficients(matrix),
+		fullRange ? 1 : 0, targetTable, targetRange, brightness, contrast,
+		saturation);
 }
 
 
