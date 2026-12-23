@@ -1318,14 +1318,14 @@ tty_write_to_tty_master(tty_cookie* sourceCookie, const void* _buffer,
 		size_t toWrite = min_c(sizeof(safeBuffer), bytesRemaining);
 		status_t error = user_memcpy(safeBuffer, buffer, toWrite);
 		if (error != B_OK)
-			return error;
+			return *_length == 0 ? error : B_OK;
 
 		// write them
 		size_t written = toWrite;
 		error = tty_write_to_tty_master_unsafe(sourceCookie, safeBuffer,
 			&written);
 		if (error != B_OK)
-			return error;
+			return *_length == 0 ? error : B_OK;
 
 		buffer += written;
 		bytesRemaining -= written;
@@ -1353,7 +1353,7 @@ tty_write_to_tty_slave(tty_cookie* sourceCookie, const void* _buffer,
 		size_t toWrite = min_c(sizeof(safeBuffer), bytesRemaining);
 		status_t status = user_memcpy(safeBuffer, buffer, toWrite);
 		if (status != B_OK)
-			return status;
+			return *_length == 0 ? status : B_OK;
 
 		// write them
 		size_t written = toWrite;
