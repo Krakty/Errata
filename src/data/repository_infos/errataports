@@ -1,0 +1,7 @@
+name ErrataPorts
+vendor "Haiku Project"
+summary "Errata's own builds from ErrataPorts (build-time repository)"
+priority 1
+baseurl https://errataports.invalid/repo/%HAIKU_PACKAGING_ARCH%
+identifier tag:errata.invalid,2026:repositories/errataports/%HAIKU_PACKAGING_ARCH%
+architecture %HAIKU_PACKAGING_ARCH%

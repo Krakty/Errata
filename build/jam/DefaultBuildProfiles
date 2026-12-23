@@ -67,6 +67,30 @@ rule AddRenkuOSPortsPackages
 }
 
 
+rule AddVulkanVideoPackages
+{
+	# AddVulkanVideoPackages
+	#
+	# Adds what the ffmpeg media plugin needs at run time to decode video on
+	# the host's GPU in a virtual machine: the Vulkan loader, which FFmpeg 8
+	# links against, and Mesa's Venus driver. Only where the plugin is built
+	# against FFmpeg 8 and the repositories have the packages (x86_64 with
+	# the ErrataPorts repository). Without a virtio-gpu that offers Venus
+	# with video decoding the driver finds no device and the plugin decodes
+	# in software.
+
+	if $(HAIKU_PACKAGING_ARCHS[1]) = x86_64
+			&& [ IsPackageAvailable ffmpeg8_devel ] {
+		local videoPackage ;
+		for videoPackage in vulkan_loader mesa_venus {
+			if [ IsPackageAvailable $(videoPackage) ] {
+				AddHaikuImageSystemPackages $(videoPackage) ;
+			}
+		}
+	}
+}
+
+
 rule DefineDefaultBuildProfiles
 {
 	# release profiles
@@ -153,6 +177,7 @@ rule DefineDefaultBuildProfiles
 				;
 
 			AddRenkuOSPortsPackages ;
+			AddVulkanVideoPackages ;
 
 			local architectureObject ;
 			for architectureObject in [ MultiArchSubDirSetup ] {
@@ -246,6 +271,7 @@ rule DefineDefaultBuildProfiles
 			}
 
 			AddRenkuOSPortsPackages ;
+			AddVulkanVideoPackages ;
 
 			AddOptionalHaikuImagePackages Development Git ;
 

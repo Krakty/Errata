@@ -36,7 +36,7 @@ AddHaikuImageSystemPackages [ FFilterByBuildFeatures
 
 	regular_image @{
 		bzip2
-		ffmpeg6
+		$(HAIKU_FFMPEG_PACKAGE:E=ffmpeg6)
 		glu
 		gutenprint9
 		lame
@@ -84,7 +84,7 @@ AddHaikuImageSourcePackages [ FFilterByBuildFeatures
 	}@
 
 	regular_image @{
-		ffmpeg6
+		$(HAIKU_FFMPEG_PACKAGE:E=ffmpeg6)
 		findutils
 		grep
 		gutenprint9

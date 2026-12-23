@@ -263,6 +263,8 @@ if [ IsPackageAvailable ffmpeg8_devel ] {
 } else if [ IsPackageAvailable ffmpeg6_devel ] {
 	ffmpegPackage = ffmpeg6 ;
 }
+# the package the image gets (Jamfile)
+HAIKU_FFMPEG_PACKAGE = $(ffmpegPackage) ;
 if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! $(ffmpegPackage) {
 	# An FFmpeg built elsewhere for the target (extracted package), when the
 	# repositories have none for it.
