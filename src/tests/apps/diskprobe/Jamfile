@@ -5,3 +5,8 @@ SimpleTest DiskProbeStringEditorResizeTest :
 	StringEditorResizeTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest DiskProbeStringEditorSaveTest :
+	StringEditorSaveTest.cpp
+	: be [ TargetLibsupc++ ]
+;
