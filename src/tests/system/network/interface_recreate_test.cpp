@@ -12,6 +12,10 @@
  *		multicast group on <interface>, prints "holding", and keeps all of
  *		it until it is killed. The route of the connection and the groups
  *		reference the interface, also after it was removed.
+ *		On SIGUSR1 it joins the same groups with the same sockets on the
+ *		interface that has that name now, and prints "rejoined <index>" or
+ *		why it could not: the memberships of an interface that was removed
+ *		must not stand in the way of joining on the one added after it.
  *
  *	interface_recreate_test echo <host> <port> <bytes>
  *		Sends <bytes> bytes to an echo server at <host>:<port> over a new
@@ -67,6 +71,36 @@ connect_to(const char* host, const char* port)
 
 
 static int
+join_groups(int udp, int udp6, unsigned index)
+{
+	struct group_req request;
+	memset(&request, 0, sizeof(request));
+	request.gr_interface = index;
+	struct sockaddr_in* group = (struct sockaddr_in*)&request.gr_group;
+	group->sin_family = AF_INET;
+	group->sin_len = sizeof(struct sockaddr_in);
+	inet_pton(AF_INET, "239.255.77.77", &group->sin_addr);
+	if (setsockopt(udp, IPPROTO_IP, MCAST_JOIN_GROUP, &request,
+			sizeof(request)) != 0) {
+		printf("joining the IPv4 group on %u: %s\n", index, strerror(errno));
+		return -1;
+	}
+
+	struct ipv6_mreq request6;
+	memset(&request6, 0, sizeof(request6));
+	inet_pton(AF_INET6, "ff02::7777", &request6.ipv6mr_multiaddr);
+	request6.ipv6mr_interface = index;
+	if (setsockopt(udp6, IPPROTO_IPV6, IPV6_JOIN_GROUP, &request6,
+			sizeof(request6)) != 0) {
+		printf("joining the IPv6 group on %u: %s\n", index, strerror(errno));
+		return -1;
+	}
+
+	return 0;
+}
+
+
+static int
 hold(const char* interface, const char* host, const char* port)
 {
 	unsigned index = if_nametoindex(interface);
@@ -74,6 +108,12 @@ hold(const char* interface, const char* host, const char* port)
 		fprintf(stderr, "no interface %s\n", interface);
 		return 1;
 	}
+
+	// (blocked before anything else, for sigwait() below)
+	sigset_t signals;
+	sigemptyset(&signals);
+	sigaddset(&signals, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &signals, NULL);
 
 	int tcp = connect_to(host, port);
 	if (tcp < 0)
@@ -84,35 +124,29 @@ hold(const char* interface, const char* host, const char* port)
 	}
 
 	int udp = socket(AF_INET, SOCK_DGRAM, 0);
-	struct group_req request;
-	memset(&request, 0, sizeof(request));
-	request.gr_interface = index;
-	struct sockaddr_in* group = (struct sockaddr_in*)&request.gr_group;
-	group->sin_family = AF_INET;
-	group->sin_len = sizeof(struct sockaddr_in);
-	inet_pton(AF_INET, "239.255.77.77", &group->sin_addr);
-	if (udp < 0 || setsockopt(udp, IPPROTO_IP, MCAST_JOIN_GROUP, &request,
-			sizeof(request)) != 0) {
-		fprintf(stderr, "joining the IPv4 group: %s\n", strerror(errno));
-		return 1;
-	}
-
 	int udp6 = socket(AF_INET6, SOCK_DGRAM, 0);
-	struct ipv6_mreq request6;
-	memset(&request6, 0, sizeof(request6));
-	inet_pton(AF_INET6, "ff02::7777", &request6.ipv6mr_multiaddr);
-	request6.ipv6mr_interface = index;
-	if (udp6 < 0 || setsockopt(udp6, IPPROTO_IPV6, IPV6_JOIN_GROUP, &request6,
-			sizeof(request6)) != 0) {
-		fprintf(stderr, "joining the IPv6 group: %s\n", strerror(errno));
+	if (udp < 0 || udp6 < 0) {
+		perror("socket");
 		return 1;
 	}
+	if (join_groups(udp, udp6, index) != 0)
+		return 1;
 
 	printf("holding\n");
 	fflush(stdout);
 
-	while (true)
-		pause();
+	for (;;) {
+		int signal;
+		if (sigwait(&signals, &signal) != 0)
+			continue;
+
+		index = if_nametoindex(interface);
+		if (index == 0)
+			printf("no interface %s\n", interface);
+		else if (join_groups(udp, udp6, index) == 0)
+			printf("rejoined %u\n", index);
+		fflush(stdout);
+	}
 
 	return 0;
 }

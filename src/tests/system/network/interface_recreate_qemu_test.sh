@@ -6,7 +6,9 @@
 # multicast groups (interface_recreate_test hold), and whatever net_server
 # has open for IPv6 autoconfiguration. Every time the interface must come
 # back, alternately with a static address and through DHCP, and carry
-# traffic: pings and a TCP echo to the host. At last it is removed and added
+# traffic: pings and a TCP echo to the host. The helper must be able to join
+# its groups again on it, and a static route that was added while the old
+# interface was down must not come back. At last it is removed and added
 # while net_server quits, which releases the last references to it.
 #
 # usage: interface_recreate_qemu_test.sh <image> <bfs_shell> <test-binary>
@@ -75,6 +77,24 @@ listed()
 {
 	ifconfig | grep -q "^$dev"
 }
+rejoin()
+{
+	# the helper joins its groups again, on the interface as it is now
+	before=$(grep -c '^rejoined' /tmp/hold.log)
+	kill -USR1 $holder
+	i=0
+	while [ $i -lt 10 ]; do
+		[ $(grep -c '^rejoined' /tmp/hold.log) -gt $before ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	tail -2 /tmp/hold.log
+	return 1
+}
+no_stale_route()
+{
+	! route list | grep -q '192\.0\.2\.0'
+}
 resources()
 {
 	echo "RESOURCES $1: threads $(ps -a | wc -l) sems $(listsem 2>/dev/null | wc -l)"
@@ -108,6 +128,12 @@ resources before
 cycle=1
 while [ $cycle -le @CYCLES@ ]; do
 	echo "### cycle $cycle"
+	if [ $((cycle % 3)) -eq 0 ]; then
+		# a route that is added while the interface is down
+		check "$cycle: down" ifconfig $dev down
+		check "$cycle: static route while down" \
+			route add $dev 192.0.2.0 netmask 255.255.255.0 gw $HOST
+	fi
 	check "$cycle: delete" ifconfig --delete $dev
 	check "$cycle: interface is gone" sh -c "! ifconfig | grep -q '^$dev'"
 	if [ $((cycle % 2)) -eq 1 ]; then
@@ -119,6 +145,8 @@ while [ $cycle -le @CYCLES@ ]; do
 		check "$cycle: address from DHCP" has_address
 	fi
 	check "$cycle: interface is listed" listed
+	check "$cycle: no route of the removed interface is back" no_stale_route
+	check "$cycle: the groups can be joined again" rejoin
 	ifconfig $dev
 	check "$cycle: ping" ping -c 3 $HOST
 	check "$cycle: TCP echo" $T echo $HOST $PORT 200000
