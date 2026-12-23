@@ -30,6 +30,10 @@ SimpleTest messaging_area_clone_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest messaging_server_exec_test :
+	messaging_server_exec_test.cpp
+;
+
 SimpleTest messaging_service_stopped_server_test :
 	messaging_service_stopped_server_test.cpp
 	: be [ TargetLibsupc++ ]

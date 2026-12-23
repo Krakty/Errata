@@ -10,6 +10,9 @@
 
 #include <KernelExport.h>
 
+#include <sem.h>
+#include <team.h>
+
 #include <MessagingServiceDefs.h>
 
 #include "MessagingService.h"
@@ -298,6 +301,117 @@ private:
 	messaging_area_header*	fHeader;
 	int32					fSize;
 };
+
+
+/*!	The server of the messaging service is a team, and exec() keeps the
+	ID of a team while it replaces the program: what runs afterwards has
+	not registered, and is not to be given the areas
+	(_user_clone_messaging_area() asks MessagingService::IsServer()).
+
+	Two steps on a service of the test's own, to be run by one team with
+	an exec() in between (messaging_server_exec_test does that): Register
+	makes the calling team the server, AfterExec checks that the same team
+	is not taken for the server anymore.
+*/
+class MessagingServerTest : public StandardTestDelegate {
+public:
+	bool Register(TestContext& context)
+	{
+		if (sService != NULL) {
+			delete_sem(sLockSem);
+			delete_sem(sCounterSem);
+			delete sService;
+			sService = NULL;
+		}
+
+		const team_id team = team_get_current_team_id();
+		TEST_ASSERT_PRINT(team != team_get_kernel_team_id(),
+			"to be run by a userland team, not by %" B_PRId32, team);
+
+		sService = new(std::nothrow) MessagingService;
+		TEST_ASSERT(sService != NULL && sService->InitCheck() == B_OK);
+		TEST_ASSERT_PRINT(!sService->IsServer(team) && !sService->IsServer(-1),
+			"team %" B_PRId32 " or -1 is the server before any registered",
+			team);
+
+		// the semaphores of a server belong to its team
+		sLockSem = create_sem_etc(0, "test messaging lock", team);
+		sCounterSem = create_sem_etc(0, "test messaging counter", team);
+		TEST_ASSERT(sLockSem >= 0 && sCounterSem >= 0);
+
+		TEST_ASSERT(sService->Lock());
+		area_id area = -1;
+		status_t status = sService->RegisterService(sLockSem, sCounterSem,
+			area);
+		sService->Unlock();
+		TEST_ASSERT_PRINT(status == B_OK && area >= 0,
+			"RegisterService(): %s", strerror(status));
+
+		sTeam = team;
+		TEST_ASSERT_PRINT(sService->ServerTeam() == team
+				&& sService->IsServer(team),
+			"team %" B_PRId32 " has registered, the server team is %"
+			B_PRId32 ", IsServer(): %d", team, sService->ServerTeam(),
+			(int)sService->IsServer(team));
+		TEST_ASSERT(!sService->IsServer(team + 1)
+			&& !sService->IsServer(team_get_kernel_team_id()));
+		context.Print("team %" B_PRId32 " is the server\n", team);
+
+		return true;
+	}
+
+	bool AfterExec(TestContext& context)
+	{
+		TEST_ASSERT_PRINT(sService != NULL, "run Register first");
+
+		const team_id team = team_get_current_team_id();
+		TEST_ASSERT_PRINT(team == sTeam && sService->ServerTeam() == team,
+			"to be run by the team that registered (%" B_PRId32 "), not by %"
+			B_PRId32, sTeam, team);
+
+		sem_info info;
+		if (get_sem_info(sCounterSem, &info) == B_OK) {
+			context.Print("team %" B_PRId32 " still has its semaphores: no "
+				"exec() since it registered, nothing tested\n", team);
+			return true;
+		}
+
+		const bool isServer = sService->IsServer(team);
+		context.Print("team %" B_PRId32 " after exec(): server team %"
+			B_PRId32 ", IsServer(): %d\n", team, sService->ServerTeam(),
+			(int)isServer);
+		TEST_ASSERT_PRINT(!isServer, "team %" B_PRId32 " is still taken for "
+			"the server after exec()", team);
+
+		// (the areas of the service stay, as those of the real one would)
+		sTeam = -1;
+		return true;
+	}
+
+private:
+	static MessagingService*	sService;
+	static sem_id				sLockSem;
+	static sem_id				sCounterSem;
+	static team_id				sTeam;
+};
+
+
+MessagingService* MessagingServerTest::sService = NULL;
+sem_id MessagingServerTest::sLockSem = -1;
+sem_id MessagingServerTest::sCounterSem = -1;
+team_id MessagingServerTest::sTeam = -1;
+
+
+TestSuite*
+create_messaging_server_test_suite()
+{
+	TestSuite* suite = new(std::nothrow) TestSuite("messaging_server");
+
+	ADD_STANDARD_TEST(suite, MessagingServerTest, Register);
+	ADD_STANDARD_TEST(suite, MessagingServerTest, AfterExec);
+
+	return suite;
+}
 
 
 TestSuite*

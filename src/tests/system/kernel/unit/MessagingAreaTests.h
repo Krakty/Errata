@@ -10,6 +10,7 @@
 
 
 TestSuite* create_messaging_area_test_suite();
+TestSuite* create_messaging_server_test_suite();
 
 
 #endif	// MESSAGING_AREA_TESTS_H

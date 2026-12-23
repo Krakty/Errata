@@ -74,6 +74,7 @@ public:
 		area_id &areaID);
 	status_t UnregisterService();
 	team_id ServerTeam() const;
+	bool IsServer(team_id team) const;
 
 	status_t SendMessage(const void *message, int32 messageSize,
 		const messaging_target *targets, int32 targetCount);

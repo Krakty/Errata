@@ -300,6 +300,7 @@ init_driver(void)
 	sTestManager->AddTest(create_lock_test_suite());
 	sTestManager->AddTest(create_low_resource_test_suite());
 	sTestManager->AddTest(create_messaging_area_test_suite());
+	sTestManager->AddTest(create_messaging_server_test_suite());
 	sTestManager->AddTest(create_user_memory_test_suite());
 
 	return B_OK;

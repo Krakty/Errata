@@ -662,6 +662,17 @@ MessagingService::UnregisterService()
 /*!	The team that registered as the server, or -1. May be called without
 	the service being locked, for a look at who it is right now.
 */
+/*!	Whether \a team is the server, and still has the semaphores it
+	registered with: a team that has replaced its program since has not.
+	Does not need the service to be locked.
+*/
+bool
+MessagingService::IsServer(team_id team) const
+{
+	return team >= 0 && team == ServerTeam() && _HasServer();
+}
+
+
 team_id
 MessagingService::ServerTeam() const
 {
@@ -930,8 +941,10 @@ _user_clone_messaging_area(area_id kernelArea, void **userAddress)
 	// could wait for a thread that sends a message (is_registrar_team()
 	// looks at files), see MessagingArea::Clone(). A team that registers or
 	// unregisters at this very moment is its own problem.
+	// The team must still be the program that registered: exec() keeps the
+	// ID of the team, but ends the server, whose semaphores go with it.
 	const team_id team = team_get_current_team_id();
-	if (team != sMessagingService->ServerTeam())
+	if (!sMessagingService->IsServer(team))
 		return B_NOT_ALLOWED;
 
 	void *address = NULL;
