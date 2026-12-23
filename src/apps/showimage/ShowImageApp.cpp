@@ -12,11 +12,13 @@
 
 #include "ShowImageApp.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Catalog.h>
 #include <Clipboard.h>
 #include <FilePanel.h>
+#include <Font.h>
 #include <Locale.h>
 #include <Path.h>
 #include <Screen.h>
@@ -40,6 +42,17 @@ ShowImageApp::ShowImageApp()
 	fLastWindowFrame(BRect(30, 30, 430, 330))
 {
 	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("ShowImage");
+
+	// The default size is meant for the default font size: the menu bar,
+	// the tool bar and the scroll bars grow with the font.
+	float scale = be_plain_font->Size() / 12.0f;
+	if (scale > 1.0f) {
+		fLastWindowFrame.right = fLastWindowFrame.left
+			+ floorf(fLastWindowFrame.Width() * scale);
+		fLastWindowFrame.bottom = fLastWindowFrame.top
+			+ floorf(fLastWindowFrame.Height() * scale);
+	}
+
 	_UpdateLastWindowFrame();
 	// BBitmap can be created after there is a BApplication instance.
 	init_tool_bar_icons();

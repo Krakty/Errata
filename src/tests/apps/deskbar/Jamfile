@@ -7,3 +7,8 @@ SimpleTest DeskbarLaunchWhileAlertTest :
 	LaunchWhileAlertTest.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest DeskbarTestHelper :
+	DeskbarTestHelper.cpp
+	: be [ TargetLibsupc++ ]
+;

@@ -5,6 +5,11 @@ UsePrivateSystemHeaders ;
 
 SimpleTest hook_test : hook_test.cpp ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
+# Written in C99 or C++11 and later, which the legacy compiler does not
+# accept; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest preload_missing_test : preload_missing_test.c ;
 
 # A position independent executable with TLS: local-exec for its own
@@ -34,6 +39,8 @@ Depends tls_reload_test : tls_reload_module.so tls_reload_ie_module.so ;
 
 # static_tls_debugged_team_test.sh: run on Haiku with a C compiler; starts
 # programs under a team debugger and checks they set up their static TLS.
+	}
+}
 
 # test_tls_stress.sh builds these with the native gcc, too
 SimpleTest tls_stress_test : tls_stress_test.c ;

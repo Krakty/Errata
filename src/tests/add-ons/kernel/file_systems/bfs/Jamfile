@@ -2,6 +2,12 @@ SubDir HAIKU_TOP src tests add-ons kernel file_systems bfs ;
 
 SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems bfs ] ;
 
+# These test the kernel through its syscalls and need not be built with the
+# compiler of the primary architecture; most are not written for the legacy
+# one. See ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest bfs_allocator_invalidate_largest :
 	bfs_allocator_invalidate_largest.cpp
 ;
@@ -71,6 +77,8 @@ SimpleTest bfs_freeze_grow_check_test :
 SimpleTest bfs_reserved_repair_test :
 	bfs_reserved_repair_test.c
 ;
+	}
+}
 
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;

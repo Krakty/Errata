@@ -3,6 +3,12 @@ SubDir HAIKU_TOP src tests system kernel ;
 UsePrivateKernelHeaders ;
 UsePrivateHeaders shared ;
 
+# The programs here test the kernel through its syscalls. They do not have to
+# be built with the compiler of the primary architecture, and most are not
+# written for the legacy one; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 SimpleTest advisory_lock_replace_test : advisory_lock_replace_test.c ;
 SimpleTest unmount_after_mount_test : unmount_after_mount_test.c ;
@@ -54,7 +60,10 @@ SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
 
 SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.c ;
 
-SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
+if $(TARGET_ARCH) != x86 {
+	# uses the registers xmm8 to xmm15
+	SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
+}
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
@@ -154,16 +163,25 @@ SimpleTest sigint_bug113_test : sigint_bug113_test.cpp ;
 SimpleTest sigsuspend_test : sigsuspend_test.cpp ;
 SimpleTest sig_fault_blocked_test : sig_fault_blocked_test.cpp ;
 SimpleTest sig_corrupt_frame_test : sig_corrupt_frame_test.cpp ;
+	}
+}
 
 SubInclude HAIKU_TOP src tests system kernel cache ;
-SubInclude HAIKU_TOP src tests system kernel fs ;
 SubInclude HAIKU_TOP src tests system kernel messaging ;
-SubInclude HAIKU_TOP src tests system kernel disk_device_manager ;
-SubInclude HAIKU_TOP src tests system kernel device_manager ;
-SubInclude HAIKU_TOP src tests system kernel file_corruption ;
-SubInclude HAIKU_TOP src tests system kernel scheduler ;
-SubInclude HAIKU_TOP src tests system kernel slab ;
 SubInclude HAIKU_TOP src tests system kernel swap ;
-SubInclude HAIKU_TOP src tests system kernel unit ;
 SubInclude HAIKU_TOP src tests system kernel util ;
 SubInclude HAIKU_TOP src tests system kernel vm ;
+SubInclude HAIKU_TOP src tests system kernel x86_fpu ;
+
+# These are, or are linked against, code that has to be built with the
+# compiler of the kernel: kernel add-ons, libkernelland_emu.so and the unit
+# test libraries. They are not written for the legacy compiler.
+if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+	SubInclude HAIKU_TOP src tests system kernel fs ;
+	SubInclude HAIKU_TOP src tests system kernel disk_device_manager ;
+	SubInclude HAIKU_TOP src tests system kernel device_manager ;
+	SubInclude HAIKU_TOP src tests system kernel file_corruption ;
+	SubInclude HAIKU_TOP src tests system kernel scheduler ;
+	SubInclude HAIKU_TOP src tests system kernel slab ;
+	SubInclude HAIKU_TOP src tests system kernel unit ;
+}

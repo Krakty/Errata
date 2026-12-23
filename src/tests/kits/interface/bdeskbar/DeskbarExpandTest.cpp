@@ -79,7 +79,8 @@ main()
 
 	const deskbar_location horizontal[]
 		= { B_DESKBAR_TOP, B_DESKBAR_BOTTOM };
-	for (deskbar_location location : horizontal) {
+	for (size_t i = 0; i < sizeof(horizontal) / sizeof(horizontal[0]); i++) {
+		deskbar_location location = horizontal[i];
 		deskbar.SetLocation(location);
 		Check(deskbar, "SetLocation", location, true);
 		deskbar.Expand(false);
@@ -92,7 +93,8 @@ main()
 
 	const deskbar_location vertical[]
 		= { B_DESKBAR_LEFT_TOP, B_DESKBAR_RIGHT_TOP };
-	for (deskbar_location location : vertical) {
+	for (size_t i = 0; i < sizeof(vertical) / sizeof(vertical[0]); i++) {
+		deskbar_location location = vertical[i];
 		deskbar.SetLocation(location, true);
 		Check(deskbar, "SetLocation expanded", location, true);
 		deskbar.Expand(false);
