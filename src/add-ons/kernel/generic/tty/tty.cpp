@@ -435,14 +435,43 @@ RequestOwner::Wait(bool interruptable, bigtime_t timeout)
 bool
 RequestOwner::IsFirstInQueues()
 {
+	return IsFirstInQueue(0) && IsFirstInQueue(1);
+}
+
+
+/*!	Returns whether the request with the given index is the first one in its
+	queue. A request that is not queued counts as being first.
+*/
+bool
+RequestOwner::IsFirstInQueue(int32 index)
+{
 	RecursiveLocker locker(gTTYRequestLock);
 
-	for (int i = 0; i < 2; i++) {
-		if (fRequestQueues[i] && fRequestQueues[i]->First() != &fRequests[i])
-			return false;
-	}
+	return fRequestQueues[index] == NULL
+		|| fRequestQueues[index]->First() == &fRequests[index];
+}
 
-	return true;
+
+/*!	Moves the second request to the end of \a queue, or, if \a queue is
+	\c NULL, takes it out of the queue it is in. A request that is not queued
+	counts as notified, so that Wait() only waits for the first one.
+	The caller must hold the request lock.
+*/
+void
+RequestOwner::SetSecondQueue(RequestQueue* queue)
+{
+	if (fRequestQueues[1] == queue)
+		return;
+
+	if (fRequestQueues[1] != NULL)
+		fRequestQueues[1]->Remove(&fRequests[1]);
+
+	fRequestQueues[1] = queue;
+	fRequests[1].Init(this, fCookie, fBytesNeeded);
+	if (queue != NULL)
+		queue->Add(&fRequests[1]);
+	else
+		fRequests[1].Notify(fBytesNeeded);
 }
 
 
@@ -565,48 +594,70 @@ WriterLocker::AcquireWriter(bool dontBlock, size_t bytesNeeded)
 
 	RecursiveLocker requestLocker(gTTYRequestLock);
 
-	// check, if we're first in queue, and if there is space to write
-	if (fRequestOwner.IsFirstInQueues()) {
-		fBytes = _CheckAvailableBytes();
-		if (fBytes >= bytesNeeded)
-			return B_OK;
-	}
+	while (true) {
+		// check, if we're first in queue, and if there is space to write
+		if (fRequestOwner.IsFirstInQueues()) {
+			fBytes = _CheckAvailableBytes();
+			if (fBytes >= bytesNeeded)
+				return B_OK;
+		}
 
-	// We are not the first in queue or currently there's no space to write:
-	// bail out, if we shall not block.
-	if (dontBlock)
-		return B_WOULD_BLOCK;
+		// We are not the first in queue or currently there's no space to
+		// write: bail out, if we shall not block.
+		if (dontBlock)
+			return B_WOULD_BLOCK;
 
-	// set the number of bytes we need and notify, just in case we're first in
-	// one of the queues (RequestOwner::SetBytesNeeded() resets the notification
-	// state)
-	fRequestOwner.SetBytesNeeded(bytesNeeded);
-	if (fTarget)
+		// A master write that echoes is also queued in the master's own
+		// writer queue, which is the one the slave's output goes through.
+		// While it cannot write to the slave anyway -- the slave's input
+		// buffer is full, or another writer is ahead of it there -- it must
+		// not keep its place in that queue: a slave that writes without
+		// reading its input would block behind it, and neither side would
+		// ever get on. Leave the queue for the time of the wait and rejoin
+		// at its end afterwards.
+		if (fEcho) {
+			bool targetReady = fRequestOwner.IsFirstInQueue(0)
+				&& (size_t)line_buffer_writable(fTarget->input_buffer)
+					>= bytesNeeded;
+			fRequestOwner.SetSecondQueue(
+				targetReady ? &fSource->writer_queue : NULL);
+		}
+
+		// set the number of bytes we need and notify, just in case we're
+		// first in one of the queues (RequestOwner::SetBytesNeeded() resets
+		// the notification state) or have just made room for someone else
+		fRequestOwner.SetBytesNeeded(bytesNeeded);
 		tty_notify_if_available(fTarget, fSource, false);
-	if (fEcho)
-		tty_notify_if_available(fSource, fTarget, false);
+		if (fEcho)
+			tty_notify_if_available(fSource, fTarget, false);
 
-	requestLocker.Unlock();
+		requestLocker.Unlock();
 
-	// block until something happens
-	Unlock();
-	status_t status = fRequestOwner.Wait(true);
-	Lock();
+		// block until something happens
+		Unlock();
+		status_t status = fRequestOwner.Wait(true);
+		Lock();
 
-	// RequestOwner::Wait() returns the error, but to avoid a race condition
-	// when closing a tty, we re-get the error with the tty lock being held.
-	if (status == B_OK) {
-		RecursiveLocker _(gTTYRequestLock);
-		status = fRequestOwner.Error();
+		// RequestOwner::Wait() returns the error, but to avoid a race
+		// condition when closing a tty, we re-get the error with the tty lock
+		// being held.
+		if (status == B_OK) {
+			RecursiveLocker _(gTTYRequestLock);
+			status = fRequestOwner.Error();
+		}
+
+		if (status == B_OK)
+			status = _CheckBackgroundWrite();
+
+		if (status != B_OK)
+			return status;
+
+		// Go round again: if we had left our own writer queue, we must wait
+		// for our turn in it before we may write.
+		requestLocker.Lock();
+		if (fEcho)
+			fRequestOwner.SetSecondQueue(&fSource->writer_queue);
 	}
-
-	if (status == B_OK)
-		status = _CheckBackgroundWrite();
-
-	if (status == B_OK)
-		fBytes = _CheckAvailableBytes();
-
-	return status;
 }
 
 
