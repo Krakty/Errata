@@ -29,6 +29,7 @@
 #include <Server.h>
 
 #include <AppMisc.h>
+#include <launch.h>
 #include <LaunchDaemonDefs.h>
 #include <LaunchRosterPrivate.h>
 #include <locks.h>
@@ -77,6 +78,11 @@ static const char* kUserLaunchDirectory = "user_launch";
 // looper thread, which every team needs to find its servers: a user
 // launch_daemon that doesn't answer must not hold it up for good.
 static const bigtime_t kSessionDaemonTimeout = 5000000;
+
+// How long to wait for the registrar where its answer isn't essential. The
+// registrar may not run at all: it is a service that can end, and it is
+// restarted with a delay when it keeps ending.
+static const bigtime_t kRegistrarTimeout = 2000000;
 
 
 enum launch_options {
@@ -183,6 +189,7 @@ public:
 
 private:
 			void				_CheckTeams();
+			void				_RestartJob(Job* job, bigtime_t delay);
 			void				_HandleGetLaunchData(BMessage* message);
 			void				_HandleLaunchTarget(BMessage* message);
 			void				_HandleStopLaunchTarget(BMessage* message);
@@ -639,7 +646,57 @@ struct _DeferredRestart {
 	BString			name;
 	bigtime_t		delay;
 	uint32			generation;
+	bool			askRegistrar;
 };
+
+
+/*!	Asks the registrar whether the system is shutting down.
+
+	Must not be called by the looper thread, or with a lock held: this waits
+	for the launch_daemon (for the system launch_daemon, that is the caller's
+	own looper) to find the registrar, and for the registrar. It doesn't wait
+	for long, though. A registrar that isn't running, as while it is being
+	restarted, or doesn't answer, can't shut down the system either.
+*/
+static bool
+is_shutdown_in_progress()
+{
+	BMessenger daemon;
+	port_id daemonPort = ::BPrivate::get_launch_daemon_port();
+	port_info portInfo;
+	if (daemonPort < 0 || get_port_info(daemonPort, &portInfo) != B_OK)
+		return false;
+	BMessenger::Private(daemon).SetTo(portInfo.team, daemonPort,
+		B_PREFERRED_TOKEN);
+
+	// BRoster and BLaunchRoster launch a registrar that doesn't run, also
+	// when its restart is to be delayed, and wait until it has been
+	// launched, however long that takes.
+	BMessage request(B_GET_LAUNCH_DATA);
+	BMessage data;
+	if (request.AddString("name", B_REGISTRAR_SIGNATURE) != B_OK
+		|| request.AddInt32("user", getuid()) != B_OK
+		|| request.AddBool("running only", true) != B_OK
+		|| daemon.SendMessage(&request, &data, kRegistrarTimeout,
+			kRegistrarTimeout) != B_OK
+		|| data.what != (uint32)B_OK) {
+		return false;
+	}
+
+	BMessenger registrar;
+	BMessenger::Private(registrar).SetTo(data.GetInt32("team", -1),
+		data.GetInt32("port", -1), B_PREFERRED_TOKEN);
+
+	BMessage shutdownRequest(B_REG_IS_SHUT_DOWN_IN_PROGRESS);
+	BMessage reply;
+	if (registrar.SendMessage(&shutdownRequest, &reply, kRegistrarTimeout,
+			kRegistrarTimeout) != B_OK
+		|| reply.what != B_REG_SUCCESS) {
+		return false;
+	}
+
+	return reply.GetBool("in-progress", false);
+}
 
 
 static status_t
@@ -650,16 +707,87 @@ deferred_restart_thread(void* data)
 	if (restart->delay > 0)
 		snooze(restart->delay);
 
-	BMessage message(kMsgRestartJob);
-	message.AddString("name", restart->name);
-	message.AddUInt32("generation", restart->generation);
-	status_t status = restart->daemon->PostMessage(&message);
-	if (status != B_OK) {
-		fprintf(stderr, "launch_daemon: could not post deferred restart "
-			"for \"%s\": %s\n", restart->name.String(), strerror(status));
+	// A shutdown may have started, also during the delay: the services it
+	// ends are not to be launched again.
+	if (!restart->askRegistrar || !is_shutdown_in_progress()) {
+		BMessage message(kMsgRestartJob);
+		message.AddString("name", restart->name);
+		message.AddUInt32("generation", restart->generation);
+		status_t status = restart->daemon->PostMessage(&message);
+		if (status != B_OK) {
+			fprintf(stderr, "launch_daemon: could not post deferred restart "
+				"for \"%s\": %s\n", restart->name.String(),
+				strerror(status));
+		}
 	}
 
 	delete restart;
+	return B_OK;
+}
+
+
+// The registrar is asked for the port of an application that was launched,
+// and whether a job to be stopped is an application that can be asked to
+// quit. Like the question for a shutdown, that is left to a thread: the
+// registrar is a service like the others, and while it doesn't run, a
+// BRoster waits for it.
+struct _DefaultPortUpdate {
+	LaunchDaemon*	daemon;
+	BString			name;
+	team_id			team;
+	bool			tracked;
+};
+
+
+static status_t
+default_port_update_thread(void* data)
+{
+	_DefaultPortUpdate* update = (_DefaultPortUpdate*)data;
+
+	app_info info;
+	if (be_roster->GetRunningAppInfo(update->team, &info) == B_OK) {
+		BMessage message(kMsgUpdateDefaultPort);
+		message.AddString("name", update->name);
+		message.AddInt32("team", update->team);
+		message.AddInt32("port", info.port);
+		message.AddBool("tracked", update->tracked);
+		update->daemon->PostMessage(&message);
+	}
+
+	delete update;
+	return B_OK;
+}
+
+
+struct _StopRequest {
+	team_id			team;
+	port_id			defaultPort;
+	int32			token;
+};
+
+
+static status_t
+stop_job_thread(void* data)
+{
+	_StopRequest* stop = (_StopRequest*)data;
+
+	// Be nice first, and send a simple quit message
+	BMessenger messenger;
+	if (Job::GetMessenger(stop->team, stop->defaultPort, stop->token,
+			messenger) == B_OK) {
+		BMessage request(B_QUIT_REQUESTED);
+		messenger.SendMessage(&request);
+
+		// TODO: wait a bit before going further
+	} else {
+		// TODO: allow custom shutdown
+
+		send_signal(stop->team, SIGTERM);
+		// TODO: this would be the next step, again, after a delay
+		//send_signal(stop->team, SIGKILL);
+	}
+
+	delete stop;
 	return B_OK;
 }
 
@@ -720,6 +848,7 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			if (found != fTeams.end()) {
 				Job* job = found->second;
 				fTeams.erase(found);
+				locker.Unlock();
 				if (job->Team() != team) {
 					// The end of this team has been handled already: it
 					// can be reported twice, by the kernel and by
@@ -737,12 +866,7 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				job->TeamDeleted();
 
 				if (job->IsService()) {
-					bool inProgress = false;
-					BRoster roster;
-					BRoster::Private rosterPrivate(roster);
-					status_t status = rosterPrivate.IsShutDownInProgress(
-						&inProgress);
-					if (status != B_OK || !inProgress) {
+					{
 						// Services that exit again right after being
 						// launched (for example because something they
 						// depend on, like a network link, isn't ready yet)
@@ -778,36 +902,8 @@ LaunchDaemon::MessageReceived(BMessage* message)
 						if (delay < kMinRestartInterval - elapsed)
 							delay = kMinRestartInterval - elapsed;
 
-						if (delay <= 0) {
-							_LaunchJob(job);
-						} else {
-							_DeferredRestart* restart
-								= new (std::nothrow) _DeferredRestart;
-							if (restart != NULL) {
-								restart->daemon = this;
-								restart->name = job->Name();
-								restart->delay = delay;
-								restart->generation
-									= job->RestartBackoff().Generation();
-
-								thread_id thread = spawn_thread(
-									deferred_restart_thread,
-									"launch job restart delay",
-									B_LOW_PRIORITY, restart);
-								if (thread >= 0) {
-									resume_thread(thread);
-								} else {
-									fprintf(stderr, "launch_daemon: could "
-										"not spawn restart-delay thread for "
-										"\"%s\": %s, restarting now\n",
-										job->Name(), strerror(thread));
-									delete restart;
-									_LaunchJob(job);
-								}
-							} else {
-								_LaunchJob(job);
-							}
-						}
+						// (unless the system is shutting down then)
+						_RestartJob(job, delay);
 					}
 				}
 			}
@@ -817,12 +913,14 @@ LaunchDaemon::MessageReceived(BMessage* message)
 		{
 			team_id team = (team_id)message->GetInt32("be:team", -1);
 			Job* job = NULL;
+			bool tracked = false;
 
 			MutexLocker locker(fTeamsLock);
 
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				job = found->second;
+				tracked = true;
 				locker.Unlock();
 			} else {
 				locker.Unlock();
@@ -837,14 +935,42 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 
 			if (job != NULL) {
-				// Update port info
-				app_info info;
-				status_t status = be_roster->GetRunningAppInfo(team, &info);
-				if (status == B_OK && info.port != job->DefaultPort()) {
-					TRACE("Update default port for %s to %d\n", job->Name(),
-						(int)info.port);
-					job->SetDefaultPort(info.port);
-				}
+				// Update port info: a thread asks the registrar for it
+				_DefaultPortUpdate* update
+					= new (std::nothrow) _DefaultPortUpdate;
+				if (update == NULL)
+					break;
+
+				update->daemon = this;
+				update->name = job->Name();
+				update->team = team;
+				update->tracked = tracked;
+
+				thread_id thread = spawn_thread(default_port_update_thread,
+					"default port update", B_NORMAL_PRIORITY, update);
+				if (thread < 0 || resume_thread(thread) != B_OK)
+					delete update;
+			}
+			break;
+		}
+		case kMsgUpdateDefaultPort:
+		{
+			Job* job = FindJob(message->GetString("name"));
+			port_id port = message->GetInt32("port", -1);
+			if (job == NULL || port < 0)
+				break;
+
+			// (the job of a team we launched may have been launched again
+			// since the registrar was asked)
+			if (message->GetBool("tracked")
+				&& job->Team() != message->GetInt32("team", -1)) {
+				break;
+			}
+
+			if (port != job->DefaultPort()) {
+				TRACE("Update default port for %s to %d\n", job->Name(),
+					(int)port);
+				job->SetDefaultPort(port);
 			}
 			break;
 		}
@@ -908,8 +1034,8 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 		case kMsgRestartJob:
 		{
-			// A throttled service restart (see B_SYSTEM_OBJECT_UPDATE
-			// above) is now due.
+			// A service restart (see B_SYSTEM_OBJECT_UPDATE above) is now
+			// due.
 			const char* name = message->GetString("name");
 			if (name == NULL)
 				break;
@@ -920,16 +1046,9 @@ LaunchDaemon::MessageReceived(BMessage* message)
 					== job->RestartBackoff().Generation()) {
 				// (a restart scheduled before the backoff was reset, by an
 				// explicit start, is stale)
-				// The throttle delay means real time passed since the
-				// B_TEAM_DELETED handler decided to defer this -- shutdown
-				// could have started in the meantime, same check as there.
-				bool inProgress = false;
-				BRoster roster;
-				BRoster::Private rosterPrivate(roster);
-				status_t status = rosterPrivate.IsShutDownInProgress(
-					&inProgress);
-				if (status != B_OK || !inProgress)
-					_LaunchJob(job);
+				// The thread that sent this has made sure that no shutdown
+				// is in progress.
+				_LaunchJob(job);
 			}
 			break;
 		}
@@ -970,6 +1089,40 @@ LaunchDaemon::MessageReceived(BMessage* message)
 }
 
 
+/*!	Launches the service \a job, which has ended, again after \a delay,
+	unless the system is shutting down then. The registrar knows that, and
+	a thread asks it: the looper must not wait for the registrar, which may
+	be about to be restarted by this very looper, or by the looper of the
+	system launch_daemon while that one waits for us.
+*/
+void
+LaunchDaemon::_RestartJob(Job* job, bigtime_t delay)
+{
+	_DeferredRestart* restart = new (std::nothrow) _DeferredRestart;
+	if (restart != NULL) {
+		restart->daemon = this;
+		restart->name = job->Name();
+		restart->delay = delay;
+		restart->generation = job->RestartBackoff().Generation();
+		// the registrar that has just ended can't be asked
+		restart->askRegistrar
+			= strcasecmp(job->Name(), "x-vnd.haiku-registrar") != 0;
+
+		thread_id thread = spawn_thread(deferred_restart_thread,
+			"launch job restart", B_NORMAL_PRIORITY, restart);
+		if (thread >= 0 && resume_thread(thread) == B_OK)
+			return;
+
+		fprintf(stderr, "launch_daemon: could not spawn the restart thread "
+			"for \"%s\": %s, restarting now\n", job->Name(),
+			strerror(thread));
+		delete restart;
+	}
+
+	_LaunchJob(job);
+}
+
+
 void
 LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 {
@@ -989,6 +1142,12 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 				return;
 		}
 		reply.what = B_NAME_NOT_FOUND;
+	} else if (!job->IsRunning() && !job->IsLaunching()
+		&& message->GetBool("running only")) {
+		// is_shutdown_in_progress() asks like this: the job is not to be
+		// launched for the request, and the request doesn't wait for it
+		reply.what = B_NO_INIT;
+		launchJob = false;
 	} else if (job->IsService() && !job->IsLaunched()) {
 		if (job->InitCheck() == B_NO_INIT || !job->CheckCondition(*this)) {
 			// The job exists, but cannot be started yet, as its
@@ -2149,20 +2308,23 @@ LaunchDaemon::_StopJob(Job* job, bool force)
 	if (!job->IsRunning())
 		return;
 
-	// Be nice first, and send a simple quit message
-	BMessenger messenger;
-	if (job->GetMessenger(messenger) == B_OK) {
-		BMessage request(B_QUIT_REQUESTED);
-		messenger.SendMessage(&request);
+	// A thread asks an application to quit, and sends a signal to anything
+	// else: only the registrar knows which it is.
+	_StopRequest* stop = new (std::nothrow) _StopRequest;
+	if (stop != NULL) {
+		stop->team = job->Team();
+		stop->defaultPort = job->DefaultPort();
+		stop->token = job->Token();
 
-		// TODO: wait a bit before going further
-		return;
+		thread_id thread = spawn_thread(stop_job_thread, "stop job",
+			B_NORMAL_PRIORITY, stop);
+		if (thread >= 0 && resume_thread(thread) == B_OK)
+			return;
+
+		delete stop;
 	}
-	// TODO: allow custom shutdown
 
 	send_signal(job->Team(), SIGTERM);
-	// TODO: this would be the next step, again, after a delay
-	//send_signal(job->Team(), SIGKILL);
 }
 
 

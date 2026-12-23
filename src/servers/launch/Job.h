@@ -103,7 +103,10 @@ public:
 			void				SetLaunching(bool launching);
 
 			status_t			HandleGetLaunchData(BMessage* message);
-			status_t			GetMessenger(BMessenger& messenger);
+			uint32				Token() const
+									{ return fToken; }
+	static	status_t			GetMessenger(team_id team, port_id defaultPort,
+									uint32 token, BMessenger& messenger);
 
 	virtual	status_t			Run();
 

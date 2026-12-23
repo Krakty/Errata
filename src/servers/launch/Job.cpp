@@ -484,23 +484,32 @@ Job::HandleGetLaunchData(BMessage* message)
 }
 
 
-status_t
-Job::GetMessenger(BMessenger& messenger)
+/*!	Gets the messenger of the application \a team that a job was launched
+	as, with the job's default port and token.
+
+	This asks the registrar, and waits for it while it isn't running: not to
+	be called by the looper of the launch_daemon, which launches the
+	registrar. That's why it is passed what it needs of the job.
+*/
+/*static*/ status_t
+Job::GetMessenger(team_id team, port_id defaultPort, uint32 token,
+	BMessenger& messenger)
 {
-	if (fDefaultPort < 0)
+	if (defaultPort < 0)
 		return B_NAME_NOT_FOUND;
 
 	app_info info;
-	status_t status = be_roster->GetRunningAppInfo(fTeam, &info);
+	status_t status = be_roster->GetRunningAppInfo(team, &info);
 	if (status != B_OK)
 		return B_NAME_NOT_FOUND;
 
 	bool preRegistered = false;
-	status = BRoster::Private().IsAppRegistered(&info.ref, info.team, fToken, &preRegistered, NULL);
+	status = BRoster::Private().IsAppRegistered(&info.ref, info.team, token,
+		&preRegistered, NULL);
 	if (status != B_OK || preRegistered)
 		return B_NAME_NOT_FOUND;
 
-	BMessenger::Private(messenger).SetTo(fTeam, info.port, fToken);
+	BMessenger::Private(messenger).SetTo(team, info.port, token);
 	return B_OK;
 }
 
