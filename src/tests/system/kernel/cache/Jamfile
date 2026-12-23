@@ -8,25 +8,32 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src system kernel util ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) src system kernel cache ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) src system kernel device_manager ] ;
 
-StdBinCommands
-	cache_control.cpp
-	;
+# Built with the compiler of the kernel: sources of the kernel and
+# libkernelland_emu.so. They are not written for the legacy compiler.
+if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+	StdBinCommands
+		cache_control.cpp
+		;
 
+	SimpleTest block_cache_test :
+		block_cache_test.cpp
+		: libkernelland_emu.so [ TargetLibsupc++ ] ;
+
+	SimpleTest file_map_test :
+		file_map_test.cpp
+		file_map.cpp
+		: libkernelland_emu.so ;
+}
+
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest file_cache_resize_races_test :
 	file_cache_resize_races_test.cpp ;
-
-SimpleTest block_cache_test :
-	block_cache_test.cpp
-	: libkernelland_emu.so [ TargetLibsupc++ ] ;
 
 SimpleTest file_map_regrow_test :
 	file_map_regrow_test.c
 ;
-
-SimpleTest file_map_test :
-	file_map_test.cpp
-	file_map.cpp
-	: libkernelland_emu.so ;
 
 SimpleTest pages_io_test :
 	pages_io_test.cpp
@@ -56,3 +63,5 @@ SimpleTest file_cache_signal_write_test :
 
 SimpleTest file_cache_fault_read_ahead_test :
 	file_cache_fault_read_ahead_test.cpp ;
+	}
+}

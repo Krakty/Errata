@@ -15,18 +15,14 @@ SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest sbrk_memory_test : sbrk_memory_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
+
+# Written in C99 or C++11 and later, which the legacy compiler does not
+# accept; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest nofile_limit_test : nofile_limit_test.c ;
-SimpleTest calloc_test : calloc_test.c ;
-SimpleTest <test>chmod : chmod.cpp ;
-SimpleTest clearenv : clearenv.cpp ;
-SimpleTest dirent_test : dirent_test.cpp ;
-SimpleTest dlerror_test : dlerror_test.c ;
 SimpleTest exit_stdio_test : exit_stdio_test.c ;
-SimpleTest fifo_test : fifo_test.cpp ;
-SimpleTest flock_test : flock_test.cpp ;
-SimpleTest fseek_test : fseek_test.cpp ;
-SimpleTest getsubopt_test : getsubopt_test.cpp ;
-SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_d_fmt_test : locale_d_fmt_test.c ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
@@ -34,13 +30,44 @@ SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
 SimpleTest malloc_stress_test : malloc_stress_test.c ;
 SimpleTest nobody_user_test : nobody_user_test.c ;
+SimpleTest priority_test : priority_test.c ;
+SimpleTest pthread_cancel_exit_test : pthread_cancel_exit_test.c ;
+SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
+SimpleTest symlink_create_test : symlink_create_test.c ;
+SimpleTest fork_environ_test : fork_environ_test.c ;
+SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
+SimpleTest fork_from_thread_self_test : fork_from_thread_self_test.c ;
+SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.c ;
+SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.c ;
+SimpleTest pthread_mutex_no_handoff_test : pthread_mutex_no_handoff_test.c ;
+SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
+SimpleTest posix_spawn_eintr_test : posix_spawn_eintr_test.c ;
+SimpleTest posix_spawn_pipe_test : posix_spawn_pipe_test.c ;
+SimpleTest posix_spawn_sigdef_test : posix_spawn_sigdef_test.c ;
+SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
+SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
+SimpleTest sem_post_wake_test : sem_post_wake_test.c ;
+SimpleTest aio_test : aio_test.c ;
+SimpleTest utimensat_now_test : utimensat_now_test.c ;
+SimpleTest pthread_sigqueue : pthread_sigqueue.cpp : [ TargetLibstdc++ ]
+	[ MultiArchDefaultGristFiles libbsd.so ] ;
+	}
+}
+
+SimpleTest calloc_test : calloc_test.c ;
+SimpleTest <test>chmod : chmod.cpp ;
+SimpleTest clearenv : clearenv.cpp ;
+SimpleTest dirent_test : dirent_test.cpp ;
+SimpleTest dlerror_test : dlerror_test.c ;
+SimpleTest fifo_test : fifo_test.cpp ;
+SimpleTest flock_test : flock_test.cpp ;
+SimpleTest fseek_test : fseek_test.cpp ;
+SimpleTest getsubopt_test : getsubopt_test.cpp ;
+SimpleTest locale_test : locale_test.cpp ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
 SimpleTest posix_madvise_test : posix_madvise_test.c ;
-SimpleTest priority_test : priority_test.c ;
 SimpleTest fork_thread_start_test : fork_thread_start_test.c ;
-SimpleTest pthread_cancel_exit_test : pthread_cancel_exit_test.c ;
-SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;
 SimpleTest seek_and_write_test : seek_and_write_test.cpp ;
@@ -53,16 +80,12 @@ SimpleTest signal_in_allocator_test : signal_in_allocator_test.cpp ;
 SimpleTest signal_in_allocator_test2 : signal_in_allocator_test2.cpp ;
 SimpleTest signal_test : signal_test.cpp ;
 SimpleTest sigsetjmp_test : sigsetjmp_test.c ;
-SimpleTest symlink_create_test : symlink_create_test.c ;
 SimpleTest test_time : test_time.c ;
 #SimpleTest tls_concurrency_test : tls_concurrency_test.cpp ;
 SimpleTest tst-mktime : tst-mktime.c ;
 SimpleTest <test>truncate : truncate.cpp ;
 SimpleTest init_rld_after_fork_test : init_rld_after_fork_test.cpp ;
 SimpleTest user_thread_fork_test : user_thread_fork_test.cpp ;
-SimpleTest fork_environ_test : fork_environ_test.c ;
-SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
-SimpleTest fork_from_thread_self_test : fork_from_thread_self_test.c ;
 SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
@@ -70,24 +93,13 @@ SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
 SourceHdrs pthread_mutex_contention_test.cpp
 	: [ FDirName $(HAIKU_TOP) headers private shared ] ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.cpp ;
-SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.c ;
 SimpleTest setvbuf_wide_test : setvbuf_wide_test.c ;
-SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.c ;
-SimpleTest pthread_mutex_no_handoff_test : pthread_mutex_no_handoff_test.c ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
 SimpleTest posix_spawn_file_actions_test : posix_spawn_file_actions_test.c ;
-SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;
-SimpleTest posix_spawn_eintr_test : posix_spawn_eintr_test.c ;
-SimpleTest posix_spawn_pipe_test : posix_spawn_pipe_test.c ;
 SimpleTest posix_spawn_pipe_err : posix_spawn_pipe_err.c ;
-SimpleTest posix_spawn_sigdef_test : posix_spawn_sigdef_test.c ;
 SimpleTest pthread_attr_stack_test : pthread_attr_stack_test.cpp ;
-SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
-SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
-SimpleTest sem_post_wake_test : sem_post_wake_test.c ;
-SimpleTest aio_test : aio_test.c ;
 
 # XSI tests
 SimpleTest xsi_msg_queue_test1 : xsi_msg_queue_test1.cpp ;
@@ -121,9 +133,7 @@ SimpleTest tst-wprintf2 : tst-wprintf2.c ;
 SimpleTest tst-wscanf : tst-wscanf.c ;
 SimpleTest test_wcfuncs : test_wcfuncs.c ;
 SimpleTest test_wctype : test_wctype.c ;
-SimpleTest utimensat_now_test : utimensat_now_test.c ;
 SimpleTest wcs_test : wcs_test.cpp ;
-SimpleTest pthread_sigqueue : pthread_sigqueue.cpp : [ TargetLibstdc++ ] libbsd.so ;
 
 UnitTestLib librootposixtest.so :
 	LibRootPosix.cpp

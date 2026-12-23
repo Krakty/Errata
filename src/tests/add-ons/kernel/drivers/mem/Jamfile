@@ -2,4 +2,11 @@ SubDir HAIKU_TOP src tests add-ons kernel drivers mem ;
 
 UsePrivateHeaders drivers ;
 
+# Written in C99 or C++11 and later, which the legacy compiler does not
+# accept; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest mem_test : mem_test.c ;
+	}
+}

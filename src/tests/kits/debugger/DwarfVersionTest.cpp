@@ -30,12 +30,16 @@ check_file(const char* path)
 	DwarfFile* file = new DwarfFile;
 	BReference<DwarfFile> fileReference(file, true);
 
+	// the samples are built for the architecture of this program or, in
+	// the x86_gcc2 hybrid, for the other one with the same address size
+	const uint8 addressSize = sizeof(void*);
+
 	BString requiredExternalFile;
 	status_t error = file->StartLoading(path, requiredExternalFile);
 	if (error == B_OK)
-		error = file->Load(8, false, BString());
+		error = file->Load(addressSize, false, BString());
 	if (error == B_OK)
-		error = file->FinishLoading(8, false);
+		error = file->FinishLoading(addressSize, false);
 	if (error != B_OK) {
 		printf("FAIL: %s: loading the debug information: %s\n", path,
 			strerror(error));

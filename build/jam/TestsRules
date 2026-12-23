@@ -171,3 +171,39 @@ rule BuildPlatformTest
 
 	BuildPlatformMain $(target) : $(sources) ;
 }
+
+
+rule ModernCompilerTestSubDirSetup
+{
+	# ModernCompilerTestSubDirSetup ;
+	#
+	# For tests that cannot be built with the legacy compiler (C99, C++11
+	# and later, headers gcc 2 does not have) and do not have to be: they
+	# test the kernel or a server, not the ABI of the primary architecture.
+	# Returns at most one object for an "on ... { ... }" block that sets up
+	# the subdir variables for the packaging architecture to build such
+	# tests for:
+	# - the primary architecture, if its compiler is not the legacy one. The
+	#   object has no variables then, so that the block is processed exactly
+	#   as if it was not in an "on" block at all;
+	# - otherwise the first secondary architecture with a modern compiler
+	#   (x86 in the x86_gcc2 hybrid); see MultiArchSubDirSetup;
+	# - nothing, if there is no such architecture.
+	# Since there is only one object the targets keep their plain names on
+	# every architecture. Libraries built in the tree that the tests link
+	# against have to be named through MultiArchDefaultGristFiles, like in
+	# any other multi-architecture subdirectory.
+
+	if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+		return <modern-compiler-test>primary ;
+	}
+
+	local architecture ;
+	for architecture in $(TARGET_PACKAGING_ARCHS[2-]) {
+		if $(TARGET_CC_IS_LEGACY_GCC_$(architecture)) != 1 {
+			return [ MultiArchSubDirSetup $(architecture) ] ;
+		}
+	}
+
+	return ;
+}

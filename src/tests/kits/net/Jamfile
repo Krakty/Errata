@@ -60,8 +60,15 @@ UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 
 SimpleTest WirelessScanSelectTest : WirelessScanSelectTest.cpp ;
 
+# Written in C99 or C++11 and later, which the legacy compiler does not
+# accept; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest tcp_close_churn_test : tcp_close_churn_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+	}
+}
 
 SubInclude HAIKU_TOP src tests kits net cookie ;
 HaikuSubInclude libnetapi ;

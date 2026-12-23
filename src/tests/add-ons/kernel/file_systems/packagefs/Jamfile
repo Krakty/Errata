@@ -4,6 +4,11 @@
 
 SubDir HAIKU_TOP src tests add-ons kernel file_systems packagefs ;
 
+# Written in C99 or C++11 and later, which the legacy compiler does not
+# accept; see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest packagefs_dir_mtime_index_test :
 	packagefs_dir_mtime_index_test.c
 	: be
@@ -13,3 +18,5 @@ SimpleTest packagefs_last_modified_query_test :
 	packagefs_last_modified_query_test.c
 	: be
 ;
+	}
+}

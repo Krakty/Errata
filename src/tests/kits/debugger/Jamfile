@@ -15,11 +15,18 @@ SimpleTest DebuggerDwarfVersionTest :
 ;
 
 # The samples DebuggerDwarfVersionTest reads, one per DWARF version.
+# The legacy compiler knows neither DWARF version (it takes the options and
+# writes no DWARF at all); see ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 ObjectCcFlags DwarfSample4.c : -gdwarf-4 -O0 ;
 ObjectCcFlags DwarfSample5.c : -gdwarf-5 -O0 ;
 
 SimpleTest DebuggerDwarf4Sample : DwarfSample4.c ;
 SimpleTest DebuggerDwarf5Sample : DwarfSample5.c ;
+	}
+}
 UsePrivateHeaders shared ;
 UsePrivateHeaders [ FDirName debugger util ] ;
 UsePrivateSystemHeaders ;

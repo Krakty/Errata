@@ -1,5 +1,11 @@
 SubDir HAIKU_TOP src tests system network ;
 
+# These test the kernel through its syscalls and need not be built with the
+# compiler of the primary architecture; most are not written for the legacy
+# one. See ModernCompilerTestSubDirSetup.
+local architectureObject ;
+for architectureObject in [ ModernCompilerTestSubDirSetup ] {
+	on $(architectureObject) {
 SimpleTest firefox_crash : firefox_crash.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
@@ -137,6 +143,8 @@ SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 
 SimpleTest test4 : test4.c
 	: $(TARGET_NETWORK_LIBS) ;
+	}
+}
 
 SubInclude HAIKU_TOP src tests system network icmp ;
 SubInclude HAIKU_TOP src tests system network ipv6 ;

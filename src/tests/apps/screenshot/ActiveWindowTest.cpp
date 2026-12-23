@@ -66,7 +66,6 @@ run_test(void*)
 	front->Quit();
 	active->Lock();
 	active->Quit();
-	be_app->PostMessage(B_QUIT_REQUESTED);
 
 	if (status != 0 || picture == NULL) {
 		printf("FAIL: no picture (\"%s\" returned %d)\n", command.String(),
@@ -93,6 +92,17 @@ run_test(void*)
 }
 
 
+static status_t
+test_thread(void*)
+{
+	run_test(NULL);
+
+	// only now: main() returns sResult as soon as the application quits
+	be_app->PostMessage(B_QUIT_REQUESTED);
+	return B_OK;
+}
+
+
 class TestApp : public BApplication {
 public:
 	TestApp()
@@ -105,7 +115,7 @@ public:
 	{
 		// the application must answer the screenshot tool's scripting
 		// requests while the test waits for it
-		resume_thread(spawn_thread(run_test, "test", B_NORMAL_PRIORITY,
+		resume_thread(spawn_thread(test_thread, "test", B_NORMAL_PRIORITY,
 			NULL));
 	}
 };
