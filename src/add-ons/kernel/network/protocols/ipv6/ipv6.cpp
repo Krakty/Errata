@@ -831,9 +831,31 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	if (originalHeader.Status() != B_OK)
 		return originalHeader.Status();
 
-	// TODO: currently FragHeader goes always as the last one, but in theory
-	// ext. headers like AuthHeader and DestOptions should go after it.
-	uint16 headersLength = originalHeader->GetHeaderOffset(buffer);
+	// Every fragment repeats the headers that the nodes on the way process:
+	// all up to and including the Routing header if there is one, else the
+	// Hop-by-Hop Options header if there is one, else the IPv6 header alone.
+	// What follows them (Destination Options for the final destination, for
+	// example) is part of what gets fragmented [RFC 8200 4.5]. The Fragment
+	// header is linked in after them: the Next Header field of the last
+	// repeated header names it, and it names what that field named.
+	uint16 headersLength = sizeof(ip6_hdr);
+	uint16 nextHeaderOffset = offsetof(ip6_hdr, ip6_nxt);
+	uint16 lastHeader = originalHeader->GetHeaderOffset(buffer,
+		IPPROTO_ROUTING);
+	if (lastHeader == 0 && originalHeader->NextHeader() == IPPROTO_HOPOPTS)
+		lastHeader = sizeof(ip6_hdr);
+	if (lastHeader != 0) {
+		ip6_ext extension;
+		if (gBufferModule->read(buffer, lastHeader, &extension,
+				sizeof(extension)) != B_OK) {
+			return B_BAD_DATA;
+		}
+		headersLength = lastHeader + (extension.ip6e_len + 1) * 8;
+		nextHeaderOffset = lastHeader + offsetof(ip6_ext, ip6e_nxt);
+	}
+	if (headersLength >= buffer->size)
+		return B_BAD_DATA;
+
 	uint16 extensionHeadersLength = headersLength
 		- sizeof(ip6_hdr) + sizeof(ip6_frag);
 	uint32 bytesLeft = buffer->size - headersLength;
@@ -855,13 +877,13 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 		return status;
 
 	ip6_frag fragmentHeader;
-	fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
+	fragmentHeader.ip6f_nxt = headers[nextHeaderOffset];
 	fragmentHeader.ip6f_reserved = 0;
 	// one identification for all fragments of the packet [RFC 8200 4.5]
 	fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
 
 	ip6_hdr* header = (ip6_hdr*)(uint8*)headers;
-	header->ip6_nxt = IPPROTO_FRAGMENT;
+	headers[nextHeaderOffset] = IPPROTO_FRAGMENT;
 
 	status = gBufferModule->remove_header(buffer, headersLength);
 	if (status != B_OK)
@@ -2119,6 +2141,19 @@ ipv6_receive_data(net_buffer* buffer)
 			TRACE("  ipv6_receive_data(): Not yet assembled.");
 			return B_OK;
 		}
+
+		// The reassembled packet has the headers of its first fragment.
+		// The transport header was looked for in the fragment that
+		// completed the packet, though, and in any other fragment than the
+		// first what follows the fragment header is data: when the first
+		// fragment has extension headers there (Destination Options, as
+		// RFC 8200 section 4.5 places them), that gave a wrong offset and
+		// protocol. Look again in the whole packet.
+		NetBufferHeaderReader<IPv6Header> reassembledHeader(buffer);
+		if (reassembledHeader.Status() != B_OK)
+			return reassembledHeader.Status();
+		transportHeaderOffset = reassembledHeader->GetHeaderOffset(buffer);
+		protocol = buffer->protocol;
 	}
 
 	// tell the buffer to preserve removed ipv6 header - may need it later
