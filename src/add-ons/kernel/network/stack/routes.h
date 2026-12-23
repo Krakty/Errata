@@ -51,6 +51,8 @@ status_t get_device_route(struct net_domain* domain, uint32 index,
 				struct net_route** _route);
 status_t get_buffer_route(struct net_domain* domain,
 				struct net_buffer* buffer, struct net_route** _route);
+status_t update_source_address(struct net_domain* domain,
+				struct sockaddr* source, const struct sockaddr* local);
 void put_route(struct net_domain* domain, struct net_route* route);
 
 status_t register_route_info(struct net_domain* domain,

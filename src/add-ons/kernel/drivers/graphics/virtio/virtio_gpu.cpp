@@ -17,6 +17,7 @@
 #include <util/AutoLock.h>
 
 #include "virtio_gpu.h"
+#include "virtio_gpu_damage.h"
 
 
 #define VIRTIO_GPU_DRIVER_MODULE_NAME "drivers/graphics/virtio_gpu/driver_v1"
@@ -786,10 +787,14 @@ status_t
 virtio_update_thread(void *arg)
 {
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)arg;
+	virtio_gpu_shared_info* shared = info->sharedInfo;
+	virtio_gpu_damage_state damage = { atomic_get(&shared->damage_sequence),
+		false };
 
 	while (info->updateThreadRunning) {
 		bigtime_t start = system_time();
-		{
+		if (virtio_gpu_should_refresh(atomic_get(&shared->damage_reporting) != 0,
+				atomic_get(&shared->damage_sequence), &damage)) {
 			// not held while sleeping: every other command waits for it
 			MutexLocker commandLocker(&info->commandLock);
 			virtio_gpu_transfer_to_host_2d(info, info->displayResourceId,

@@ -1,28 +1,28 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# HaikuDepot: after "Install" leads to the "Package problems" window and the
-# user cancels it, the package must again offer its "Install" button.
-# InstallPackageProcess read the state to restore after it had already set
-# the package to PENDING, so cancelling "restored" PENDING and the package
-# view showed no action button at all until HaikuDepot was restarted.
-#
-# The test builds a local package that requires a package nobody provides,
-# opens it in HaikuDepot, sends the window the message of its "Install"
-# button, closes the problem window (which cancels, see
-# ProblemWindow::QuitRequested()) and looks for the button again. The solver
-# refreshes the repositories first, so the problem window can take a few
-# minutes. It drives the GUI with hey, so it needs a running desktop.
+# On an English desktop, cancel an install with an unsatisfied dependency
+# twice in the same HaikuDepot session. Install must be enabled after each.
 # Usage: install_button_after_problem_cancel_test.sh [path to HaikuDepot]
-set -u
+set -eu
+
 app=${1:-/boot/system/apps/HaikuDepot}
-work=$(mktemp -d "$PWD/hd-problem-cancel.XXXXXX")
-trap 'hey HaikuDepot quit > /dev/null 2>&1; rm -rf "$work"' EXIT
 pkg=hdproblemcanceltest
+team=
+work=$(mktemp -d "$PWD/hd-problem-cancel.XXXXXX")
+
+cleanup()
+{
+	if [[ -n $team ]]; then
+		hey "$team" quit >/dev/null 2>&1 || true
+	fi
+	rm -rf "$work"
+}
+trap cleanup EXIT
 
 mkdir -p "$work/root/data/$pkg"
 echo test > "$work/root/data/$pkg/file"
-cat > "$work/info" <<EOF
+cat > "$work/info" <<INFO
 name $pkg
 version 1.0-1
 architecture any
@@ -34,97 +34,78 @@ copyrights { "none" }
 licenses { "MIT" }
 provides { $pkg = 1.0 }
 requires { nonexistent_dependency_for_$pkg >= 9 }
-EOF
-(cd "$work/root" && package create -q -i "$work/info" "$work/$pkg.hpkg") \
-	|| exit 2
+INFO
+(cd "$work/root" && package create -q -i "$work/info" "$work/$pkg.hpkg")
 
-# Prints the hey specifier of the first view (depth first) in window $1
-# whose Label is $2, e.g. 'View 1 of View 0 of View 2 of Window 0'.
-find_label()
-{
-	local window=$1 label=$2 path=${3:-}
-	local spec count i
-	count=$(hey HaikuDepot count View of ${path}Window $window 2>/dev/null \
-		| sed -n 's/.*"result" (B_INT32_TYPE) : \([0-9]*\).*/\1/p')
-	for ((i = 0; i < ${count:-0}; i++)); do
-		spec="View $i of ${path}"
-		if hey HaikuDepot get Label of ${spec}Window $window 2>/dev/null \
-				| grep -q "\"result\" (B_STRING_TYPE) : \"$label\""; then
-			echo "${spec}Window $window"
-			return 0
-		fi
-		find_label "$window" "$label" "$spec" && return 0
-	done
-	return 1
-}
-
-# Prints the index of the window titled $1.
+# Window indices can change when the problem dialog opens or closes.
 find_window()
 {
-	local count i
-	count=$(hey HaikuDepot count Window 2>/dev/null \
-		| sed -n 's/.*"result" (B_INT32_TYPE) : \([0-9]*\).*/\1/p')
-	for ((i = 0; i < ${count:-0}; i++)); do
-		if hey HaikuDepot get Title of Window $i 2>/dev/null \
-				| grep -q "\"result\" (B_STRING_TYPE) : \"$1"; then
-			echo $i
+	local count i title
+	count=$(hey -o "$team" count Window 2>/dev/null) || return 1
+	[[ $count =~ ^[0-9]+$ ]] || return 1
+	for ((i = 0; i < count; i++)); do
+		title=$(hey -o "$team" get Title of Window "$i" 2>/dev/null) || continue
+		if [[ $title == "$1"* ]] &&
+			[[ $(hey -o "$team" get Hidden of Window "$i" 2>/dev/null) == false ]]; then
+			echo "$i"
 			return 0
 		fi
 	done
 	return 1
 }
 
-wait_for() # seconds command...
+# Walk the view hierarchy without depending on the layout of the package window.
+install_enabled()
 {
-	local n=$1
-	shift
-	for ((t = 0; t < n; t++)); do
-		"$@" && return 0
-		sleep 1
+	local count i label
+	count=$(hey -o "$team" count View of "$@" 2>/dev/null) || return 1
+	[[ $count =~ ^[0-9]+$ ]] || return 1
+	for ((i = 0; i < count; i++)); do
+		label=$(hey -o "$team" get Label of View "$i" of "$@" 2>/dev/null) || label=
+		if [[ $label == "Install $pkg" ]]; then
+			[[ $(hey -o "$team" get Enabled of View "$i" of "$@" 2>/dev/null) == true ]]
+			return
+		fi
+		install_enabled View "$i" of "$@" && return 0
 	done
 	return 1
 }
 
-# hey talks to one HaikuDepot: make it ours
-for team in $(ps | awk '$1 ~ /\/HaikuDepot$/ { print $(NF - 3) }'); do
-	kill "$team"
-done
-sleep 2
-"$app" "$work/$pkg.hpkg" > "$work/HaikuDepot.log" 2>&1 &
-
-window=$(wait_for 30 find_window "HaikuDepot - $pkg") \
-	|| { echo "FAIL: package window did not open"; exit 2; }
-button=$(wait_for 10 find_label $window "Install $pkg") \
-	|| { echo "FAIL: no \"Install $pkg\" button at start"; exit 2; }
-echo "start: \"Install $pkg\" is $button"
-# let HaikuDepot finish setting up its model
-sleep 10
-
-failures=0
-for round in 1 2; do
-	# what the button sends (PackageAction::Message())
-	hey HaikuDepot pkgi of Window $window with title='"Install"' \
-		and package_name="\"$pkg\"" > /dev/null 2>&1
-		# (no reply: hey's exit status is not useful here)
-	wait_for 300 find_window "Package problems" > /dev/null \
-		|| { echo "FAIL round $round: no \"Package problems\" window"; exit 2; }
-	problems=$(find_window "Package problems")
-	# closing the problem window cancels, like its Cancel button (#16681)
-	hey HaikuDepot quit Window $problems > /dev/null 2>&1
-	sleep 3
-	# window indices change when windows come and go
-	window=$(find_window "HaikuDepot - $pkg")
-	if button=$(wait_for 10 find_label $window "Install $pkg"); then
-		echo "round $round: ok, \"Install $pkg\" is back"
-	else
-		echo "FAIL round $round: no \"Install $pkg\" button after cancelling" \
-			"the package problems"
-		failures=$((failures + 1))
-		break
+package_ready()
+{
+	if find_window "Package problems" >/dev/null; then
+		return 1
 	fi
+	window=$(find_window "HaikuDepot - $pkg ") || return 1
+	install_enabled Window "$window"
+}
+
+wait_for()
+{
+	local deadline=$((SECONDS + $1))
+	shift
+	until "$@"; do
+		((SECONDS < deadline)) || return 1
+		sleep 1
+	done
+}
+
+"$app" "$work/$pkg.hpkg" > "$work/HaikuDepot.log" 2>&1 &
+team=$!
+wait_for 30 package_ready || { echo "FAIL: Install unavailable at startup"; exit 2; }
+
+for round in 1 2; do
+	# Send the Install button's message and allow time for repository refresh.
+	hey "$team" pkgi of Window "$window" with title="\"Install $pkg\"" \
+		and package_name="\"$pkg\"" >/dev/null 2>&1 || true
+	problems=$(wait_for 300 find_window "Package problems") \
+		|| { echo "FAIL round $round: no package problems dialog"; exit 2; }
+
+	# The buttons send messages without replies. Check the resulting UI.
+	hey "$team" _CNC of Window "$problems" >/dev/null 2>&1 || true
+	wait_for 30 package_ready \
+		|| { echo "FAIL round $round: Install missing or disabled after Cancel"; exit 1; }
+	echo "round $round: Install enabled after Cancel"
 done
 
-if [ $failures -ne 0 ]; then
-	exit 1
-fi
 echo PASS

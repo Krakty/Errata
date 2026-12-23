@@ -190,7 +190,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fCurrentDrawingRegion(),
 	fCurrentDrawingRegionValid(false),
 
-	fIsDirectlyAccessing(false)
+	fIsDirectlyAccessing(false),
+	fWritesFrontBuffer(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -216,6 +217,8 @@ ServerWindow::~ServerWindow()
 	STRACE(("ServerWindow(%s@%p):~ServerWindow()\n", fTitle, this));
 
 	BPrivate::gDefaultTokens.RemoveToken(fServerToken);
+
+	_SetWritesFrontBuffer(false);
 
 	// Init() may have failed before there was a Window, for example when
 	// the system ran out of ports.
@@ -4540,6 +4543,7 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
 	status_t status;
+	bool frontBuffer = false;
 	WindowBuffer* buffer = NULL;
 	if (fWindow->BufferInterface() != NULL) {
 		buffer = const_cast<WindowBuffer*>(
@@ -4570,6 +4574,11 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// connected before the screen was rotated stays stopped.
 		return;
 	} else {
+		// app_server can't report to the driver what the application draws:
+		// it does so before the application may start.
+		frontBuffer = true;
+		if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+			_SetWritesFrontBuffer(true);
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
 			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
@@ -4587,10 +4596,25 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
 		fDirectWindowInfo.Unset();
-	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+		_SetWritesFrontBuffer(false);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-	else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP)
+		_SetWritesFrontBuffer(frontBuffer);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
+		_SetWritesFrontBuffer(false);
+	}
+}
+
+
+void
+ServerWindow::_SetWritesFrontBuffer(bool writes)
+{
+	if (writes == fWritesFrontBuffer || fDesktop == NULL)
+		return;
+
+	fWritesFrontBuffer = writes;
+	fDesktop->FrontBufferWritersChanged(writes ? 1 : -1);
 }
 
 
