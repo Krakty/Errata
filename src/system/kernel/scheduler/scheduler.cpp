@@ -135,6 +135,10 @@ enqueue(Thread* thread, bool newOne)
 	const int32 heapPriority = CPUPriorityHeap::GetKey(targetCPU);
 	bool reschedule = threadPriority > heapPriority
 		|| (threadPriority == heapPriority && rescheduleNeeded);
+	if (reschedule) {
+		// the thread is to run there now, see CPUEntry::ChooseNextThread()
+		targetCPU->ThreadPreempts();
+	}
 
 	if (!reschedule && wasRunQueueEmpty) {
 		// If the other CPU is reschedule()ing, and it already dequeued the

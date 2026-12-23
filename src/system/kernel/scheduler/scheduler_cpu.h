@@ -82,6 +82,9 @@ public:
 	inline				int32			GetLoad() const	{ return fLoad; }
 						void			ComputeLoad();
 
+	inline				void			ThreadPreempts()
+											{ atomic_set(&fThreadPreempts, 1); }
+
 						ThreadData*		ChooseNextThread(ThreadData* oldThread,
 											bool putAtBack);
 
@@ -121,6 +124,10 @@ private:
 						// the running thread was chosen for having waited
 						// too long, not for its priority
 						bool			fRunsStarvingThread;
+						// a thread was put into a run queue to preempt the
+						// one running here, and the CPU has not chosen
+						// since
+						int32			fThreadPreempts;
 
 						friend class DebugDumper;
 } CACHE_LINE_ALIGN;

@@ -92,7 +92,8 @@ CPUEntry::CPUEntry()
 	fMeasureActiveTime(0),
 	fMeasureTime(0),
 	fUpdateLoadEvent(false),
-	fRunsStarvingThread(false)
+	fRunsStarvingThread(false),
+	fThreadPreempts(0)
 {
 	B_INITIALIZE_RW_SPINLOCK(&fSchedulerModeLock);
 	B_INITIALIZE_SPINLOCK(&fQueueLock);
@@ -386,9 +387,21 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 	// as it cannot be told from the ones that caused the long wait.
 	// Every other choice goes by priority, and so does one while a real-time
 	// thread is ready.
+	// One thread can be told: the one that has just become ready and made
+	// this CPU reschedule (ThreadPreempts()). It is not the one to pay with
+	// its response time: the choice it caused goes by priority, and the
+	// thread that has waited is taken at the next one, when that thread
+	// blocks or has used up its quantum. Only a thread that has waited for
+	// twice as long by then does not let the newcomer pass, so that
+	// wake-ups cannot hold it up forever.
+	const bool preempted = atomic_get_and_set(&fThreadPreempts, 0) != 0;
 	if (gStarvationGuard && !fRunsStarvingThread
 		&& std::max(oldPriority, rest) < B_FIRST_REAL_TIME_PRIORITY) {
-		const bigtime_t now = system_time();
+		bigtime_t now = system_time();
+		if (preempted) {
+			now -= gCurrentMode->maximum_latency
+				* kStarvationLatencyFactor;
+		}
 		ThreadData* pinnedStarving = PeekStarvingThread(now);
 		ThreadData* starving = fCore->PeekStarvingThread(now,
 			fCPUNumber);
