@@ -12,11 +12,17 @@
  * the sender's datagram (IP_MULTICAST_LOOP is on by default), from a source
  * address that is not a multicast address. IPv4 and IPv6; a family without
  * a multicast route is skipped.
+ *
+ * For IPv4 the same again with IP_MULTICAST_IF set on the sender, which is
+ * what mDNS responders do for each interface: the datagram must come from
+ * exactly the address given to IP_MULTICAST_IF. That case takes a different
+ * path in the stack, which used to leave the group as the source address.
  */
 
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -59,11 +65,39 @@ first_multicast_interface(void)
 }
 
 
-/*!	Returns 1 on pass, 0 on failure, -1 to skip. */
-static int
-check(int family)
+/*!	The IPv4 address of the first interface that is up and is not the
+	loopback interface; INADDR_ANY if there is none.
+*/
+static in_addr_t
+first_multicast_address(void)
 {
-	const char* name = family == AF_INET ? "IPv4" : "IPv6";
+	struct ifaddrs* addresses;
+	in_addr_t address = htonl(INADDR_ANY);
+	if (getifaddrs(&addresses) != 0)
+		return address;
+	for (struct ifaddrs* i = addresses; i != NULL; i = i->ifa_next) {
+		if (i->ifa_addr == NULL || i->ifa_addr->sa_family != AF_INET
+			|| (i->ifa_flags & (IFF_UP | IFF_LOOPBACK)) != IFF_UP) {
+			continue;
+		}
+		address = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr;
+		if (address != htonl(INADDR_ANY))
+			break;
+	}
+	freeifaddrs(addresses);
+	return address;
+}
+
+
+/*!	Returns 1 on pass, 0 on failure, -1 to skip. With \a multicastIf (IPv4
+	only) the sender sets IP_MULTICAST_IF.
+*/
+static int
+check(int family, int multicastIf)
+{
+	const char* name = family == AF_INET
+		? (multicastIf ? "IPv4 with IP_MULTICAST_IF" : "IPv4") : "IPv6";
+	in_addr_t interfaceAddress = htonl(INADDR_ANY);
 	struct sockaddr_storage groupStorage, anyStorage;
 	memset(&groupStorage, 0, sizeof(groupStorage));
 	memset(&anyStorage, 0, sizeof(anyStorage));
@@ -78,6 +112,14 @@ check(int family)
 		group->sin_addr.s_addr = inet_addr(kGroup4);
 		any->sin_addr.s_addr = htonl(INADDR_ANY);
 		length = sizeof(struct sockaddr_in);
+		if (multicastIf) {
+			interfaceAddress = first_multicast_address();
+			if (interfaceAddress == htonl(INADDR_ANY)) {
+				printf("SKIP: %s: no interface with an address besides "
+					"loop\n", name);
+				return -1;
+			}
+		}
 	} else {
 		struct sockaddr_in6* group = (struct sockaddr_in6*)&groupStorage;
 		struct sockaddr_in6* any = (struct sockaddr_in6*)&anyStorage;
@@ -107,9 +149,15 @@ check(int family)
 		if (family == AF_INET) {
 			struct ip_mreq request;
 			request.imr_multiaddr.s_addr = inet_addr(kGroup4);
-			request.imr_interface.s_addr = htonl(INADDR_ANY);
+			request.imr_interface.s_addr = interfaceAddress;
 			status = setsockopt(fds[i], IPPROTO_IP, IP_ADD_MEMBERSHIP,
 				&request, sizeof(request));
+			if (status == 0 && multicastIf && fds[i] == sender) {
+				struct in_addr address;
+				address.s_addr = interfaceAddress;
+				status = setsockopt(sender, IPPROTO_IP, IP_MULTICAST_IF,
+					&address, sizeof(address));
+			}
 		} else {
 			struct ipv6_mreq request;
 			inet_pton(AF_INET6, kGroup6, &request.ipv6mr_multiaddr);
@@ -170,6 +218,14 @@ check(int family)
 			port);
 		return 0;
 	}
+	if (multicastIf && ((struct sockaddr_in*)&from)->sin_addr.s_addr
+			!= interfaceAddress) {
+		struct in_addr address;
+		address.s_addr = interfaceAddress;
+		printf("FAIL: %s: the datagram came from %s, not from %s\n", name,
+			text, inet_ntoa(address));
+		return 0;
+	}
 	printf("PASS: %s: the datagram arrived from %s port %u\n", name, text,
 		port);
 	close(sender);
@@ -182,9 +238,11 @@ int
 main()
 {
 	int failures = 0;
-	if (check(AF_INET) == 0)
+	if (check(AF_INET, 0) == 0)
 		failures++;
-	if (check(AF_INET6) == 0)
+	if (check(AF_INET, 1) == 0)
+		failures++;
+	if (check(AF_INET6, 0) == 0)
 		failures++;
 	printf("%s\n", failures == 0 ? "all checks passed" : "checks FAILED");
 	return failures == 0 ? 0 : 1;

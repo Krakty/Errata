@@ -1913,10 +1913,20 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		buffer->buffer_flags |= NET_BUFFER_L3_CHECKSUM_VALID;
 	}
 
+	// The address of the outgoing interface. The direct route of a device,
+	// which a datagram takes with IP_MULTICAST_IF or SO_BINDTODEVICE, has
+	// none: there it is the address the datagram is sent from.
+	struct sockaddr_in sourceAddress;
+	const sockaddr* outgoingAddress = route->interface_address->local;
+	if (outgoingAddress == NULL && source.sin_addr.s_addr != INADDR_ANY) {
+		fill_sockaddr_in(&sourceAddress, source.sin_addr.s_addr);
+		outgoingAddress = (sockaddr*)&sourceAddress;
+	}
+
 	if ((buffer->msg_flags & MSG_MCAST) != 0
 		&& (protocol != NULL && protocol->multicast_loopback)
 		&& (interface->flags & IFF_LOOPBACK) == 0
-		&& route->interface_address->local != NULL) {
+		&& outgoingAddress != NULL) {
 		// IP_MULTICAST_LOOP: deliver a copy to the members of the group on
 		// the outgoing interface on this host, as if it had been received
 		// there. On a loopback interface, the packet itself comes back.
@@ -1926,7 +1936,7 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		status_t status = B_ERROR;
 
 		net_interface_address* address = sDatalinkModule->get_interface_address(
-			route->interface_address->local);
+			outgoingAddress);
 		if (address != NULL) {
 			sDatalinkModule->put_interface_address(
 				loopbackBuffer->interface_address);

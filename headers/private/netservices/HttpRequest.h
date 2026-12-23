@@ -82,6 +82,7 @@ private:
 
 			BString				_SerializeRequest();
 			BString				_SerializeHeaders();
+			bool				_MaySendCredentials() const;
 			void				_SendPostData();
 
 			void				_ParseStatus();
@@ -132,6 +133,9 @@ private:
 			BString				fOptUserAgent;
 			BString				fOptUsername;
 			BString				fOptPassword;
+			BString				fCredentialsOrigin;
+				// origin of the URL the request was made for: its user
+				// name, password and own header fields are for there only
 			uint32				fOptAuthMethods;
 			BHttpHeaders*		fOptHeaders;
 			BHttpForm*			fOptPostFields;
