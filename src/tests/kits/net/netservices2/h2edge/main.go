@@ -18,10 +18,33 @@
 //	/short         content-length 100, 50 bytes, END_STREAM
 //	/echo          body of the request (POST), checked against the window
 //	/big           1 MiB of 'x' in 16 KiB frames (respects the client's window)
+//	/conn          200, body "h2 conn=<n> stream=<id>": which connection (counted
+//	               from 1 per server) and stream carried the request
+//	/pattern?n=N   N bytes, byte i is i%251, flow controlled
+//	/stall         no response at all
+//	/stallbody     HEADERS (content-length 1000), 100 bytes, then nothing
+//	/slow?ms=M&n=N N chunks of 1 KiB, one every M milliseconds
+//	/late?ms=M     nothing for M milliseconds, then 200, body "late"
+//	/longheader?n=N  a response field "x-long" with a value of N bytes
+//	/redirect?to=U 302 with "location: U"
+//	/resetmid      HEADERS, 100 bytes, then RST_STREAM INTERNAL_ERROR
+//	/goawaymid     HEADERS and half of the body, GOAWAY (NO_ERROR, last stream is
+//	               this one), then the rest of the body: a graceful shutdown
+//	/goawaylost    HEADERS and half of the body, GOAWAY (last stream 0), close
 //
 // -window sets SETTINGS_INITIAL_WINDOW_SIZE for the client's DATA (to test
 // that the client honours it), -maxstreams sets SETTINGS_MAX_CONCURRENT_STREAMS
 // and makes more concurrent streams a PROTOCOL_ERROR.
+//
+// Other modes, for HttpSessionHttp2Test:
+//
+//	-std     Go's own server instead: HTTP/2 or HTTP/1.1, whichever ALPN
+//	         chooses. /proto answers "<protocol> conn=<n>", /slow as above,
+//	         /redirect?to=U answers 302 with "Location: U".
+//	-noh2    with -std: do not offer HTTP/2
+//	-proxy   an HTTP proxy that only does CONNECT (no TLS, no certificate)
+//	-stallTLS  accept TCP connections and never answer (a TLS handshake
+//	         that stalls)
 //
 // This is the HTTP/2 client conformance test for BHttpSession (libnetservices2).
 // h2spec cannot do that job: it only tests servers.
@@ -72,15 +95,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -93,8 +121,15 @@ var (
 	window     = flag.Uint("window", 65535, "initial stream window for client DATA")
 	maxStreams = flag.Uint("maxstreams", 100, "max concurrent streams")
 
+	std      = flag.Bool("std", false, "serve with Go's net/http (HTTP/2 and HTTP/1.1)")
+	noH2     = flag.Bool("noh2", false, "with -std: HTTP/1.1 only")
+	proxy    = flag.Bool("proxy", false, "be a CONNECT proxy")
+	stallTLS = flag.Bool("stallTLS", false, "accept connections and never answer")
+
 	mu    sync.Mutex
 	first = map[string]bool{}
+
+	connCount atomic.Int64
 )
 
 func firstTime(path string) bool {
@@ -109,6 +144,7 @@ func firstTime(path string) bool {
 
 type conn struct {
 	c       net.Conn
+	number  int64
 	fr      *http2.Framer
 	wmu     sync.Mutex
 	open    map[uint32]*stream
@@ -121,6 +157,9 @@ type conn struct {
 type stream struct {
 	id      uint32
 	path    string
+	query   url.Values
+	reset   chan struct{} // closed when the client resets the stream
+	gone    bool          // reset by the client, or the connection ended
 	method  string
 	body    bytes.Buffer
 	recvWin int64 // what the client may still send
@@ -136,8 +175,21 @@ func (c *conn) headers(id uint32, endStream bool, fields ...string) {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: buf.Bytes(),
-		EndStream: endStream, EndHeaders: true})
+	// A header block larger than a frame (16 KiB) continues in CONTINUATION frames
+	block := buf.Bytes()
+	const max = 16384
+	if len(block) <= max {
+		c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: block,
+			EndStream: endStream, EndHeaders: true})
+		return
+	}
+	c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: block[:max],
+		EndStream: endStream})
+	for block = block[max:]; len(block) > 0; {
+		n := min(len(block), max)
+		c.fr.WriteContinuation(id, n == len(block), block[:n])
+		block = block[n:]
+	}
 }
 
 func (c *conn) data(id uint32, end bool, p []byte) {
@@ -238,6 +290,75 @@ func (c *conn) respond(s *stream) {
 	case "/big":
 		c.headers(s.id, false, ":status", "200", "content-length", strconv.Itoa(1<<20))
 		c.sendFlowControlled(s, bytes.Repeat([]byte("x"), 1<<20))
+	case "/conn":
+		body := fmt.Sprintf("h2 conn=%d stream=%d", c.number, s.id)
+		c.headers(s.id, false, ":status", "200", "content-length", strconv.Itoa(len(body)))
+		c.data(s.id, true, []byte(body))
+	case "/pattern":
+		n, _ := strconv.Atoi(s.query.Get("n"))
+		p := make([]byte, n)
+		for i := range p {
+			p[i] = byte(i % 251)
+		}
+		c.headers(s.id, false, ":status", "200", "content-length", strconv.Itoa(n))
+		c.sendFlowControlled(s, p)
+	case "/stall":
+		<-s.reset
+	case "/stallbody":
+		c.headers(s.id, false, ":status", "200", "content-length", "1000")
+		c.data(s.id, false, make([]byte, 100))
+		<-s.reset
+	case "/slow":
+		ms, _ := strconv.Atoi(s.query.Get("ms"))
+		n, _ := strconv.Atoi(s.query.Get("n"))
+		c.headers(s.id, false, ":status", "200", "content-length", strconv.Itoa(n*1024))
+		for i := 0; i < n; i++ {
+			select {
+			case <-s.reset:
+				log.Printf("conn %d stream %d: reset by the client after %d of %d chunks",
+					c.number, s.id, i, n)
+				return
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+			}
+			c.data(s.id, i == n-1, bytes.Repeat([]byte{byte('a' + i%26)}, 1024))
+		}
+	case "/late":
+		ms, _ := strconv.Atoi(s.query.Get("ms"))
+		select {
+		case <-s.reset:
+			return
+		case <-time.After(time.Duration(ms) * time.Millisecond):
+		}
+		c.headers(s.id, false, ":status", "200", "content-length", "4")
+		c.data(s.id, true, []byte("late"))
+	case "/longheader":
+		n, _ := strconv.Atoi(s.query.Get("n"))
+		c.headers(s.id, false, ":status", "200", "x-long", strings.Repeat("h", n),
+			"content-length", "4")
+		c.data(s.id, true, []byte("long"))
+	case "/redirect":
+		c.headers(s.id, true, ":status", "302", "location", s.query.Get("to"))
+	case "/resetmid":
+		c.headers(s.id, false, ":status", "200", "content-length", "1000")
+		c.data(s.id, false, make([]byte, 100))
+		c.wmu.Lock()
+		c.fr.WriteRSTStream(s.id, http2.ErrCodeInternal)
+		c.wmu.Unlock()
+	case "/goawaymid":
+		c.headers(s.id, false, ":status", "200", "content-length", "1000")
+		c.data(s.id, false, bytes.Repeat([]byte("g"), 500))
+		c.wmu.Lock()
+		c.fr.WriteGoAway(s.id, http2.ErrCodeNo, nil)
+		c.wmu.Unlock()
+		time.Sleep(300 * time.Millisecond)
+		c.data(s.id, true, bytes.Repeat([]byte("g"), 500))
+	case "/goawaylost":
+		c.headers(s.id, false, ":status", "200", "content-length", "1000")
+		c.data(s.id, false, make([]byte, 500))
+		c.wmu.Lock()
+		c.fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+		c.wmu.Unlock()
+		c.c.Close()
 	default:
 		c.headers(s.id, true, ":status", "404")
 	}
@@ -256,8 +377,13 @@ func (c *conn) sendFlowControlled(s *stream, p []byte) {
 			n = len(p)
 		}
 		c.wmu.Lock()
-		for c.sendWin < int64(n) || s.sendWin < int64(n) {
+		for (c.sendWin < int64(n) || s.sendWin < int64(n)) && !s.gone {
 			c.winCond.Wait()
+		}
+		if s.gone {
+			// reset by the client, or the connection is gone
+			c.wmu.Unlock()
+			return
 		}
 		c.sendWin -= int64(n)
 		s.sendWin -= int64(n)
@@ -275,7 +401,9 @@ func serve(nc net.Conn) {
 		return
 	}
 	c := &conn{c: nc, fr: http2.NewFramer(nc, nc), open: map[uint32]*stream{},
-		sendWin: 65535, peerInitialWin: 65535}
+		sendWin: 65535, peerInitialWin: 65535, number: connCount.Add(1)}
+	log.Printf("conn %d: HTTP/2 from %s", c.number, nc.RemoteAddr())
+	defer log.Printf("conn %d: closed", c.number)
 	c.winCond = sync.NewCond(&c.wmu)
 	c.fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	c.fr.MaxHeaderListSize = 1 << 20
@@ -283,6 +411,21 @@ func serve(nc net.Conn) {
 	c.fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: uint32(*window)},
 		http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: uint32(*maxStreams)})
 	c.wmu.Unlock()
+
+	// When the connection ends, so do the responses that wait for something
+	defer func() {
+		c.wmu.Lock()
+		for _, st := range c.open {
+			st.gone = true
+			select {
+			case <-st.reset:
+			default:
+				close(st.reset)
+			}
+		}
+		c.winCond.Broadcast()
+		c.wmu.Unlock()
+	}()
 
 	connRecvWin := int64(65535)
 	for {
@@ -323,7 +466,7 @@ func serve(nc net.Conn) {
 			c.fr.WriteSettingsAck()
 			c.wmu.Unlock()
 		case *http2.MetaHeadersFrame:
-			s := &stream{id: f.StreamID, recvWin: 65535}
+			s := &stream{id: f.StreamID, recvWin: 65535, reset: make(chan struct{})}
 			c.wmu.Lock()
 			acked := c.acked
 			if acked {
@@ -352,6 +495,10 @@ func serve(nc net.Conn) {
 				switch hf.Name {
 				case ":path":
 					s.path = hf.Value
+					if u, err := url.ParseRequestURI(hf.Value); err == nil {
+						s.path = u.Path
+						s.query = u.Query()
+					}
 				case ":method":
 					s.method = hf.Value
 				}
@@ -413,7 +560,14 @@ func serve(nc net.Conn) {
 			c.wmu.Lock()
 			if s := c.open[f.StreamID]; s != nil {
 				s.ended = true
+				s.gone = true
+				select {
+				case <-s.reset:
+				default:
+					close(s.reset)
+				}
 			}
+			c.winCond.Broadcast()
 			c.wmu.Unlock()
 		case *http2.PingFrame:
 			if !f.IsAck() {
@@ -428,11 +582,131 @@ func serve(nc net.Conn) {
 	}
 }
 
+type connKey struct{}
+
+// serveStd is Go's HTTP server: HTTP/2 or HTTP/1.1 as negotiated.
+func serveStd(cert tls.Certificate) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/proto", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s conn=%d", r.Proto, r.Context().Value(connKey{}))
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		// 302 to everything after "to=", taken as it is
+		_, target, _ := strings.Cut(r.URL.RawQuery, "to=")
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		w.Header().Set("Content-Length", strconv.Itoa(n*1024))
+		for i := 0; i < n; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+			}
+			w.Write(bytes.Repeat([]byte{byte('a' + i%26)}, 1024))
+			w.(http.Flusher).Flush()
+		}
+	})
+	server := &http.Server{
+		Addr:      *addr,
+		Handler:   mux,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			n := connCount.Add(1)
+			log.Printf("conn %d: from %s", n, c.RemoteAddr())
+			return context.WithValue(ctx, connKey{}, n)
+		},
+	}
+	if *noH2 {
+		// A non-nil, empty map turns HTTP/2 off
+		server.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
+	}
+	log.Printf("listening on %s, net/http, HTTP/2 %v", *addr, !*noH2)
+	log.Fatal(server.ListenAndServeTLS("", ""))
+}
+
+// serveProxy is an HTTP proxy for CONNECT only.
+func serveProxy() {
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("listening on %s, CONNECT proxy", *addr)
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			log.Fatal(err)
+		}
+		go func() {
+			defer client.Close()
+			// The request header, a byte at a time: what follows is the client's TLS
+			var header []byte
+			one := make([]byte, 1)
+			for !bytes.HasSuffix(header, []byte("\r\n\r\n")) && len(header) < 8192 {
+				if _, err := io.ReadFull(client, one); err != nil {
+					return
+				}
+				header = append(header, one[0])
+			}
+			fields := strings.Fields(string(header))
+			if len(fields) < 3 || fields[0] != "CONNECT" {
+				io.WriteString(client, "HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+				return
+			}
+			log.Printf("CONNECT %s", fields[1])
+			_, port, _ := net.SplitHostPort(fields[1])
+			// The origins of the tests are on this machine, under names only the guest knows
+			origin, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", port))
+			if err != nil {
+				io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+				return
+			}
+			defer origin.Close()
+			io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n")
+			go io.Copy(origin, client)
+			io.Copy(client, origin)
+		}()
+	}
+}
+
+// serveStall accepts connections and never sends anything.
+func serveStall() {
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("listening on %s, never answering", *addr)
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("accepted %s", c.RemoteAddr())
+		go func() {
+			io.Copy(io.Discard, c)
+			log.Printf("closed %s", c.RemoteAddr())
+			c.Close()
+		}()
+	}
+}
+
 func main() {
 	flag.Parse()
+	if *proxy {
+		serveProxy()
+	}
+	if *stallTLS {
+		serveStall()
+	}
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *std {
+		serveStd(cert)
 	}
 	ln, err := tls.Listen("tcp", *addr, &tls.Config{Certificates: []tls.Certificate{cert},
 		NextProtos: []string{"h2"}})

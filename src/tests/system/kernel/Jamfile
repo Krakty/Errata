@@ -49,6 +49,7 @@ Addon oom_killer_test_deskbar : oom_killer_test_deskbar.cpp : be ;
 Depends oom_killer_test : oom_killer_test_deskbar ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
 
 SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.c ;
 

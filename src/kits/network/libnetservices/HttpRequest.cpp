@@ -43,6 +43,25 @@ static const int32 kHttpBufferSize = 4096;
 static const off_t kMaxResponseHeaderSize = 256 * 1024;
 
 
+// The origin of a URL: scheme, host and port (RFC 6454 section 4). What a
+// request is given for one origin (a password, for example) is not for
+// another: that is another server, or the same one over another kind of
+// connection.
+static BString
+origin_of(const BUrl& url)
+{
+	BString scheme(url.Protocol());
+	scheme.ToLower();
+	BString host(url.Host());
+	host.ToLower();
+	int port = url.HasPort() ? url.Port() : (scheme == "https" ? 443 : 80);
+
+	BString origin;
+	origin << scheme << "://" << host << ':' << port;
+	return origin;
+}
+
+
 // The Referer sent for a request to another URL: without user name,
 // password or fragment (RFC 9110 section 10.1.3).
 static BString
@@ -445,6 +464,10 @@ BHttpRequest::_ProtocolLoop()
 	bool credentialsSent = false;
 		// Retry with credentials only once after a 401 (per URL)
 
+	// The user name, the password and the header fields set on this request
+	// are meant for the server it is made to. A redirect can lead anywhere.
+	fCredentialsOrigin = origin_of(fUrl);
+
 	do {
 		newRequest = false;
 
@@ -581,7 +604,7 @@ BHttpRequest::_ProtocolLoop()
 
 					newRequest = false;
 					if (fOptUsername.Length() > 0 && status == B_OK
-						&& !credentialsSent) {
+						&& !credentialsSent && _MaySendCredentials()) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -1110,6 +1133,21 @@ BHttpRequest::_SerializeRequest()
 }
 
 
+/*!	Whether the request is still at the origin it was made for. After a
+	redirect to another origin (another scheme, host or port), the user
+	name and password set on the request, and the Authorization and Cookie
+	fields among its own header fields, are not sent: they would give the
+	user's credentials to whatever server the redirect names, and in the
+	clear after a redirect from https to http. Authentications and cookies
+	the context holds for the new origin itself are not affected.
+*/
+bool
+BHttpRequest::_MaySendCredentials() const
+{
+	return origin_of(fUrl) == fCredentialsOrigin;
+}
+
+
 BString
 BHttpRequest::_SerializeHeaders()
 {
@@ -1161,7 +1199,7 @@ BHttpRequest::_SerializeHeaders()
 	if (fContext != NULL) {
 		BHttpAuthentication& authentication = fContext->GetAuthentication(fUrl);
 		if (authentication.Method() != B_HTTP_AUTHENTICATION_NONE) {
-			if (fOptUsername.Length() > 0) {
+			if (fOptUsername.Length() > 0 && _MaySendCredentials()) {
 				authentication.SetUserName(fOptUsername);
 				authentication.SetPassword(fOptPassword);
 			}
@@ -1206,6 +1244,14 @@ BHttpRequest::_SerializeHeaders()
 		for (int32 headerIndex = 0; headerIndex < fOptHeaders->CountHeaders();
 				headerIndex++) {
 			BHttpHeader& optHeader = (*fOptHeaders)[headerIndex];
+
+			// Fields that identify the user to the server the request was
+			// made to stay behind when a redirect led to another origin
+			if (!_MaySendCredentials() && (optHeader.NameIs("Authorization")
+					|| optHeader.NameIs("Cookie"))) {
+				continue;
+			}
+
 			int32 replaceIndex = outputHeaders.HasHeader(optHeader.Name());
 
 			// Add or replace the current option header to the

@@ -14,6 +14,11 @@
 
 #include <ByteOrder.h>
 
+#ifndef USER
+#	include <KernelExport.h>
+#	include <kernel.h>
+#endif
+
 
 using namespace XDR;
 
@@ -304,9 +309,22 @@ WriteStream::AddOpaque(const void* ptr, uint32 size)
 	if (err != B_OK)
 		return err;
 
+	// The data of a write is the caller's buffer, which belongs to userland
+	// when the file was opened with O_DIRECT, for a named attribute, and when
+	// the file cache passes a large write through. Copy it before the length
+	// is added, so that a failure leaves the stream as it was.
+	uint32* data = fBuffer + fPosition + 1;
+	memset(data, 0, real_size);
+#ifndef USER
+	if (size != 0 && IS_USER_ADDRESS(ptr)) {
+		if (user_memcpy(data, ptr, size) != B_OK)
+			return B_BAD_ADDRESS;
+	} else
+#endif
+	if (size != 0)
+		memcpy(data, ptr, size);
+
 	AddUInt(size);
-	memset(fBuffer + fPosition, 0, real_size);
-	memcpy(fBuffer + fPosition, ptr, size);
 	fPosition += real_size / sizeof(int32);
 
 	return B_OK;

@@ -96,9 +96,13 @@ ipv6_dad_event_for(const uint8_t* icmp, ssize_t icmpLen,
 	if (memcmp(&ns->nd_ns_target, &tentative, sizeof(in6_addr)) != 0)
 		return IPV6_DAD_IGNORE;
 
-	if (ownNs != NULL && ownNsLen > 0
+	// Our own solicitation comes back once when the stack loops multicast
+	// back to the sender. That copy has the checksum the stack filled in,
+	// which the one we built does not: compare all but the checksum.
+	if (ownNs != NULL && ownNsLen > 4
 		&& (size_t)icmpLen >= ownNsLen
-		&& memcmp(icmp, ownNs, ownNsLen) == 0 && !ownNsSeen)
+		&& memcmp(icmp, ownNs, 2) == 0
+		&& memcmp(icmp + 4, ownNs + 4, ownNsLen - 4) == 0 && !ownNsSeen)
 		return IPV6_DAD_OWN_NS;
 
 	return IPV6_DAD_DUP_NS;
