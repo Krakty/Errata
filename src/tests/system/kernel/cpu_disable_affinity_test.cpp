@@ -6,6 +6,15 @@
 /*!	cpu_disable_affinity_test [rounds]: threads with a CPU mask while CPUs
 	are disabled and enabled.
 
+	Moving: a thread that may use CPU A and CPU B of another core is ready
+	in the run queue of A's core when A is disabled. It has to run on B. A
+	core that has other CPUs keeps its run queue; those must not run the
+	thread, and it stayed in the queue until A was enabled again. That
+	took a core with three or more CPUs (in QEMU "-smp
+	8,sockets=1,cores=2,threads=4"): the last CPU of a core takes any
+	thread, and the thread then moved on from there. Skipped if no core
+	has two CPUs.
+
 	Coming back: a thread that may use CPU A only runs elsewhere while A
 	is disabled, as it has no CPU otherwise. When A is enabled again it has
 	to run there, also if it was waiting in the run queue of another core
@@ -128,6 +137,47 @@ find_cpus(int32 cpuCount, int32& a, int32& b)
 
 
 static bool
+run_moving_case(thread_id thread, int32 a, int32 b, int32 rounds)
+{
+	bigtime_t longest = 0;
+	int32 late = 0;
+	for (int32 round = 0; round < rounds; round++) {
+		// the thread runs on A, and may then use B as well
+		if (set_mask(thread, a, -1) != B_OK
+			|| time_until_progress(&sProgress) >= kWait) {
+			printf("FAIL: moving: round %d: the thread does not run on CPU "
+				"%d\n", (int)round, (int)a);
+			return false;
+		}
+		set_mask(thread, a, b);
+
+		// this thread goes to A to disable it and preempts the other one,
+		// which then waits in the run queue of A's core
+		status_t status = _kern_set_cpu_enabled(a, false);
+		if (status != B_OK) {
+			printf("FAIL: moving: disabling CPU %d: %s\n", (int)a,
+				strerror(status));
+			return false;
+		}
+		bigtime_t waited = time_until_progress(&sProgress);
+		_kern_set_cpu_enabled(a, true);
+
+		if (waited > longest)
+			longest = waited;
+		if (waited > kLimit)
+			late++;
+	}
+
+	printf("%s: moving: thread on CPUs %d and %d, CPU %d disabled %d times: "
+		"it ran again after at most %.3f s%s, %d times later than %.3f s\n",
+		late == 0 ? "PASS" : "FAIL", (int)a, (int)b, (int)a, (int)rounds,
+		longest / 1e6, longest >= kWait ? " (not at all)" : "", (int)late,
+		kLimit / 1e6);
+	return late == 0;
+}
+
+
+static bool
 run_coming_back_case(thread_id thread, int32 a, int32 cpuCount, int32 rounds)
 {
 	// keep the CPUs busy, so that the thread spends most of its time in a
@@ -209,7 +259,14 @@ main(int argc, char** argv)
 	bool failed = false;
 	int32 a = -1;
 	int32 b = -1;
-	find_cpus(cpuCount, a, b);
+	if (find_cpus(cpuCount, a, b)) {
+		if (!run_moving_case(thread, a, b, rounds))
+			failed = true;
+	} else {
+		printf("SKIPPED: moving: needs a core with two CPUs and a second "
+			"core\n");
+	}
+	fflush(stdout);
 
 	if (cpuCount >= 2) {
 		// a CPU that shares its core, if there is one

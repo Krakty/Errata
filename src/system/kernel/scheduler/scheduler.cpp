@@ -816,6 +816,11 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 		ThreadEnqueuer enqueuer;
 		core->RemoveCPU(cpu, enqueuer);
 
+		// If the core has other CPUs, it keeps its run queue. A thread in
+		// it whose mask has none of those CPUs, but one of another core,
+		// has to go there: here nobody would run it anymore.
+		core->RemoveStrandedThreads(enqueuer);
+
 		// The threads in the run queue of the core stay there for its other
 		// CPUs. Those have to look: a thread may have been put there for
 		// this CPU, which no longer takes any, while the others are idle.
