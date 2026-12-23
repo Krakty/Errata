@@ -77,7 +77,6 @@ private:
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 			BUrlRequest*			fUrlRequest;
-			off_t				fResumeOffset;
 			bool				fNoSpace;
 #endif
 };

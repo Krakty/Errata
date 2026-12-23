@@ -124,13 +124,11 @@ FetchFileJob::Execute()
 
 		// Try to resume the download where we left off
 		off_t currentPosition = 0;
-		fResumeOffset = 0;
 		BHttpRequest* http = dynamic_cast<BHttpRequest*>(fUrlRequest);
 		if (http != NULL && fTargetFile.GetSize(&currentPosition) == B_OK
 			&& currentPosition > 0) {
 			http->SetRangeStart(currentPosition);
 			fTargetFile.Seek(0, SEEK_END);
-			fResumeOffset = currentPosition;
 		}
 
 		fNoSpace = false;
@@ -198,17 +196,6 @@ FetchFileJob::HeadersReceived(BUrlRequest* request)
 		= dynamic_cast<const BHttpResult*>(&request->Result());
 	if (httpResult == NULL)
 		return;
-
-	if (fResumeOffset > 0
-		&& httpResult->StatusCode() != B_HTTP_STATUS_PARTIAL_CONTENT) {
-		// We asked for the rest of the file. A server that does not do
-		// ranges answers with the whole file (200 instead of 206 Partial
-		// Content): start over instead of appending it to what we already
-		// have.
-		fTargetFile.SetSize(0);
-		fTargetFile.Seek(0, SEEK_SET);
-		fResumeOffset = 0;
-	}
 
 	// Do not start writing a file that cannot fit on the target volume: it
 	// would fill the volume up and then fail anyway (haiku#12435).
