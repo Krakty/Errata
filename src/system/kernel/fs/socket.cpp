@@ -409,15 +409,6 @@ create_socket_fd(net_socket* socket, int flags, bool kernel)
 		SO_NONBLOCK, &nonBlock, &nonBlockLen);
 	if (error != B_OK)
 		return error;
-	if ((flags & SOCK_NONBLOCK) != 0 && !nonBlock) {
-		// connect(), send(), recv() etc. go by the socket's own non-blocking
-		// state, so the open mode flag alone is not enough; set both, as
-		// fcntl(F_SETFL, O_NONBLOCK) does.
-		error = sStackInterface->ioctl(socket, B_SET_NONBLOCKING_IO, NULL, 0);
-		if (error != B_OK)
-			return error;
-	}
-
 	int oflags = 0;
 	if ((flags & SOCK_CLOEXEC) != 0)
 		oflags |= O_CLOEXEC;
