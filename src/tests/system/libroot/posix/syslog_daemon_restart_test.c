@@ -80,6 +80,10 @@ main()
 	team_id restarted = -1;
 	pid_t child;
 	int i;
+	port_id ports[16];
+	port_info portInfo;
+	int32 portCookie = 0;
+	int portCount = 0;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	snprintf(marker, sizeof(marker), "syslog-restart-test-%d", (int)getpid());
@@ -90,6 +94,10 @@ main()
 	if (daemon < 0) {
 		printf("FAIL: no syslog_daemon\n");
 		return 1;
+	}
+	while (portCount < 16
+		&& get_next_port_info(daemon, &portCookie, &portInfo) == B_OK) {
+		ports[portCount++] = portInfo.port;
 	}
 
 	if (pipe(toChild) != 0)
@@ -121,6 +129,12 @@ main()
 	kill(daemon, SIGKILL);
 	while (find_team("servers/syslog_daemon") == daemon)
 		snooze(1000);
+	// (its ports go a moment after the team is no longer listed: a
+	// message written to one of them until then is accepted, and lost)
+	for (i = 0; i < portCount; i++) {
+		while (get_port_info(ports[i], &portInfo) == B_OK)
+			snooze(1000);
+	}
 	write(toChild[1], "1", 1);
 
 	for (i = 0; i < 600 && restarted < 0; i++) {
