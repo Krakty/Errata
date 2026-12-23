@@ -9,7 +9,14 @@
  * thread's lock_memory_etc() is still using panics in
  * vm_area_get_locked_cache() (stress-ng --madvise does the same thing).
  *
- * usage: mlock_race_test [seconds] [threads] [pages]
+ * Every madvise(MADV_FREE) waits until the range is not wired, and is woken
+ * up by the munlock() that removes the wired range. With several threads
+ * doing that there are several waiters per wired range. A kernel whose
+ * waiter owns the condition variable it is woken up through, on its stack,
+ * panics in ConditionVariable::_NotifyLocked() called by VMArea::Unwire(),
+ * or corrupts the stack of the woken thread.
+ *
+ * usage: mlock_race_test [seconds] [threads] [pages] [free threads]
  */
 
 #include <OS.h>
@@ -72,11 +79,14 @@ main(int argc, char** argv)
 	int seconds = argc > 1 ? atoi(argv[1]) : 30;
 	int threads = argc > 2 ? atoi(argv[2]) : 4;
 	int pages = argc > 3 ? atoi(argv[3]) : 16;
-	pthread_t thread[65];
+	int freeThreads = argc > 4 ? atoi(argv[4]) : 4;
+	pthread_t thread[128];
 	int i;
 
-	if (threads < 1 || threads > 64 || pages < 1)
+	if (threads < 1 || threads > 64 || pages < 1 || freeThreads < 1
+		|| freeThreads > 64) {
 		return 2;
+	}
 	sSize = (size_t)pages * 4096;
 	sRegion = mmap(NULL, sSize, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -87,14 +97,16 @@ main(int argc, char** argv)
 
 	for (i = 0; i < threads; i++)
 		pthread_create(&thread[i], NULL, locker_thread, NULL);
-	pthread_create(&thread[threads], NULL, free_thread, NULL);
+	for (i = 0; i < freeThreads; i++)
+		pthread_create(&thread[threads + i], NULL, free_thread, NULL);
 	sleep(seconds);
 	sStop = 1;
-	for (i = 0; i <= threads; i++)
+	for (i = 0; i < threads + freeThreads; i++)
 		pthread_join(thread[i], NULL);
 
-	printf("mlock_race_test: %d s, %d threads, %d pages: %ld mlock/munlock "
-		"pairs, %ld MADV_FREE, %ld errors\n", seconds, threads, pages,
-		(long)sLocks, (long)sFrees, (long)sErrors);
+	printf("mlock_race_test: %d s, %d threads, %d pages, %d free threads: "
+		"%ld mlock/munlock pairs, %ld MADV_FREE, %ld errors\n", seconds,
+		threads, pages, freeThreads, (long)sLocks, (long)sFrees,
+		(long)sErrors);
 	return sErrors != 0;
 }

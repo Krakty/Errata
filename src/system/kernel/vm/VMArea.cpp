@@ -129,13 +129,9 @@ VMArea::Unwire(VMAreaWiredRange* range)
 	range->area = NULL;
 	fWiredRanges.Remove(range);
 
-	// wake up waiters
-	for (VMAreaUnwiredWaiterList::Iterator it = range->waiters.GetIterator();
-			VMAreaUnwiredWaiter* waiter = it.Next();) {
-		waiter->condition.NotifyAll();
-	}
-
-	range->waiters.MakeEmpty();
+	// Wake up the waiters. They are gone from the condition variable when
+	// this returns, so the caller may delete the range.
+	range->unwiredCondition.NotifyAll();
 }
 
 
@@ -178,13 +174,7 @@ VMArea::AddWaiterIfWired(VMAreaUnwiredWaiter* waiter)
 	if (range == NULL)
 		return false;
 
-	waiter->area = this;
-	waiter->base = fBase;
-	waiter->size = fSize;
-	waiter->condition.Init(this, "area unwired");
-	waiter->condition.Add(&waiter->waitEntry);
-
-	range->waiters.Add(waiter);
+	range->unwiredCondition.Add(&waiter->waitEntry);
 
 	return true;
 }
@@ -211,13 +201,7 @@ VMArea::AddWaiterIfWired(VMAreaUnwiredWaiter* waiter, addr_t base, size_t size,
 			continue;
 
 		if (range->IntersectsWith(base, size)) {
-			waiter->area = this;
-			waiter->base = base;
-			waiter->size = size;
-			waiter->condition.Init(this, "area unwired");
-			waiter->condition.Add(&waiter->waitEntry);
-
-			range->waiters.Add(waiter);
+			range->unwiredCondition.Add(&waiter->waitEntry);
 
 			return true;
 		}

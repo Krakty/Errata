@@ -25,16 +25,14 @@ struct VMKernelAddressSpace;
 struct VMUserAddressSpace;
 
 
-struct VMAreaUnwiredWaiter
-	: public DoublyLinkedListLinkImpl<VMAreaUnwiredWaiter> {
-	VMArea*					area;
-	addr_t					base;
-	size_t					size;
-	ConditionVariable		condition;
+/*!	A thread waiting for a wired range to be unwired. It lives on the
+	waiting thread's stack and is gone as soon as the thread has been woken
+	up, so it holds nothing that the thread unwiring the range uses: the
+	condition variable belongs to the range.
+*/
+struct VMAreaUnwiredWaiter {
 	ConditionVariableEntry	waitEntry;
 };
-
-typedef DoublyLinkedList<VMAreaUnwiredWaiter> VMAreaUnwiredWaiterList;
 
 
 struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
@@ -45,10 +43,12 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 	bool					implicit;	// range created automatically
 	bool					wiringInProgress;
 		// lock_memory_etc() is still wiring the range's pages
-	VMAreaUnwiredWaiterList	waiters;
+	ConditionVariable		unwiredCondition;
+		// notified by VMArea::Unwire()
 
 	VMAreaWiredRange()
 	{
+		unwiredCondition.Init(this, "area unwired");
 	}
 
 	VMAreaWiredRange(addr_t base, size_t size, bool writable, bool implicit)
@@ -60,6 +60,7 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		implicit(implicit),
 		wiringInProgress(false)
 	{
+		unwiredCondition.Init(this, "area unwired");
 	}
 
 	void SetTo(addr_t base, size_t size, bool writable, bool implicit)
