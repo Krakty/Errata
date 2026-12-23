@@ -50,6 +50,8 @@ public:
 
 	virtual void TempoChange(int32 beatsPerMinute, uint32 time = B_NOW);
 
+	virtual void Stop();
+
 	status_t Import(const entry_ref* ref);
 	status_t Export(const entry_ref* ref, int32 format);
 
@@ -76,6 +78,8 @@ private:
 	virtual void _ReservedMidiStore3();
 
 	virtual void Run();
+
+	bool _WaitForRunThread(bigtime_t timeout);
 
 	void AddEvent(BMidiEvent* event);
 	void SprayEvent(const BMidiEvent* event, uint32 time);

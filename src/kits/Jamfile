@@ -83,6 +83,7 @@ SharedLibrary libbe_test.so :
 SEARCH_SOURCE += [ FDirName $(SUBDIR) interface ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) interface textview_support ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) shared ] ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) support ] ;
 
 DoCatalogs libbe.so
 	: x-vnd.Haiku-libbe
@@ -98,6 +99,7 @@ DoCatalogs libbe.so
 	StringForRate.cpp
 	StringForSize.cpp
 	TextView.cpp
+	Url.cpp
 	ZombieReplicantView.cpp
 	;
 

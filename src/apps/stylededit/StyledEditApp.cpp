@@ -367,6 +367,45 @@ StyledEditApp::ReadyToRun()
 }
 
 
+bool
+StyledEditApp::QuitRequested()
+{
+	// The shutdown process, and anybody else who waits for the reply, needs
+	// the answer now: a "false" cancels the shutdown. Ask the windows one
+	// after the other from here, as BApplication does.
+	BMessage* message = CurrentMessage();
+	if (message == NULL || message->IsSourceWaiting()
+		|| message->GetBool("_shutdown_", false)) {
+		return BApplication::QuitRequested();
+	}
+
+	// Otherwise let each document window ask in its own thread, so that it
+	// keeps drawing while its alert is open. BApplication would call the
+	// window's QuitRequested() from this thread with the window locked,
+	// and the window could not handle updates until the alert is answered.
+	// The application quits when the last document has closed.
+	bool posted = false;
+	for (int32 i = 0; BWindow* window = WindowAt(i); i++) {
+		// The window may have quit since WindowAt() looked it up; trying
+		// to lock it tells (a window that is merely busy, for example
+		// with an alert of its own, times out instead).
+		status_t status = window->LockWithTimeout(0);
+		if (status != B_OK && status != B_TIMED_OUT)
+			continue;
+
+		if (dynamic_cast<StyledEditWindow*>(window) != NULL
+			&& window->PostMessage(B_QUIT_REQUESTED) == B_OK) {
+			posted = true;
+		}
+
+		if (status == B_OK)
+			window->Unlock();
+	}
+
+	return !posted;
+}
+
+
 int32
 StyledEditApp::NumberOfWindows()
 {
