@@ -1,0 +1,3 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers virtio_block ;
+
+SimpleTest virtio_block_error_test : virtio_block_error_test.cpp ;

@@ -658,12 +658,18 @@ do_bounced_io(virtio_block_driver_info* info, io_request* request)
 
 		if (status != B_OK)
 			break;
+
+		// OperationFinished() has set the status: reset it, or a failure of
+		// the next operation would not be reported, and the request never
+		// be notified.
+		if (request->RemainingBytes() > 0)
+			request->SetUnfinished();
 	}
 
 	release_sem(info->dma_buffers_sem);
 
 	// Notify() also takes care of UnlockMemory().
-	if (status != B_OK && request->Status() == B_OK)
+	if (!request->IsFinished())
 		request->SetStatusAndNotify(status);
 	else
 		request->NotifyFinished();
@@ -720,6 +726,10 @@ do_small_io(virtio_block_driver_info* info, io_request* request)
 }
 
 
+/*!	Carries out \a request and notifies it, whatever the outcome: as its
+	owner may delete it as soon as it is notified, neither this function nor
+	its caller may touch the request afterwards.
+*/
 static status_t
 do_io(virtio_block_driver_info* info, io_request* request)
 {
@@ -727,10 +737,14 @@ do_io(virtio_block_driver_info* info, io_request* request)
 
 	const off_t deviceSize = info->capacity * info->block_size;
 	if (request->Offset() < 0
-		|| request->Offset() + (off_t)request->Length() > deviceSize)
+		|| request->Offset() + (off_t)request->Length() > deviceSize) {
+		request->SetStatusAndNotify(ERANGE);
 		return ERANGE;
-	if (request->IsWrite() && (info->features & VIRTIO_BLK_F_RO) != 0)
+	}
+	if (request->IsWrite() && (info->features & VIRTIO_BLK_F_RO) != 0) {
+		request->SetStatusAndNotify(B_READ_ONLY_DEVICE);
 		return B_READ_ONLY_DEVICE;
+	}
 
 	IOBuffer* buffer = request->Buffer();
 	const uint32 blockSize = info->block_size;
@@ -758,6 +772,7 @@ do_io(virtio_block_driver_info* info, io_request* request)
 			request->IsWrite());
 		if (status != B_OK) {
 			ERROR("failed to lock memory: %s\n", strerror(status));
+			request->SetStatusAndNotify(status);
 			return status;
 		}
 		// SetStatusAndNotify() takes care of unlocking memory.
@@ -1258,10 +1273,12 @@ virtio_block_io(void *cookie, io_request *request)
 		request = owner.requests_queue.RemoveHead();
 		// Requests already submitted still complete: the device stays in
 		// its slot until the driver is uninitialized.
-		status_t status = atomic_get(&info->removed) != 0
-			? ENODEV : do_io(info, request);
-		if (status != B_OK && !request->IsFinished())
-			request->SetStatusAndNotify(status);
+		if (atomic_get(&info->removed) != 0)
+			request->SetStatusAndNotify(ENODEV);
+		else
+			do_io(info, request);
+		// The request must not be touched anymore: being notified, it may
+		// have been deleted already.
 	}
 
 	ownersLocker.Lock();
