@@ -574,7 +574,9 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 		return status;
 	PRINT_BYTES(fatLabel, 11);
 
-	// update the BPB, unless the volume is too old to have a label field in the BPB
+	// The label is kept in the BPB, unless the volume is too old to have a label field there,
+	// and in the label file of the root directory, if there is one. Get both blocks before
+	// changing either, so that a failure does not leave the volume with two different labels.
 	void* blockCache = bsdVolume->mnt_cache;
 	u_char* buffer;
 	status
@@ -585,25 +587,12 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	uint32 ebsOffset = FAT32(fatVolume) != 0 ? 0x42 : 0x26;
 	uint32 labelOffset = ebsOffset + 5;
 	char* memoryLabel = fatVolume->pm_dev->si_name;
-	if (buffer[ebsOffset] == EXBOOTSIG) {
-		// double check the position by verifying the name presently stored there
-		char bpbLabel[SHORT_TO_UTF8_SIZE];
-		int length
-			= label_from_fat(buffer + labelOffset, reinterpret_cast<uchar*>(bpbLabel), fatVolume);
-		if (length >= 0 && strcmp(bpbLabel, memoryLabel) == 0) {
-			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
-		} else {
-			INFORM("wfsstat: BPB position check failed\n");
-			block_cache_set_dirty(blockCache, 0, false, -1);
-			status = B_ERROR;
-		}
-	}
-	block_cache_put(blockCache, 0);
 
-	// update the label file if there is one
+	direntry* label_direntry = NULL;
+	daddr_t rootDirSector = 0;
 	if (bsdVolume->mnt_volentry >= 0) {
 		uint8* rootDirBuffer;
-		daddr_t rootDirSector = fatVolume->pm_rootdirblk;
+		rootDirSector = fatVolume->pm_rootdirblk;
 		if (FAT32(fatVolume) == true)
 			rootDirSector = cntobn(fatVolume, fatVolume->pm_rootdirblk);
 		rootDirSector = BLOCK_TO_SECTOR(fatVolume, rootDirSector);
@@ -614,23 +603,36 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 		status = block_cache_get_writable_etc(blockCache, rootDirSector, -1,
 			reinterpret_cast<void**>(&rootDirBuffer));
 		if (status == B_OK) {
-			direntry* label_direntry
-				= reinterpret_cast<direntry*>(rootDirBuffer + offsetInSector);
+			// double check the position by verifying the name presently stored there
+			label_direntry = reinterpret_cast<direntry*>(rootDirBuffer + offsetInSector);
 			char rootLabel[SHORT_TO_UTF8_SIZE];
 			int length = label_from_fat(label_direntry->deName, reinterpret_cast<uchar*>(rootLabel),
 				fatVolume);
-			if (length >= 0 && strcmp(rootLabel, memoryLabel) == 0) {
-				memcpy(label_direntry->deName, fatLabel, LABEL_LENGTH);
-			} else {
+			if (length < 0 || strcmp(rootLabel, memoryLabel) != 0) {
 				INFORM("wfsstat: root directory position check failed\n");
 				block_cache_set_dirty(blockCache, rootDirSector, false, -1);
+				block_cache_put(blockCache, rootDirSector);
 				status = B_ERROR;
 			}
-			block_cache_put(blockCache, rootDirSector);
 		}
 	} else {
 		// A future enhancement could be to create a label direntry if none exists already.
 	}
+
+	if (status == B_OK) {
+		// The BPB label is at a fixed offset. It is written whatever it is now: on a volume
+		// that another system or an interrupted rename left with a BPB label other than the
+		// mounted name, which is the root directory's, this makes the two agree again.
+		if (buffer[ebsOffset] == EXBOOTSIG)
+			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
+		if (label_direntry != NULL) {
+			memcpy(label_direntry->deName, fatLabel, LABEL_LENGTH);
+			block_cache_put(blockCache, rootDirSector);
+		}
+	} else {
+		block_cache_set_dirty(blockCache, 0, false, -1);
+	}
+	block_cache_put(blockCache, 0);
 
 	if (status == B_OK) {
 		label_from_fat(fatLabel, reinterpret_cast<uchar*>(memoryLabel), fatVolume);
