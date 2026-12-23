@@ -46,6 +46,10 @@ extern "C" {
 #endif
 
 
+class VulkanReadback;
+struct VulkanReadbackBuffers;
+
+
 class AVCodecDecoder : public Decoder {
 public:
 						AVCodecDecoder();
@@ -80,6 +84,10 @@ private:
 			const AVCodec* _VulkanVideoCodec();
 			void		_SetUpVulkanVideoContext();
 			status_t	_DownloadVulkanFrame();
+			status_t	_DecodeNextVulkanVideoFrame();
+			bool		_UseVulkanReadback();
+			void		_ClearVulkanReadback();
+			void		_FreeVulkanReadback();
 			status_t	_FallBackToSoftwareDecoding(const char* reason);
 			void		_CountVulkanDecodeResult(bool ok);
 	static	enum AVPixelFormat _GetVulkanFormat(AVCodecContext* context,
@@ -106,12 +114,12 @@ private:
 			void		_SetExtraData(const void* data, size_t size);
 
 			status_t	_DecodeNextVideoFrame();
+			status_t	_ReceiveVideoFrame();
 			void		_ApplyEssentialVideoContainerPropertiesToContext();
 			status_t	_LoadNextChunkIfNeededAndAssignStartTime();
 			status_t	_CopyChunkToChunkBufferAndAddPadding(const void* chunk,
 							size_t chunkSize);
 			status_t	_HandleNewVideoFrameAndUpdateSystemState();
-			status_t	_FlushOneVideoFrameFromDecoderBuffer();
 			void		_UpdateMediaHeaderForVideoFrame();
 			status_t	_DeinterlaceAndColorConvertVideoFrame();
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
@@ -219,8 +227,9 @@ private:
 			int32				fVulkanErrors;
 									// consecutive hardware decode errors
 			AVFrame*			fDownloadedFrame;
-			AVBufferPool*		fVulkanFramePools[2];
-			int					fVulkanFramePoolSizes[2];
+			VulkanReadbackBuffers* fReadbackBuffers;
+			VulkanReadback*		fVulkanReadback;
+			bool				fVulkanEndOfStream;
 };
 
 #endif // AVCODEC_DECODER_H
