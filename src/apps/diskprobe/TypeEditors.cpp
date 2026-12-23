@@ -201,6 +201,9 @@ StringEditor::StringEditor(DataEditor& editor)
 
 	BStringView *stringView = new BStringView(B_EMPTY_STRING,
 		B_TRANSLATE("Contents:"));
+	// A string view does not want to be wider than its text, and the
+	// narrowest view of the group limits the width of the whole window.
+	stringView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
 
 	fTextView = new BTextView(B_EMPTY_STRING, B_WILL_DRAW);
 	BScrollView* scrollView = new BScrollView("scroller", fTextView, 0, true, true);
