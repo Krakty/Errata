@@ -548,7 +548,8 @@ ndp_remove_local_entry(ipv6_datalink_protocol* protocol, const sockaddr* local,
 		net_interface_address* address = NULL;
 		while (sDatalinkModule->get_next_interface_address(protocol->interface,
 				&address)) {
-			if (address->local == NULL || address->local->sa_family != AF_INET6)
+			if (address->local == NULL || address->local->sa_family != AF_INET6
+				|| ((sockaddr_in6*)address->local)->sin6_addr == inetAddress)
 				continue;
 
 			memcpy(&protocol->local_address,
@@ -838,40 +839,26 @@ ndp_receive_data(net_buffer* buffer)
 }
 
 
-/*!	Sends a neighbor solicitation out on the interface of \a protocol.
-	It goes to a solicited-node multicast address, which must not need a
-	route: there is none for multicast unless one was added by hand (and
-	which interface it would choose is arbitrary). Without that the
-	solicitation failed with ENETUNREACH, and no neighbor could be resolved,
-	no link-local address ever reached.
+/*!	Sends the neighbor solicitation in \a buffer out of the interface of
+	\a protocol. Its destination, a solicited-node multicast address, is on
+	the link of that interface, whatever the routing table says about it.
 */
 static status_t
-ndp_send_solicitation(ipv6_datalink_protocol* protocol, net_buffer* buffer)
+ndp_send_request(ipv6_datalink_protocol* protocol, net_buffer* buffer)
 {
 	if (sIPv6Protocol == NULL)
-		return B_NO_MEMORY;
+		return B_ERROR;
 
-	sockaddr_in6 local;
-	ipv6_to_sockaddr(&local, protocol->local_address);
-	net_interface_address* address
-		= sDatalinkModule->get_interface_address((sockaddr*)&local);
-	if (address == NULL)
-		return ENETUNREACH;
-	if (address->interface != protocol->interface) {
-		sDatalinkModule->put_interface_address(address);
-		return ENETUNREACH;
-	}
+	net_interface_address address;
+	memset(&address, 0, sizeof(address));
+	address.domain = protocol->domain;
+	address.interface = protocol->interface;
 
-	// A route to the link: not a host route to our own address, that one
-	// is local and would loop the packet back.
 	net_route route;
 	memset(&route, 0, sizeof(route));
-	route.interface_address = address;
+	route.interface_address = &address;
 
-	status_t status = sIPv6Module->send_routed_data(sIPv6Protocol, &route,
-		buffer);
-	sDatalinkModule->put_interface_address(address);
-	return status;
+	return sIPv6Module->send_routed_data(sIPv6Protocol, &route, buffer);
 }
 
 
@@ -916,7 +903,13 @@ ndp_timer(struct net_timer* timer, void* data)
 
 		default:
 		{
-			if (entry->timer_state > NDP_STATE_LAST_REQUEST)
+			// ndp_remove_protocol_entries() can clear entry->protocol while
+			// this runs without sCacheLock, so read it only once. ~ndp_entry()
+			// waits for this timer before the protocol is deleted, which keeps
+			// the local valid.
+			net_datalink_protocol* protocol
+				= atomic_pointer_get(&entry->protocol);
+			if (entry->timer_state > NDP_STATE_LAST_REQUEST || protocol == NULL)
 				break;
 
 			TRACE(("  send request for NDP entry %p!\n", entry));
@@ -939,12 +932,9 @@ ndp_timer(struct net_timer* timer, void* data)
 				}
 			}
 
-			if (sIPv6Protocol == NULL)
-				break;
-
 			// we're trying to resolve the address, so keep sending requests
-			status_t status = ndp_send_solicitation(
-				(ipv6_datalink_protocol*)entry->protocol, request);
+			status_t status = ndp_send_request(
+				(ipv6_datalink_protocol*)protocol, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
 
@@ -1021,7 +1011,7 @@ ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
 
 	// send the ICMPv6 packet out
 	TRACE(("Sending Neighbor Solicitation\n"));
-	status = ndp_send_solicitation(protocol, clone);
+	status = ndp_send_request(protocol, clone);
 	if (status < B_OK) {
 		gBufferModule->free(clone);
 		entry->ScheduleRemoval();
@@ -1068,9 +1058,35 @@ ipv6_datalink_init(net_interface* interface, net_domain* domain,
 }
 
 
+static void
+ndp_remove_protocol_entries(net_datalink_protocol* protocol)
+{
+	MutexLocker locker(sCacheLock);
+
+	AddressCache::Iterator iterator(sCache);
+	while (iterator.HasNext()) {
+		ndp_entry* entry = iterator.Next();
+		if (entry->protocol != protocol)
+			continue;
+
+		sCache->Remove(entry);
+		entry->flags |= NDP_FLAG_REMOVED;
+		entry->protocol = NULL;
+
+		locker.Unlock();
+		delete entry;
+		locker.Lock();
+
+		iterator.Rewind();
+	}
+}
+
+
 static status_t
 ipv6_datalink_uninit(net_datalink_protocol* protocol)
 {
+	ndp_remove_protocol_entries(protocol);
+
 	sStackModule->unregister_device_handler(protocol->interface->device,
 		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IPV6));
 
@@ -1271,13 +1287,8 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 			if ((protocol->interface->flags & IFF_UP) != 0) {
 				// Update NDP entry for the local address
 
-				if (newAddress != NULL && newAddress->sa_family == AF_INET6) {
-					status_t status = ndp_set_local_entry(protocol, newAddress);
-					if (status != B_OK)
-						return status;
-
-					multicast_route_add(protocol, NULL, address);
-				}
+				// Forget the old address first, so that the new one can take
+				// its place as the sender of neighbor solicitations
 
 				if (oldAddress != NULL && oldAddress->sa_family == AF_INET6) {
 					ndp_remove_local_entry(protocol, oldAddress, true);
@@ -1288,6 +1299,14 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 						multicast_route_remove(protocol, address);
 						multicast_route_add(protocol, address);
 					}
+				}
+
+				if (newAddress != NULL && newAddress->sa_family == AF_INET6) {
+					status_t status = ndp_set_local_entry(protocol, newAddress);
+					if (status != B_OK)
+						return status;
+
+					multicast_route_add(protocol, NULL, address);
 				}
 			}
 			break;

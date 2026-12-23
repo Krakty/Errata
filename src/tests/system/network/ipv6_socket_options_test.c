@@ -79,8 +79,9 @@ main()
 	check(get_int(fd, IPV6_MULTICAST_IF) == (int)loopIndex,
 		"IPV6_MULTICAST_IF reads back the loop interface's index");
 	errno = 0;
-	check(set_int(fd, IPV6_MULTICAST_IF, 100000) != 0 && errno == ENXIO,
-		"IPV6_MULTICAST_IF rejects an unknown index with ENXIO");
+	check(set_int(fd, IPV6_MULTICAST_IF, 100000) != 0
+			&& errno == EADDRNOTAVAIL,
+		"IPV6_MULTICAST_IF rejects an unknown index with EADDRNOTAVAIL");
 
 	// Unicast sending is not affected by IPV6_MULTICAST_IF.
 	int receiver = socket(AF_INET6, SOCK_DGRAM, 0);

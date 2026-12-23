@@ -13,6 +13,7 @@ RemotePackageRepository RenkuPorts
 	glu_devel-9.0.0-8
 	haikuwebkit-1.10.0-6
 	haikuwebkit_devel-1.10.0-6
+	lcms-2.20-1
 	libexecinfo-1.1-6
 	libgpg_error-1.61-2
 	llvm12_libs-12.0.1-8

@@ -69,6 +69,9 @@ struct virtio_gpu_shared_info {
 	int32			damage_idle;		// the driver waits for an update
 	int32			damage_head;		// the next position to take
 	virtio_gpu_damage_slot	damage[VIRTIO_GPU_DAMAGE_SLOTS];
+
+	int32			damage_reporting;	// set by the accelerant, see
+	int32			damage_sequence;	// accelerant_set_damage_reporting
 };
 
 //----------------- ioctl() interface ----------------

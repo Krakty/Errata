@@ -17,6 +17,7 @@
 #include <util/AutoLock.h>
 
 #include "virtio_gpu.h"
+#include "virtio_gpu_damage.h"
 
 
 #define VIRTIO_GPU_DRIVER_MODULE_NAME "drivers/graphics/virtio_gpu/driver_v1"
@@ -1470,6 +1471,10 @@ virtio_update_thread(void *arg)
 		sizeof(virtio_gpu_pending_update) * VIRTIO_GPU_MAX_PENDING_UPDATES);
 	if (updates == NULL)
 		return B_NO_MEMORY;
+	// automatic copies are left out while app_server reports all it draws
+	// and reported nothing
+	virtio_gpu_damage_state damage
+		= { atomic_get(&info->sharedInfo->damage_sequence), false };
 
 	bigtime_t lastUpdate = 0;
 	bigtime_t lastFlip = 0;
@@ -1488,7 +1493,12 @@ virtio_update_thread(void *arg)
 			locker.Unlock();
 
 			bigtime_t start = system_time();
-			virtio_gpu_show_updates(info, &update, 1, false);
+			virtio_gpu_shared_info* shared = info->sharedInfo;
+			if (virtio_gpu_should_refresh(
+					atomic_get(&shared->damage_reporting) != 0,
+					atomic_get(&shared->damage_sequence), &damage)) {
+				virtio_gpu_show_updates(info, &update, 1, false);
+			}
 			virtio_gpu_release_retrace(info);
 			bigtime_t delay = system_time() - start;
 			if (delay < 20000)

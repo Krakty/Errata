@@ -196,7 +196,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fDirectlyAccessesScreen(false),
 	fDirectPresented(false),
 	fDirectFramesComplete(false),
-	fDirectSampleAfter(0)
+	fDirectSampleAfter(0),
+	fWritesFrontBuffer(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -222,6 +223,9 @@ ServerWindow::~ServerWindow()
 	STRACE(("ServerWindow(%s@%p):~ServerWindow()\n", fTitle, this));
 
 	BPrivate::gDefaultTokens.RemoveToken(fServerToken);
+
+	_SetDirectlyAccessesScreen(false);
+	_SetDirectPresented(false);
 
 	// Init() may have failed before there was a Window, for example when
 	// the system ran out of ports.
@@ -249,8 +253,6 @@ ServerWindow::~ServerWindow()
 	delete_port(fMessagePort);
 
 	fDirectWindowInfo.Unset(); // TODO: is it really needed?
-	_SetDirectlyAccessesScreen(false);
-	_SetDirectPresented(false);
 	STRACE(("ServerWindow(%p) will exit NOW\n", this));
 
 	delete_sem(fDeathSemaphore);
@@ -4721,6 +4723,10 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 				fDirectRegion, drawing.Area());
 		}
 	} else {
+		// app_server can't report to the driver what the application draws:
+		// it says so before the application may start.
+		if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+			_SetWritesFrontBuffer(true);
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
 			screen->FrontBuffer(), fWindow->Frame(),
@@ -4835,6 +4841,9 @@ ServerWindow::_PresentDirectFrame(bool completed)
 void
 ServerWindow::_SetDirectlyAccessesScreen(bool accesses)
 {
+	// app_server can't report to the driver what the application draws;
+	// HandleDirectConnection() may have said so already
+	_SetWritesFrontBuffer(accesses);
 	if (accesses == fDirectlyAccessesScreen)
 		return;
 
@@ -4857,6 +4866,21 @@ ServerWindow::_SetDirectPresented(bool presented)
 		fDesktop->AddDirectPresentedWindow();
 	else
 		fDesktop->RemoveDirectPresentedWindow();
+}
+
+
+/*!	Counts this window among those that write the front buffer themselves,
+	while it does: the changes app_server reports to the driver are not all
+	there are then.
+*/
+void
+ServerWindow::_SetWritesFrontBuffer(bool writes)
+{
+	if (writes == fWritesFrontBuffer || fDesktop == NULL)
+		return;
+
+	fWritesFrontBuffer = writes;
+	fDesktop->FrontBufferWritersChanged(writes ? 1 : -1);
 }
 
 

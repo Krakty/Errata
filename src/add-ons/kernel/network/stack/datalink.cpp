@@ -497,7 +497,7 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 				multicastAddress->interface->device->index, &route);
 			if (status == B_OK) {
 				// the direct route has no address to send from
-				status = domain->address_module->update_to(buffer->source,
+				status = update_source_address(domain, buffer->source,
 					multicastAddress->local);
 				if (status != B_OK)
 					put_route(domain, route);

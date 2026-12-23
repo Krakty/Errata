@@ -148,6 +148,7 @@ private:
 			void				_DirectWindowSetFullScreen(bool set);
 
 			void				_SetCurrentView(View* view);
+			void				_SetWritesFrontBuffer(bool writes);
 			void				_UpdateDrawState(View* view);
 			void				_UpdateCurrentDrawingRegion();
 
@@ -193,6 +194,8 @@ private:
 			bigtime_t			fDirectSampleAfter;
 			BRegion				fDirectRegion;
 				// set with the windows write locked, read under the read lock
+			bool				fWritesFrontBuffer;
+				// draws to the front buffer itself
 };
 
 #endif	// SERVER_WINDOW_H

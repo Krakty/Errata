@@ -439,6 +439,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fScreenLock("screen lock"),
 	fDirectScreenLock("direct screen lock"),
 	fDirectScreenTeam(-1),
+	fFrontBufferWriters(0),
+	fDamageReportingLock("damage reporting"),
 	fCurrentWorkspace(0),
 	fPreviousWorkspace(0),
 	fAllWindows(kAllWindowList),
@@ -660,6 +662,8 @@ Desktop::Init()
 	}
 	debug_printf("app_server: desktop is %scomposited\n",
 		fCompositor.IsSet() ? "" : "not ");
+
+	_UpdateDamageReporting();
 
 	// Restore brightness
 	{
@@ -1242,6 +1246,7 @@ Desktop::LockDirectScreen(team_id team)
 	status_t status = fDirectScreenLock.LockWithTimeout(1000000L);
 	if (status == B_OK) {
 		fDirectScreenTeam = team;
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenTaken();
 		// The application draws to the frame buffer by itself.
@@ -1259,6 +1264,7 @@ Desktop::UnlockDirectScreen(team_id team)
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
 		HWInterface()->RemoveUnmanagedScreenWriter();
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenReleased();
 		return B_OK;
@@ -1292,6 +1298,28 @@ Desktop::HasDirectFrontBufferAccess()
 
 	UnlockSingleWindow();
 	return direct;
+}
+
+
+void
+Desktop::FrontBufferWritersChanged(int32 delta)
+{
+	atomic_add(&fFrontBufferWriters, delta);
+	_UpdateDamageReporting();
+}
+
+
+/*!	Tells the driver whether app_server reports every change to the front
+	buffer: it does unless an application draws to it itself. Serialized, so
+	that the last state set is the current one.
+*/
+void
+Desktop::_UpdateDamageReporting()
+{
+	BAutolock _(fDamageReportingLock);
+	bool complete = atomic_get(&fFrontBufferWriters) == 0
+		&& !IsDirectScreenLocked();
+	HWInterface()->SetDamageReporting(complete);
 }
 
 

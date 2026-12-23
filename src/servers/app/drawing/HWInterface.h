@@ -210,6 +210,9 @@ public:
 	// The frame isn't presented after all.
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
+	// Whether every change to the front buffer is reported through
+	// _FrontBufferChanged() and nothing else writes it. Thread safe.
+	virtual	void				SetDamageReporting(bool complete) {}
 
 	// Someone draws to the frame buffer directly, not through app_server:
 	// an application that has taken the screen, or a direct window without
@@ -288,6 +291,9 @@ protected:
 	// does the actual transfer and handles color space conversion
 			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
 									int32 y, int32 right, int32 bottom) const;
+	// the front buffer changed in the given rectangle (inclusive)
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const {}
 			void				_CopyToFrontRotated(const uint8* src,
 									uint32 srcBPR, int32 x, int32 y,
 									int32 right, int32 bottom) const;
