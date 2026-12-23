@@ -66,6 +66,8 @@ DefaultManager::DefaultManager()
 	fMsgListLock("default manager saved defaults"),
 	fRescanThread(-1),
 	fRescanRequested(0),
+	fRescanInProgress(false),
+	fForgetNodes(false),
 	fRescanLock("rescan default manager"),
 	fRoster(NULL)
 {
@@ -457,6 +459,7 @@ DefaultManager::_RescanThread()
 		memcpy(pending, fPendingPresence, sizeof(PendingPresence) * pendingCount);
 		fPendingPresenceCount = 0;
 
+		fRescanInProgress = true;
 		locker.Unlock();
 
 		for (int32 i = 0; i < pendingCount; i++)
@@ -541,6 +544,14 @@ DefaultManager::_RescanThread()
 		}
 
 		locker.Lock();
+		fRescanInProgress = false;
+
+		if (fForgetNodes) {
+			// The media_addon_server ended during this pass: whatever it
+			// found and set is of nodes that are gone.
+			fForgetNodes = false;
+			_ForgetNodes(false);
+		}
 	}
 
 	fRescanThread = -1;
@@ -1336,12 +1347,37 @@ DefaultManager::AddOnServerQuit()
 {
 	BAutolock locker(fRescanLock);
 
+	_ForgetNodes(true);
+
+	// A pass of _RescanThread() runs without the lock, and may go on
+	// setting default nodes after this, nodes of the media_addon_server
+	// that is gone, which would then be kept for good: have it forget
+	// what it set when it is done.
+	if (fRescanInProgress)
+		fForgetNodes = true;
+}
+
+
+/*!	Forgets the default nodes, and what is known about their devices.
+	With \a all being \c false it keeps what a rescan does not set, and a
+	new media_addon_server may have brought by the time a rescan is done:
+	the system time source, and the reports about devices that the rescan
+	has not handled yet.
+	The caller holds fRescanLock.
+*/
+void
+DefaultManager::_ForgetNodes(bool all)
+{
+	if (all) {
+		fSystemTimeSource = -1;
+		fPendingPresenceCount = 0;
+	}
+
 	fMixerConnected = false;
 	fPhysicalVideoOut = -1;
 	fPhysicalVideoIn = -1;
 	fPhysicalAudioOut = -1;
 	fPhysicalAudioIn = -1;
-	fSystemTimeSource = -1;
 	fTimeSource = -1;
 	fAudioMixer = -1;
 	fMixerToPhysicalAudioOut.node = media_node::null;
@@ -1350,7 +1386,6 @@ DefaultManager::AddOnServerQuit()
 	for (int32 i = 0; i < 4; i++)
 		fUsingFallback[i] = false;
 	fAbsentCount = 0;
-	fPendingPresenceCount = 0;
 	fAudioOutAwayFrom = -1;
 	fAudioOutAwayWasFallback = false;
 	fAudioInAwayFrom = -1;

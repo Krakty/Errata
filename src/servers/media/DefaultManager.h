@@ -68,6 +68,7 @@ private:
 			void				_FindAudioMixer();
 			void				_FindTimeSource();
 			void				_ForgetGoneNode(volatile media_node_id* id);
+			void				_ForgetNodes(bool all);
 
 			status_t			_ConnectMixerToOutput();
 
@@ -142,6 +143,9 @@ private:
 			uint32				fEndHeader[3];
 			thread_id			fRescanThread;
 			int32 				fRescanRequested;
+			bool				fRescanInProgress;
+			bool				fForgetNodes;
+				// both guarded by fRescanLock
 			BLocker				fRescanLock;
 			BMediaRoster*		fRoster;
 };
