@@ -1221,6 +1221,11 @@ LaunchDaemon::_MayControl(BMessage* message, uid_t owner)
 	The system launch_daemon has launched the registrar and knows its
 	team. A session's launch_daemon does not, and must not wait for an
 	answer to that question here: it takes the word of root.
+
+	This tells who reports, not whether the report is true. What the
+	registrar says about an application that was launched is what it was
+	told when that application was registered: it takes the team and the
+	port from the request, and does not compare them with the sender.
 */
 bool
 LaunchDaemon::_IsFromRegistrar(BMessage* message)
