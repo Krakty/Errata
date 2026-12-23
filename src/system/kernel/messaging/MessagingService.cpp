@@ -111,15 +111,17 @@ MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
 	fLockSem = lockSem;
 	fCounterSem = counterSem;
 
+	// The server can write to the area: every field is read once only, and
+	// checked before it is used.
 	int32 count = 0;
 	bool valid = true;
-	if (fHeader->command_count > 0) {
+	if (atomic_get(&fHeader->command_count) > 0) {
 		// The previous server takes a command off the list by decrementing
 		// the count first and setting first_command afterwards. Had it only
 		// got to the first step, the first command is delivered again: it
 		// had not been handled yet.
-		int32 offset = fHeader->first_command;
-		int32 lastOffset = fHeader->last_command;
+		int32 offset = atomic_get(&fHeader->first_command);
+		const int32 lastOffset = atomic_get(&fHeader->last_command);
 		const int32 maxCount = fSize / (int32)sizeof(messaging_command);
 		while (true) {
 			int32 size;
@@ -130,7 +132,7 @@ MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
 			}
 			if (offset == lastOffset)
 				break;
-			offset = command->next_command;
+			offset = atomic_get(&command->next_command);
 		}
 	}
 
@@ -154,10 +156,11 @@ MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
 bool
 MessagingArea::CheckCommandSize(int32 dataSize)
 {
-	int32 size = sizeof(messaging_command) + dataSize;
-
-	return (dataSize >= 0
-		&& size <= kMessagingAreaSize - (int32)sizeof(messaging_area_header));
+	// (compared without adding to dataSize, which may be anything)
+	return dataSize >= 0
+		&& dataSize <= kMessagingAreaSize
+			- (int32)sizeof(messaging_area_header)
+			- (int32)sizeof(messaging_command);
 }
 
 
@@ -197,7 +200,7 @@ MessagingArea::Size() const
 bool
 MessagingArea::IsEmpty() const
 {
-	return fHeader->command_count == 0;
+	return atomic_get(&fHeader->command_count) <= 0;
 }
 
 
@@ -205,26 +208,33 @@ void *
 MessagingArea::AllocateCommand(uint32 commandWhat, int32 dataSize,
 	bool &wasEmpty)
 {
-	int32 size = sizeof(messaging_command) + dataSize;
-
-	if (dataSize < 0 || size > fSize - (int32)sizeof(messaging_area_header))
+	// (checked before the size of the command is added: the sum must not
+	// wrap around)
+	if (dataSize < 0
+		|| dataSize > fSize - (int32)sizeof(messaging_area_header)
+			- (int32)sizeof(messaging_command)) {
 		return NULL;
+	}
+
+	int32 size = sizeof(messaging_command) + dataSize;
 
 	// the area is used as a ring buffer
 	int32 startOffset = sizeof(messaging_area_header);
 
 	// the simple case first: the area is empty
 	int32 commandOffset;
-	wasEmpty = (fHeader->command_count == 0);
+	// The server can write to the area: every field is read once only, and
+	// checked before it is used.
+	wasEmpty = (atomic_get(&fHeader->command_count) <= 0);
 	if (wasEmpty) {
 		commandOffset = startOffset;
 
 		// update the header
-		fHeader->command_count++;
+		atomic_set(&fHeader->command_count, 1);
 		fHeader->first_command = fHeader->last_command = commandOffset;
 	} else {
-		int32 firstCommandOffset = fHeader->first_command;
-		int32 lastCommandOffset = fHeader->last_command;
+		const int32 firstCommandOffset = atomic_get(&fHeader->first_command);
+		const int32 lastCommandOffset = atomic_get(&fHeader->last_command);
 		int32 firstCommandSize;
 		int32 lastCommandSize;
 		messaging_command *firstCommand = _CheckCommand(firstCommandOffset,
@@ -257,7 +267,7 @@ MessagingArea::AllocateCommand(uint32 commandWhat, int32 dataSize,
 		}
 
 		// update the header and the last command
-		fHeader->command_count++;
+		atomic_add(&fHeader->command_count, 1);
 		lastCommand->next_command = fHeader->last_command = commandOffset;
 	}
 
@@ -295,12 +305,19 @@ MessagingArea::NextArea() const
 }
 
 
+/*!	Returns the command at \a offset, if a command can be there, and its
+	(aligned) size in \a size. The offset and the size the command gives for
+	itself come from memory the server can write to: both are compared with
+	what is left of the area without adding to them, as a sum of two of
+	them can wrap around; and the size is read exactly once, so that it
+	can't change after it has been checked.
+*/
 messaging_command *
 MessagingArea::_CheckCommand(int32 offset, int32 &size)
 {
 	// check offset
 	if (offset < (int32)sizeof(messaging_area_header)
-		|| offset + (int32)sizeof(messaging_command) > fSize
+		|| offset > fSize - (int32)sizeof(messaging_command)
 		|| (offset & 0x3)) {
 		return NULL;
 	}
@@ -308,12 +325,15 @@ MessagingArea::_CheckCommand(int32 offset, int32 &size)
 	// get and check size
 	BytePointer<messaging_command> command(fHeader);
 	command += offset;
-	size = command->size;
-	if (size < (int32)sizeof(messaging_command))
+	const int32 commandSize = atomic_get(&command->size);
+	if (commandSize < (int32)sizeof(messaging_command)
+		|| commandSize > fSize - offset) {
 		return NULL;
-	size = (size + 3) & ~0x3;	// align
-	if (offset + size > fSize)
-		return NULL;
+	}
+
+	// align: the offset and the size of the area are aligned, so the
+	// aligned size still fits
+	size = (commandSize + 3) & ~0x3;
 
 	return &command;
 }
@@ -581,6 +601,13 @@ PRINT(("MessagingService::SendMessage(%p, %ld, %p, %ld)\n", message,
 messageSize, targets, targetCount));
 	if (!message || messageSize <= 0 || !targets || targetCount <= 0)
 		return B_BAD_VALUE;
+
+	// The size of the command is a sum of these: neither may be so large
+	// that it would wrap around. A command must fit into an area anyway.
+	if (messageSize > kMessagingAreaSize
+		|| targetCount > kMessagingAreaSize / (int32)sizeof(messaging_target)) {
+		return B_BAD_VALUE;
+	}
 
 	int32 dataSize = sizeof(messaging_command_send_message)
 		+ targetCount * sizeof(messaging_target) + messageSize;
