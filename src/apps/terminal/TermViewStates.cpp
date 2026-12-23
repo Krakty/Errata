@@ -412,6 +412,15 @@ TermView::DefaultState::KeyDown(const char* bytes, int32 numBytes)
 			break;
 
 		case B_FUNCTION_KEY:
+			// Print Screen, Scroll Lock and Pause come with this byte, too,
+			// and have nothing to send. Written as it is the byte would
+			// be Control-P to the program in the shell (which is what
+			// the P key sends with Control; that one goes through).
+			if (key == B_PRINT_KEY || key == B_SCROLL_KEY
+				|| key == B_PAUSE_KEY) {
+				return;
+			}
+
 			for (int32 i = 0; i < 12; i++) {
 				if (key == function_keycode_table[i]) {
 					toWrite = function_key_char_table[i];
