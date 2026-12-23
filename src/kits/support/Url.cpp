@@ -19,6 +19,18 @@
 #include <Roster.h>
 
 #if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
+#include <Alert.h>
+#include <Application.h>
+#include <Catalog.h>
+#include <SystemCatalog.h>
+
+using BPrivate::gSystemCatalog;
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "Url"
+#endif
+
+#if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
 	#include <ICUWrapper.h>
 #endif
 
@@ -661,6 +673,46 @@ BUrl::PreferredApplication() const
 
 
 #if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
+/*!	Tells the user that the application for this URL could not be started,
+	naming the application. Does not wait for the alert to be closed.
+*/
+static void
+show_launch_failed_alert(const BUrl& url, BString application,
+	status_t error)
+{
+	// the name of the preferred application, or failing that its signature
+	if (!application.IsEmpty()) {
+		char name[B_MIME_TYPE_LENGTH];
+		BMimeType appType(application.String());
+		if (appType.GetShortDescription(name) == B_OK && name[0] != '\0')
+			application = name;
+		else {
+			entry_ref ref;
+			if (appType.GetAppHint(&ref) == B_OK)
+				application = ref.name;
+		}
+	}
+
+	BString text = gSystemCatalog.GetString(B_TRANSLATE_MARK(
+		"Could not open \"%url%\" with application \"%application%\" "
+		"(%error%)."), "Url");
+	text.ReplaceFirst("%url%", url.UrlString());
+	text.ReplaceFirst("%application%", application);
+	text.ReplaceFirst("%error%", strerror(error));
+
+	BAlert* alert = new(std::nothrow) BAlert("URL launch failed",
+		text.String(), gSystemCatalog.GetString(B_TRANSLATE_MARK("OK"),
+			"Url"), NULL, NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+	if (alert == NULL)
+		return;
+
+	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+	alert->Go(NULL);
+}
+#endif
+
+
+#if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
 status_t
 BUrl::OpenWithPreferredApplication(bool onProblemAskUser) const
 {
@@ -692,10 +744,14 @@ BUrl::OpenWithPreferredApplication(bool onProblemAskUser) const
 #endif
 
 	status_t status = be_roster->Launch(_UrlMimeType().String(), 1, argv+1);
-	if (status != B_OK) {
+	if (status != B_OK && status != B_ALREADY_RUNNING) {
 #if DEBUG
 		fprintf(stderr, "Opening URL failed: %s\n", strerror(status));
 #endif
+		// Without an application object there is no connection to the
+		// app_server to show an alert with; the caller has the status.
+		if (onProblemAskUser && be_app != NULL)
+			show_launch_failed_alert(*this, PreferredApplication(), status);
 	}
 
 	return status;

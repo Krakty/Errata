@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <unistd.h>
 
+#include <Application.h>
 #include <Entry.h>
 #include <List.h>
 #include <Mime.h>
@@ -53,6 +55,24 @@ open_file(const char* openWith, BEntry& entry, int32 line = -1, int32 col = -1)
 
 	// tell the app to open the file
 	return target.SendMessage(&message);
+}
+
+
+/*!	Tries to open the URL once more as an application, so that BUrl can show
+	an alert if that fails again, and waits until the alert is closed.
+*/
+static status_t
+show_launch_failure(const BUrl& url)
+{
+	BApplication app("application/x-vnd.Haiku-open");
+	status_t result = url.OpenWithPreferredApplication();
+	if (result == B_ALREADY_RUNNING)
+		result = B_OK;
+
+	while (app.CountWindows() > 0)
+		snooze(100000);
+
+	return result;
 }
 
 
@@ -103,6 +123,14 @@ main(int argc, char** argv)
 			result = url.OpenWithPreferredApplication();
 			if (result == B_OK || result == B_ALREADY_RUNNING)
 				continue;
+
+			if (url.HasPreferredApplication() && !isatty(STDERR_FILENO)) {
+				// It is a URL, and its application did not start. Nobody
+				// reads our error output (a program runs us to open a
+				// link), so show the error on screen.
+				if (show_launch_failure(url) == B_OK)
+					continue;
+			}
 
 			// maybe it's "file:line" or "file:line:col"
 			int line = 0, col = 0, i;
