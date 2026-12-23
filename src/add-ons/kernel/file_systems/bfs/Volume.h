@@ -213,6 +213,11 @@ protected:
 			thread_id		fCheckingThread;
 			::CheckVisitor*	fCheckVisitor;
 
+			class GrowingState;
+			friend class GrowingState;
+			bool			fGrowing;
+				// set by Grow(), under fLock and fFreezeLock
+
 			InodeList		fRemovedInodes;
 
 #ifdef BFS_FREEZE_SUPPORT

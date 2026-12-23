@@ -140,7 +140,8 @@ Volume::Volume(fs_volume* volume)
 	fFlags(0),
 	fDebuggerOnCorruption(false),
 	fCheckingThread(-1),
-	fCheckVisitor(NULL)
+	fCheckVisitor(NULL),
+	fGrowing(false)
 {
 	mutex_init(&fLock, "bfs volume");
 	mutex_init(&fQueryLock, "bfs queries");
@@ -393,6 +394,13 @@ Volume::Freeze(bigtime_t timeout)
 
 	MutexLocker locker(fFreezeLock);
 	if (fFrozen)
+		return B_BUSY;
+
+	// A check holds the journal until it is done, which the freeze would
+	// have to wait for with writes already held back: a check that writes
+	// to this volume (its output, say) would then never end. And a volume
+	// that is being grown is busy as well.
+	if (fCheckVisitor != NULL || fGrowing)
 		return B_BUSY;
 
 	// a freezer that thawed by its timeout is still to be waited for
@@ -758,7 +766,17 @@ Volume::RemoveQuery(Query* query)
 status_t
 Volume::CreateCheckVisitor()
 {
-	if (fCheckVisitor != NULL)
+	// A check does not start while the volume is frozen, or about to be
+	// (see Freeze()), or while it is grown (see Grow()). Freeze() and Grow()
+	// look at fCheckVisitor with the lock they hold of these two.
+	MutexLocker locker(fLock);
+#ifdef BFS_FREEZE_SUPPORT
+	MutexLocker freezeLocker(fFreezeLock);
+	if (fFrozen)
+		return B_BUSY;
+#endif
+
+	if (fCheckVisitor != NULL || fGrowing)
 		return B_BUSY;
 
 	fCheckVisitor = new(std::nothrow) ::CheckVisitor(this);
@@ -1139,6 +1157,48 @@ Volume::GrowUnmounted(int fd, off_t size)
 }
 
 
+/*!	Sets and clears Volume::fGrowing for Volume::Grow(); it is not set if
+	the volume is frozen or checked.
+*/
+class Volume::GrowingState {
+public:
+	GrowingState(Volume* volume)
+		:
+		fVolume(volume),
+		fSet(false)
+	{
+		MutexLocker locker(fVolume->fLock);
+#ifdef BFS_FREEZE_SUPPORT
+		MutexLocker freezeLocker(fVolume->fFreezeLock);
+		if (fVolume->fFrozen)
+			return;
+#endif
+		if (fVolume->fCheckVisitor != NULL || fVolume->fGrowing)
+			return;
+
+		fVolume->fGrowing = fSet = true;
+	}
+
+	~GrowingState()
+	{
+		if (!fSet)
+			return;
+
+		MutexLocker locker(fVolume->fLock);
+#ifdef BFS_FREEZE_SUPPORT
+		MutexLocker freezeLocker(fVolume->fFreezeLock);
+#endif
+		fVolume->fGrowing = false;
+	}
+
+	bool IsSet() const { return fSet; }
+
+private:
+	Volume*	fVolume;
+	bool	fSet;
+};
+
+
 /*!	Grows the mounted volume to \a size bytes. The device must already be
 	that large.
 */
@@ -1155,6 +1215,14 @@ Volume::Grow(off_t size)
 	status_t status = check_device_size(fDevice, numBlocks << BlockShift());
 	if (status != B_OK)
 		return status;
+
+	// A frozen volume's journal stays locked until it thaws, and a check
+	// keeps it locked until it is done: don't wait for either, least of all
+	// with the volume lock held, which bfs_read_fs_stat() needs. fGrowing
+	// keeps both from starting until the allocator has the grown volume.
+	GrowingState growing(this);
+	if (!growing.IsSet())
+		return B_BUSY;
 
 	MutexLocker volumeLocker(Lock());
 
@@ -1207,11 +1275,13 @@ Volume::Grow(off_t size)
 	fLogEnd = fSuperBlock.LogEnd();
 	fJournal->LogResized();
 
-	fJournal->Unlock(NULL, true);
 	volumeLocker.Unlock();
 
-	// let the allocator see the new allocation groups and free blocks
+	// Let the allocator see the new allocation groups and free blocks. The
+	// journal stays locked until it does, so that no transaction meets the
+	// old groups in the grown volume.
 	status = fBlockAllocator.Reinitialize();
+	fJournal->Unlock(NULL, true);
 	if (status != B_OK) {
 		// the volume has grown, but the allocator can't be used anymore
 		char what[96];
