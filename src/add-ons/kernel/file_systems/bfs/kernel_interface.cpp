@@ -729,6 +729,27 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			volume->GetJournal(0)->FailNextTransaction();
 			return B_OK;
 
+		case BFS_IOCTL_FAIL_NEXT_LOG_WRITE:
+		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
+			uint32 how;
+			if (buffer == NULL
+				|| user_memcpy(&how, buffer, sizeof(how)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (how != BFS_FAIL_LOG_WRITE_TOO_LARGE
+				&& how != BFS_FAIL_LOG_WRITE_NO_MEMORY) {
+				return B_BAD_VALUE;
+			}
+
+			volume->GetJournal(0)->FailNextLogWrite(how);
+			return B_OK;
+		}
+
 		case BFS_IOCTL_VERSION:
 		{
 			uint32 version = 0x10000;

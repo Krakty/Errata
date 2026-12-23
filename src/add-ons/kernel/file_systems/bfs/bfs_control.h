@@ -43,6 +43,16 @@ struct bfs_freeze {
  */
 #define BFS_IOCTL_FAIL_NEXT_TRANSACTION	14220
 
+/* Makes the next transaction that is done fail while it is written to the
+ * log, whatever its size. Takes a uint32 that tells how: as a transaction
+ * that is too large for the log, which fails before anything is done, or
+ * as a lack of memory, which fails later. For tests, root only.
+ */
+#define BFS_IOCTL_FAIL_NEXT_LOG_WRITE	14221
+
+#define BFS_FAIL_LOG_WRITE_TOO_LARGE	1
+#define BFS_FAIL_LOG_WRITE_NO_MEMORY	2
+
 struct update_boot_block {
 	uint32			offset;
 	const uint8*	data;

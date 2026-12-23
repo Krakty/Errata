@@ -11,6 +11,8 @@
 
 #include "Journal.h"
 
+#include "bfs_control.h"
+
 #include "Debug.h"
 #include "Inode.h"
 
@@ -408,7 +410,8 @@ Journal::Journal(Volume* volume)
 	fUnwrittenTransactions(0),
 	fHasSubtransaction(false),
 	fSeparateSubTransactions(false),
-	fFailNextTransaction(0)
+	fFailNextTransaction(0),
+	fFailNextLogWrite(0)
 {
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
@@ -754,12 +757,15 @@ Journal::_LogFlusher(void* _journal)
 	try to detach an existing sub-transaction.
 */
 status_t
-Journal::_WriteTransactionToLog()
+Journal::_WriteTransactionToLog(int32 injectedFailure)
 {
 	// TODO: in case of a failure, we need a backup plan like writing all
 	//	changed blocks back to disk immediately (hello disk corruption!)
 
 	bool detached = false;
+
+	if (injectedFailure == BFS_FAIL_LOG_WRITE_TOO_LARGE)
+		return B_BUFFER_OVERFLOW;
 
 	if (_TransactionSize() >= fLogSize) {
 		// The current transaction won't fit into the log anymore (an entry
@@ -779,6 +785,9 @@ Journal::_WriteTransactionToLog()
 	}
 
 	fHasSubtransaction = false;
+
+	if (injectedFailure == BFS_FAIL_LOG_WRITE_NO_MEMORY)
+		return B_NO_MEMORY;
 
 	int32 blockShift = fVolume->BlockShift();
 	off_t logOffset = fVolume->ToBlock(fVolume->Log()) << blockShift;
@@ -1171,10 +1180,13 @@ Journal::_TransactionDone(bool success)
 
 	fVolume->Allocator().TransactionDone(true);
 
+	// a test may ask for the transaction to fail in the log write
+	int32 injectedFailure = atomic_get_and_set(&fFailNextLogWrite, 0);
+
 	// Up to a maximum size, we will just batch several
 	// transactions together to improve speed
 	uint32 size = _TransactionSize();
-	if (size < fMaxTransactionSize) {
+	if (size < fMaxTransactionSize && injectedFailure == 0) {
 		// Flush the log from time to time, so that we have enough space
 		// for this transaction
 		if (size >= FreeLogBlocks())
@@ -1184,7 +1196,7 @@ Journal::_TransactionDone(bool success)
 		return B_OK;
 	}
 
-	return _WriteTransactionToLog();
+	return _WriteTransactionToLog(injectedFailure);
 }
 
 

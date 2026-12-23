@@ -50,6 +50,8 @@ public:
 			// for tests: see BFS_IOCTL_FAIL_NEXT_TRANSACTION
 			void			FailNextTransaction()
 								{ atomic_set(&fFailNextTransaction, 1); }
+			void			FailNextLogWrite(int32 how)
+								{ atomic_set(&fFailNextLogWrite, how); }
 			bool			TakeInjectedFailure();
 
 #ifdef BFS_DEBUGGER_COMMANDS
@@ -63,7 +65,7 @@ private:
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
 								bool alreadyLocked = false);
 			uint32			_TransactionSize() const;
-			status_t		_WriteTransactionToLog();
+			status_t		_WriteTransactionToLog(int32 injectedFailure = 0);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -89,6 +91,7 @@ private:
 			bool			fHasSubtransaction;
 			bool			fSeparateSubTransactions;
 			int32			fFailNextTransaction;
+			int32			fFailNextLogWrite;
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;
