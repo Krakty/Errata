@@ -12,6 +12,44 @@
 #include <edid.h>
 
 
+// The longest edge of a display mode. Within it a mode fits when it has no
+// more pixels than a framebuffer page (max_width by max_height).
+#define VIRTIO_GPU_MAX_MODE_EDGE	8192
+
+// The pixels of a framebuffer page, which the driver gives in max_width and
+// max_height. A program without the shared info goes by these.
+#define VIRTIO_GPU_PAGE_WIDTH		3840
+#define VIRTIO_GPU_PAGE_HEIGHT		2160
+
+
+/*!	Whether a desktop of \a width by \a height fits a framebuffer page of
+	\a pageWidth by \a pageHeight: one of another shape with no more pixels
+	fits as well, three outputs side by side, or one that is very wide.
+*/
+static inline bool
+virtio_gpu_size_fits(uint32 width, uint32 height, uint32 pageWidth,
+	uint32 pageHeight)
+{
+	return width <= VIRTIO_GPU_MAX_MODE_EDGE
+		&& height <= VIRTIO_GPU_MAX_MODE_EDGE
+		&& (uint64)width * height <= (uint64)pageWidth * pageHeight;
+}
+
+
+/*!	Makes a size that does not fit smaller by an eighth at a time, which
+	about keeps its shape, until it fits. A size that fits is left alone.
+*/
+static inline void
+virtio_gpu_shrink_to_fit(uint32& width, uint32& height, uint32 pageWidth,
+	uint32 pageHeight)
+{
+	while (!virtio_gpu_size_fits(width, height, pageWidth, pageHeight)) {
+		width = (uint32)((uint64)width * 7 / 8) & ~7;
+		height = (uint32)((uint64)height * 7 / 8);
+	}
+}
+
+
 // What the client with explicit updates has drawn, in a ring it shares with
 // the driver: see virtio_gpu_shared_info::damage.
 #define VIRTIO_GPU_DAMAGE_SLOTS		128		// a power of two
@@ -42,8 +80,8 @@ struct virtio_gpu_shared_info {
 	char			name[32];
 	uint32			vram_size;
 
-	uint32			max_width;			// the framebuffer's size, which
-	uint32			max_height;			// limits the display modes
+	uint32			max_width;			// the size of a framebuffer page: a
+	uint32			max_height;			// mode has at most as many pixels
 	size_t			frame_buffer_size;	// in bytes: room for the pages
 
 	sem_id			retrace_sem;		// released when an update is shown

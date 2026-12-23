@@ -215,6 +215,22 @@ vdagent_fill_display_mode(display_mode& mode, uint32 width, uint32 height)
 }
 
 
+/*!	Brings a size a client or the host asks for to one the screen can
+	take: at least what app_server takes, and at most what the virtio_gpu
+	framebuffer holds, by the driver's own rule. A wide window fits by its
+	pixels (5120 x 1440); one with too many is made smaller in its own
+	shape, as the driver does with a host display that is too large.
+*/
+void
+vdagent_fit_screen_size(uint32& width, uint32& height)
+{
+	virtio_gpu_shrink_to_fit(width, height, VIRTIO_GPU_PAGE_WIDTH,
+		VIRTIO_GPU_PAGE_HEIGHT);
+	width = std::max<uint32>(320, width);
+	height = std::max<uint32>(200, height);
+}
+
+
 /*!	Returns the index of the largest mode of \a modes within \a width x
 	\a height, preferring \a space, or -1 if none fits.
 */
@@ -700,9 +716,7 @@ VDAgent::_HandleMonitorsConfig(const uint8* data, size_t size)
 status_t
 VDAgent::_SetScreenSize(uint32 width, uint32 height)
 {
-	// what app_server takes, and what the virtio_gpu framebuffer holds
-	width = std::max<uint32>(320, std::min<uint32>(width, 3840));
-	height = std::max<uint32>(200, std::min<uint32>(height, 2160));
+	vdagent_fit_screen_size(width, height);
 
 	BScreen screen;
 	display_mode current;

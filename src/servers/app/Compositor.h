@@ -157,6 +157,8 @@ private:
 			void				_Run();
 			void				_WaitForFrame();
 			void				_CompositeDamage(BRegion* present = NULL);
+			void				_IncludeCoarseDamage(const BRegion& damage);
+			void				_TakeDamage(BRegion& damage);
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
@@ -260,6 +262,18 @@ private:
 			std::vector<FrameRequest> fInFrame;
 			BLocker				fDamageLock;
 			BRegion				fDamage;
+			// Damage that came in too many pieces in one frame is kept as
+			// the cells of a grid it touched, clipped to its bounding box:
+			// adding to it costs the same however much there is already.
+			// fDamage then holds only what lies outside of the grid.
+			enum {
+				kDamageCell = 64,
+				kDamageCells = 128,
+				kMaxExactDamageRects = 32
+			};
+			uint32				fDamageGrid[kDamageCells][kDamageCells / 32];
+			clipping_rect		fDamageBounds;
+			bool				fDamageCoarse;
 			// What changed because windows moved, appeared or went away
 			BRegion				fMoved;
 			uint32				fFrame;
