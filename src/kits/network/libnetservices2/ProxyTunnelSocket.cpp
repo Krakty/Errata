@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include <NetworkAddress.h>
 
 
@@ -110,14 +112,22 @@ ProxyTunnelSocket::ConnectThrough(const BNetworkAddress& proxy, const BString& h
 	if (status != B_OK)
 		return status;
 
-	// The timeout holds for each step: connecting, every write and read of the exchange with
-	// the proxy, and those of the TLS handshake.
+	// The timeout holds for connecting, then once for the whole exchange with the proxy, and
+	// then for every write and read of the TLS handshake. The exchange gets one deadline and
+	// not a timeout per read: the reply is read a byte at a time, so a proxy that sends a byte
+	// just before each timeout could otherwise hold the caller for kMaxReplySize timeouts.
 	status = BSocket::Connect(proxy, timeout);
 	if (status != B_OK)
-		return status;
+		return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
+
+	const bool limited = timeout > 0 && timeout < B_INFINITE_TIMEOUT - system_time();
+	const bigtime_t deadline = limited ? system_time() + timeout : B_INFINITE_TIMEOUT;
 
 	BString request = ConnectRequest(host, port, authorization);
 	for (int32 offset = 0; offset < request.Length();) {
+		status = _WaitForExchange(false, deadline);
+		if (status != B_OK)
+			return _ExchangeFailed(status);
 		ssize_t written = BSocket::Write(request.String() + offset, request.Length() - offset);
 		if (written <= 0)
 			return _ExchangeFailed(written == 0 ? B_ERROR : written);
@@ -133,6 +143,9 @@ ProxyTunnelSocket::ConnectThrough(const BNetworkAddress& proxy, const BString& h
 			BSocket::Disconnect();
 			return B_BAD_DATA;
 		}
+		status = _WaitForExchange(true, deadline);
+		if (status != B_OK)
+			return _ExchangeFailed(status);
 		ssize_t bytesRead = BSocket::Read(reply + length, 1);
 		if (bytesRead <= 0)
 			return _ExchangeFailed(bytesRead == 0 ? B_ERROR : bytesRead);
@@ -151,6 +164,31 @@ ProxyTunnelSocket::ConnectThrough(const BNetworkAddress& proxy, const BString& h
 	// Check the certificate against the origin's name: _SetupConnect() uses it for SNI and for
 	// verification.
 	return _SetupConnect(host.String());
+}
+
+
+/*!
+	\brief Wait until the socket to the proxy can be read from (or written to), but not past
+		\a deadline, the end of the time the whole exchange with the proxy may take.
+
+	\returns B_OK when a read (or write) will not block, B_TIMED_OUT at the deadline.
+*/
+status_t
+ProxyTunnelSocket::_WaitForExchange(bool read, bigtime_t deadline)
+{
+	if (deadline == B_INFINITE_TIMEOUT)
+		return B_OK;
+			// the socket blocks without a limit
+
+	bigtime_t remaining = deadline - system_time();
+	if (remaining <= 0)
+		return B_TIMED_OUT;
+
+	// The wait takes milliseconds: do not turn the last fraction of one into "do not wait".
+	remaining = std::max(remaining, (bigtime_t)1000);
+	status_t status = read ? BSocket::WaitForReadable(remaining)
+		: BSocket::WaitForWritable(remaining);
+	return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
 }
 
 
