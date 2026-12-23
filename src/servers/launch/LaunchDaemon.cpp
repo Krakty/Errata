@@ -55,6 +55,7 @@
 #include "Target.h"
 #include "Utility.h"
 #include "Worker.h"
+#include "WorkQueue.h"
 
 
 #ifdef DEBUG
@@ -765,8 +766,12 @@ struct ThreadLimit {
 };
 
 static ThreadLimit sSessionRequestThreads = { 0, 16 };
-static ThreadLimit sDefaultPortUpdateThreads = { 0, 8 };
-static ThreadLimit sStopJobThreads = { 0, 8 };
+
+// What asks the registrar on behalf of a message, see below, is done by a
+// few threads each, and waits for one of them when all are busy: it is
+// done later then, but it is done.
+static WorkQueue sDefaultPortUpdates("default port update", 8, 4096);
+static WorkQueue sStopRequests("stop job", 8, 4096);
 
 
 /*!	Hands a message of the launch_daemon to itself: what one of its
@@ -816,67 +821,90 @@ deferred_restart_thread(void* data)
 // quit. Like the question for a shutdown, that is left to a thread: the
 // registrar is a service like the others, and while it doesn't run, a
 // BRoster waits for it.
-struct _DefaultPortUpdate {
-	LaunchDaemon*	daemon;
-	BString			name;
-	team_id			team;
-	bool			tracked;
-};
+class DefaultPortUpdate : public WorkQueue::Item {
+public:
+	DefaultPortUpdate(LaunchDaemon* daemon, const char* name, team_id team,
+		bool tracked)
+		:
+		fDaemon(daemon),
+		fName(name),
+		fTeam(team),
+		fTracked(tracked)
+	{
+	}
 
+	virtual void Do()
+	{
+		app_info info;
+		if (be_roster->GetRunningAppInfo(fTeam, &info) != B_OK)
+			return;
 
-static status_t
-default_port_update_thread(void* data)
-{
-	_DefaultPortUpdate* update = (_DefaultPortUpdate*)data;
-
-	app_info info;
-	if (be_roster->GetRunningAppInfo(update->team, &info) == B_OK) {
 		BMessage message(kMsgUpdateDefaultPort);
-		message.AddString("name", update->name);
-		message.AddInt32("team", update->team);
+		message.AddString("name", fName);
+		message.AddInt32("team", fTeam);
 		message.AddInt32("port", info.port);
-		message.AddBool("tracked", update->tracked);
-		update->daemon->PostInternal(message);
+		message.AddBool("tracked", fTracked);
+		fDaemon->PostInternal(message);
 	}
 
-	delete update;
-	sDefaultPortUpdateThreads.Release();
-	return B_OK;
-}
+	virtual bool IsSameAs(const WorkQueue::Item* _other) const
+	{
+		// (asking again for the same team of the same job, before the
+		// first question was even put, would get the same answer)
+		const DefaultPortUpdate* other
+			= dynamic_cast<const DefaultPortUpdate*>(_other);
+		return other != NULL && other->fTeam == fTeam
+			&& other->fTracked == fTracked && other->fName == fName;
+	}
 
-
-struct _StopRequest {
-	team_id			team;
-	port_id			defaultPort;
-	int32			token;
+private:
+	LaunchDaemon*	fDaemon;
+	BString			fName;
+	team_id			fTeam;
+	bool			fTracked;
 };
 
 
-static status_t
-stop_job_thread(void* data)
-{
-	_StopRequest* stop = (_StopRequest*)data;
-
-	// Be nice first, and send a simple quit message
-	BMessenger messenger;
-	if (Job::GetMessenger(stop->team, stop->defaultPort, stop->token,
-			messenger) == B_OK) {
-		BMessage request(B_QUIT_REQUESTED);
-		messenger.SendMessage(&request);
-
-		// TODO: wait a bit before going further
-	} else {
-		// TODO: allow custom shutdown
-
-		send_signal(stop->team, SIGTERM);
-		// TODO: this would be the next step, again, after a delay
-		//send_signal(stop->team, SIGKILL);
+class StopRequest : public WorkQueue::Item {
+public:
+	StopRequest(team_id team, port_id defaultPort, int32 token)
+		:
+		fTeam(team),
+		fDefaultPort(defaultPort),
+		fToken(token)
+	{
 	}
 
-	delete stop;
-	sStopJobThreads.Release();
-	return B_OK;
-}
+	virtual void Do()
+	{
+		// Be nice first, and send a simple quit message
+		BMessenger messenger;
+		if (Job::GetMessenger(fTeam, fDefaultPort, fToken, messenger)
+				== B_OK) {
+			BMessage request(B_QUIT_REQUESTED);
+			messenger.SendMessage(&request);
+
+			// TODO: wait a bit before going further
+		} else {
+			// TODO: allow custom shutdown
+
+			send_signal(fTeam, SIGTERM);
+			// TODO: this would be the next step, again, after a delay
+			//send_signal(fTeam, SIGKILL);
+		}
+	}
+
+	virtual bool IsSameAs(const WorkQueue::Item* _other) const
+	{
+		const StopRequest* other = dynamic_cast<const StopRequest*>(_other);
+		return other != NULL && other->fTeam == fTeam;
+	}
+
+private:
+	team_id			fTeam;
+	port_id			fDefaultPort;
+	int32			fToken;
+};
 
 
 // The system launch_daemon passes the requests for the lists of targets and
@@ -1258,32 +1286,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 			if (job != NULL) {
 				// Update port info: a thread asks the registrar for it.
-				// While the registrar does not answer, these threads stay:
-				// when there are enough of them, more would not learn
-				// anything else.
-				if (!sDefaultPortUpdateThreads.Acquire())
-					break;
-
-				_DefaultPortUpdate* update
-					= new (std::nothrow) _DefaultPortUpdate;
-				if (update == NULL) {
-					sDefaultPortUpdateThreads.Release();
-					break;
-				}
-
-				update->daemon = this;
-				update->name = job->Name();
-				update->team = team;
-				update->tracked = tracked;
-
-				thread_id thread = spawn_thread(default_port_update_thread,
-					"default port update", B_NORMAL_PRIORITY, update);
-				if (thread < 0 || resume_thread(thread) != B_OK) {
-					if (thread >= 0)
-						kill_thread(thread);
-					delete update;
-					sDefaultPortUpdateThreads.Release();
-				}
+				// While the registrar does not answer, these threads
+				// stay, so there are only a few of them: each job is
+				// asked about in its turn.
+				DefaultPortUpdate* update = new (std::nothrow)
+					DefaultPortUpdate(this, job->Name(), team, tracked);
+				if (update != NULL)
+					sDefaultPortUpdates.Add(update);
 			}
 			break;
 		}
@@ -2319,6 +2328,7 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		_GetBaseJobInfo(job, info);
 
 		info.SetInt32("team", job->Team());
+		info.SetInt32("default port", job->DefaultPort());
 		info.SetBool("enabled", job->IsEnabled());
 		info.SetBool("running", job->IsRunning());
 		info.SetBool("launched", job->IsLaunched());
@@ -2899,29 +2909,13 @@ LaunchDaemon::_StopJob(Job* job, bool force)
 
 	// A thread asks an application to quit, and sends a signal to anything
 	// else: only the registrar knows which it is. While the registrar does
-	// not answer, these threads stay: when there are too many of them, the
-	// job gets the signal right away.
-	_StopRequest* stop = NULL;
-	if (sStopJobThreads.Acquire()) {
-		stop = new (std::nothrow) _StopRequest;
-		if (stop == NULL)
-			sStopJobThreads.Release();
-	}
-	if (stop != NULL) {
-		stop->team = job->Team();
-		stop->defaultPort = job->DefaultPort();
-		stop->token = job->Token();
-
-		thread_id thread = spawn_thread(stop_job_thread, "stop job",
-			B_NORMAL_PRIORITY, stop);
-		if (thread >= 0 && resume_thread(thread) == B_OK)
-			return;
-
-		if (thread >= 0)
-			kill_thread(thread);
-		delete stop;
-		sStopJobThreads.Release();
-	}
+	// not answer, these threads stay, so there are only a few of them, and
+	// the job waits for one of them. It gets the signal right away only if
+	// no thread at all can do that.
+	StopRequest* stop = new (std::nothrow) StopRequest(job->Team(),
+		job->DefaultPort(), job->Token());
+	if (stop != NULL && sStopRequests.Add(stop) == B_OK)
+		return;
 
 	send_signal(job->Team(), SIGTERM);
 }
