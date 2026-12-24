@@ -89,6 +89,11 @@ SimpleTest AlertArchiveTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest SystemIconMissingTest :
+	SystemIconMissingTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest SystemIconThreadsTest :
 	SystemIconThreadsTest.cpp
 	: be [ TargetLibsupc++ ]
