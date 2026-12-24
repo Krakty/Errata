@@ -768,6 +768,33 @@ Events::ResetStickyExternalEvent(Event* event)
 }
 
 
+/*!	Returns whether \a event is, or contains, a demand event that has been
+	triggered and not been reset yet: somebody has asked for the job, and
+	the launch that follows from that is still to be handled.
+	Other events that are triggered, like the sticky ones that stay so for
+	good, do not count.
+*/
+/*static*/ bool
+Events::DemandTriggered(Event* event)
+{
+	if (event == NULL)
+		return false;
+
+	if (dynamic_cast<DemandEvent*>(event) != NULL)
+		return event->Triggered();
+
+	if (EventContainer* container = dynamic_cast<EventContainer*>(event)) {
+		for (int32 index = 0; index < container->Events().CountItems();
+				index++) {
+			if (DemandTriggered(container->Events().ItemAt(index)))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+
 /*!	This will trigger a demand event, if it exists.
 
 	\param testOnly If \c true, the deman will not actually be triggered,

@@ -61,6 +61,7 @@ public:
 	static	void			TriggerExternalEvent(Event* event);
 	static	void			ResetStickyExternalEvent(Event* event);
 	static	bool			TriggerDemand(Event* event, bool testOnly = false);
+	static	bool			DemandTriggered(Event* event);
 };
 
 

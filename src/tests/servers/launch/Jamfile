@@ -84,4 +84,9 @@ SimpleTest launch_daemon_request_burst_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest on_demand_concurrent_requests_test :
+	on_demand_concurrent_requests_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SubInclude HAIKU_TOP src tests servers launch tools ;
