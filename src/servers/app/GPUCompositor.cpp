@@ -69,6 +69,7 @@ struct Compositor::GPU {
 	void DrawNativeEdges(const BRegion& native, Window* window, uint8 alpha);
 	void UploadMask(const BRegion& missing, BPoint origin);
 	Texture* Bind(WindowBufferHWInterface* source, bool importing = false);
+	bool CanBind(WindowBufferHWInterface* source) const;
 	void Draw(const BRegion& region, uint8 alpha, bool useAlpha,
 		WindowBufferHWInterface* source = NULL, BPoint* maskOrigin = NULL);
 
@@ -389,6 +390,40 @@ Compositor::GPU::Prune(Desktop* desktop)
 }
 
 
+// Cap retained texture storage at 64 MiB, in addition to the scratch
+// texture. Larger working sets can still be drawn a region at a time.
+static const uint32 kMaxPixels = 64 * 1024 * 1024 / 4;
+
+
+/*!	Whether Bind() has, or can make, a texture for the window of \a source:
+	not for a window that is larger than the screen in either direction, nor
+	for one that does not fit into what is left of the texture budget.
+*/
+bool
+Compositor::GPU::CanBind(WindowBufferHWInterface* source) const
+{
+	if (source == NULL || mask == NULL)
+		return false;
+
+	const WindowBuffer& buffer = source->Buffer();
+	int32 width = buffer.Frame().IntegerWidth() + 1;
+	int32 height = buffer.Frame().IntegerHeight() + 1;
+	if (width <= 0 || height <= 0 || width > (int32)mask->Width()
+		|| height > (int32)mask->Height()) {
+		return false;
+	}
+
+	uint32 cached = cachedPixels;
+	TextureMap::const_iterator it = windows.find(buffer.Area());
+	if (it != windows.end()) {
+		if (it->second.width == width && it->second.height == height)
+			return true;
+		cached -= it->second.width * it->second.height;
+	}
+	return (uint32)width * height <= kMaxPixels - cached;
+}
+
+
 Compositor::GPU::Texture*
 Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 {
@@ -402,9 +437,6 @@ Compositor::GPU::Bind(WindowBufferHWInterface* source, bool importing)
 	if (width > (int32)mask->Width() || height > (int32)mask->Height())
 		return NULL;
 
-	// Cap retained texture storage at 64 MiB, in addition to the scratch
-	// texture. Larger working sets can still be drawn a region at a time.
-	const uint32 kMaxPixels = 64 * 1024 * 1024 / 4;
 	TextureMap::iterator it = windows.find(buffer.Area());
 	if (it != windows.end()
 		&& (it->second.width != width || it->second.height != height)) {
@@ -716,6 +748,8 @@ Compositor::_StopScanout()
 	virtgpu_render_present reset = {};
 	ioctl(fGPU->fd, VIRTGPU_RENDER_PRESENT, &reset, sizeof(reset));
 	fScanning = false;
+	fGPU->reported = false;
+		// say so when the GPU composes again
 	fPageBehind.MakeEmpty();
 	Composite(BRegion((BRect)fGPU->mask->Bounds()));
 }
@@ -818,6 +852,16 @@ Compositor::CommitGPU(Window* window, BRect rect, team_id team,
 	WindowBufferHWInterface* source = window->BufferInterface();
 	if (fGPU == NULL || fGlass != 0 || !source->Buffer().Frame().Contains(rect))
 		return B_NOT_SUPPORTED;
+	// see _DrawGPU()
+	if (fDesktop->HWInterface()->Rotation() != 0)
+		return B_NOT_SUPPORTED;
+	// A surface that is accepted here and cancelled in _CollectGPU(),
+	// because there is no texture for its window, is a frame the client
+	// takes for one whose window went away: it shows nothing else in its
+	// place, and a window larger than the screen was never updated.
+	// Refused here, the client draws the frame into the window's buffer.
+	if (!fGPU->CanBind(source))
+		return B_NOT_SUPPORTED;
 
 	BRect local = rect.OffsetByCopy(-source->Buffer().Frame().LeftTop());
 	GPU::Pending pending = { surface, local, team, source->Buffer().Area() };
@@ -896,6 +940,14 @@ bool
 Compositor::_DrawGPU(const BRegion& damage)
 {
 	if (fGPU == NULL || fBandHasGlass)
+		return false;
+	// A frame drawn here goes to the display as it is: only
+	// HWInterface::CopyToFront() turns the screen. Drawn here, a screen
+	// turned by 180 degrees was shown the right way up, with the pointer
+	// turned, and at 90 and 270 degrees the driver refused the frames,
+	// which have the size of the turned screen, until this compositor was
+	// shut down for good. While the screen is turned, the CPU composes.
+	if (fDesktop->HWInterface()->Rotation() != 0)
 		return false;
 	if (damage.CountRects() == 0)
 		return fScanning;

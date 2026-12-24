@@ -49,6 +49,20 @@ SimpleTest HttpSessionHttp2Test :
 	[ TargetLibstdc++ ]
 	;
 
+if [ FIsBuildFeatureEnabled openssl ] {
+	UseBuildFeatureHeaders openssl ;
+	Includes [ FGristFiles HttpSessionRetryTest.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+
+	SimpleTest HttpSessionRetryTest :
+		HttpSessionRetryTest.cpp
+		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ BuildFeatureAttribute nghttp2 : library ]
+		[ BuildFeatureAttribute openssl : libraries ]
+		[ TargetLibstdc++ ]
+		;
+}
+
 SimpleTest HttpSessionConnectTimeoutTest :
 	HttpSessionConnectTimeoutTest.cpp
 	: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)

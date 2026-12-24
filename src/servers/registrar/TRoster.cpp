@@ -2086,26 +2086,40 @@ TRoster::_SaveRosterSettings(const char* path)
 	file = fopen(tempPath.String(), "w+");
 	error = file ? B_OK : errno;
 	if (!error) {
-		status_t saveError;
-		saveError = fRecentDocuments.Save(file, "Recent documents", "RecentDoc");
-		if (saveError) {
+		// The new file replaces the old one only if all of it was written
+		// and has reached the disk: a list that could not be collected, a
+		// write that failed (a full volume) or was never flushed would
+		// otherwise put a truncated file in the place of the good one.
+		error = fRecentDocuments.Save(file, "Recent documents", "RecentDoc");
+		if (error != B_OK) {
 			D(PRINT("TRoster::_SaveRosterSettings(): recent documents save "
-				"failed with error 0x%" B_PRIx32 "\n", saveError));
+				"failed with error 0x%" B_PRIx32 "\n", error));
 		}
-		saveError = fRecentFolders.Save(file, "Recent folders", "RecentFolder");
-		if (saveError) {
-			D(PRINT("TRoster::_SaveRosterSettings(): recent folders save "
-				"failed with error 0x%" B_PRIx32 "\n", saveError));
+		if (error == B_OK) {
+			error = fRecentFolders.Save(file, "Recent folders",
+				"RecentFolder");
+			if (error != B_OK) {
+				D(PRINT("TRoster::_SaveRosterSettings(): recent folders "
+					"save failed with error 0x%" B_PRIx32 "\n", error));
+			}
 		}
-		saveError = fRecentApps.Save(file);
-		if (saveError) {
-			D(PRINT("TRoster::_SaveRosterSettings(): recent folders save "
-				"failed with error 0x%" B_PRIx32 "\n", saveError));
+		if (error == B_OK) {
+			error = fRecentApps.Save(file);
+			if (error != B_OK) {
+				D(PRINT("TRoster::_SaveRosterSettings(): recent apps save "
+					"failed with error 0x%" B_PRIx32 "\n", error));
+			}
 		}
-		if (fclose(file) != 0 || rename(tempPath.String(), settingsPath) != 0) {
+		if (error == B_OK && (ferror(file) != 0 || fflush(file) != 0
+				|| fsync(fileno(file)) != 0)) {
+			error = errno != 0 ? errno : B_IO_ERROR;
+		}
+		if (fclose(file) != 0 && error == B_OK)
 			error = errno;
+		if (error == B_OK && rename(tempPath.String(), settingsPath) != 0)
+			error = errno;
+		if (error != B_OK)
 			unlink(tempPath.String());
-		}
 	}
 
 	return error;

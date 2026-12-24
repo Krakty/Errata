@@ -10,6 +10,7 @@
 
 #include <Entry.h>
 #include <File.h>
+#include <Locker.h>
 #include <String.h>
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
@@ -81,6 +82,11 @@ private:
 			bool				fBadRange;
 			BUrlRequest*			fUrlRequest;
 			bool				fNoSpace;
+			BLocker				fRequestLock;
+				// for fUrlRequest, which Execute() replaces for
+				// every attempt, and fStopped: Stop() comes from
+				// another thread
+			bool				fStopped;
 #endif
 };
 

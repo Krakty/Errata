@@ -780,6 +780,13 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case BFS_IOCTL_START_CHECKING:
 		{
 			// start checking
+#ifndef FS_SHELL
+			// A check takes the volume's allocator for itself, and with the
+			// repair flags it rewrites the block bitmap and the indices:
+			// not for every user who can open a file on the volume.
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+#endif
 			status_t status = volume->CreateCheckVisitor();
 			if (status != B_OK)
 				return status;
@@ -804,6 +811,11 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case BFS_IOCTL_STOP_CHECKING:
 		{
 			// stop checking
+#ifndef FS_SHELL
+			// (nor may every user end the check somebody else runs)
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+#endif
 			CheckVisitor* checker = volume->CheckVisitor();
 			if (checker == NULL)
 				return B_NO_INIT;
@@ -826,6 +838,11 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case BFS_IOCTL_CHECK_NEXT_NODE:
 		{
 			// check next
+#ifndef FS_SHELL
+			// (nor take a step of it)
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+#endif
 			CheckVisitor* checker = volume->CheckVisitor();
 			if (checker == NULL)
 				return B_NO_INIT;
@@ -854,8 +871,16 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		}
 		case BFS_IOCTL_UPDATE_BOOT_BLOCK:
 		{
-			// let's makebootable (or anyone else) update the boot block
-			// while BFS is mounted
+			// let's makebootable update the boot block while BFS is mounted
+#ifndef FS_SHELL
+			// This writes into the first block of the volume: only for
+			// those who could write to the device as well.
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+#endif
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
 			update_boot_block update;
 			if (bufferLength != sizeof(update_boot_block))
 				return B_BAD_VALUE;
@@ -884,6 +909,15 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		}
 		case BFS_IOCTL_RESIZE:
 		{
+#ifndef FS_SHELL
+			// This changes the size of the volume, up to that of its
+			// partition: only for those who could write to the device.
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+#endif
+			if (volume->IsReadOnly())
+				return B_READ_ONLY_DEVICE;
+
 			if (bufferLength != sizeof(uint64))
 				return B_BAD_VALUE;
 

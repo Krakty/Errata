@@ -18,6 +18,11 @@ SimpleTest RosterShell
 
 SimpleTest message_deliverer_test : message_deliverer_test.cpp : be ;
 
+SimpleTest recent_lists_full_volume_test
+	: recent_lists_full_volume_test.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
 # Crashes when asked to quit; used by shutdown_crash_report_test.sh.
 SimpleTest crash_on_quit
 	: crash_on_quit.cpp

@@ -704,7 +704,7 @@ BIconUtils::GetSystemIcon(const char* iconName, BBitmap* icon)
 	// Fall back to bitmap icon
 	rawIcon = rawBitmapIcon;
 	if (rawIcon == NULL) {
-		delete icon;
+		// (the bitmap is the caller's, and often not even on the heap)
 		return B_ENTRY_NOT_FOUND;
 	}
 

@@ -7,7 +7,10 @@
 	must end the download (not retry it forever), a resume the server answers
 	with the whole file or the wrong range must not corrupt the file, 307 and
 	308 redirects must be followed and other redirects must fail, and a
-	download that breaks off must be resumed.
+	download that breaks off must be resumed. A resume that is answered with
+	the wrong range and then breaks off must not be resumed after the bytes
+	that were not asked for, and a job that is stopped while it waits to
+	resume must not resume.
 */
 
 
@@ -56,6 +59,7 @@ handle(int client)
 	char path[256] = "";
 	sscanf(request, "GET %255s", path);
 	bool ranged = strstr(request, "Range: bytes=5-") != NULL;
+	bool rangedLater = strstr(request, "Range: bytes=8-") != NULL;
 
 	if (strcmp(path, "/file") == 0) {
 		if (ranged) {
@@ -76,6 +80,18 @@ handle(int client)
 		send_string(client, "HTTP/1.1 206 Partial Content\r\n"
 			"Content-Range: bytes 3-9/10\r\nContent-Length: 7\r\n\r\n"
 			"3456789");
+	} else if (strcmp(path, "/bad-range-break") == 0) {
+		// the wrong range, and the connection breaks off within it; a
+		// client that resumed after those bytes would get the right ones
+		if (rangedLater) {
+			send_string(client, "HTTP/1.1 206 Partial Content\r\n"
+				"Content-Range: bytes 8-9/10\r\nContent-Length: 2\r\n\r\n"
+				"89");
+		} else {
+			send_string(client, "HTTP/1.1 206 Partial Content\r\n"
+				"Content-Range: bytes 3-9/10\r\nContent-Length: 7\r\n\r\n"
+				"345");
+		}
 	} else if (strcmp(path, "/307") == 0 || strcmp(path, "/308") == 0) {
 		char response[256];
 		snprintf(response, sizeof(response), "HTTP/1.1 %s Redirect\r\n"
@@ -131,6 +147,7 @@ struct JobStateListener : BSupportKit::BJobStateListener {
 static int sFailures;
 static int sPort;
 static const char* sOnly;
+static bool sStopAfterFirstRequest;
 
 
 static void
@@ -157,6 +174,15 @@ test(const char* path, const char* prefix, bool expectSuccess,
 	sRequests = 0;
 	thread_id thread = spawn_thread(run_job, path, B_NORMAL_PRIORITY, job);
 	resume_thread(thread);
+	if (sStopAfterFirstRequest) {
+		// The server has closed the connection of the first request
+		// when it takes the next one; the job then waits a second
+		// before it resumes. Stop it in that second.
+		for (int i = 0; i < 1000 && atomic_get(&sRequests) == 0; i++)
+			snooze(10000);
+		snooze(400000);
+		job->Stop();
+	}
 	status_t result;
 	if (wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, 30000000, &result)
 			!= B_OK) {
@@ -217,6 +243,10 @@ main(int argc, char** argv)
 	test("/308", NULL, true, kContent, 2);
 	test("/300", NULL, false, NULL, 1);
 	test("/break", NULL, true, kContent, 2);
+	test("/bad-range-break", "01234", false, NULL, 1);
+	sStopAfterFirstRequest = true;
+	test("/break", NULL, false, NULL, 1);
+	sStopAfterFirstRequest = false;
 
 	if (sFailures > 0) {
 		printf("%d failed\n", sFailures);

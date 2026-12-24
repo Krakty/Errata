@@ -40,6 +40,7 @@
 #include <StackOrHeapArray.h>
 
 #include <FontPrivate.h>
+#include <InterfacePrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
 #include <RosterPrivate.h>
@@ -89,6 +90,9 @@ using std::nothrow;
 
 static const uint32 kMsgUpdateShowAllDraggers = '_adg';
 static const uint32 kMsgAppQuit = 'appQ';
+
+// The largest width and height of a cursor made from a client's bitmap.
+static const float kMaxCursorSize = 1024;
 
 
 ServerApp::ServerApp(Desktop* desktop, port_id clientReplyPort,
@@ -1293,12 +1297,55 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				if (!byteArray.IsValid()) {
 					status = B_NO_MEMORY;
 				} else if (link.Read(byteArray, size) == B_OK) {
-					cursor = fDesktop->GetCursorManager().CreateCursor(
-						fClientTeam, cursorRect, colorspace, 0, hotspot);
-					if (cursor == NULL)
-						status = B_NO_MEMORY;
-					else
-						cursor->ImportBits(byteArray, size, bytesPerRow, colorspace);
+					// Everything here is the client's choice. The size
+					// has to be one a cursor can have and the bits sent
+					// have to cover it, in rows of the length given.
+					// (The comparisons are false for NaN.)
+					int32 width = 0;
+					int32 height = 0;
+					if (cursorRect.Width() >= 0
+						&& cursorRect.Width() < kMaxCursorSize
+						&& cursorRect.Height() >= 0
+						&& cursorRect.Height() < kMaxCursorSize) {
+						width = cursorRect.IntegerWidth() + 1;
+						height = cursorRect.IntegerHeight() + 1;
+					}
+					if (!(fabsf(hotspot.x) <= kMaxCursorSize
+							&& fabsf(hotspot.y) <= kMaxCursorSize)) {
+						hotspot.Set(0, 0);
+					}
+
+					int32 minBytesPerRow = width > 0
+						? BPrivate::get_bytes_per_row(colorspace, width) : 0;
+					if (width <= 0 || height <= 0 || minBytesPerRow <= 0
+						|| bytesPerRow < minBytesPerRow
+						|| (int64)bytesPerRow * (height - 1) + minBytesPerRow
+							> size) {
+						status = B_BAD_VALUE;
+					} else {
+						// Whatever draws a cursor reads 4 bytes per pixel
+						// (HWInterface::_DrawCursor(), _AdoptDragBitmap(),
+						// the GPU compositor): convert every other color
+						// space here.
+						color_space cursorSpace = colorspace == B_RGB32
+							? B_RGB32 : B_RGBA32;
+						cursor = fDesktop->GetCursorManager().CreateCursor(
+							fClientTeam, BRect(0, 0, width - 1, height - 1),
+							cursorSpace, 0, hotspot);
+						if (cursor == NULL)
+							status = B_NO_MEMORY;
+						else if (!cursor->IsValid() || !cursor->HasValidSize())
+							status = B_NO_MEMORY;
+						else {
+							status = cursor->ImportBits(byteArray, size,
+								bytesPerRow, colorspace);
+						}
+						if (cursor != NULL && status != B_OK) {
+							// (a color space that can't be converted)
+							fDesktop->GetCursorManager().RemoveCursor(cursor);
+							cursor = NULL;
+						}
+					}
 				}
 			}
 

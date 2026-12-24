@@ -10,6 +10,7 @@
 #include "HWInterface.h"
 
 #include <algorithm>
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -1241,6 +1242,11 @@ HWInterface::_RestoreCursorArea() const
 }
 
 
+// How far from the cursor a client may put its drag bitmap. The cursor and
+// the bitmap are combined into one bitmap that covers both.
+static const float kMaxDragBitmapOffset = 16384;
+
+
 void
 HWInterface::_AdoptDragBitmap()
 {
@@ -1257,9 +1263,23 @@ HWInterface::_AdoptDragBitmap()
 	_RestoreCursorArea();
 	BRect oldCursorFrame = _CursorFrame();
 
-	if (fDragBitmap != NULL && fDragBitmap->Bounds().Width() > 0 && fDragBitmap->Bounds().Height() > 0) {
+	// The drag bitmap is the client's: its size, its row length (which may
+	// be longer than the pixels of a row need) and the offset from the
+	// cursor are whatever the client chose. Everything below reads and
+	// writes 4 bytes per pixel, so the cursor has to have them as well.
+	bool cursorUsable = fCursor && fCursor->Bits() != NULL
+		&& fCursor->HasValidSize() && (fCursor->ColorSpace() == B_RGB32
+			|| fCursor->ColorSpace() == B_RGBA32);
+
+	if (fDragBitmap != NULL && fDragBitmap->Bounds().Width() > 0
+		&& fDragBitmap->Bounds().Height() > 0 && fDragBitmap->Bits() != NULL
+		&& fDragBitmap->HasValidSize()
+		&& fDragBitmap->BitsLength() != 0
+		&& fabsf(fDragBitmapOffset.x) <= kMaxDragBitmapOffset
+		&& fabsf(fDragBitmapOffset.y) <= kMaxDragBitmapOffset) {
+			// (the comparisons are false for NaN)
 		BRect bitmapFrame = fDragBitmap->Bounds();
-		if (fCursor) {
+		if (cursorUsable) {
 			// put bitmap frame and cursor frame into the same
 			// coordinate space (the cursor location is the origin)
 			bitmapFrame.OffsetTo(BPoint(-fDragBitmapOffset.x, -fDragBitmapOffset.y));
@@ -1283,13 +1303,15 @@ HWInterface::_AdoptDragBitmap()
 				fDragBitmap->ColorSpace(), 0, shift), true);
 
 			uint8* dst = fCursorAndDragBitmap ? (uint8*)fCursorAndDragBitmap->Bits() : NULL;
-			if (dst == NULL) {
+			if (dst == NULL || !fCursorAndDragBitmap->HasValidSize()) {
 				// Oops, we could not allocate memory for the drag bitmap.
 				// Let's show the cursor only.
 				fCursorAndDragBitmap = fCursor;
 			} else {
 				// clear the combined buffer
 				uint32 dstBPR = fCursorAndDragBitmap->BytesPerRow();
+				int32 dstWidth = fCursorAndDragBitmap->Width();
+				int32 dstHeight = fCursorAndDragBitmap->Height();
 
 				memset(dst, 0, fCursorAndDragBitmap->BitsLength());
 
@@ -1297,33 +1319,39 @@ HWInterface::_AdoptDragBitmap()
 				uint8* src = (uint8*)fDragBitmap->Bits();
 				uint32 srcBPR = fDragBitmap->BytesPerRow();
 
-				dst += (int32)bitmapFrame.top * dstBPR
-					+ (int32)bitmapFrame.left * 4;
+				// Both frames lie inside the combined one, but that is
+				// arithmetic on the client's numbers: clip to the buffers.
+				int32 left = max_c((int32)bitmapFrame.left, 0);
+				int32 top = max_c((int32)bitmapFrame.top, 0);
+				int32 width = min_c(fDragBitmap->Width(), dstWidth - left);
+				int32 height = min_c(fDragBitmap->Height(), dstHeight - top);
 
-				uint32 width = bitmapFrame.IntegerWidth() + 1;
-				uint32 height = bitmapFrame.IntegerHeight() + 1;
+				dst += top * dstBPR + left * 4;
 
-				for (uint32 y = 0; y < height; y++) {
-					memcpy(dst, src, srcBPR);
+				// only the pixels of a row: the source row may be longer
+				// than a row of the combined buffer
+				for (int32 y = 0; y < height && width > 0; y++) {
+					memcpy(dst, src, (size_t)width * 4);
 					dst += dstBPR;
 					src += srcBPR;
 				}
 
 				// compose cursor into combined buffer
+				left = max_c((int32)cursorFrame.left, 0);
+				top = max_c((int32)cursorFrame.top, 0);
+				width = min_c(fCursor->Width(), dstWidth - left);
+				height = min_c(fCursor->Height(), dstHeight - top);
+
 				dst = (uint8*)fCursorAndDragBitmap->Bits();
-				dst += (int32)cursorFrame.top * dstBPR
-					+ (int32)cursorFrame.left * 4;
+				dst += top * dstBPR + left * 4;
 
 				src = (uint8*)fCursor->Bits();
 				srcBPR = fCursor->BytesPerRow();
 
-				width = cursorFrame.IntegerWidth() + 1;
-				height = cursorFrame.IntegerHeight() + 1;
-
-				for (uint32 y = 0; y < height; y++) {
+				for (int32 y = 0; y < height; y++) {
 					uint8* d = dst;
 					uint8* s = src;
-					for (uint32 x = 0; x < width; x++) {
+					for (int32 x = 0; x < width; x++) {
 						// takes two semi-transparent pixels
 						// with unassociated alpha (not pre-multiplied)
 						// and stays within non-premultiplied color space
@@ -1361,14 +1389,11 @@ HWInterface::_AdoptDragBitmap()
 
 				// handle pre-multiplication with alpha
 				// for faster compositing during cursor drawing
-				width = combindedBounds.IntegerWidth() + 1;
-				height = combindedBounds.IntegerHeight() + 1;
-
 				dst = (uint8*)fCursorAndDragBitmap->Bits();
 
-				for (uint32 y = 0; y < height; y++) {
+				for (int32 y = 0; y < dstHeight; y++) {
 					uint8* d = dst;
-					for (uint32 x = 0; x < width; x++) {
+					for (int32 x = 0; x < dstWidth; x++) {
 						d[0] = (d[0] * d[3]) >> 8;
 						d[1] = (d[1] * d[3]) >> 8;
 						d[2] = (d[2] * d[3]) >> 8;
@@ -1378,10 +1403,26 @@ HWInterface::_AdoptDragBitmap()
 				}
 			}
 		} else {
-			fCursorAndDragBitmap.SetTo(new ServerCursor(fDragBitmap->Bits(),
-				bitmapFrame.IntegerWidth() + 1, bitmapFrame.IntegerHeight() + 1,
-				fDragBitmap->ColorSpace()), true);
-			fCursorAndDragBitmap->SetHotSpot(BPoint(-fDragBitmapOffset.x, -fDragBitmapOffset.y));
+			// The rows are copied one by one: those of the drag bitmap
+			// may be longer than the pixels need.
+			int32 width = fDragBitmap->Width();
+			int32 height = fDragBitmap->Height();
+			fCursorAndDragBitmap.SetTo(new(std::nothrow) ServerCursor(
+				BRect(0, 0, width - 1, height - 1), fDragBitmap->ColorSpace(),
+				0, BPoint(0, 0)), true);
+			if (fCursorAndDragBitmap && fCursorAndDragBitmap->Bits() != NULL
+				&& fCursorAndDragBitmap->HasValidSize()) {
+				uint8* dst = (uint8*)fCursorAndDragBitmap->Bits();
+				uint8* src = (uint8*)fDragBitmap->Bits();
+				for (int32 y = 0; y < height; y++) {
+					memcpy(dst, src, (size_t)width * 4);
+					dst += fCursorAndDragBitmap->BytesPerRow();
+					src += fDragBitmap->BytesPerRow();
+				}
+				fCursorAndDragBitmap->SetHotSpot(BPoint(-fDragBitmapOffset.x,
+					-fDragBitmapOffset.y));
+			} else
+				fCursorAndDragBitmap = NULL;
 		}
 	} else {
 		fCursorAndDragBitmap = fCursor;

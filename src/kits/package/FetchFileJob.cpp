@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/wait.h>
 
+#include <Autolock.h>
 #include <OS.h>
 
 #include <Path.h>
@@ -63,7 +64,9 @@ FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
 	fHttpError(false),
 	fBadRange(false),
 	fUrlRequest(NULL),
-	fNoSpace(false)
+	fNoSpace(false),
+	fRequestLock("fetch file request"),
+	fStopped(false)
 {
 }
 
@@ -126,9 +129,19 @@ FetchFileJob::Execute()
 	int32 stallRetries = 0;
 	bool retry;
 	do {
-		delete fUrlRequest;
-		fUrlRequest = BUrlProtocolRoster::MakeRequest(fFileURL.String(),
-			&fTargetFile, this);
+		{
+			// Stop() must neither use the request of the last attempt
+			// while it is deleted, nor get lost between two attempts.
+			BAutolock locker(fRequestLock);
+			delete fUrlRequest;
+			fUrlRequest = NULL;
+			if (fStopped) {
+				fError = B_CANCELED;
+				break;
+			}
+			fUrlRequest = BUrlProtocolRoster::MakeRequest(fFileURL.String(),
+				&fTargetFile, this);
+		}
 		if (fUrlRequest == NULL)
 			return B_BAD_VALUE;
 
@@ -163,7 +176,17 @@ FetchFileJob::Execute()
 			|| fError == B_IO_ERROR || fError == B_DEV_TIMEOUT);
 		bool progressed = fTargetFile.GetSize(&newPosition) == B_OK
 			&& newPosition > fResumePosition;
-		retry = transient && progressed && stallRetries < kMaxStallRetries;
+		// What a server sent for another range than the one asked for is
+		// not kept, and there is nothing to resume after it.
+		retry = transient && !fBadRange && progressed
+			&& stallRetries < kMaxStallRetries;
+		if (retry) {
+			BAutolock locker(fRequestLock);
+			if (fStopped) {
+				retry = false;
+				fError = B_CANCELED;
+			}
+		}
 
 		if (fError != B_OK && !retry) {
 			// Something went wrong with the download. Remove whatever we
@@ -232,8 +255,12 @@ FetchFileJob::HeadersReceived(BUrlRequest* request)
 		const char* range = httpResult->Headers()["Content-Range"];
 		if (range == NULL
 			|| sscanf(range, "bytes %" B_SCNdOFF "-", &start) != 1
-			|| start != fResumePosition)
+			|| start != fResumePosition) {
+			// Not the bytes that were asked for: don't append them.
 			fBadRange = true;
+			request->Stop();
+			return;
+		}
 	}
 
 	// Do not start writing a file that cannot fit on the target volume: it
@@ -252,6 +279,10 @@ FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 {
 	if (fNoSpace) {
 		fError = B_DEVICE_FULL;
+		return;
+	}
+	if (fBadRange) {
+		fError = B_BAD_DATA;
 		return;
 	}
 
@@ -318,8 +349,6 @@ FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 					break;
 			}
 
-			if (fError == B_OK && fBadRange)
-				fError = B_BAD_DATA;
 		}
 	}
 
@@ -337,6 +366,10 @@ FetchFileJob::Cleanup(status_t jobResult)
 status_t
 FetchFileJob::Stop()
 {
+	BAutolock locker(fRequestLock);
+
+	// Also for the attempt that Execute() may be about to make
+	fStopped = true;
 	if (fUrlRequest == NULL)
 		return B_BAD_VALUE;
 	return fUrlRequest->Stop();

@@ -16,6 +16,13 @@
  * caller sends (string_editor_save_test.sh does, through QEMU), and checks
  * that the attribute of the file has the new text.
  *
+ * Then it sets a text that is longer than the attribute and saves through
+ * the "Save" menu item. DiskProbe cannot change the size of an attribute:
+ * the save used to write the first bytes of the text, as many as the
+ * attribute had, without its terminating null and without saying anything.
+ * Whatever the string editor shows when "Save" is chosen has to be what the
+ * attribute holds afterwards, and it has to be a string that ends.
+ *
  *	DiskProbeStringEditorSaveTest [DiskProbe path]
  */
 
@@ -37,6 +44,7 @@ static const char* const kFile = "/tmp/DiskProbeStringEditorSaveTest.file";
 static const char* const kAttribute = "test:comment";
 static const char* const kOldText = "old text";
 static const char* const kNewText = "new";
+static const char* const kLongText = "a text that is longer than the old one";
 
 static const int32 kMaxDepth = 8;
 
@@ -183,6 +191,7 @@ main(int argc, char** argv)
 	BMessenger target(NULL, team);
 	bool enabled = false;
 	bool saved = false;
+	bool longSaved = false;
 
 	int32 window = find_attribute_window(target);
 	int32 path[kMaxDepth];
@@ -222,12 +231,49 @@ main(int argc, char** argv)
 			sizeof(buffer) - 1);
 		printf("attribute in the file: \"%s\"\n", buffer);
 		saved = strcmp(buffer, kNewText) == 0;
+
+		// a text longer than the attribute
+		BMessage setLong(B_SET_PROPERTY);
+		setLong.AddSpecifier("Text", (int32)0, (int32)strlen(kOldText));
+		add_view_path(setLong, window, path, depth);
+		setLong.AddString("data", kLongText);
+		if (send(target, setLong, reply) != B_OK)
+			fprintf(stderr, "could not set the long text\n");
+		snooze(1000000);
+
+		BMessage getText(B_GET_PROPERTY);
+		getText.AddSpecifier("Text", (int32)0, (int32)strlen(kLongText));
+		add_view_path(getText, window, path, depth);
+		BMessage textReply;
+		send(target, getText, textReply);
+		BString shown = textReply.GetString("result", "(none)");
+
+		BMessage save(B_EXECUTE_PROPERTY);
+		save.AddSpecifier("MenuItem", "Save");
+		save.AddSpecifier("Menu", (int32)0);
+		save.AddSpecifier("MenuBar");
+		save.AddSpecifier("Window", window);
+		if (send(target, save, reply) != B_OK)
+			fprintf(stderr, "could not invoke \"Save\"\n");
+		snooze(1000000);
+
+		char raw[64];
+		memset(raw, 'X', sizeof(raw));
+		ssize_t size = file.ReadAttr(kAttribute, B_STRING_TYPE, 0, raw,
+			sizeof(raw));
+		bool terminated = size > 0 && memchr(raw, 0, size) != NULL;
+		BString stored(raw, size > 0 ? size : 0);
+		printf("after setting \"%s\": the editor shows \"%s\", the "
+			"attribute (%d bytes, %s) holds \"%s\"\n", kLongText,
+			shown.String(), (int)size,
+			terminated ? "terminated" : "NOT terminated", stored.String());
+		longSaved = terminated && shown == raw;
 	}
 
 	kill_team(team);
 	unlink(kFile);
 
-	bool passed = enabled && saved;
+	bool passed = enabled && saved && longSaved;
 	printf("%s\n", passed ? "PASS" : "FAIL");
 	return passed ? 0 : 1;
 }
