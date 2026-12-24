@@ -628,6 +628,11 @@ Inode::ReadDataFromBuffer(const iovec* vecs, size_t count, size_t* _length,
 			dataSize += vecs[i].iov_len;
 	}
 
+	// Nothing to read into: such a read returns at once, also if other
+	// readers are waiting in front of it.
+	if (dataSize == 0)
+		return B_OK;
+
 	// wait until our request is first in queue: RingBuffer::Read() supports
 	// only one reader at a time
 	status_t error;

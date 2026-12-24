@@ -331,6 +331,43 @@ test_waits(bool fifo)
 }
 
 
+/*	Only empty buffers, while another reader waits for data on the empty
+	pipe: there is nothing to read into, so readv() returns 0 at once instead
+	of waiting for its turn behind that reader.
+*/
+static void
+test_empty_behind_reader(bool fifo)
+{
+	int fds[2];
+	open_pair(fifo, fds);
+
+	pid_t child = fork();
+	if (child == 0) {
+		close(fds[1]);
+		char byte;
+		read(fds[0], &byte, 1);
+		_exit(0);
+	}
+
+	// let the other reader get into its read()
+	usleep(500000);
+
+	char a[4];
+	struct iovec vecs[2];
+	vecs[0].iov_base = a; vecs[0].iov_len = 0;
+	vecs[1].iov_base = a; vecs[1].iov_len = 0;
+	ssize_t result = readv_now(fds[0], vecs, 2);
+	check(result == 0, "empty buffers only, behind a waiting reader",
+		"returns 0 at once", result);
+
+	put(fds[1], "x", 1);
+	int status;
+	waitpid(child, &status, 0);
+	close(fds[0]);
+	close(fds[1]);
+}
+
+
 /* A buffer that cannot be written to. */
 static void
 test_fault(bool fifo)
@@ -544,6 +581,7 @@ main()
 		test_end_of_file(fifo);
 		test_non_blocking(fifo);
 		test_waits(fifo);
+		test_empty_behind_reader(fifo);
 		test_fault(fifo);
 		test_two_readers(fifo);
 		test_stream(fifo);
