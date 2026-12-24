@@ -12,6 +12,7 @@
 
 #include <Alert.h>
 #include <Autolock.h>
+#include <Beep.h>
 #include <Bitmap.h>
 #include <Catalog.h>
 #include <IconUtils.h>
@@ -85,6 +86,7 @@ class StringEditor : public TypeEditorView {
 		void _UpdateText();
 
 		BTextView*		fTextView;
+		BStringView*	fLimitView;
 		BString			fPreviousText;
 };
 
@@ -239,10 +241,17 @@ StringEditor::StringEditor(DataEditor& editor)
 	fTextView = new ModifiedTextView(B_EMPTY_STRING, B_WILL_DRAW);
 	BScrollView* scrollView = new BScrollView("scroller", fTextView, 0, true, true);
 
+	// says how long the text can be, see _UpdateText()
+	fLimitView = new BStringView("limit", B_EMPTY_STRING);
+	fLimitView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+	fLimitView->SetExplicitMinSize(BSize(0, B_SIZE_UNSET));
+	fLimitView->SetTruncation(B_TRUNCATE_END);
+
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.SetInsets(0, B_USE_WINDOW_INSETS)
 		.Add(stringView)
-		.Add(scrollView);
+		.Add(scrollView)
+		.Add(fLimitView);
 }
 
 
@@ -258,12 +267,29 @@ StringEditor::_UpdateText()
 
 	const char *buffer;
 	if (fEditor.GetViewBuffer((const uint8 **)&buffer) == B_OK) {
+		fTextView->SetMaxBytes(INT32_MAX);
 		fTextView->SetText(buffer);
 		fPreviousText.SetTo(buffer);
 	}
 
 	// restore old view size
 	fEditor.SetViewSize(viewSize);
+
+	// The editor replaces data, it cannot change the size of what it edits:
+	// Replace() cuts off what is beyond the end. So the text can only be as
+	// long as there is room for it and its terminating null (or as long as
+	// it is, if it came without one). Don't accept more, and say so, rather
+	// than letting "Save" write a part of what the view shows.
+	int32 maxBytes = max_c(fEditor.FileSize() - 1, 0);
+	if (maxBytes < fTextView->TextLength())
+		maxBytes = fTextView->TextLength();
+	fTextView->SetMaxBytes(maxBytes);
+
+	BString limit;
+	limit.SetToFormat(B_TRANSLATE("The text can be up to %" B_PRId32
+		" bytes long: DiskProbe cannot change the size of the data."),
+		maxBytes);
+	fLimitView->SetText(limit);
 }
 
 
@@ -301,6 +327,15 @@ StringEditor::MessageReceived(BMessage *message)
 {
 	switch (message->what) {
 		case kMsgValueChanged:
+			// Typing and pasting stop at the size limit, but text that is
+			// set by other means (scripting, dropped text) does not: cut
+			// it to what can be saved, so that the view never shows more
+			// than that. (SetMaxBytes() keeps multibyte characters whole.)
+			if (fTextView->TextLength() > fTextView->MaxBytes()) {
+				fTextView->SetMaxBytes(fTextView->MaxBytes());
+				beep();
+			}
+
 			// Pass every change on to the editor: that is what enables
 			// "Save" and what the window asks about when it is closed.
 			CommitChanges();
