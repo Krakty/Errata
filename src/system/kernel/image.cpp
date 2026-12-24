@@ -486,11 +486,15 @@ _user_get_image_info(image_id id, image_info *userInfo, size_t size)
 		return B_BAD_ADDRESS;
 
 	status = _get_image_info(id, &info, sizeof(image_info));
+	if (status != B_OK) {
+		// info has not been filled in: nothing of it goes to userland
+		return status;
+	}
 
 	if (user_memcpy(userInfo, &info, size) < B_OK)
 		return B_BAD_ADDRESS;
 
-	return status;
+	return B_OK;
 }
 
 
@@ -511,12 +515,17 @@ _user_get_next_image_info(team_id team, int32 *_cookie, image_info *userInfo,
 	}
 
 	status = _get_next_image_info(team, &cookie, &info, sizeof(image_info));
+	if (status != B_OK) {
+		// info has not been filled in (and the cookie has not changed):
+		// nothing of it goes to userland
+		return status;
+	}
 
 	if (user_memcpy(userInfo, &info, size) < B_OK
 		|| user_memcpy(_cookie, &cookie, sizeof(int32)) < B_OK) {
 		return B_BAD_ADDRESS;
 	}
 
-	return status;
+	return B_OK;
 }
 
