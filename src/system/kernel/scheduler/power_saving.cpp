@@ -107,16 +107,28 @@ choose_core(const ThreadData* threadData)
 		if (core == NULL) {
 			coreLocker.Unlock();
 
+			// NULL, if no core is idle
 			core = choose_idle_core();
-			if (useMask && !core->CPUMask().Matches(mask))
+			if (core != NULL && useMask && !core->CPUMask().Matches(mask))
 				core = NULL;
 
 			if (core == NULL) {
+				// The lock was released meanwhile, and a core that was
+				// in the heap of the loaded cores may be in the other one
+				// by now: both are looked at, as every core is in one of
+				// them.
 				coreLocker.Lock();
 				index = 0;
 				do {
-					core = gCoreHighLoadHeap.PeekMinimum(index++);
+					core = gCoreLoadHeap.PeekMinimum(index++);
 				} while (useMask && core != NULL && !core->CPUMask().Matches(mask));
+				if (core == NULL) {
+					index = 0;
+					do {
+						core = gCoreHighLoadHeap.PeekMinimum(index++);
+					} while (useMask && core != NULL
+						&& !core->CPUMask().Matches(mask));
+				}
 			}
 		}
 	}

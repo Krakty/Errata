@@ -92,7 +92,8 @@ CPUEntry::CPUEntry()
 	fMeasureActiveTime(0),
 	fMeasureTime(0),
 	fUpdateLoadEvent(false),
-	fRunsStarvingThread(false)
+	fRunsStarvingThread(false),
+	fThreadPreempts(0)
 {
 	B_INITIALIZE_RW_SPINLOCK(&fSchedulerModeLock);
 	B_INITIALIZE_SPINLOCK(&fQueueLock);
@@ -146,6 +147,16 @@ CPUEntry::Stop()
 static void
 add_waiting_thread(WaitingThreadList& list, ThreadData* thread)
 {
+	// Threads below B_LOW_PRIORITY are meant to run when nothing else wants
+	// the CPU, like the kernel's page scrubber: they are not in the list,
+	// so nobody waits for them however long they have been waiting. This
+	// goes by the priority the thread was given, not by what its penalty
+	// has made of it.
+	const bool guarded = thread->GetPriority() >= B_LOW_PRIORITY;
+	thread->SetInWaitingList(guarded);
+	if (!guarded)
+		return;
+
 	const bigtime_t since = thread->WaitingSince();
 
 	ThreadData* previous = list.Tail();
@@ -168,13 +179,22 @@ add_waiting_thread(WaitingThreadList& list, ThreadData* thread)
 }
 
 
+static inline void
+remove_waiting_thread(WaitingThreadList& list, ThreadData* thread)
+{
+	if (thread->IsInWaitingList()) {
+		list.Remove(thread);
+		thread->SetInWaitingList(false);
+	}
+}
+
+
 void
 CPUEntry::PushFront(ThreadData* thread, int32 priority)
 {
 	SCHEDULER_ENTER_FUNCTION();
 	fRunQueue.PushFront(thread, priority);
-	if (!thread->IsIdle())
-		add_waiting_thread(fWaitingThreads, thread);
+	add_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -183,8 +203,7 @@ CPUEntry::PushBack(ThreadData* thread, int32 priority)
 {
 	SCHEDULER_ENTER_FUNCTION();
 	fRunQueue.PushBack(thread, priority);
-	if (!thread->IsIdle())
-		add_waiting_thread(fWaitingThreads, thread);
+	add_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -195,8 +214,7 @@ CPUEntry::Remove(ThreadData* thread)
 	ASSERT(thread->IsEnqueued());
 	thread->SetDequeued();
 	fRunQueue.Remove(thread);
-	if (!thread->IsIdle())
-		fWaitingThreads.Remove(thread);
+	remove_waiting_thread(fWaitingThreads, thread);
 }
 
 
@@ -369,9 +387,34 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 	// as it cannot be told from the ones that caused the long wait.
 	// Every other choice goes by priority, and so does one while a real-time
 	// thread is ready.
+	// One thread can be told: the one that has just become ready and made
+	// this CPU reschedule (ThreadPreempts()). It is not the one to pay with
+	// its response time: the choice it caused goes by priority, and the
+	// thread that has waited is taken at the next one, when that thread
+	// blocks or has used up its quantum. Only a thread that has waited for
+	// twice as long by then does not let the newcomer pass, so that
+	// wake-ups cannot hold it up forever.
+	// That is where wake-ups stop counting, not how long a thread waits at
+	// most: only one waiting thread is taken per choice, the oldest one
+	// first, and never at two choices in a row. A thread with n threads of
+	// its core (or pinned to its CPU) that have waited longer is run
+	// after about
+	//   8 * maximum latency + n * (base quantum + Q) / CPUs of the core,
+	// where the base quantum is what a thread chosen here gets at most
+	// (StartQuantumTimer()) and Q is the quantum of the thread chosen by
+	// priority in between: the longest one of the mode at most (5 ms in
+	// low latency mode, 20 ms in power saving mode), less when that
+	// thread blocks first. So the wait grows with the number of threads
+	// that are kept from running; with a handful of them it stays close
+	// to the first term.
+	const bool preempted = atomic_get_and_set(&fThreadPreempts, 0) != 0;
 	if (gStarvationGuard && !fRunsStarvingThread
 		&& std::max(oldPriority, rest) < B_FIRST_REAL_TIME_PRIORITY) {
-		const bigtime_t now = system_time();
+		bigtime_t now = system_time();
+		if (preempted) {
+			now -= gCurrentMode->maximum_latency
+				* kStarvationLatencyFactor;
+		}
 		ThreadData* pinnedStarving = PeekStarvingThread(now);
 		ThreadData* starving = fCore->PeekStarvingThread(now,
 			fCPUNumber);
@@ -456,6 +499,16 @@ CPUEntry::StartQuantumTimer(ThreadData* thread, bool wasPreempted)
 
 	if (!thread->IsIdle()) {
 		bigtime_t quantum = thread->GetQuantumLeft();
+		// A thread that was chosen for its long wait runs for a base
+		// quantum at most. Its own quantum can be several times that (it
+		// is not shortened to the maximum latency when the core has 20 or
+		// more threads per CPU, see ThreadData::ComputeQuantum()), and the
+		// threads that were ready when it was chosen, some of a higher
+		// priority, wait until it is over. The timer ends its quantum:
+		// what is left of it comes back as stolen time, a minimal quantum
+		// at a time (ThreadData::GetQuantumLeft()).
+		if (fRunsStarvingThread)
+			quantum = std::min(quantum, gCurrentMode->base_quantum);
 		add_timer(&cpu->quantum_timer, &CPUEntry::_RescheduleEvent, quantum,
 			B_ONE_SHOT_RELATIVE_TIMER);
 	} else if (gTrackCoreLoad) {
@@ -610,7 +663,7 @@ CoreEntry::Remove(ThreadData* thread)
 	thread->SetDequeued();
 
 	fRunQueue.Remove(thread);
-	fWaitingThreads.Remove(thread);
+	remove_waiting_thread(fWaitingThreads, thread);
 	atomic_add(&fThreadCount, -1);
 }
 
@@ -697,6 +750,43 @@ CoreEntry::RemoveCPU(CPUEntry* cpu, ThreadProcessing& threadPostProcessing)
 
 	ASSERT(cpu->GetLoad() >= 0 && cpu->GetLoad() <= kMaxLoad);
 	ASSERT(fLoad >= 0);
+}
+
+
+/*!	Takes the threads out of the run queue that none of the core's CPUs may
+	run, and hands them to \a threadPostProcessing to be put into the run
+	queue of a core that has a CPU of their mask. A thread gets into that
+	position when the set of enabled CPUs changes while it is waiting: the
+	CPUs of the core leave it alone (see PeekThread()), and nothing else
+	looks at it before one of its CPUs here is enabled again.
+	The caller must hold the scheduler mode lock for writing.
+*/
+void
+CoreEntry::RemoveStrandedThreads(ThreadProcessing& threadPostProcessing)
+{
+	if (gSingleCore || fCPUCount == 0)
+		return;
+
+	while (true) {
+		ThreadData* stranded = NULL;
+		ThreadRunQueue::ConstIterator iterator = fRunQueue.GetConstIterator();
+		while (iterator.HasNext()) {
+			ThreadData* thread = iterator.Next();
+			CPUSet mask = thread->GetCPUMask();
+			if (!mask.IsEmpty() && !mask.Matches(fCPUSet)) {
+				stranded = thread;
+				break;
+			}
+		}
+		if (stranded == NULL)
+			return;
+
+		Remove(stranded);
+		stranded->UnassignCore();
+
+		ASSERT(stranded->Core() == NULL);
+		threadPostProcessing(stranded);
+	}
 }
 
 

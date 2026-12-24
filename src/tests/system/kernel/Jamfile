@@ -27,6 +27,7 @@ SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
 SimpleTest system_profiler_stop_test : system_profiler_stop_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest cpu_disable_stress_test : cpu_disable_stress_test.cpp ;
+SimpleTest cpu_disable_affinity_test : cpu_disable_affinity_test.cpp ;
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
 SourceHdrs scheduler_starvation_test.cpp
@@ -34,6 +35,16 @@ SourceHdrs scheduler_starvation_test.cpp
 SimpleTest scheduler_starvation_test : scheduler_starvation_test.cpp ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 SimpleTest thread_affinity_pinned_test : thread_affinity_pinned_test.cpp ;
+SimpleTest thread_affinity_sibling_test : thread_affinity_sibling_test.cpp ;
+SourceHdrs thread_affinity_blocked_pinned_test.cpp
+	: [ FDirName $(HAIKU_TOP) src tests add-ons kernel drivers scheduler ] ;
+SimpleTest thread_affinity_blocked_pinned_test
+	: thread_affinity_blocked_pinned_test.cpp ;
+SimpleTest power_saving_affinity_test : power_saving_affinity_test.cpp ;
+
+if $(TARGET_ARCH) = x86_64 || $(TARGET_ARCH) = x86 {
+	SimpleTest get_cpuid_cpu_test : get_cpuid_cpu_test.cpp ;
+}
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;

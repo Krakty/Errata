@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 
+#include <cpuid.h>
 #include <x86gprintrin.h>
 
 
@@ -65,14 +66,13 @@ __x86_setup_system_time(uint64_t cv, uint64_t cv_nsec)
 	cv_factor = cv;
 	cv_factor_nsec = cv_nsec;
 
-	cpuid_info cpuInfo;
-	get_cpuid(&cpuInfo, 0x80000000, 0);
-	if (cpuInfo.eax_0.max_eax >= 0x80000001) {
-		get_cpuid(&cpuInfo, 0x80000001, 0);
-		if ((cpuInfo.regs.edx & IA32_FEATURE_AMD_EXT_RDTSCP)!= 0) {
-			sSystemTime = __system_time_rdtscp;
-			sSystemTimeNsecs = __system_time_nsecs_rdtscp;
-		}
+	// The feature flags are the same on all CPUs: no need to ask a certain
+	// one with get_cpuid(), which is a syscall in userland, for every team.
+	unsigned int eax, ebx, ecx, edx;
+	if (__get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) != 0
+		&& (edx & IA32_FEATURE_AMD_EXT_RDTSCP) != 0) {
+		sSystemTime = __system_time_rdtscp;
+		sSystemTimeNsecs = __system_time_nsecs_rdtscp;
 	}
 }
 

@@ -80,7 +80,7 @@ static int32* sCPUToCore;
 static int32* sCPUToPackage;
 
 
-static void enqueue(Thread* thread, bool newOne);
+static void enqueue(Thread* thread, bool newOne, bool rescheduling = false);
 
 
 void
@@ -97,8 +97,11 @@ scheduler_dump_thread_data(Thread* thread)
 }
 
 
+/*!	\a rescheduling: called by reschedule() on this CPU for the thread it has
+	just taken off the CPU, after it has chosen the next one.
+*/
 static void
-enqueue(Thread* thread, bool newOne)
+enqueue(Thread* thread, bool newOne, bool rescheduling)
 {
 	SCHEDULER_ENTER_FUNCTION();
 
@@ -135,6 +138,26 @@ enqueue(Thread* thread, bool newOne)
 	const int32 heapPriority = CPUPriorityHeap::GetKey(targetCPU);
 	bool reschedule = threadPriority > heapPriority
 		|| (threadPriority == heapPriority && rescheduleNeeded);
+	if (reschedule && rescheduling
+		&& targetCPU->ID() == smp_get_current_cpu()) {
+		// This CPU has just chosen its next thread with this one at hand.
+		// It can only look as if the thread should preempt that one when
+		// the next thread was chosen for its long wait and has a lower
+		// priority (CPUEntry::ChooseNextThread()): this thread waits then.
+		// Asking for another choice would do worse than cut the turn of
+		// the next thread short. invoke_scheduler would stay set until the
+		// next interrupt on this CPU, since nothing looks at it on the way
+		// out of reschedule(), and as long as it is set no other CPU sends
+		// this one a message for a thread it puts into its run queue: a
+		// thread of any priority, real-time included, that woke up
+		// meanwhile waited here until the next interrupt, which could be
+		// the end of the quantum.
+		reschedule = false;
+	}
+	if (reschedule) {
+		// the thread is to run there now, see CPUEntry::ChooseNextThread()
+		targetCPU->ThreadPreempts();
+	}
 
 	if (!reschedule && wasRunQueueEmpty) {
 		// If the other CPU is reschedule()ing, and it already dequeued the
@@ -278,8 +301,11 @@ scheduler_set_thread_affinity(Thread *thread, const CPUSet& mask)
 		} else if (thread->state == B_THREAD_READY) {
 			// The thread isn't running, but is enqueued on a masked core.
 			requeue(thread, threadData);
-		} else {
+		} else if (thread->pinned_to_cpu == 0) {
 			// The thread isn't running or queued, but still has a core set.
+			// (A thread that is pinned to its CPU keeps it: it goes back
+			// into the run queue of that CPU when it wakes up, see
+			// enqueue(), and follows its mask once it is unpinned.)
 			threadData->UnassignCore();
 		}
 	} else if (thread->state == B_THREAD_READY && !mask.IsEmpty()
@@ -568,7 +594,7 @@ reschedule(int32 nextState)
 	if (nextThread != oldThread) {
 		if (enqueueOldThread) {
 			if (putOldThreadAtBack)
-				enqueue(oldThread, false);
+				enqueue(oldThread, false, true);
 			else
 				oldThreadData->PutBack();
 		}
@@ -785,11 +811,37 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 	if (enabled) {
 		gCPU[cpuID].disabled = false;
 		cpu->Start();
+
+		// A thread whose mask had no enabled CPU could run anywhere; if
+		// this is a CPU of its mask, it has to come here now. The ones
+		// waiting in the run queue of another core are moved (its CPUs
+		// would leave them alone from now on), the others move when their
+		// CPU, or this one for the run queue of its own core, reschedules.
+		ThreadEnqueuer enqueuer;
+		for (int32 i = 0; i < gCoreCount; i++)
+			gCoreEntries[i].RemoveStrandedThreads(enqueuer);
+
+		for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+			if (gCPU[i].disabled)
+				continue;
+			if (i == smp_get_current_cpu()) {
+				gCPU[i].invoke_scheduler = true;
+			} else if (atomic_get_and_set(&gCPU[i].invoke_scheduler, true)
+					!= true) {
+				smp_send_ici(i, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
+					SMP_MSG_FLAG_ASYNC);
+			}
+		}
 	} else {
 		cpu->UpdatePriority(B_IDLE_PRIORITY);
 
 		ThreadEnqueuer enqueuer;
 		core->RemoveCPU(cpu, enqueuer);
+
+		// If the core has other CPUs, it keeps its run queue. A thread in
+		// it whose mask has none of those CPUs, but one of another core,
+		// has to go there: here nobody would run it anymore.
+		core->RemoveStrandedThreads(enqueuer);
 
 		// The threads in the run queue of the core stay there for its other
 		// CPUs. Those have to look: a thread may have been put there for

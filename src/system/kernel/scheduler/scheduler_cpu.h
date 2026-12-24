@@ -82,6 +82,9 @@ public:
 	inline				int32			GetLoad() const	{ return fLoad; }
 						void			ComputeLoad();
 
+	inline				void			ThreadPreempts()
+											{ atomic_set(&fThreadPreempts, 1); }
+
 						ThreadData*		ChooseNextThread(ThreadData* oldThread,
 											bool putAtBack);
 
@@ -106,8 +109,8 @@ private:
 						rw_spinlock 	fSchedulerModeLock;
 
 						ThreadRunQueue	fRunQueue;
-						// the threads in fRunQueue but the idle thread, see
-						// CoreEntry::fWaitingThreads
+						// the threads in fRunQueue of B_LOW_PRIORITY and
+						// above, see CoreEntry::fWaitingThreads
 						WaitingThreadList	fWaitingThreads;
 						spinlock		fQueueLock;
 
@@ -121,6 +124,10 @@ private:
 						// the running thread was chosen for having waited
 						// too long, not for its priority
 						bool			fRunsStarvingThread;
+						// a thread was put into a run queue to preempt the
+						// one running here, and the CPU has not chosen
+						// since
+						int32			fThreadPreempts;
 
 						friend class DebugDumper;
 } CACHE_LINE_ALIGN;
@@ -166,6 +173,9 @@ public:
 						ThreadData*		PeekThread(int32 cpu) const;
 						ThreadData*		PeekStarvingThread(bigtime_t now,
 											int32 cpu) const;
+						void			RemoveStrandedThreads(
+											ThreadProcessing&
+												threadPostProcessing);
 
 	inline				bigtime_t		GetActiveTime() const;
 	inline				void			IncreaseActiveTime(
@@ -208,8 +218,10 @@ private:
 
 						int32			fThreadCount;
 						ThreadRunQueue	fRunQueue;
-						// The threads in fRunQueue, the one waiting longest
-						// first (ThreadData::WaitingSince()); approximately:
+						// The threads in fRunQueue of B_LOW_PRIORITY and
+						// above (see add_waiting_thread()), the one waiting
+						// longest first (ThreadData::WaitingSince());
+						// approximately:
 						// a preempted thread that is neither the oldest nor
 						// among the newest 16 is put behind those 16. It is
 						// then found late by as much as it takes them to
