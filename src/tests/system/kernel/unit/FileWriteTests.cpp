@@ -34,8 +34,8 @@ public:
 	}
 
 	/*!	Writing no bytes returns 0 and changes nothing, wherever the write
-		is to happen. Calls from userland end before the file system's write
-		hook is called, _kern_write() passes them on.
+		is to happen: no entry point calls the file system's write hook for
+		it. _kern_write() used to.
 	*/
 	bool TestZeroLength(TestContext& context)
 	{
