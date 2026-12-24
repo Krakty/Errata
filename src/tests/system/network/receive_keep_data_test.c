@@ -462,6 +462,64 @@ udp_part_delivered(int family)
 }
 
 
+/*
+ * shutdown(SHUT_RD) after a failed receive: TCP still returns what it has
+ * queued, so what the failed call has left must come before it. Whatever
+ * arrives has to be the stream from its first byte on.
+ */
+static void
+tcp_shutdown_read(int family)
+{
+	const char* name = "TCP shutdown(SHUT_RD)";
+	unsigned char data[100];
+	unsigned char buffer[200];
+	ssize_t bytes;
+	size_t total;
+	int tries;
+	int fds[2];
+
+	if (connected_pair(family, SOCK_STREAM, fds) != 0) {
+		check(0, name, "setup", -1);
+		return;
+	}
+
+	fill(data, sizeof(data), 1);
+	bytes = send(fds[0], data, sizeof(data), 0);
+	check(bytes == sizeof(data), name, "send()", (long)bytes);
+	check(readable(fds[1], 5000), name, "readable after send()", 0);
+	/* all of it has to be queued at the receiver before the failed call */
+	for (tries = 0; tries < 300 && available(fds[1]) < (int)sizeof(data);
+			tries++) {
+		usleep(10000);
+	}
+
+	errno = 0;
+	bytes = recv(fds[1], sBad, 50, 0);
+	check(bytes == -1 && errno == EFAULT, name,
+		"recv() of 50 bytes into a bad buffer fails with EFAULT", (long)bytes);
+
+	check(shutdown(fds[1], SHUT_RD) == 0, name, "shutdown()", 0);
+
+	/* whatever the socket reports after that, the test must not wait */
+	fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+
+	total = 0;
+	memset(buffer, 0, sizeof(buffer));
+	while (total < sizeof(buffer)) {
+		bytes = receive(fds[1], buffer + total, sizeof(buffer) - total, 0);
+		if (bytes <= 0)
+			break;
+		total += bytes;
+	}
+	check(matches(buffer, total, 1), name,
+		"what is read starts with the first byte sent", (long)total);
+	check(total == sizeof(data), name, "all bytes are read", (long)total);
+
+	close(fds[0]);
+	close(fds[1]);
+}
+
+
 static void
 test_family(const char* name, int family)
 {
@@ -480,6 +538,7 @@ test_family(const char* name, int family)
 	for (kind = 0; kind < 6; kind++)
 		tcp_nothing_delivered(family, kind);
 	tcp_part_delivered(family);
+	tcp_shutdown_read(family);
 	for (kind = 0; kind < 4; kind++)
 		udp_nothing_delivered(family, kind);
 	udp_part_delivered(family);

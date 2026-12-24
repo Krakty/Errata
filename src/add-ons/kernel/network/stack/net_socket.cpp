@@ -419,19 +419,6 @@ take_undelivered(net_socket_private* socket, bool peek, net_buffer** _buffer)
 }
 
 
-static void
-drop_undelivered(net_socket_private* socket)
-{
-	MutexLocker _(socket->lock);
-
-	while (net_buffer* buffer
-			= (net_buffer*)list_remove_head_item(&socket->undelivered)) {
-		gNetBufferModule.free(buffer);
-	}
-	atomic_set(&socket->undelivered_bytes, 0);
-}
-
-
 static ssize_t
 socket_receive_no_buffer(net_socket* socket, msghdr* header, void* data,
 	size_t length, int flags)
@@ -1914,8 +1901,8 @@ socket_shutdown(net_socket* _socket, int direction)
 
 	status_t status = socket->first_info->shutdown(socket->first_protocol,
 		direction);
-	if (status == B_OK && (direction == SHUT_RD || direction == SHUT_RDWR))
-		drop_undelivered(socket);
+	// What a failed receive has kept stays: the protocols still hand out
+	// what they have queued after SHUT_RD, and that came after it.
 	if (status == B_OK && (direction == SHUT_WR || direction == SHUT_RDWR)) {
 		// (protocols lock themselves before the socket, so ask first)
 		bool readClosed = socket_read_avail(socket) < 0;
