@@ -2062,6 +2062,7 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 
 	BMessage reply((uint32)B_OK);
 	bool launchJob = true;
+	bool launchForRequest = false;
 
 	Job* job = FindJob(get_leaf(message->GetString("name")));
 	if (job == NULL) {
@@ -2085,12 +2086,38 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 			// TODO: we may not want to initialize jobs with conditions
 			// that aren't met yet
 			reply.what = B_NO_INIT;
+		} else if (job->IsLaunching()) {
+			// The job is in the launch queue already: the request is
+			// answered when it has been launched. Its event must not be
+			// triggered once more, either: nothing would reset it, and
+			// the job would look triggered for good.
+			launchJob = false;
 		} else if (job->Event() != NULL) {
-			if (!Events::TriggerDemand(job->Event())) {
+			if (Events::DemandTriggered(job->Event())) {
+				// An earlier request has triggered the demand event of the
+				// job already, and the launch that follows from it is
+				// still on its way to us as a message, behind this
+				// request. TriggerDemand() must not be asked here: it
+				// returns false for an event that is triggered already,
+				// which looked as if the job was not launched on demand,
+				// and left all but the first of several clients that came
+				// at the same time without the service.
+				// Only the demand event counts. Other events may be
+				// triggered for good ("on initial_volumes_mounted"), and a
+				// job with such an event is not to be launched for a
+				// request, as before.
+				if (job->RestartBackoff().IsBackingOff()) {
+					// The job keeps exiting and is launched again after a
+					// delay. A request must not cut that short; it is kept
+					// and answered when the job is launched.
+					launchJob = false;
+				} else
+					launchForRequest = true;
+			} else if (!Events::TriggerDemand(job->Event())) {
 				// The job is not triggered by demand; we cannot start it now
 				reply.what = B_NO_INIT;
 			} else {
-				// The job has already been triggered, don't launch it again
+				// The job has just been triggered, don't launch it again
 				launchJob = false;
 			}
 		}
@@ -2107,9 +2134,23 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 	bool ownsMessage = false;
 	if (reply.what == B_OK) {
 		// Launch the job if it hasn't been launched already
-		if (launchJob)
-			_LaunchJob(job, TRIGGER_DEMAND);
+		if (launchJob) {
+			bool launched = _LaunchJob(job, TRIGGER_DEMAND);
+			if (!launched && launchForRequest) {
+				// A requirement of the job cannot be launched, and its
+				// event stays triggered. Do not keep this request: the
+				// earlier one is there already, for the case that the
+				// job is launched after all.
+				reply.what = B_NO_INIT;
+			}
+			// Otherwise the result does not matter here. A service
+			// without an event that cannot be launched yet is launched
+			// when what it requires is, and the request waits for that
+			// with the job, as it always did.
+		}
+	}
 
+	if (reply.what == B_OK) {
 		DetachCurrentMessage();
 		status_t result = job->HandleGetLaunchData(message);
 		if (result == B_OK) {
