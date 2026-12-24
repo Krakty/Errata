@@ -641,7 +641,7 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 	UtilityBitmap bitmap(BRect(0, 0, width - 1, height - 1),
 		(color_space)pixelFormat, 0, bytesPerRow);
 
-	if (!bitmap.IsValid())
+	if (!bitmap.IsValid() || !bitmap.HasValidSize())
 		return;
 
 	// (height * bytesPerRow can be larger than the bitmap: copy what fits)
