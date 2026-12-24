@@ -6181,8 +6181,17 @@ file_vector_io(struct file_descriptor* descriptor, off_t pos,
 	if (S_ISDIR(vnode->Type()))
 		return B_IS_A_DIRECTORY;
 
-	if (pos == -1)
+	if (pos == -1) {
+		// A FIFO transfers the vectors in a read or write of its own: read
+		// one after the other, a vector would wait for data although the
+		// ones before it have got some, and written one after the other,
+		// other writers' data could get in between.
+		if (S_ISFIFO(vnode->Type())) {
+			return fifo_vector_io(vnode, descriptor->cookie, vecs, count,
+				write);
+		}
 		return B_UNSUPPORTED;
+	}
 	if (!HAS_FS_CALL(vnode, io))
 		return B_UNSUPPORTED;
 

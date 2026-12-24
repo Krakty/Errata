@@ -10,3 +10,4 @@ SimpleTest pty_echo_writer_test : pty_echo_writer_test.cpp
 SimpleTest tty_termios_test : tty_termios_test.cpp : libroot.so ;
 
 SimpleTest pty_partial_write_test : pty_partial_write_test.c : libroot.so ;
+SimpleTest pty_readv_test : pty_readv_test.cpp : libroot.so ;

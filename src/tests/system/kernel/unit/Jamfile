@@ -6,6 +6,7 @@ SubDirHdrs $(HAIKU_TOP) src system kernel messaging ;
 
 KernelAddon kernel_unit_tests :
 	kernel_unit_tests.cpp
+	FileWriteTests.cpp
 	LowResourceTests.cpp
 	MessagingAreaTests.cpp
 	Test.cpp

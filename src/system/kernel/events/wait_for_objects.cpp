@@ -651,6 +651,22 @@ common_poll(struct pollfd *fds, nfds_t numFDs, bigtime_t timeout,
 }
 
 
+/*!	Returns whether a read from the descriptor would find something to
+	return now (data, the end of the file, or an error) instead of waiting,
+	as poll() would report it. Descriptors that cannot tell are readable.
+*/
+bool
+fd_is_readable(int fd, bool kernel)
+{
+	struct pollfd pollFD;
+	pollFD.fd = fd;
+	pollFD.events = POLLIN;
+	pollFD.revents = 0;
+
+	return common_poll(&pollFD, 1, 0, NULL, kernel) > 0;
+}
+
+
 static ssize_t
 common_wait_for_objects(object_wait_info* infos, int numInfos, uint32 flags,
 	bigtime_t timeout, bool kernel)

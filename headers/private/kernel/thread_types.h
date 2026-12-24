@@ -501,6 +501,10 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 
 	// protected by the parent team's fLock
 	struct job_control_entry* job_control_entry;
+	bool			stop_reported;
+		// The parent has been told that the team is stopped, and not yet
+		// that it has been continued. Unlike the state of the entry it
+		// stays when the parent has collected the stop with waitpid().
 
 	VMAddressSpace	*address_space;
 	Thread			*main_thread;	// protected by fLock, immutable

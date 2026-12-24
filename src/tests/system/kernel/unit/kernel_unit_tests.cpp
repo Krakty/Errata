@@ -19,6 +19,7 @@
 #include "TestManager.h"
 #include "TestOutput.h"
 
+#include "FileWriteTests.h"
 #include "LowResourceTests.h"
 #include "MessagingAreaTests.h"
 #include "UserMemoryTests.h"
@@ -297,6 +298,7 @@ init_driver(void)
 		return B_NO_MEMORY;
 
 	// register test suites
+	sTestManager->AddTest(create_file_write_test_suite());
 	sTestManager->AddTest(create_lock_test_suite());
 	sTestManager->AddTest(create_low_resource_test_suite());
 	sTestManager->AddTest(create_messaging_area_test_suite());
