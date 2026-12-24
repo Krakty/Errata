@@ -716,6 +716,8 @@ Compositor::_StopScanout()
 	virtgpu_render_present reset = {};
 	ioctl(fGPU->fd, VIRTGPU_RENDER_PRESENT, &reset, sizeof(reset));
 	fScanning = false;
+	fGPU->reported = false;
+		// say so when the GPU composes again
 	fPageBehind.MakeEmpty();
 	Composite(BRegion((BRect)fGPU->mask->Bounds()));
 }
@@ -818,6 +820,9 @@ Compositor::CommitGPU(Window* window, BRect rect, team_id team,
 	WindowBufferHWInterface* source = window->BufferInterface();
 	if (fGPU == NULL || fGlass != 0 || !source->Buffer().Frame().Contains(rect))
 		return B_NOT_SUPPORTED;
+	// see _DrawGPU()
+	if (fDesktop->HWInterface()->Rotation() != 0)
+		return B_NOT_SUPPORTED;
 
 	BRect local = rect.OffsetByCopy(-source->Buffer().Frame().LeftTop());
 	GPU::Pending pending = { surface, local, team, source->Buffer().Area() };
@@ -896,6 +901,14 @@ bool
 Compositor::_DrawGPU(const BRegion& damage)
 {
 	if (fGPU == NULL || fBandHasGlass)
+		return false;
+	// A frame drawn here goes to the display as it is: only
+	// HWInterface::CopyToFront() turns the screen. Drawn here, a screen
+	// turned by 180 degrees was shown the right way up, with the pointer
+	// turned, and at 90 and 270 degrees the driver refused the frames,
+	// which have the size of the turned screen, until this compositor was
+	// shut down for good. While the screen is turned, the CPU composes.
+	if (fDesktop->HWInterface()->Rotation() != 0)
 		return false;
 	if (damage.CountRects() == 0)
 		return fScanning;
