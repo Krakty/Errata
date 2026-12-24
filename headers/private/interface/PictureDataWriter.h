@@ -19,7 +19,6 @@
 #include <stack>
 
 
-class Layer;
 class BGradient;
 class BPositionIO;
 class BRegion;
@@ -126,12 +125,14 @@ public:
 			status_t			WriteDrawPicture(const BPoint& where,
 									const int32& token);
 
-			status_t			WriteBlendLayer(Layer* layer);
+			status_t			WriteBlendLayer(int32 layerIndex);
 			status_t			WriteClipToRect(const BRect& rect,
 									bool inverse);
 			status_t			WriteClipToShape(int32 opCount,
 									const void* opList, int32 ptCount,
 									const void* ptList, bool inverse);
+
+			void				SetSizeLimit(off_t limit);
 
 protected:
 	// throw a status_t on error
@@ -144,6 +145,7 @@ protected:
 private:
 			BPositionIO*		fData;
 			std::stack<off_t>	fStack;
+			off_t				fSizeLimit;
 };
 
 

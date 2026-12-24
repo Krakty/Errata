@@ -15,12 +15,14 @@
 #include <new>
 #include <stdio.h>
 #include <syslog.h>
+#include <TLS.h>
 #include <stack>
 
 #include "AlphaMask.h"
 #include "DrawingEngine.h"
 #include "DrawState.h"
 #include "GlobalFontManager.h"
+#include "GlyphLayoutEngine.h"
 #include "Layer.h"
 #include "ServerApp.h"
 #include "ServerBitmap.h"
@@ -240,7 +242,8 @@ ShapePainter::Draw(BRect frame, bool filled)
 
 class CanvasCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures);
+	CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
+		BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -288,7 +291,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 layerIndex);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -308,14 +311,22 @@ public:
 	virtual void StrokeLineGradient(const BPoint& start, const BPoint& end, BGradient& gradient);
 
 private:
+	ServerPicture* _PictureAt(int32 index) const;
+	void _UpdateAlphaMaskGeometry();
+
+private:
 	Canvas* const fCanvas;
-	BObjectList<ServerPicture>& fPictures;
+	ServerPicture* const fPicture;
+	BObjectList<ServerPicture>* const fPictures;
+		// NULL for a picture without nested pictures
 };
 
 
-CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures)
+CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, ServerPicture* picture,
+	BObjectList<ServerPicture>* pictures)
 	:
 	fCanvas(canvas),
+	fPicture(picture),
 	fPictures(pictures)
 {
 }
@@ -596,8 +607,18 @@ CanvasCallbacks::DrawString(const char* string, size_t length, const escapement_
 	// use PenLocation()
 	BPoint location = fCanvas->CurrentState()->PenLocation();
 
+	// The glyph layout reads up to the end of the last character, which in
+	// damaged picture data lies behind the string: terminate it.
+	if (length > INT32_MAX)
+		return;
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	if (!terminated.IsValid())
+		return;
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+
 	fCanvas->PenToScreenTransform().Apply(&location);
-	location = fCanvas->GetDrawingEngine()->DrawString(string, length,
+	location = fCanvas->GetDrawingEngine()->DrawString(terminated, length,
 		location, const_cast<escapement_delta*>(&delta));
 
 	fCanvas->PenToScreenTransform().Apply(&location);
@@ -612,9 +633,25 @@ void
 CanvasCallbacks::DrawStringLocations(const char* string, size_t length,
 	const BPoint* _locations, size_t locationsCount)
 {
-	BStackOrHeapArray<BPoint, 200> locations(locationsCount);
-	if (!locations.IsValid())
+	// The string and the count are picture data: there may be fewer
+	// locations than glyphs, and the string is not terminated, which the
+	// glyph layout relies on.
+	if (length == 0 || length > INT32_MAX || locationsCount == 0
+		|| locationsCount > INT32_MAX) {
 		return;
+	}
+
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	BStackOrHeapArray<BPoint, 200> locations(locationsCount);
+	if (!terminated.IsValid() || !locations.IsValid())
+		return;
+
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+	if (GlyphLayoutEngine::CountChars(terminated, length)
+			> (int32)locationsCount) {
+		return;
+	}
 
 	const SimpleTransform transform = fCanvas->PenToScreenTransform();
 	for (size_t i = 0; i < locationsCount; i++) {
@@ -622,8 +659,8 @@ CanvasCallbacks::DrawStringLocations(const char* string, size_t length,
 		transform.Apply(&locations[i]);
 	}
 
-	BPoint location = fCanvas->GetDrawingEngine()->DrawString(string, length,
-		locations);
+	BPoint location = fCanvas->GetDrawingEngine()->DrawString(terminated,
+		length, locations, locationsCount);
 
 	fCanvas->PenToScreenTransform().Apply(&location);
 	fCanvas->CurrentState()->SetPenLocation(location);
@@ -657,7 +694,7 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 void
 CanvasCallbacks::DrawPicture(const BPoint& where, int32 token)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(token), false);
+	BReference<ServerPicture> picture(_PictureAt(token), false);
 	if (picture != NULL) {
 		fCanvas->PushState();
 		fCanvas->SetDrawingOrigin(where);
@@ -692,15 +729,43 @@ void
 CanvasCallbacks::ClipToPicture(int32 pictureToken, const BPoint& where,
 	bool clipToInverse)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(pictureToken), false);
+	BReference<ServerPicture> picture(_PictureAt(pictureToken), false);
 	if (picture == NULL)
 		return;
 	BReference<AlphaMask> mask(new(std::nothrow) PictureAlphaMask(fCanvas->GetAlphaMask(),
 		picture, *fCanvas->CurrentState(), where, clipToInverse), true);
+	if (mask == NULL)
+		return;
 	fCanvas->SetAlphaMask(mask);
-	fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-		fCanvas->Bounds());
+	_UpdateAlphaMaskGeometry();
 	fCanvas->ResyncDrawState();
+}
+
+
+/*!	Returns the nested picture that the picture data names by \a index, or
+	NULL: the index comes from the data, and the picture may have no nested
+	pictures at all.
+*/
+ServerPicture*
+CanvasCallbacks::_PictureAt(int32 index) const
+{
+	if (fPictures == NULL)
+		return NULL;
+
+	return fPictures->ItemAt(index);
+}
+
+
+/*!	To be called after the clipping was changed in a way that may have set
+	an alpha mask. There is none when the shape was empty or the mask could
+	not be created.
+*/
+void
+CanvasCallbacks::_UpdateAlphaMaskGeometry()
+{
+	AlphaMask* mask = fCanvas->CurrentState()->GetAlphaMask();
+	if (mask != NULL)
+		mask->SetCanvasGeometry(BPoint(0, 0), fCanvas->Bounds());
 }
 
 
@@ -998,9 +1063,13 @@ CanvasCallbacks::RotateBy(double angleRadians)
 
 
 void
-CanvasCallbacks::BlendLayer(Layer* layer)
+CanvasCallbacks::BlendLayer(int32 layerIndex)
 {
-	fCanvas->BlendLayer(layer);
+	// Only a picture that the server recorded itself has layers. In picture
+	// data from a client the index matches nothing and the op is ignored.
+	Layer* layer = fPicture->LayerAt(layerIndex);
+	if (layer != NULL)
+		fCanvas->BlendLayer(layer);
 }
 
 
@@ -1009,8 +1078,7 @@ CanvasCallbacks::ClipToRect(const BRect& rect, bool inverse)
 {
 	bool needDrawStateUpdate = fCanvas->ClipToRect(rect, inverse);
 	if (needDrawStateUpdate) {
-		fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-			fCanvas->Bounds());
+		_UpdateAlphaMaskGeometry();
 		fCanvas->ResyncDrawState();
 	}
 	fCanvas->UpdateCurrentDrawingRegion();
@@ -1021,12 +1089,22 @@ void
 CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 	int32 ptCount, const BPoint ptList[], bool inverse)
 {
+	// The counts are picture data. (The player has checked that the data
+	// holds as many ops and points.)
+	if (opCount < 0 || ptCount <= 0)
+		return;
+
 	shape_data shapeData;
 
 	// TODO: avoid copies
 	shapeData.opList = (uint32*)malloc(opCount * sizeof(uint32));
-	memcpy(shapeData.opList, opList, opCount * sizeof(uint32));
 	shapeData.ptList = (BPoint*)malloc(ptCount * sizeof(BPoint));
+	if (shapeData.opList == NULL || shapeData.ptList == NULL) {
+		free(shapeData.opList);
+		free(shapeData.ptList);
+		return;
+	}
+	memcpy(shapeData.opList, opList, opCount * sizeof(uint32));
 	memcpy((void*)shapeData.ptList, ptList, ptCount * sizeof(BPoint));
 
 	shapeData.opCount = opCount;
@@ -1035,8 +1113,7 @@ CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 	shapeData.ptSize = ptCount * sizeof(BPoint);
 
 	fCanvas->ClipToShape(&shapeData, inverse);
-	fCanvas->CurrentState()->GetAlphaMask()->SetCanvasGeometry(BPoint(0, 0),
-		fCanvas->Bounds());
+	_UpdateAlphaMaskGeometry();
 	fCanvas->ResyncDrawState();
 
 	free(shapeData.opList);
@@ -1050,12 +1127,14 @@ CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 ServerPicture::ServerPicture()
 	:
 	fFile(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 	fData.SetTo(new(std::nothrow) BMallocIO());
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1063,7 +1142,8 @@ ServerPicture::ServerPicture(const ServerPicture& picture)
 	:
 	fFile(NULL),
 	fData(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 
@@ -1081,6 +1161,7 @@ ServerPicture::ServerPicture(const ServerPicture& picture)
 		size);
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1088,7 +1169,8 @@ ServerPicture::ServerPicture(const char* fileName, int32 offset)
 	:
 	fFile(NULL),
 	fData(NULL),
-	fOwner(NULL)
+	fOwner(NULL),
+	fNestingDepth(0)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
 
@@ -1106,6 +1188,7 @@ ServerPicture::ServerPicture(const char* fileName, int32 offset)
 	fData.SetTo(offsetFile);
 
 	PictureDataWriter::SetTo(fData.Get());
+	SetSizeLimit(kMaxDataSize);
 }
 
 
@@ -1123,8 +1206,28 @@ ServerPicture::~ServerPicture()
 		}
 	}
 
-	if (fPushed != NULL)
-		fPushed->SetOwner(NULL);
+	if (fLayers.IsSet()) {
+		for (int32 i = fLayers->CountItems(); i-- > 0;)
+			fLayers->ItemAt(i)->ReleaseReference();
+	}
+
+	// The picture that this one was pushed onto, and the one that that one
+	// was pushed onto, and so on: a client that begins a picture in a view
+	// for every redraw and never ends one makes this chain as long as it
+	// likes. Release it in a loop; left to the destructors, it would be
+	// released recursively.
+	BReference<ServerPicture> pushed(fPushed.Detach(), true);
+	while (pushed != NULL) {
+		pushed->SetOwner(NULL);
+
+		BReference<ServerPicture> next;
+		if (pushed->CountReferences() == 1) {
+			// This is the last reference, the picture is deleted when we
+			// let go of it: take its chain over.
+			next.SetTo(pushed->fPushed.Detach(), true);
+		}
+		pushed = next;
+	}
 }
 
 
@@ -1155,10 +1258,18 @@ ServerPicture::SetOwner(ServerApp* owner)
 }
 
 
-void
+/*!	Returns false if the op could not be begun (the picture takes no more
+	data): ExitStateChange() must not be called then.
+*/
+bool
 ServerPicture::EnterStateChange()
 {
-	BeginOp(B_PIC_ENTER_STATE_CHANGE);
+	try {
+		BeginOp(B_PIC_ENTER_STATE_CHANGE);
+	} catch (status_t&) {
+		return false;
+	}
+	return true;
 }
 
 
@@ -1173,7 +1284,8 @@ void
 ServerPicture::SyncState(Canvas* canvas)
 {
 	// TODO: Finish this
-	EnterStateChange();
+	if (!EnterStateChange())
+		return;
 
 	WriteSetOrigin(canvas->CurrentState()->Origin());
 	WriteSetPenLocation(canvas->CurrentState()->PenLocation());
@@ -1195,7 +1307,12 @@ ServerPicture::SyncState(Canvas* canvas)
 void
 ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
 {
-	BeginOp(B_PIC_ENTER_FONT_STATE);
+	try {
+		BeginOp(B_PIC_ENTER_FONT_STATE);
+	} catch (status_t&) {
+		// the picture takes no more data
+		return;
+	}
 
 	if (mask & B_FONT_FAMILY_AND_STYLE) {
 		WriteSetFontFamily(font.Family());
@@ -1239,6 +1356,51 @@ ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
 }
 
 
+static const int32 kPlayDepthSlot = tls_allocate();
+static const int32 kPlayCountSlot = tls_allocate();
+
+
+/*!	Counts the pictures that the current thread is playing inside of each
+	other, and all the pictures played since the outermost one began.
+	Pictures play their nested pictures, layers and clipping pictures from
+	several places and into different canvases, so this is kept per thread.
+*/
+class PlayNesting {
+public:
+	PlayNesting()
+		:
+		fAllowed(true)
+	{
+		if (kPlayDepthSlot < 0 || kPlayCountSlot < 0)
+			return;
+
+		addr_t depth = (addr_t)tls_get(kPlayDepthSlot);
+		addr_t count = depth == 0 ? 0 : (addr_t)tls_get(kPlayCountSlot);
+		fAllowed = depth < (addr_t)ServerPicture::kMaxNestingDepth
+			&& count <= (addr_t)ServerPicture::kMaxNestedPlays;
+		tls_set(kPlayDepthSlot, (void*)(depth + 1));
+		tls_set(kPlayCountSlot, (void*)(count + 1));
+	}
+
+	~PlayNesting()
+	{
+		if (kPlayDepthSlot < 0 || kPlayCountSlot < 0)
+			return;
+
+		tls_set(kPlayDepthSlot,
+			(void*)((addr_t)tls_get(kPlayDepthSlot) - 1));
+	}
+
+	bool IsAllowed() const
+	{
+		return fAllowed;
+	}
+
+private:
+	bool	fAllowed;
+};
+
+
 void
 ServerPicture::Play(Canvas* target)
 {
@@ -1248,7 +1410,13 @@ ServerPicture::Play(Canvas* target)
 	if (mallocIO == NULL)
 		return;
 
-	CanvasCallbacks callbacks(target, *fPictures.Get());
+	// How pictures are nested is up to the client: neither play them
+	// deeper than the stack allows, nor more often than is of any use.
+	PlayNesting nesting;
+	if (!nesting.IsAllowed())
+		return;
+
+	CanvasCallbacks callbacks(target, this, fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), PictureList::Private(fPictures.Get()).AsBList());
@@ -1297,12 +1465,53 @@ ServerPicture::NestPicture(ServerPicture* picture)
 	if (!fPictures.IsSet())
 		return -1;
 
+	// Pictures nested too deep are refused: they are played, and deleted,
+	// recursively.
+	if (picture->fNestingDepth >= kMaxNestingDepth)
+		return -1;
+
 	int32 index = fPictures->CountItems();
 	if (!fPictures->AddItem(picture))
 		return -1;
 
+	if (picture->fNestingDepth + 1 > fNestingDepth)
+		fNestingDepth = picture->fNestingDepth + 1;
+
 	picture->AcquireReference();
 	return index;
+}
+
+
+/*!	Adds \a layer to the layers that this picture blends, and returns the
+	index to record with WriteBlendLayer(), or -1 on failure. The picture
+	keeps a reference to the layer for as long as it lives, so that the
+	picture data never has to hold a pointer.
+*/
+int32
+ServerPicture::NestLayer(Layer* layer)
+{
+	if (!fLayers.IsSet())
+		fLayers.SetTo(new(std::nothrow) LayerList);
+
+	if (!fLayers.IsSet())
+		return -1;
+
+	int32 index = fLayers->CountItems();
+	if (!fLayers->AddItem(layer))
+		return -1;
+
+	layer->AcquireReference();
+	return index;
+}
+
+
+Layer*
+ServerPicture::LayerAt(int32 index) const
+{
+	if (!fLayers.IsSet())
+		return NULL;
+
+	return fLayers->ItemAt(index);
 }
 
 
@@ -1320,8 +1529,14 @@ ServerPicture::DataLength() const
 status_t
 ServerPicture::ImportData(BPrivate::LinkReceiver& link)
 {
+	// The size is the client's: it must not be negative or above the
+	// limit, and the message must hold that much data, before anything is
+	// allocated for it.
 	int32 size = 0;
-	link.Read<int32>(&size);
+	if (link.ReadCount(&size, 1, kMaxDataSize) != B_OK)
+		return B_BAD_VALUE;
+	if (!fData.IsSet())
+		return B_NO_MEMORY;
 
 	off_t oldPosition = fData->Position();
 	fData->Seek(0, SEEK_SET);
@@ -1331,7 +1546,7 @@ ServerPicture::ImportData(BPrivate::LinkReceiver& link)
 	if (buffer) {
 		status = B_OK;
 		ssize_t read = link.Read(buffer, size);
-		if (read < B_OK || fData->Write(buffer, size) < B_OK)
+		if (read < B_OK || fData->Write(buffer, size) != size)
 			status = B_ERROR;
 		delete [] buffer;
 	}

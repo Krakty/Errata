@@ -971,19 +971,33 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			STRACE(("ServerApp %s: Create Picture\n", Signature()));
 			status_t status = B_NO_MEMORY;
 
-			BReference<ServerPicture> picture(CreatePicture());
+			BReference<ServerPicture> picture(CreatePicture(), true);
 			if (picture != NULL) {
+				// as many tokens as the message holds, at most
 				int32 subPicturesCount = 0;
-				link.Read<int32>(&subPicturesCount);
-				for (int32 i = 0; i < subPicturesCount; i++) {
+				status = link.ReadCount(&subPicturesCount, sizeof(int32),
+					INT32_MAX, false);
+				for (int32 i = 0; status == B_OK && i < subPicturesCount;
+						i++) {
 					int32 token = -1;
-					link.Read<int32>(&token);
+					status = link.Read<int32>(&token);
+					if (status != B_OK)
+						break;
 
 					BAutolock _(fMapLocker);
-					if (ServerPicture* subPicture = _FindPicture(token))
-						picture->NestPicture(subPicture);
+					ServerPicture* subPicture = _FindPicture(token);
+					if (subPicture != NULL
+						&& picture->NestPicture(subPicture) < 0) {
+						// no memory, or nested too deep
+						status = B_BAD_VALUE;
+					}
 				}
-				status = picture->ImportData(link);
+				if (status == B_OK)
+					status = picture->ImportData(link);
+				if (status != B_OK) {
+					// the client gets no token for it
+					picture->SetOwner(NULL);
+				}
 			}
 			if (status == B_OK) {
 				fLink.StartMessage(B_OK);
@@ -3144,8 +3158,17 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint32>(&flags);
 			link.Read<font_metric_mode>(&mode);
 
+			// Each string takes at least its length and its delta in the
+			// message: a count that the message cannot hold is refused
+			// before anything is allocated for it.
 			int32 numStrings;
-			link.Read<int32>(&numStrings);
+			status_t status = link.ReadCount(&numStrings,
+				sizeof(int32) + sizeof(escapement_delta), INT32_MAX, false);
+			if (status != B_OK) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
+				break;
+			}
 
 			BStackOrHeapArray<escapement_delta, 64> deltaArray(numStrings);
 			BStackOrHeapArray<char*, 64> stringArray(numStrings);
@@ -3160,15 +3183,26 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			for (int32 i = 0; i < numStrings; i++) {
 				// This version of ReadString allocates the strings, we free
-				// them below
-				link.ReadString(&stringArray[i], &lengthArray[i]);
+				// them below. It leaves the string alone when it fails.
+				stringArray[i] = NULL;
+				lengthArray[i] = 0;
+				if (link.ReadString(&stringArray[i], &lengthArray[i])
+						!= B_OK) {
+					stringArray[i] = NULL;
+					lengthArray[i] = 0;
+					status = B_BAD_VALUE;
+				}
 			}
-			for (int32 i = 0; i < numStrings; i++)
-				link.Read<escapement_delta>(&deltaArray[i]);
+			for (int32 i = 0; i < numStrings; i++) {
+				if (link.Read<escapement_delta>(&deltaArray[i]) != B_OK)
+					status = B_BAD_VALUE;
+			}
 
 			ServerFont font;
-			status_t status = font.SetFamilyAndStyle(familyID, styleID,
-				fAppFontManager);
+			if (status == B_OK) {
+				status = font.SetFamilyAndStyle(familyID, styleID,
+					fAppFontManager);
+			}
 
 			if (status == B_OK) {
 				font.SetSize(ptsize);

@@ -81,6 +81,9 @@ public:
 
 	void PopDrawState()
 	{
+		if (fDrawState->PopIgnoredPush())
+			return;
+
 		if (fDrawState->PreviousState() != NULL)
 			fDrawState.SetTo(fDrawState->PopState());
 	}
@@ -145,7 +148,7 @@ private:
 
 class BoundingBoxCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	BoundingBoxCallbacks(BoundingBoxState* const state);
+	BoundingBoxCallbacks(BoundingBoxState* const state, ServerPicture* picture);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -193,7 +196,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 layerIndex);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -214,12 +217,15 @@ public:
 
 private:
 	BoundingBoxState* const fState;
+	ServerPicture* const fPicture;
 };
 
 
-BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state)
+BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state,
+	ServerPicture* picture)
 	:
-	fState(state)
+	fState(state),
+	fPicture(picture)
 {
 }
 
@@ -450,8 +456,18 @@ BoundingBoxCallbacks::DrawString(const char* string, size_t length,
 
 	ServerFont font = fState->GetDrawState()->Font();
 
+	// see CanvasCallbacks::DrawString()
+	if (length > INT32_MAX)
+		return;
+	BStackOrHeapArray<char, 512> terminated(length + 1);
+	if (!terminated.IsValid())
+		return;
+	memcpy(terminated, string, length);
+	terminated[length] = '\0';
+	char* terminatedString = terminated;
+
 	BRect rect;
-	font.GetBoundingBoxesForStrings((char**)&string, &length, 1, &rect,
+	font.GetBoundingBoxesForStrings(&terminatedString, &length, 1, &rect,
 		B_SCREEN_METRIC, &delta);
 
 	BPoint location = fState->GetDrawState()->PenLocation();
@@ -756,9 +772,14 @@ BoundingBoxCallbacks::RotateBy(double angleRadians)
 
 
 void
-BoundingBoxCallbacks::BlendLayer(Layer* layer)
+BoundingBoxCallbacks::BlendLayer(int32 layerIndex)
 {
 	TRACE_BB("%p nested layer\n", fState);
+
+	// see CanvasCallbacks::BlendLayer()
+	Layer* layer = fPicture->LayerAt(layerIndex);
+	if (layer == NULL)
+		return;
 
 	BRect boundingBox;
 	PictureBoundingBoxPlayer::Play(layer, fState->GetDrawState(), &boundingBox);
@@ -928,7 +949,7 @@ PictureBoundingBoxPlayer::Play(ServerPicture* picture,
 	if (mallocIO == NULL)
 		return;
 
-	BoundingBoxCallbacks callbacks(&state);
+	BoundingBoxCallbacks callbacks(&state, picture);
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), ServerPicture::PictureList::Private(

@@ -79,7 +79,7 @@ Canvas::PushState()
 void
 Canvas::PopState()
 {
-	if (fDrawState->PreviousState() == NULL)
+	if (fDrawState->PopIgnoredPush() || fDrawState->PreviousState() == NULL)
 		return;
 
 	bool rebuildClipping = fDrawState->HasAdditionalClipping();
@@ -234,10 +234,10 @@ Canvas::ScreenToPenTransform() const GCC_2_NRV(transform)
 
 
 void
-Canvas::BlendLayer(Layer* layerPtr)
+Canvas::BlendLayer(Layer* layer)
 {
-	BReference<Layer> layer(layerPtr, true);
-
+	// The caller holds the reference to the layer: the view for the layer
+	// it is recording, a picture for the layers nested in it.
 	BReference <UtilityBitmap> layerBitmap(layer->RenderToBitmap(this), true);
 	if (layerBitmap == NULL)
 		return;

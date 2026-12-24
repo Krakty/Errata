@@ -39,6 +39,12 @@ namespace BPrivate {
 
 class DrawState {
 public:
+		// How many states a client can push on top of each other. Far more
+		// than drawing code needs; a view that pushes a state for every
+		// redraw and never pops one gets here.
+		static const int32	kMaxStateDepth = 1024;
+
+public:
 							DrawState();
 							DrawState(const DrawState& other);
 public:
@@ -46,6 +52,7 @@ public:
 
 		DrawState*			PushState();
 		DrawState*			PopState();
+		bool				PopIgnoredPush();
 		DrawState*			PreviousState() const
 								{ return fPreviousState.Get(); }
 
@@ -227,6 +234,11 @@ protected:
 
 		ObjectDeleter<DrawState>
 							fPreviousState;
+		int32				fDepth;
+								// number of states below this one
+		int32				fIgnoredPushes;
+								// pushes on top of this state that were
+								// not carried out
 };
 
 #endif	// _DRAW_STATE_H_

@@ -141,7 +141,7 @@ public:
 									const BPoint& point,
 									escapement_delta* delta = NULL);
 	virtual	BPoint				DrawString(const char* string, int32 length,
-									const BPoint* offsets);
+									const BPoint* offsets, int32 offsetCount);
 
 	virtual	float				StringWidth(const char* string, int32 length,
 									escapement_delta* delta = NULL);

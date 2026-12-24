@@ -28,7 +28,6 @@ class BGradient;
 class BList;
 class BPicture;
 class BShape;
-class Layer;
 
 
 namespace BPrivate {
@@ -102,8 +101,8 @@ struct picture_player_callbacks_compat {
 	/* 49 */ void (*translate_by)(void* user, double x, double y);
 	/* 50 */ void (*scale_by)(void* user, double x, double y);
 	/* 51 */ void (*rotate_by)(void* user, double angleRadians);
-	// Broken when saved to file
-	/* 52 */ void (*blend_layer)(void* user, class Layer* layer);
+	// Only meaningful to the app_server, for pictures it recorded itself
+	/* 52 */ void (*blend_layer)(void* user, int32 layerIndex);
 	/* 53 */ void (*clip_to_rect)(void* user, const BRect& rect, bool inverse);
 	// Why not BShape?
 	/* 54 */ void (*clip_to_shape)(void* user, int32 opCount, const uint32 opList[], int32 ptCount,
@@ -191,7 +190,7 @@ public:
 	virtual void TranslateBy(double x, double y) {}
 	virtual void ScaleBy(double x, double y) {}
 	virtual void RotateBy(double angleRadians) {}
-	virtual void BlendLayer(Layer* layer) {}
+	virtual void BlendLayer(int32 layerIndex) {}
 	virtual void ClipToRect(const BRect& rect, bool inverse) {}
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse) {}

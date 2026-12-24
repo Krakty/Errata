@@ -135,15 +135,26 @@ ServerBitmap::~ServerBitmap()
 
 	Subclasses should call this so the buffer can automagically
 	be allocated on the heap.
+
+	This is the one place where the server allocates the bits of a bitmap
+	of its own, whatever the size comes from (a layer's bounding box, an
+	alpha mask, the pixels in picture data, a cursor). A size that
+	HasValidSize() refuses gets no buffer, IsValid() is false then: with
+	a width whose row length overflows, BitsLength() would be a few bytes
+	for a bitmap that is drawn into as if it were huge.
 */
 void
 ServerBitmap::AllocateBuffer()
 {
+	delete[] fBuffer;
+	fBuffer = NULL;
+
+	if (!HasValidSize())
+		return;
+
 	uint32 length = BitsLength();
-	if (length > 0) {
-		delete[] fBuffer;
+	if (length > 0)
 		fBuffer = new(std::nothrow) uint8[length];
-	}
 }
 
 
@@ -247,7 +258,7 @@ UtilityBitmap::UtilityBitmap(const ServerBitmap* bitmap)
 {
 	AllocateBuffer();
 
-	if (bitmap->Bits())
+	if (Bits() != NULL && bitmap->Bits() != NULL)
 		memcpy(Bits(), bitmap->Bits(), bitmap->BitsLength());
 }
 

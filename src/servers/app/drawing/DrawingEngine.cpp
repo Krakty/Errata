@@ -1299,7 +1299,7 @@ DrawingEngine::DrawString(const char* string, int32 length,
 
 BPoint
 DrawingEngine::DrawString(const char* string, int32 length,
-	const BPoint* offsets)
+	const BPoint* offsets, int32 offsetCount)
 {
 	ASSERT_PARALLEL_LOCKED();
 
@@ -1308,15 +1308,16 @@ DrawingEngine::DrawString(const char* string, int32 length,
 	FontCacheReference cacheReference;
 
 	BPoint penLocation;
-	BRect b = fPainter->BoundingBox(string, length, offsets, &penLocation,
-		&cacheReference);
+	BRect b = fPainter->BoundingBox(string, length, offsets, offsetCount,
+		&penLocation, &cacheReference);
 	// stop here if we're supposed to render outside of the clipping
 	DrawTransaction transaction(this, fPainter->ClipRect(b));
 	if (transaction.IsDirty()) {
 //printf("bounding box '%s': %lld µs\n", string, system_time() - now);
 
 //now = system_time();
-		fPainter->DrawString(string, length, offsets, &cacheReference);
+		fPainter->DrawString(string, length, offsets, offsetCount,
+			&cacheReference);
 //printf("drawing string: %lld µs\n", system_time() - now);
 	}
 
@@ -1363,12 +1364,13 @@ DrawingEngine::DrawStringDry(const char* string, int32 length,
 
 BPoint
 DrawingEngine::DrawStringDry(const char* string, int32 length,
-	const BPoint* offsets)
+	const BPoint* offsets, int32 offsetCount)
 {
 	ASSERT_PARALLEL_LOCKED();
 
 	BPoint penLocation;
-	fPainter->BoundingBox(string, length, offsets, &penLocation, NULL);
+	fPainter->BoundingBox(string, length, offsets, offsetCount, &penLocation,
+		NULL);
 
 	return penLocation;
 }

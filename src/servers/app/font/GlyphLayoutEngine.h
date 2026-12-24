@@ -204,6 +204,9 @@ public:
 									const BPoint* offsets = NULL,
 									FontCacheReference* cacheReference = NULL);
 
+	static	int32				CountChars(const char* utf8String,
+									int32 length);
+
 	static	void				PopulateFallbacks(
 									BObjectList<FontCacheReference, true>& fallbacks,
 									const ServerFont& font, bool forceVector);
@@ -253,6 +256,31 @@ GlyphLayoutEngine::FontCacheEntryFor(const ServerFont& font, bool forceVector)
 }
 
 
+/*!	Returns how many glyphs LayoutGlyphs() lays out for the first \a length
+	bytes of the NUL terminated \a utf8String, that is how many entries of
+	its \a offsets array it uses. This is the count to compare a glyph
+	position count from a client with: unlike UTF8CountChars(), it counts
+	each byte of invalid UTF-8 the way the layout loop does (a stray
+	continuation byte is a character of its own there).
+*/
+inline int32
+GlyphLayoutEngine::CountChars(const char* utf8String, int32 length)
+{
+	int32 count = 0;
+	const char* start = utf8String;
+	while (UTF8ToCharCode(&utf8String) != 0) {
+		count++;
+		if (utf8String - start + 1 > length)
+			break;
+	}
+
+	return count;
+}
+
+
+/*!	With \a offsets, \a maxChars must be no more than the number of
+	offsets: it is what keeps the loop inside the array.
+*/
 template<class GlyphConsumer>
 inline bool
 GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
@@ -294,7 +322,7 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 
 	double x = 0.0;
 	double y = 0.0;
-	if (offsets) {
+	if (offsets != NULL && maxChars > 0) {
 		x = offsets[0].x;
 		y = offsets[0].y;
 	}

@@ -456,8 +456,8 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 
 BRect
 AGGTextRenderer::RenderString(const char* string, uint32 length,
-	const BPoint* offsets, const BRect& clippingFrame, bool dryRun,
-	BPoint* nextCharPos, FontCacheReference* cacheReference)
+	const BPoint* offsets, int32 offsetCount, const BRect& clippingFrame,
+	bool dryRun, BPoint* nextCharPos, FontCacheReference* cacheReference)
 {
 //printf("RenderString(\"%s\", length: %ld, dry: %d)\n", string, length, dryRun);
 
@@ -482,8 +482,9 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 	StringRenderer renderer(clippingIntFrame, dryRun, transformedOutline, transformedContourOutline,
 		transform, transformOffset, nextCharPos, *this);
 
-	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
-		NULL, fFont.Spacing(), offsets, cacheReference);
+	// one glyph for each offset at most
+	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length,
+		offsetCount, NULL, fFont.Spacing(), offsets, cacheReference);
 
 	return transform.TransformBounds(renderer.Bounds());
 }

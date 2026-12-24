@@ -325,6 +325,67 @@ LinkReceiver::Read(void *data, ssize_t passedSize)
 }
 
 
+/*!	Returns how many bytes of the current message have not been read yet.
+*/
+size_t
+LinkReceiver::BytesLeft() const
+{
+	int32 left = fRecvStart + fReplySize - fRecvPosition;
+	return left > 0 ? left : 0;
+}
+
+
+/*!	Returns whether the rest of the current message can hold a block of
+	\a size bytes that is read with a single Read(). A block of
+	kMaxBufferSize or more is sent in an area, of which the message only
+	holds the ID, and whose size Read() checks.
+*/
+bool
+LinkReceiver::_HoldsBlock(uint64 size) const
+{
+	if (size >= kMaxBufferSize)
+		size = sizeof(area_id);
+
+	return size <= BytesLeft();
+}
+
+
+/*!	Reads a count of elements that follow in the message, for a receiver
+	that does not trust the sender: the count must not be negative or above
+	\a maxCount, and the message must be long enough to hold that many
+	elements of \a elementSize bytes (for elements of varying size, their
+	smallest size). So whatever is sized by the count is bounded by what
+	the sender really sent, before anything is allocated or read.
+
+	\a inOneBlock says that the elements are read with a single Read() of
+	count * elementSize bytes (see _HoldsBlock()).
+
+	On failure the count is set to 0, B_BAD_DATA is returned, and, as
+	after any other failed read, all further reads from this message fail.
+*/
+status_t
+LinkReceiver::ReadCount(int32* _count, size_t elementSize, int32 maxCount,
+	bool inOneBlock)
+{
+	*_count = 0;
+
+	int32 count = 0;
+	status_t status = Read<int32>(&count);
+	if (status < B_OK)
+		return status;
+
+	uint64 size = (uint64)(count > 0 ? count : 0) * elementSize;
+	if (count < 0 || count > maxCount
+		|| (inOneBlock ? !_HoldsBlock(size) : size > BytesLeft())) {
+		fReadError = B_BAD_DATA;
+		return B_BAD_DATA;
+	}
+
+	*_count = count;
+	return B_OK;
+}
+
+
 status_t
 LinkReceiver::ReadString(char** _string, size_t* _length)
 {
@@ -335,7 +396,8 @@ LinkReceiver::ReadString(char** _string, size_t* _length)
 		return status;
 
 	char *string;
-	if (length < 0) {
+	if (length < 0 || !_HoldsBlock(length)) {
+		// (do not allocate for a string that the message does not hold)
 		status = B_ERROR;
 		goto err;
 	}
@@ -380,7 +442,7 @@ LinkReceiver::ReadString(BString &string, size_t* _length)
 	if (status < B_OK)
 		return status;
 
-	if (length < 0) {
+	if (length < 0 || !_HoldsBlock(length)) {
 		status = B_ERROR;
 		goto err;
 	}
@@ -463,6 +525,14 @@ LinkReceiver::ReadRegion(BRegion* region)
 	}
 	if (status >= B_OK)
 		status = Read(&region->fBounds, sizeof(clipping_rect));
+	if (status >= B_OK && !_HoldsBlock((uint64)region->fCount
+			* sizeof(clipping_rect))) {
+		// The message does not hold that many rects: do not allocate
+		// them.
+		region->MakeEmpty();
+		fReadError = B_BAD_DATA;
+		return B_BAD_DATA;
+	}
 	if (status >= B_OK) {
 		if (!region->_SetSize(region->fCount)) {
 			status = B_NO_MEMORY;

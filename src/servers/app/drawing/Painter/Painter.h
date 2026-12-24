@@ -223,6 +223,7 @@ public:
 									FontCacheReference* cacheReference = NULL);
 			BRect				DrawString(const char* utf8String,
 									uint32 length, const BPoint* offsets,
+									int32 offsetCount,
 									FontCacheReference* cacheReference = NULL);
 
 			BRect				BoundingBox(const char* utf8String,
@@ -233,7 +234,7 @@ public:
 										= NULL) const;
 			BRect				BoundingBox(const char* utf8String,
 									uint32 length, const BPoint* offsets,
-									BPoint* penLocation,
+									int32 offsetCount, BPoint* penLocation,
 									FontCacheReference* cacheReference
 										= NULL) const;
 

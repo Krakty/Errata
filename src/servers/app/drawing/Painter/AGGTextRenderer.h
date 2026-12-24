@@ -57,6 +57,7 @@ public:
 
 			BRect				RenderString(const char* utf8String,
 									uint32 length, const BPoint* offsets,
+									int32 offsetCount,
 									const BRect& clippingFrame, bool dryRun,
 									BPoint* nextCharPos,
 									FontCacheReference* cacheReference);

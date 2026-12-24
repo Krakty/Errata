@@ -56,6 +56,7 @@
 
 #include "clipping.h"
 #include "utf8_functions.h"
+#include "GlyphLayoutEngine.h"
 
 #include "AlphaMask.h"
 #include "AppServer.h"
@@ -2601,7 +2602,7 @@ fDesktop->LockSingleWindow();
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> layer(new(std::nothrow) Layer(opacity), true);
 			if (layer == NULL)
 				break;
 
@@ -3383,14 +3384,16 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
-			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			// Terminate the string: the glyph layout relies on it.
+			string[stringLength] = '\0';
+			// Count the glyphs as the layout does, and make sure we have
+			// enough locations
+			if (GlyphLayoutEngine::CountChars(string, stringLength)
+					> glyphCount) {
 				break;
+			}
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string, if nothing else, it's important
-			// for the DTRACE call below...
-			string[stringLength] = '\0';
 
 			DTRACE(("ServerWindow %s: Message AS_DRAW_STRING_WITH_OFFSETS, View: %s "
 				"-> %s\n", Title(), fCurrentView->Name(), string));
@@ -3401,7 +3404,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				transform.Apply(&locations[i]);
 
 			BPoint penLocation = drawingEngine->DrawString(string,
-				stringLength, locations);
+				stringLength, locations, glyphCount);
 
 			fCurrentView->ScreenToPenTransform().Apply(&penLocation);
 			fCurrentView->CurrentState()->SetPenLocation(penLocation);
@@ -4132,13 +4135,16 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
-			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			// Terminate the string: the glyph layout relies on it.
+			string[stringLength] = '\0';
+			// Count the glyphs as the layout does, and make sure we have
+			// enough locations
+			if (GlyphLayoutEngine::CountChars(string, stringLength)
+					> glyphCount) {
 				break;
+			}
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string
-			string[stringLength] = '\0';
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
@@ -4152,7 +4158,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (drawingEngine->LockParallelAccess()) {
 				// Update pen location
 				BPoint penLocation = drawingEngine->DrawStringDry(
-					string, stringLength, locations);
+					string, stringLength, locations, glyphCount);
 
 				fCurrentView->ScreenToPenTransform().Apply(&penLocation);
 				fCurrentView->CurrentState()->SetPenLocation(penLocation);
@@ -4230,25 +4236,20 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_SET_CLIP_REGION:
 		{
-			int32 rectCount;
-			status_t status = link.Read<int32>(&rectCount);
-				// a negative count means no
-				// region for the current draw state,
-				// but an *empty* region is actually valid!
-				// even if it means no drawing is allowed
-
-			if (status < B_OK)
+			// The same message as outside of a picture: a flag, and the
+			// region if it is set.
+			// TODO: The region is read, but not recorded. It never was:
+			// this code used to take the flag and part of the region for
+			// a 32 bit count and gave up on the rest. Recording it changes
+			// what pictures draw, and is left to a change of its own
+			// (branch appserver/picture-record-clipping).
+			bool hasClipRegion;
+			if (link.Read<bool>(&hasClipRegion) != B_OK)
 				break;
 
-			if (rectCount >= 0) {
-				// we are supposed to set the clipping region
+			if (hasClipRegion) {
 				BRegion region;
-				if (rectCount > 0 && link.ReadRegion(&region) < B_OK)
-					break;
-				picture->WriteSetClipping(region);
-			} else {
-				// we are supposed to clear the clipping region
-				picture->WriteClearClipping();
+				link.ReadRegion(&region);
 			}
 			break;
 		}
@@ -4365,9 +4366,19 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
-			Layer* nextLayer = new(std::nothrow) Layer(opacity);
-			if (nextLayer == NULL)
+			if (layer->Depth() + 1 >= Layer::kMaxDepth) {
+				// Nested too deep: what is drawn into this layer becomes
+				// part of the enclosing one, until its EndLayer().
+				layer->IgnoreNestedLayer();
 				break;
+			}
+
+			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity,
+				layer->Depth() + 1), true);
+			if (nextLayer == NULL) {
+				layer->IgnoreNestedLayer();
+				break;
+			}
 
 			if (opacity != 255) {
 				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
@@ -4383,8 +4394,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_END_LAYER:
 		{
-			Layer* layer = dynamic_cast<Layer*>(picture);
+			BReference<Layer> layer(dynamic_cast<Layer*>(picture));
 			if (layer == NULL)
+				break;
+
+			if (layer->EndIgnoredLayer())
 				break;
 
 			BReference<Layer> previousLayer(layer->PopLayer(), true);
@@ -4394,7 +4408,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 			fCurrentView->SetPicture(previousLayer);
 
-			previousLayer->WriteBlendLayer(layer);
+			// The enclosing layer keeps the finished one, and its picture
+			// data names it by index.
+			int32 layerIndex = previousLayer->NestLayer(layer);
+			if (layerIndex >= 0)
+				previousLayer->WriteBlendLayer(layerIndex);
 			break;
 		}
 

@@ -15,6 +15,7 @@
 #include <View.h>
 
 #include <stdio.h>
+#include <string.h>
 
 #include "PictureTest.h"
 #include "PictureTestCases.h"
@@ -94,6 +95,12 @@ PictureTestWindow::MessageReceived(BMessage *msg) {
 	switch (msg->what) {
 		case kMsgRunTests:
 			RunTests();
+			if (gRunAndQuit) {
+				printf("failures = %d, tests = %d\n", (int)fFailedTests,
+					(int)fNumberOfTests);
+				fflush(stdout);
+				be_app->PostMessage(B_QUIT_REQUESTED);
+			}
 			break;
 		case kMsgRunTests1:
 			RunTests1();
@@ -194,6 +201,9 @@ PictureTestWindow::RunTests(int32 testIndex, color_space colorSpace)
 	BRect frame(0, 0, 100, 30);
 	for (int i = 0; gTestCases[i].name != NULL; i ++) {
 		TestCase *testCase = &gTestCases[i];
+		if (gOnlyTests != NULL && strstr(testCase->name, gOnlyTests) == NULL)
+			continue;
+
 		PictureTest *test;
 		switch (testIndex) {
 			case 0:
@@ -208,6 +218,11 @@ PictureTestWindow::RunTests(int32 testIndex, color_space colorSpace)
 		
 		test->SetColorSpace(colorSpace);
 		bool ok = test->Test(testCase->func, frame);
+		if (gRunAndQuit) {
+			printf("%s: %s, color space %d, %s%s%s\n", ok ? "ok" : "FAILED",
+				testIndex == 0 ? "flatten" : "archive", (int)colorSpace,
+				testCase->name, ok ? "" : ": ", ok ? "" : test->ErrorMessage());
+		}
 		
 		TestResultItem *item = new TestResultItem(testCase->name, frame);
 		item->SetOk(ok);

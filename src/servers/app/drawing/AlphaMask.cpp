@@ -186,8 +186,13 @@ AlphaMask::_Generate()
 	}
 
 	fBits.SetTo(new(std::nothrow) UtilityBitmap(fBounds, B_GRAY8, 0), true);
-	if (fBits == NULL)
+	if (fBits == NULL || !fBits->IsValid() || bitmap->Width() != fBits->Width()
+		|| bitmap->Height() != fBits->Height()) {
+		// no memory, or bounds that no bitmap can have
+		fBits.Unset();
+		_SetNoClipping();
 		return;
+	}
 
 	const int32 width = fBits->Width();
 	const int32 height = fBits->Height();
