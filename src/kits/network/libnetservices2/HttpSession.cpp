@@ -124,7 +124,7 @@ public:
 	{
 		fHttp2 = std::move(connection);
 	}
-	bool MayRetry() noexcept { return fRetries++ < 2; }
+	bool PrepareRetry(bool notProcessed) noexcept;
 	void Http2Headers(std::vector<std::pair<BString, BString>>& headers) const;
 	bool HasRequestBody() const noexcept { return fRequest.RequestBody() != nullptr; }
 	ssize_t ReadRequestBody(uint8* buffer, size_t size, bool& end);
@@ -322,6 +322,8 @@ private:
 		int status = 0;
 		BString fields;
 		bool headersDone = false;
+		bool sent = false;
+			// the request header went out (into the output buffer at least)
 		bool done = false;
 		std::exception_ptr error;
 		std::optional<Redirect> redirect;
@@ -336,6 +338,7 @@ private:
 	static int _HeaderCallback(nghttp2_session*, const nghttp2_frame* frame, const uint8_t* name,
 		size_t nameLength, const uint8_t* value, size_t valueLength, uint8_t, void* data);
 	static int _FrameReceivedCallback(nghttp2_session*, const nghttp2_frame* frame, void* data);
+	static int _FrameSentCallback(nghttp2_session*, const nghttp2_frame* frame, void* data);
 	static int _DataChunkCallback(nghttp2_session*, uint8_t flags, int32_t streamId,
 		const uint8_t* data, size_t length, void* userData);
 	static int _StreamCloseCallback(nghttp2_session*, int32_t streamId, uint32_t errorCode,
@@ -379,6 +382,7 @@ BHttpSession::Http2Connection::Http2Connection(std::unique_ptr<BSocket> socket,
 	nghttp2_session_callbacks_set_send_callback(callbacks, _SendCallback);
 	nghttp2_session_callbacks_set_on_header_callback(callbacks, _HeaderCallback);
 	nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, _FrameReceivedCallback);
+	nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, _FrameSentCallback);
 	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, _DataChunkCallback);
 	nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, _StreamCloseCallback);
 	int result = nghttp2_session_client_new(&fSession, callbacks, this);
@@ -666,9 +670,11 @@ BHttpSession::Http2Connection::Fail(std::exception_ptr error)
 		auto& stream = fStreams.find(streamId)->second;
 		if (stream.done)
 			_Finish(streamId, Outcome::Done);
-		else if (stream.status == 0 && stream.request.MayRetry()) {
-			// Nothing came back for this one; it can go on a new connection, the same as when
-			// the server refuses a stream.
+		else if (stream.status == 0 && stream.request.PrepareRetry(!stream.sent)) {
+			// Nothing came back for this one. That does not say that the server did not
+			// process it (RFC 9113, section 8.7), so it goes on a new connection only if
+			// doing it twice is the same as doing it once (RFC 9110, section 9.2.2), or
+			// if it never left.
 			_Finish(streamId, Outcome::Retry);
 		} else
 			_Finish(streamId, Outcome::Failed, error);
@@ -811,6 +817,20 @@ BHttpSession::Http2Connection::_FrameReceivedCallback(nghttp2_session*,
 
 
 /*static*/ int
+BHttpSession::Http2Connection::_FrameSentCallback(nghttp2_session*, const nghttp2_frame* frame,
+	void* data)
+{
+	if (frame->hd.type != NGHTTP2_HEADERS)
+		return 0;
+	auto connection = static_cast<Http2Connection*>(data);
+	auto it = connection->fStreams.find(frame->hd.stream_id);
+	if (it != connection->fStreams.end())
+		it->second.sent = true;
+	return 0;
+}
+
+
+/*static*/ int
 BHttpSession::Http2Connection::_DataChunkCallback(nghttp2_session*, uint8_t, int32_t streamId,
 	const uint8_t* data, size_t length, void* userData)
 {
@@ -838,7 +858,7 @@ BHttpSession::Http2Connection::_StreamCloseCallback(nghttp2_session*, int32_t st
 	if (stream.done) {
 		connection->_Finish(streamId, Outcome::Done);
 	} else if (errorCode == NGHTTP2_REFUSED_STREAM && stream.status == 0
-		&& stream.request.MayRetry()) {
+		&& stream.request.PrepareRetry(true)) {
 		// The server did not process the request (RFC 9113, section 8.7)
 		connection->_Finish(streamId, Outcome::Retry);
 	} else if (errorCode != NGHTTP2_NO_ERROR) {
@@ -2442,6 +2462,44 @@ BHttpSession::Request::ReadRequestBody(uint8* buffer, size_t size, bool& end)
 	if (body->size && fSerializer.BodyBytesTransferred() == *body->size)
 		end = true;
 	return bytesRead;
+}
+
+
+/*!
+	\brief Whether the request may be sent again on another connection, after it got no
+		response on this one. If so, it is set up for that.
+
+	\param notProcessed The server did not process the request: it said so (REFUSED_STREAM,
+		or a GOAWAY that leaves the stream out), or the request was never sent. Otherwise
+		only a request with an idempotent method is sent again.
+
+	A request whose body was read, in part or as a whole, needs that body again from its
+	start. If the body cannot be rewound, the request is not sent again.
+*/
+bool
+BHttpSession::Request::PrepareRetry(bool notProcessed) noexcept
+{
+	if (!notProcessed) {
+		const BHttpMethod& method = fRequest.Method();
+		if (method != BHttpMethod::Get && method != BHttpMethod::Head
+			&& method != BHttpMethod::Options && method != BHttpMethod::Trace
+			&& method != BHttpMethod::Put && method != BHttpMethod::Delete) {
+			return false;
+		}
+	}
+	if (fRetries >= 2)
+		return false;
+
+	auto body = fRequest.RequestBody();
+	if (body != nullptr && fSerializer.BodyBytesTransferred() > 0) {
+		// (BHttpRequest::RewindBody() is true for a body that has no position)
+		if (!body->startPosition || !fRequest.RewindBody())
+			return false;
+	}
+
+	fRetries++;
+	fSerializer = HttpSerializer();
+	return true;
 }
 
 
