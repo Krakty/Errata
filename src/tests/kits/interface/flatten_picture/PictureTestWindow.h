@@ -14,6 +14,10 @@
 class BListView;
 class BStringView;
 
+// set by "--run": run the tests at once, print the results, and quit
+extern bool gRunAndQuit;
+extern const char* gOnlyTests;
+
 class PictureTestWindow : public BWindow {
 	typedef BWindow Inherited;
 
@@ -22,12 +26,12 @@ public:
 	void MessageReceived(BMessage *msg);
 	bool QuitRequested();
 
-private:
-
 	enum {
 		kMsgRunTests = 'PTst',
 		kMsgRunTests1,
 	};
+
+private:
 
 	void BuildGUI();
 	void UpdateHeader();
