@@ -407,6 +407,14 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 	// thread blocks first. So the wait grows with the number of threads
 	// that are kept from running; with a handful of them it stays close
 	// to the first term.
+	// This is not an upper bound for one case: the base quantum limits a
+	// turn of the thread chosen here, not the turns it takes. When it is
+	// preempted before that timer fires it keeps its place at the head of
+	// the waiting threads with what is left of its own quantum, and is
+	// chosen again at the next choice it is eligible for. Such a thread
+	// can so take several turns, each followed by a thread chosen by
+	// priority, until its own quantum is used up, and the n threads
+	// behind it wait that much longer.
 	const bool preempted = atomic_get_and_set(&fThreadPreempts, 0) != 0;
 	if (gStarvationGuard && !fRunsStarvingThread
 		&& std::max(oldPriority, rest) < B_FIRST_REAL_TIME_PRIORITY) {
