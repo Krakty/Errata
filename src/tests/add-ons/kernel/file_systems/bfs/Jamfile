@@ -74,6 +74,10 @@ SimpleTest bfs_freeze_grow_check_test :
 	bfs_freeze_grow_check_test.c
 ;
 
+SimpleTest bfs_ioctl_permission_test :
+	bfs_ioctl_permission_test.c
+;
+
 SimpleTest bfs_reserved_repair_test :
 	bfs_reserved_repair_test.c
 ;
