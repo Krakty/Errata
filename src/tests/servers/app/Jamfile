@@ -39,6 +39,11 @@ SimpleTest drag_bitmap_stride_test :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest cursor_bitmap_depth_test :
+	cursor_bitmap_depth_test.cpp
+	: be game [ TargetLibsupc++ ]
+;
+
 SimpleTest font_scan_cache_test :
 	font_scan_cache_test.cpp
 	: be [ TargetLibsupc++ ]
