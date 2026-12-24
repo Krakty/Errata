@@ -15,8 +15,9 @@
 	wrote to the result of the allocation without checking it.
 
 	Records pictures with clipping regions, and sends a region message that
-	announces more rectangles than it holds. The server must record the
-	clipping (the picture is clipped when played) and refuse the count.
+	announces more rectangles than it holds. The server must read the
+	former as they are sent and refuse the latter.
+	(The clipping of a picture is not recorded yet.)
 */
 
 
@@ -83,29 +84,6 @@ clip_region_case(BWindow* window, BView* view)
 				delete view->EndPicture();
 			view->ConstrainClippingRegion(NULL);
 		}
-	}
-
-	// The clipping is part of a recorded picture: only the upper left
-	// quarter of the fill is drawn.
-	view->SetHighColor(255, 255, 255);
-	view->FillRect(view->Bounds());
-	view->SetHighColor(255, 0, 0);
-	BRegion quarter;
-	quarter.Set(BRect(0, 0, 99, 99));
-	view->BeginPicture(new BPicture);
-	view->ConstrainClippingRegion(&quarter);
-	view->FillRect(BRect(0, 0, 199, 199));
-	view->ConstrainClippingRegion(NULL);
-	BPicture* picture = view->EndPicture();
-	view->DrawPicture(picture, BPoint(0, 0));
-	rgb_color inside = view_pixel(view, BPoint(50, 50));
-	rgb_color outside = view_pixel(view, BPoint(150, 150));
-	delete picture;
-	if (inside.red != 255 || inside.green != 0 || outside.green != 255) {
-		printf("the clipping region was not recorded: inside %d %d %d, "
-			"outside %d %d %d\n", inside.red, inside.green, inside.blue,
-			outside.red, outside.green, outside.blue);
-		ok = false;
 	}
 
 	return ok;

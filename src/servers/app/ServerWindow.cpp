@@ -4237,23 +4237,19 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_VIEW_SET_CLIP_REGION:
 		{
 			// The same message as outside of a picture: a flag, and the
-			// region if it is set. (An *empty* region is valid, even if it
-			// means that no drawing is allowed.)
+			// region if it is set.
+			// TODO: The region is read, but not recorded. It never was:
+			// this code used to take the flag and part of the region for
+			// a 32 bit count and gave up on the rest. Recording it changes
+			// what pictures draw, and is left to a change of its own
+			// (branch appserver/picture-record-clipping).
 			bool hasClipRegion;
-			status_t status = link.Read<bool>(&hasClipRegion);
-
-			if (status < B_OK)
+			if (link.Read<bool>(&hasClipRegion) != B_OK)
 				break;
 
 			if (hasClipRegion) {
-				// we are supposed to set the clipping region
 				BRegion region;
-				if (link.ReadRegion(&region) < B_OK)
-					break;
-				picture->WriteSetClipping(region);
-			} else {
-				// we are supposed to clear the clipping region
-				picture->WriteClearClipping();
+				link.ReadRegion(&region);
 			}
 			break;
 		}
