@@ -1447,11 +1447,14 @@ socket_receive(net_socket* _socket, msghdr* header, void* data, size_t length,
 	const bool peek = (flags & MSG_PEEK) != 0;
 
 	// What an earlier call could not copy to its caller comes first: the
-	// protocol does not have it any more.
+	// protocol does not have it any more. Only for the flags of an ordinary
+	// receive, though: anything else (MSG_OOB) is for the protocol to serve
+	// or to refuse, and must not get these bytes.
 	net_buffer* buffer = NULL;
 	bool wasKept = false;
 	status_t status = B_OK;
-	if (atomic_get(&socket->undelivered_bytes) > 0) {
+	if ((flags & ~(MSG_DONTWAIT | MSG_WAITALL | MSG_PEEK)) == 0
+		&& atomic_get(&socket->undelivered_bytes) > 0) {
 		status = take_undelivered(socket, peek, &buffer);
 		if (status != B_OK)
 			return status;

@@ -79,6 +79,21 @@ receive(int fd, void* buffer, size_t length, int flags)
 }
 
 
+/* reads until nothing more arrives; the number of bytes goes to _total */
+static void
+total_read(int fd, unsigned char* buffer, size_t size, ssize_t* _total)
+{
+	size_t total = 0;
+	while (total < size) {
+		ssize_t bytes = receive(fd, buffer + total, size - total, 0);
+		if (bytes <= 0)
+			break;
+		total += bytes;
+	}
+	*_total = (ssize_t)total;
+}
+
+
 static void
 fill(unsigned char* data, size_t length, unsigned start)
 {
@@ -520,6 +535,57 @@ tcp_shutdown_read(int family)
 }
 
 
+/*
+ * What a failed receive has left is in-band data: recv() with MSG_OOB must
+ * not return it. TCP has no out-of-band data here and refuses the flag.
+ */
+static void
+tcp_out_of_band(int family)
+{
+	const char* name = "TCP MSG_OOB";
+	unsigned char data[100];
+	unsigned char buffer[200];
+	ssize_t bytes;
+	ssize_t plain;
+	int fds[2];
+
+	if (connected_pair(family, SOCK_STREAM, fds) != 0) {
+		check(0, name, "setup", -1);
+		return;
+	}
+	fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+
+	fill(data, sizeof(data), 1);
+	bytes = send(fds[0], data, sizeof(data), 0);
+	check(bytes == sizeof(data), name, "send()", (long)bytes);
+	check(readable(fds[1], 5000), name, "readable after send()", 0);
+
+	/* what the call returns with nothing left by a failed receive */
+	errno = 0;
+	plain = recv(fds[1], buffer, sizeof(buffer), MSG_OOB);
+	check(plain == -1, name, "recv(MSG_OOB) returns no in-band data",
+		(long)plain);
+
+	errno = 0;
+	bytes = recv(fds[1], sBad, sizeof(data), 0);
+	check(bytes == -1 && errno == EFAULT, name,
+		"recv() into a bad buffer fails with EFAULT", (long)bytes);
+
+	errno = 0;
+	memset(buffer, 0, sizeof(buffer));
+	bytes = recv(fds[1], buffer, sizeof(buffer), MSG_OOB);
+	check(bytes == plain, name,
+		"recv(MSG_OOB) after the failed call returns the same", (long)bytes);
+
+	total_read(fds[1], buffer, sizeof(buffer), &bytes);
+	check(bytes == sizeof(data) && matches(buffer, sizeof(data), 1), name,
+		"then all bytes are read in order", (long)bytes);
+
+	close(fds[0]);
+	close(fds[1]);
+}
+
+
 static void
 test_family(const char* name, int family)
 {
@@ -539,6 +605,7 @@ test_family(const char* name, int family)
 		tcp_nothing_delivered(family, kind);
 	tcp_part_delivered(family);
 	tcp_shutdown_read(family);
+	tcp_out_of_band(family);
 	for (kind = 0; kind < 4; kind++)
 		udp_nothing_delivered(family, kind);
 	udp_part_delivered(family);
