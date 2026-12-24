@@ -1,0 +1,20 @@
+# Copyright 2026, Thomas Lindell, tlindell@gmail.com.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel file_systems userlandfs
+	request_area_test_fs ;
+
+local userlandFSIncludes = [ PrivateHeaders userlandfs ] ;
+
+SubDirSysHdrs [ FDirName $(userlandFSIncludes) fuse ] ;
+
+DEFINES += _FILE_OFFSET_BITS=64 ;
+
+# A file system for userlandfs_request_area_test to work on: it is installed
+# as add-ons/userlandfs/request_area_test_fs and mounted with
+# mount -t userlandfs -p request_area_test_fs <directory>
+Addon <userland>request_area_test_fs
+	:
+	request_area_test_fs.cpp
+	: libuserlandfs_fuse.so
+;

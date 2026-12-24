@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <AutoDeleter.h>
+#include <util/AutoLock.h>
 #include <BytePointer.h>
 #include <KernelExport.h>
 #include <KMessage.h>
@@ -19,6 +20,7 @@
 #include <team.h>
 #include <thread.h>
 #include <vfs.h>
+#include <vm/vm.h>
 
 #include "MessagingService.h"
 
@@ -36,19 +38,49 @@ static MessagingService *sMessagingService = NULL;
 
 static const int32 kMessagingAreaSize = B_PAGE_SIZE * 4;
 
+// The commands that are queued while there is no server to fetch them are
+// kept for the next one (the registrar is restarted when it ends), but only
+// in this many areas: nobody empties them in the meantime.
+static const int32 kMaxAreasWithoutServer = 256;
+
+// A server that runs empties the areas far faster than the kernel fills
+// them. One that is stopped, or hangs, does not: the areas are locked
+// memory, so there is a limit for it as well, 16 MiB of commands.
+static const int32 kMaxAreasWithServer = 1024;
+
 
 // #pragma mark - MessagingArea
 
 
+// All areas there are, whether the service has them in its list or not.
+// While the lock is held, neither the service nor an area is locked:
+// Clone() must not wait for those, see there.
+mutex MessagingArea::sExistingLock = MUTEX_INITIALIZER("messaging areas");
+MessagingArea *MessagingArea::sExisting = NULL;
+
+
 MessagingArea::MessagingArea()
+	:
+	fID(-1),
+	fNextExisting(NULL)
 {
 }
 
 
 MessagingArea::~MessagingArea()
 {
-	if (fID >= 0)
-		delete_area(fID);
+	if (fID < 0)
+		return;
+
+	mutex_lock(&sExistingLock);
+	MessagingArea **link = &sExisting;
+	while (*link != NULL && *link != this)
+		link = &(*link)->fNextExisting;
+	if (*link == this)
+		*link = fNextExisting;
+	mutex_unlock(&sExistingLock);
+
+	delete_area(fID);
 }
 
 
@@ -63,7 +95,9 @@ MessagingArea::Create(sem_id lockSem, sem_id counterSem)
 	// create the area
 	area->fID = create_area("messaging", (void**)&area->fHeader,
 		B_ANY_KERNEL_ADDRESS, kMessagingAreaSize, B_FULL_LOCK,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		// Not B_CLONEABLE_AREA: no team but the server may map the area,
+		// and that gets it from Clone().
 	if (area->fID < 0) {
 		delete area;
 		return NULL;
@@ -76,7 +110,42 @@ MessagingArea::Create(sem_id lockSem, sem_id counterSem)
 	area->fNextArea = NULL;
 	area->InitHeader();
 
+	mutex_lock(&sExistingLock);
+	area->fNextExisting = sExisting;
+	sExisting = area;
+	mutex_unlock(&sExistingLock);
+
 	return area;
+}
+
+
+/*!	Maps the messaging area with the ID \a kernelAreaID into \a team, the
+	server. This is the only way the areas get into a userland team: they
+	are not cloneable.
+
+	The server calls this (through the syscall) while it holds the lock of
+	the area before, and a thread that sends a message waits for that lock
+	with the service locked: the service must not be locked here. The list
+	of all areas has a lock of its own for that reason. It is held until the
+	area is mapped, so that the area can't go meanwhile.
+	\return The ID of the clone, or an error code.
+*/
+area_id
+MessagingArea::Clone(team_id team, area_id kernelAreaID, void *&address)
+{
+	MutexLocker locker(sExistingLock);
+
+	// the area must be one of ours, whatever else the kernel has
+	MessagingArea *area = sExisting;
+	while (area != NULL && area->fID != kernelAreaID)
+		area = area->fNextExisting;
+	if (area == NULL)
+		return B_BAD_VALUE;
+
+	address = NULL;
+	return vm_clone_area(team, "messaging", &address, B_ANY_ADDRESS,
+		B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP, kernelAreaID,
+		true);
 }
 
 
@@ -93,13 +162,71 @@ MessagingArea::InitHeader()
 }
 
 
+/*!	Prepares the area for a new server, after the previous one has gone.
+	That one may have ended at any point, also while it held the lock or
+	was removing a command: the lock is reset, and the command list is
+	checked and counted again. A list that can't be followed is dropped.
+	The service must be locked, and no server may know the area.
+	\return The number of commands in the area.
+*/
+int32
+MessagingArea::Adopt(sem_id lockSem, sem_id counterSem)
+{
+	fLockSem = lockSem;
+	fCounterSem = counterSem;
+
+	// The server can write to the area: every field is read once only, and
+	// checked before it is used.
+	int32 count = 0;
+	bool valid = true;
+	int32 offset = atomic_get(&fHeader->first_command);
+	if (atomic_get(&fHeader->command_count) > 0 || offset != 0) {
+		// The previous server takes a command off the list by decrementing
+		// the count first and setting first_command afterwards. Had it only
+		// got to the first step, the first command is delivered again: it
+		// had not been handled yet. That is also so when it was the only
+		// command: the count is 0 then, but first_command is not, which it
+		// is in an area that is really empty.
+		const int32 lastOffset = atomic_get(&fHeader->last_command);
+		const int32 maxCount = fSize / (int32)sizeof(messaging_command);
+		while (true) {
+			int32 size;
+			messaging_command *command = _CheckCommand(offset, size);
+			if (command == NULL || ++count > maxCount) {
+				valid = false;
+				break;
+			}
+			if (offset == lastOffset)
+				break;
+			offset = atomic_get(&command->next_command);
+		}
+	}
+
+	if (!valid) {
+		dprintf("messaging service: dropping the commands of area %" B_PRId32
+			": its command list is damaged\n", fID);
+		count = 0;
+	}
+
+	fHeader->lock_counter = 0;
+	fHeader->size = fSize;
+	fHeader->kernel_area = fID;
+	fHeader->command_count = count;
+	if (count == 0)
+		fHeader->first_command = fHeader->last_command = 0;
+
+	return count;
+}
+
+
 bool
 MessagingArea::CheckCommandSize(int32 dataSize)
 {
-	int32 size = sizeof(messaging_command) + dataSize;
-
-	return (dataSize >= 0
-		&& size <= kMessagingAreaSize - (int32)sizeof(messaging_area_header));
+	// (compared without adding to dataSize, which may be anything)
+	return dataSize >= 0
+		&& dataSize <= kMessagingAreaSize
+			- (int32)sizeof(messaging_area_header)
+			- (int32)sizeof(messaging_command);
 }
 
 
@@ -136,10 +263,18 @@ MessagingArea::Size() const
 }
 
 
+/*!	Whether the area has no command. A server that ended while it was
+	taking the only command off the list has decremented the count, but
+	not advanced first_command: that command has not been handled, and
+	Adopt() will hand it to the next server. Until then the area is not
+	empty either, or the command would be overwritten, or discarded with
+	the area.
+*/
 bool
 MessagingArea::IsEmpty() const
 {
-	return fHeader->command_count == 0;
+	return atomic_get(&fHeader->command_count) <= 0
+		&& atomic_get(&fHeader->first_command) == 0;
 }
 
 
@@ -147,26 +282,36 @@ void *
 MessagingArea::AllocateCommand(uint32 commandWhat, int32 dataSize,
 	bool &wasEmpty)
 {
-	int32 size = sizeof(messaging_command) + dataSize;
-
-	if (dataSize < 0 || size > fSize - (int32)sizeof(messaging_area_header))
+	// (checked before the size of the command is added: the sum must not
+	// wrap around)
+	if (dataSize < 0
+		|| dataSize > fSize - (int32)sizeof(messaging_area_header)
+			- (int32)sizeof(messaging_command)) {
 		return NULL;
+	}
+
+	int32 size = sizeof(messaging_command) + dataSize;
 
 	// the area is used as a ring buffer
 	int32 startOffset = sizeof(messaging_area_header);
 
 	// the simple case first: the area is empty
 	int32 commandOffset;
-	wasEmpty = (fHeader->command_count == 0);
+	// The server can write to the area: every field is read once only, and
+	// checked before it is used.
+	// (a count of 0 with a first command is the only command of a server
+	// that ended while taking it, see IsEmpty(): the new command goes
+	// behind it, and Adopt() counts both)
+	wasEmpty = IsEmpty();
 	if (wasEmpty) {
 		commandOffset = startOffset;
 
 		// update the header
-		fHeader->command_count++;
+		atomic_set(&fHeader->command_count, 1);
 		fHeader->first_command = fHeader->last_command = commandOffset;
 	} else {
-		int32 firstCommandOffset = fHeader->first_command;
-		int32 lastCommandOffset = fHeader->last_command;
+		const int32 firstCommandOffset = atomic_get(&fHeader->first_command);
+		const int32 lastCommandOffset = atomic_get(&fHeader->last_command);
 		int32 firstCommandSize;
 		int32 lastCommandSize;
 		messaging_command *firstCommand = _CheckCommand(firstCommandOffset,
@@ -199,7 +344,7 @@ MessagingArea::AllocateCommand(uint32 commandWhat, int32 dataSize,
 		}
 
 		// update the header and the last command
-		fHeader->command_count++;
+		atomic_add(&fHeader->command_count, 1);
 		lastCommand->next_command = fHeader->last_command = commandOffset;
 	}
 
@@ -237,12 +382,19 @@ MessagingArea::NextArea() const
 }
 
 
+/*!	Returns the command at \a offset, if a command can be there, and its
+	(aligned) size in \a size. The offset and the size the command gives for
+	itself come from memory the server can write to: both are compared with
+	what is left of the area without adding to them, as a sum of two of
+	them can wrap around; and the size is read exactly once, so that it
+	can't change after it has been checked.
+*/
 messaging_command *
 MessagingArea::_CheckCommand(int32 offset, int32 &size)
 {
 	// check offset
 	if (offset < (int32)sizeof(messaging_area_header)
-		|| offset + (int32)sizeof(messaging_command) > fSize
+		|| offset > fSize - (int32)sizeof(messaging_command)
 		|| (offset & 0x3)) {
 		return NULL;
 	}
@@ -250,12 +402,15 @@ MessagingArea::_CheckCommand(int32 offset, int32 &size)
 	// get and check size
 	BytePointer<messaging_command> command(fHeader);
 	command += offset;
-	size = command->size;
-	if (size < (int32)sizeof(messaging_command))
+	const int32 commandSize = atomic_get(&command->size);
+	if (commandSize < (int32)sizeof(messaging_command)
+		|| commandSize > fSize - offset) {
 		return NULL;
-	size = (size + 3) & ~0x3;	// align
-	if (offset + size > fSize)
-		return NULL;
+	}
+
+	// align: the offset and the size of the area are aligned, so the
+	// aligned size still fits
+	size = (commandSize + 3) & ~0x3;
 
 	return &command;
 }
@@ -266,8 +421,13 @@ MessagingArea::_CheckCommand(int32 offset, int32 &size)
 
 MessagingService::MessagingService()
 	:
+	fServerTeam(-1),
+	fLockSem(-1),
+	fCounterSem(-1),
 	fFirstArea(NULL),
-	fLastArea(NULL)
+	fLastArea(NULL),
+	fAreaCount(0),
+	fDroppedCommands(0)
 {
 	recursive_lock_init(&fLock, "messaging service");
 }
@@ -353,12 +513,66 @@ is_registrar_team()
 }
 
 
+/*!	Whether the team that registered as the server still has the semaphores
+	it registered with, that is, whether it still runs.
+*/
+bool
+MessagingService::_HasServer() const
+{
+	if (fServerTeam < 0)
+		return false;
+
+	sem_info info;
+	return get_sem_info(fCounterSem, &info) == B_OK
+		&& info.team == fServerTeam;
+}
+
+
+/*!	Hands the areas to a new server, or takes them from the one that
+	unregisters (with invalid semaphores). The commands in them stay queued;
+	areas without commands are deleted, save one.
+	\return The number of queued commands.
+*/
+int32
+MessagingService::_AdoptAreas(sem_id lockSem, sem_id counterSem)
+{
+	int32 commandCount = 0;
+	MessagingArea *area = fFirstArea;
+	MessagingArea *previous = NULL;
+	fFirstArea = fLastArea = NULL;
+	fAreaCount = 0;
+
+	while (area != NULL) {
+		MessagingArea *next = area->NextArea();
+		area->SetNextArea(NULL);
+
+		int32 count = area->Adopt(lockSem, counterSem);
+		if (count == 0 && (next != NULL || previous != NULL)) {
+			delete area;
+		} else {
+			if (previous != NULL)
+				previous->SetNextArea(area);
+			else
+				fFirstArea = area;
+			previous = area;
+			fAreaCount++;
+			commandCount += count;
+		}
+
+		area = next;
+	}
+
+	fLastArea = previous;
+	return commandCount;
+}
+
+
 status_t
 MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 	area_id &areaID)
 {
 	// check, if a service is already registered
-	if (fFirstArea) {
+	if (fServerTeam >= 0) {
 		// A server (the registrar) that died never unregistered: let its
 		// successor take over instead of leaving the kernel without one.
 		team_info teamInfo;
@@ -367,12 +581,6 @@ MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 
 		dprintf("messaging service: server team %" B_PRId32 " is gone, "
 			"replacing it\n", fServerTeam);
-		while (fFirstArea) {
-			MessagingArea *area = fFirstArea;
-			fFirstArea = area->NextArea();
-			delete area;
-		}
-		fLastArea = NULL;
 		fLockSem = -1;
 		fCounterSem = -1;
 		fServerTeam = -1;
@@ -400,18 +608,39 @@ MessagingService::RegisterService(sem_id lockSem, sem_id counterSem,
 		return B_BAD_VALUE;
 	}
 
-	// create an area
-	fFirstArea = fLastArea = MessagingArea::Create(lockSem, counterSem);
-	if (!fFirstArea)
-		return B_NO_MEMORY;
+	// The commands that were queued while there was no server, and those
+	// the previous server had not fetched yet, are for the new one.
+	int32 commandCount = 0;
+	if (fFirstArea != NULL) {
+		commandCount = _AdoptAreas(lockSem, counterSem);
+		if (commandCount > 0 || fDroppedCommands > 0) {
+			dprintf("messaging service: %" B_PRId32 " queued commands in %"
+				B_PRId32 " areas for the new server, %" B_PRId32
+				" were dropped\n", commandCount, fAreaCount,
+				fDroppedCommands);
+		}
+	} else {
+		// create an area
+		fFirstArea = fLastArea = MessagingArea::Create(lockSem, counterSem);
+		if (!fFirstArea)
+			return B_NO_MEMORY;
+		fAreaCount = 1;
+		fFirstArea->Unlock();
+	}
+	fDroppedCommands = 0;
 
 	areaID = fFirstArea->ID();
-	fFirstArea->Unlock();
 
 	// store the server team and the semaphores
 	fServerTeam = threadInfo.team;
 	fLockSem = lockSem;
 	fCounterSem = counterSem;
+
+	// The server fetches the commands when the counter semaphore is
+	// released, which is otherwise done for a command that is added to an
+	// empty area. It follows the areas from the first one by itself.
+	if (commandCount > 0)
+		release_sem(fCounterSem);
 
 	return B_OK;
 }
@@ -426,16 +655,11 @@ MessagingService::UnregisterService()
 	if (error != B_OK)
 		return error;
 
-	if (threadInfo.team != fServerTeam)
+	if (fServerTeam < 0 || threadInfo.team != fServerTeam)
 		return B_BAD_VALUE;
 
-	// delete all areas
-	while (fFirstArea) {
-		MessagingArea *area = fFirstArea;
-		fFirstArea = area->NextArea();
-		delete area;
-	}
-	fLastArea = NULL;
+	// keep the commands that have not been fetched for the next server
+	_AdoptAreas(-1, -1);
 
 	// unset the other members
 	fLockSem = -1;
@@ -443,6 +667,27 @@ MessagingService::UnregisterService()
 	fServerTeam = -1;
 
 	return B_OK;
+}
+
+
+/*!	The team that registered as the server, or -1. May be called without
+	the service being locked, for a look at who it is right now.
+*/
+/*!	Whether \a team is the server, and still has the semaphores it
+	registered with: a team that has replaced its program since has not.
+	Does not need the service to be locked.
+*/
+bool
+MessagingService::IsServer(team_id team) const
+{
+	return team >= 0 && team == ServerTeam() && _HasServer();
+}
+
+
+team_id
+MessagingService::ServerTeam() const
+{
+	return atomic_get((int32*)&fServerTeam);
 }
 
 
@@ -454,6 +699,13 @@ PRINT(("MessagingService::SendMessage(%p, %ld, %p, %ld)\n", message,
 messageSize, targets, targetCount));
 	if (!message || messageSize <= 0 || !targets || targetCount <= 0)
 		return B_BAD_VALUE;
+
+	// The size of the command is a sum of these: neither may be so large
+	// that it would wrap around. A command must fit into an area anyway.
+	if (messageSize > kMessagingAreaSize
+		|| targetCount > kMessagingAreaSize / (int32)sizeof(messaging_target)) {
+		return B_BAD_VALUE;
+	}
 
 	int32 dataSize = sizeof(messaging_command_send_message)
 		+ targetCount * sizeof(messaging_target) + messageSize;
@@ -493,11 +745,17 @@ status_t
 MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 	MessagingArea *&area, void *&data, bool &wasEmpty)
 {
-	if (!fFirstArea)
-		return B_NO_INIT;
-
 	if (!MessagingArea::CheckCommandSize(size))
 		return B_BAD_VALUE;
+
+	if (!fFirstArea) {
+		// There has not been a server yet: queue the command for it.
+		fFirstArea = fLastArea = MessagingArea::Create(fLockSem, fCounterSem);
+		if (!fFirstArea)
+			return B_NO_MEMORY;
+		fAreaCount = 1;
+		fFirstArea->Unlock();
+	}
 
 	// delete the discarded areas (save one)
 	ObjectDeleter<MessagingArea> discardedAreaDeleter;
@@ -518,6 +776,7 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 		area->SetNextArea(NULL);
 		discardedArea = area;
 		discardedAreaDeleter.SetTo(area);
+		fAreaCount--;
 	}
 
 	// allocate space for the command in the last area
@@ -533,6 +792,17 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 			area->InitHeader();
 			PRINT(("MessagingService::_AllocateCommand(): Not enough space "
 				"left in current area. Recycling discarded one: %p\n", area));
+		} else if (fAreaCount >= kMaxAreasWithoutServer
+			&& (fAreaCount >= kMaxAreasWithServer || !_HasServer())) {
+			// Nobody fetches the commands: don't queue without limit.
+			if ((fDroppedCommands++ % 100000) == 0) {
+				dprintf("messaging service: %s, and %" B_PRId32 " areas of "
+					"commands are queued: dropping further commands\n",
+					_HasServer() ? "the server does not fetch them"
+						: "no server", fAreaCount);
+			}
+			fLastArea->Unlock();
+			return B_NO_MEMORY;
 		} else {
 			area = MessagingArea::Create(fLockSem, fCounterSem);
 			PRINT(("MessagingService::_AllocateCommand(): Not enough space "
@@ -547,6 +817,7 @@ MessagingService::_AllocateCommand(int32 commandWhat, int32 size,
 		fLastArea->SetNextArea(area);
 		fLastArea->Unlock();
 		fLastArea = area;
+		fAreaCount++;
 
 		// allocate space for the command
 		data = area->AllocateCommand(commandWhat, size, wasEmpty);
@@ -654,6 +925,50 @@ _user_register_messaging_service(sem_id lockSem, sem_id counterSem)
 	sMessagingService->Unlock();
 
 	return (error != B_OK ? error : areaID);
+}
+
+
+/** \brief Called by the userland server to map one of the areas of the
+		   messaging service: the one _user_register_messaging_service()
+		   returned, or one that the header of an area it has names as the
+		   next one. Nobody else gets them.
+	\param kernelArea The ID of the kernel's area.
+	\param userAddress Where the address of the clone is returned.
+	\return The ID of the clone in the server team, or an error code.
+*/
+area_id
+_user_clone_messaging_area(area_id kernelArea, void **userAddress)
+{
+	// check, if init_messaging_service() has been called yet
+	if (!sMessagingService)
+		return B_NO_INIT;
+
+	if (!IS_USER_ADDRESS(userAddress))
+		return B_BAD_ADDRESS;
+
+	// The caller must be the team that is registered as the server, which
+	// only the registrar can be, see _user_register_messaging_service().
+	// The service is not locked for this, and nothing else is done that
+	// could wait for a thread that sends a message (is_registrar_team()
+	// looks at files), see MessagingArea::Clone(). A team that registers or
+	// unregisters at this very moment is its own problem.
+	// The team must still be the program that registered: exec() keeps the
+	// ID of the team, but ends the server, whose semaphores go with it.
+	const team_id team = team_get_current_team_id();
+	if (!sMessagingService->IsServer(team))
+		return B_NOT_ALLOWED;
+
+	void *address = NULL;
+	area_id clonedArea = MessagingArea::Clone(team, kernelArea, address);
+	if (clonedArea < 0)
+		return clonedArea;
+
+	if (user_memcpy(userAddress, &address, sizeof(address)) != B_OK) {
+		vm_delete_area(team, clonedArea, true);
+		return B_BAD_ADDRESS;
+	}
+
+	return clonedArea;
 }
 
 

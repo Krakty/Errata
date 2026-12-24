@@ -119,6 +119,8 @@ SimpleTest port_delete_test : port_delete_test.cpp ;
 
 SimpleTest port_multi_read_test : port_multi_read_test.cpp ;
 
+SimpleTest port_read_sender_test : port_read_sender_test.cpp ;
+
 SimpleTest port_wakeup_test_1 : port_wakeup_test_1.cpp ;
 SimpleTest port_wakeup_test_2 : port_wakeup_test_2.cpp ;
 SimpleTest port_wakeup_test_3 : port_wakeup_test_3.cpp ;
@@ -192,5 +194,8 @@ if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
 	SubInclude HAIKU_TOP src tests system kernel file_corruption ;
 	SubInclude HAIKU_TOP src tests system kernel scheduler ;
 	SubInclude HAIKU_TOP src tests system kernel slab ;
-	SubInclude HAIKU_TOP src tests system kernel unit ;
 }
+
+# The kernel_unit_tests add-on is built with the compiler of the kernel as
+# well, but that is a modern one in the x86_gcc2 hybrid, too.
+SubInclude HAIKU_TOP src tests system kernel unit ;

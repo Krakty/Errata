@@ -14,6 +14,7 @@ SimpleTest abort_signal_test : abort_signal_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest syslog_daemon_restart_test : syslog_daemon_restart_test.c ;
 SimpleTest syslog_va_args_test : syslog_va_args_test.c ;
+SimpleTest syslog_launch_daemon_wait_test : syslog_launch_daemon_wait_test.c ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest sbrk_memory_test : sbrk_memory_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;

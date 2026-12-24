@@ -145,7 +145,8 @@ private:
 			void*			ReadRawFromPort(int32* code,
 								bigtime_t timeout = B_INFINITE_TIMEOUT);
 			void*			_ReadRawFromPort(int32* code, ssize_t* _size,
-								bigtime_t timeout);
+								bigtime_t timeout, team_id* _senderTeam,
+								uid_t* _sender);
 			BMessage*		ReadMessageFromPort(
 								bigtime_t timeout = B_INFINITE_TIMEOUT);
 	virtual	BMessage*		ConvertToMessage(void* raw, int32 code);

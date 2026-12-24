@@ -27,6 +27,7 @@ status_t send_message(const void *message, int32 messageSize,
 // syscalls
 area_id _user_register_messaging_service(sem_id lockingSem, sem_id counterSem);
 status_t _user_unregister_messaging_service();
+area_id _user_clone_messaging_area(area_id kernelArea, void **_address);
 
 #ifdef __cplusplus
 }

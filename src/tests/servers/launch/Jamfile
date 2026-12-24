@@ -34,6 +34,16 @@ SimpleTest RestartBackoffTest :
 	: [ TargetLibsupc++ ]
 ;
 
+SimpleTest WorkQueueTest :
+	WorkQueueTest.cpp
+	: [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_work_test :
+	launch_daemon_work_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
 SimpleTest service_restart_backoff_test :
 	service_restart_backoff_test.cpp
 	: be [ TargetLibsupc++ ]
@@ -46,6 +56,31 @@ SimpleTest headless_desktop_jobs_test :
 
 SimpleTest server_restart_roster_test :
 	server_restart_roster_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_internal_message_test :
+	launch_daemon_internal_message_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_sender_test :
+	launch_daemon_sender_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_job_message_test :
+	launch_daemon_job_message_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_registrar_test :
+	launch_daemon_registrar_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest launch_daemon_request_burst_test :
+	launch_daemon_request_burst_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
 

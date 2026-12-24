@@ -664,6 +664,20 @@ extern status_t		_kern_restrict_syscalls(uint32 allowedGroups);
 // team jails -- keep after the Renku syscall filter to avoid renumbering
 extern status_t		_kern_enter_team_jail(void);
 
+// Errata: the messaging areas for the registered server only, and a port
+// read that also tells who wrote the message. They belong to the messaging
+// service and to the ports above, but are kept here, after all the others:
+// a new syscall goes last, so that the numbers of the existing ones stay
+// as they are, and programs and libraries built for this table keep
+// working on a kernel that does not have the new ones yet (and the other
+// way round).
+extern area_id		_kern_clone_messaging_area(area_id kernelArea,
+						void **_address);
+extern ssize_t		_kern_read_port_info_etc(port_id port, int32 *msgCode,
+						void *msgBuffer, size_t bufferSize, uint32 flags,
+						bigtime_t timeout, port_message_info *info,
+						size_t infoSize);
+
 
 // The end mark for gensyscallinfos.
 #ifdef GEN_SYSCALL_INFOS_PROCESSING

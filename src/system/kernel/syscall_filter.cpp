@@ -353,6 +353,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_port_count", PORT, kCheckNone },
 	{ "_kern_set_port_owner", PORT, kCheckNone },
 	{ "_kern_read_port_etc", PORT, kCheckNone },
+	{ "_kern_read_port_info_etc", PORT, kCheckNone },
 	{ "_kern_write_port_etc", PORT, kCheckNone },
 	{ "_kern_writev_port_etc", PORT, kCheckNone },
 	{ "_kern_get_port_message_info_etc", PORT, kCheckNone },
@@ -365,6 +366,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_stop_watching_disks", PORT, kCheckNone },
 	{ "_kern_register_messaging_service", PORT, kCheckNone },
 	{ "_kern_unregister_messaging_service", PORT, kCheckNone },
+	{ "_kern_clone_messaging_area", PORT, kCheckNone },
 
 	// AREA_SHARE
 	{ "_kern_clone_area", AREA_SHARE, kCheckNone },

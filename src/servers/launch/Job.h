@@ -87,11 +87,19 @@ public:
 			::RestartBackoff&	RestartBackoff()
 									{ return fRestartBackoff; }
 
-			const PortMap&		Ports() const;
+			void				GetPorts(PortMap& ports) const;
+			bool				HasPort(port_id port) const;
 			port_id				Port(const char* name = NULL) const;
 
 			port_id				DefaultPort() const;
 			void				SetDefaultPort(port_id port);
+
+			bool				WasKilled() const
+									{ return fKilledTime != 0; }
+			bigtime_t			KilledTime() const
+									{ return fKilledTime; }
+			void				SetWasKilled(bool killed)
+									{ fKilledTime = killed ? system_time() : 0; }
 
 			status_t			Launch();
 			bool				IsLaunched() const;
@@ -103,7 +111,10 @@ public:
 			void				SetLaunching(bool launching);
 
 			status_t			HandleGetLaunchData(BMessage* message);
-			status_t			GetMessenger(BMessenger& messenger);
+			uint32				Token() const
+									{ return fToken; }
+	static	status_t			GetMessenger(team_id team, port_id defaultPort,
+									uint32 token, BMessenger& messenger);
 
 	virtual	status_t			Run();
 
@@ -112,6 +123,7 @@ protected:
 
 private:
 			Job&				operator=(const Job& other);
+			void				_AddPort(BMessage& data);
 			void				_DeletePorts();
 			status_t			_AddRequirement(BJob* dependency);
 			void				_AddStringList(std::vector<const char*>& array,
@@ -138,10 +150,17 @@ private:
 			bool				fCreateDefaultPort;
 			bool				fLaunching;
 			PortMap				fPortMap;
+			mutable mutex		fPortsLock;
+				// for fPortMap, and for fDefaultPort where it is written:
+				// the thread that launches the job creates the ports,
+				// while the looper looks at them
 			status_t			fInitStatus;
 			team_id				fTeam;
 			bigtime_t			fLastLaunchTime;
 			port_id				fDefaultPort;
+			bigtime_t			fKilledTime;
+				// when its team was ended by a signal, 0 if it was not, or
+				// has been launched again since
 			uint32				fToken;
 			status_t			fLaunchStatus;
 			mutex				fLaunchStatusLock;

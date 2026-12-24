@@ -25,6 +25,8 @@ namespace BPrivate {
 #else
 #	define B_LAUNCH_DAEMON_PORT_NAME "system:launch_daemon"
 #endif
+// (the port the launch_daemon of a session reads its requests from)
+#define B_SESSION_LAUNCH_DAEMON_PORT_NAME "AppPort"
 
 
 // Message constants

@@ -16,12 +16,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <syslog.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <Directory.h>
 #include <driver_settings.h>
+#include <MessageQueue.h>
 #include <Entry.h>
 #include <File.h>
+#include <FindDirectory.h>
+#include <image.h>
 #include <OS.h>
 #include <ObjectList.h>
 #include <Path.h>
@@ -29,9 +34,11 @@
 #include <Server.h>
 
 #include <AppMisc.h>
+#include <launch.h>
 #include <LaunchDaemonDefs.h>
 #include <LaunchRosterPrivate.h>
 #include <locks.h>
+#include <MessagePrivate.h>
 #include <MessengerPrivate.h>
 #include <RegistrarDefs.h>
 #include <RosterPrivate.h>
@@ -51,6 +58,7 @@
 #include "Target.h"
 #include "Utility.h"
 #include "Worker.h"
+#include "WorkQueue.h"
 
 
 #ifdef DEBUG
@@ -73,10 +81,19 @@ static const char* kUserLaunchDirectory = "user_launch";
 #endif
 
 // How long the system launch_daemon waits for a user launch_daemon to
-// answer a query it passes on (targets, jobs, log). It waits on its
-// looper thread, which every team needs to find its servers: a user
-// launch_daemon that doesn't answer must not hold it up for good.
+// answer a query it passes on (targets, jobs, log). A thread waits for the
+// answer, not the looper, which every team needs to find its servers.
 static const bigtime_t kSessionDaemonTimeout = 5000000;
+
+// How long to wait for the registrar where its answer isn't essential. The
+// registrar may not run at all: it is a service that can end, and it is
+// restarted with a delay when it keeps ending.
+static const bigtime_t kRegistrarTimeout = 2000000;
+
+// How long after the event of a launched target was triggered again (the
+// app_server was restarted) a job of the target that is killed counts as
+// taken down by that.
+static const bigtime_t kRelaunchKilledJobsTime = 60000000;
 
 
 enum launch_options {
@@ -145,6 +162,15 @@ typedef std::map<BString, Target*> TargetMap;
 typedef std::map<BString, ExternalEventSource*> EventMap;
 typedef std::map<team_id, Job*> TeamMap;
 
+// A request that waits for the answer of the session's launch_daemon
+struct PendingSessionRequest {
+	BMessage*	message;
+	BMessage	partialReply;
+	bigtime_t	deadline;
+		// when the answer is no longer to be expected
+};
+typedef std::map<int32, PendingSessionRequest*> SessionRequestMap;
+
 
 class LaunchDaemon : public BServer, public Finder, public ConditionContext,
 	public EventRegistrator, public TeamListener {
@@ -176,6 +202,9 @@ public:
 			};
 	static	status_t			_WatchRegistrar(void* data);
 
+			status_t			PostInternal(const BMessage& message);
+			status_t			WakeForInternal();
+
 	virtual	void				ReadyToRun();
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				DispatchMessage(BMessage* message,
@@ -183,6 +212,36 @@ public:
 
 private:
 			void				_CheckTeams();
+			void				_RestartJob(Job* job, bigtime_t delay);
+			void				_RelaunchKilledJobs(Target* target);
+			bool				_IsAnsweredToUs(BMessage* message);
+			bool				_GetSender(BMessage* message, team_id& _team,
+									uid_t& _user);
+			bool				_MayControl(BMessage* message, uid_t owner);
+			bool				_IsForAnotherSession(BMessage* message);
+			bool				_IsFromRegistrar(BMessage* message);
+			bool				_IsRegistrarTeam(team_id team);
+			bool				_IsOwnPort(port_id port) const;
+			status_t			_SendToSession(Session* session,
+									BMessage* message);
+			bool				_MayChangeEvent(BMessage* message,
+									uid_t user);
+			bool				_MayChangeEventOf(BMessage* message,
+									const char* ownerName);
+			void				_Refuse(BMessage* message);
+			void				_NoteRefused(BMessage* message,
+									const char* why);
+			void				_HandleInternalMessages();
+			void				_HandleInternal(BMessage* message);
+			void				_HandleSessionReply(BMessage* message);
+			void				_ExpireSessionRequests();
+			status_t			_SendSessionRequest(Session* session,
+									BMessage& request,
+									const BMessage* partialReply = NULL);
+			void				_SendLaunchTargets(BMessage* message,
+									status_t status, BMessage& reply);
+			void				_SendLaunchJobs(BMessage* message,
+									status_t status, BMessage& reply);
 			void				_HandleGetLaunchData(BMessage* message);
 			void				_HandleLaunchTarget(BMessage* message);
 			void				_HandleStopLaunchTarget(BMessage* message);
@@ -259,14 +318,26 @@ private:
 			EventMap			fEvents;
 			JobQueue			fJobQueue;
 			SessionMap			fSessions;
+			SessionRequestMap	fSessionRequests;
+			int32				fNextSessionRequest;
+			int32				fRefusedMessages;
+			BMessageQueue		fInternalQueue;
+			int32				fInternalWakePending;
 			MainWorker*			fMainWorker;
 			Target*				fInitTarget;
 			TeamMap				fTeams;
 			mutex				fTeamsLock;
+			team_id				fRegistrarTeams[8];
+				// the teams the registrar has been launched as, the
+				// last ones (under fTeamsLock)
+			int32				fRegistrarTeamCount;
 			bool				fSafeMode;
 			bool				fReadOnlyBootVolume;
 			bool				fUserMode;
 };
+
+
+static const char* const kRegistrarJobName = "x-vnd.haiku-registrar";
 
 
 static const char*
@@ -378,9 +449,14 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 	:
 	BServer(kLaunchDaemonSignature, NULL,
 		create_port(B_LOOPER_PORT_DEFAULT_CAPACITY,
-			userMode ? "AppPort" : B_LAUNCH_DAEMON_PORT_NAME), false, &error),
+			userMode ? B_SESSION_LAUNCH_DAEMON_PORT_NAME
+				: B_LAUNCH_DAEMON_PORT_NAME), false, &error),
 	fJobQueue(false),
+	fNextSessionRequest(0),
+	fRefusedMessages(0),
+	fInternalWakePending(0),
 	fInitTarget(userMode ? NULL : new Target("init")),
+	fRegistrarTeamCount(0),
 #ifdef TEST_MODE
 	fUserMode(true)
 #else
@@ -388,6 +464,15 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 #endif
 {
 	mutex_init(&fTeamsLock, "teams lock");
+
+#ifdef TEST_MODE
+	// The launch_daemon of the tests has not launched a registrar. A test
+	// names the team it is to take for one (itself), to see what such a
+	// team is refused.
+	const char* registrar = getenv("TEST_LAUNCH_DAEMON_REGISTRAR_TEAM");
+	if (registrar != NULL)
+		fRegistrarTeams[fRegistrarTeamCount++] = atoi(registrar);
+#endif
 
 	fMainWorker = new MainWorker(fJobQueue);
 	fMainWorker->Init();
@@ -505,12 +590,20 @@ LaunchDaemon::TeamLaunched(Job* job, status_t status)
 {
 	fLog.JobLaunched(job, status);
 
+	const bool isRegistrar = status == B_OK && job->Team() >= 0
+		&& strcasecmp(job->Name(), kRegistrarJobName) == 0;
+
 	MutexLocker locker(fTeamsLock);
 	fTeams.insert(std::make_pair(job->Team(), job));
+	if (isRegistrar) {
+		// (also the ones that have ended: what they have sent may still
+		// be in the port, see _IsRegistrarTeam())
+		const int32 count = B_COUNT_OF(fRegistrarTeams);
+		fRegistrarTeams[fRegistrarTeamCount++ % count] = job->Team();
+	}
 	locker.Unlock();
 
-	if (status == B_OK && job->Team() >= 0
-		&& strcasecmp(job->Name(), "x-vnd.haiku-registrar") == 0) {
+	if (isRegistrar) {
 		// The kernel delivers its notifications through the registrar,
 		// including the one that a team has been deleted. When the
 		// registrar itself ends, that notification is never delivered:
@@ -639,7 +732,104 @@ struct _DeferredRestart {
 	BString			name;
 	bigtime_t		delay;
 	uint32			generation;
+	bool			askRegistrar;
 };
+
+
+/*!	Asks the registrar whether the system is shutting down.
+
+	Must not be called by the looper thread, or with a lock held: this waits
+	for the launch_daemon (for the system launch_daemon, that is the caller's
+	own looper) to find the registrar, and for the registrar. It doesn't wait
+	for long, though. A registrar that isn't running, as while it is being
+	restarted, or doesn't answer, can't shut down the system either.
+*/
+static bool
+is_shutdown_in_progress()
+{
+	BMessenger daemon;
+	port_id daemonPort = ::BPrivate::get_launch_daemon_port();
+	port_info portInfo;
+	if (daemonPort < 0 || get_port_info(daemonPort, &portInfo) != B_OK)
+		return false;
+	BMessenger::Private(daemon).SetTo(portInfo.team, daemonPort,
+		B_PREFERRED_TOKEN);
+
+	// BRoster and BLaunchRoster launch a registrar that doesn't run, also
+	// when its restart is to be delayed, and wait until it has been
+	// launched, however long that takes.
+	BMessage request(B_GET_LAUNCH_DATA);
+	BMessage data;
+	if (request.AddString("name", B_REGISTRAR_SIGNATURE) != B_OK
+		|| request.AddInt32("user", getuid()) != B_OK
+		|| request.AddBool("running only", true) != B_OK
+		|| daemon.SendMessage(&request, &data, kRegistrarTimeout,
+			kRegistrarTimeout) != B_OK
+		|| data.what != (uint32)B_OK) {
+		return false;
+	}
+
+	BMessenger registrar;
+	BMessenger::Private(registrar).SetTo(data.GetInt32("team", -1),
+		data.GetInt32("port", -1), B_PREFERRED_TOKEN);
+
+	BMessage shutdownRequest(B_REG_IS_SHUT_DOWN_IN_PROGRESS);
+	BMessage reply;
+	if (registrar.SendMessage(&shutdownRequest, &reply, kRegistrarTimeout,
+			kRegistrarTimeout) != B_OK
+		|| reply.what != B_REG_SUCCESS) {
+		return false;
+	}
+
+	return reply.GetBool("in-progress", false);
+}
+
+
+/*!	Limits the number of threads of a kind. The threads that wait for
+	somebody else on behalf of a request (for the registrar, which may not
+	run, or for a session's launch_daemon, which may not answer) are
+	started by messages anybody can send, as often as they like.
+*/
+struct ThreadLimit {
+	int32	count;
+	int32	max;
+
+	bool Acquire()
+	{
+		if (atomic_add(&count, 1) < max)
+			return true;
+		atomic_add(&count, -1);
+		return false;
+	}
+
+	void Release()
+	{
+		atomic_add(&count, -1);
+	}
+};
+
+static ThreadLimit sSessionRequestThreads = { 0, 16 };
+
+// What asks the registrar on behalf of a message, see below, is done by a
+// few threads each, and waits for one of them when all are busy: it is
+// done later then, but it is done.
+static WorkQueue sDefaultPortUpdates("default port update", 8, 4096);
+static WorkQueue sStopRequests("stop job", 8, 4096);
+
+
+/*!	Hands a message of the launch_daemon to itself: what one of its
+	threads has found out, or an event that was triggered. See
+	LaunchDaemon::PostInternal().
+*/
+status_t
+post_internal_message(const BMessage& message)
+{
+	LaunchDaemon* daemon = dynamic_cast<LaunchDaemon*>(be_app);
+	if (daemon == NULL)
+		return B_NO_INIT;
+
+	return daemon->PostInternal(message);
+}
 
 
 static status_t
@@ -650,13 +840,18 @@ deferred_restart_thread(void* data)
 	if (restart->delay > 0)
 		snooze(restart->delay);
 
-	BMessage message(kMsgRestartJob);
-	message.AddString("name", restart->name);
-	message.AddUInt32("generation", restart->generation);
-	status_t status = restart->daemon->PostMessage(&message);
-	if (status != B_OK) {
-		fprintf(stderr, "launch_daemon: could not post deferred restart "
-			"for \"%s\": %s\n", restart->name.String(), strerror(status));
+	// A shutdown may have started, also during the delay: the services it
+	// ends are not to be launched again.
+	if (!restart->askRegistrar || !is_shutdown_in_progress()) {
+		BMessage message(kMsgRestartJob);
+		message.AddString("name", restart->name);
+		message.AddUInt32("generation", restart->generation);
+		status_t status = restart->daemon->PostInternal(message);
+		if (status != B_OK) {
+			fprintf(stderr, "launch_daemon: could not post deferred restart "
+				"for \"%s\": %s\n", restart->name.String(),
+				strerror(status));
+		}
 	}
 
 	delete restart;
@@ -664,14 +859,230 @@ deferred_restart_thread(void* data)
 }
 
 
+// The registrar is asked for the port of an application that was launched,
+// and whether a job to be stopped is an application that can be asked to
+// quit. Like the question for a shutdown, that is left to a thread: the
+// registrar is a service like the others, and while it doesn't run, a
+// BRoster waits for it.
+class DefaultPortUpdate : public WorkQueue::Item {
+public:
+	DefaultPortUpdate(LaunchDaemon* daemon, const char* name, team_id team,
+		bool tracked)
+		:
+		fDaemon(daemon),
+		fName(name),
+		fTeam(team),
+		fTracked(tracked)
+	{
+	}
+
+	virtual void Do()
+	{
+		app_info info;
+		if (be_roster->GetRunningAppInfo(fTeam, &info) != B_OK)
+			return;
+
+		BMessage message(kMsgUpdateDefaultPort);
+		message.AddString("name", fName);
+		message.AddInt32("team", fTeam);
+		message.AddInt32("port", info.port);
+		message.AddBool("tracked", fTracked);
+		fDaemon->PostInternal(message);
+	}
+
+	virtual bool IsSameAs(const WorkQueue::Item* _other) const
+	{
+		// (asking again for the same team of the same job, before the
+		// first question was even put, would get the same answer)
+		const DefaultPortUpdate* other
+			= dynamic_cast<const DefaultPortUpdate*>(_other);
+		return other != NULL && other->fTeam == fTeam
+			&& other->fTracked == fTracked && other->fName == fName;
+	}
+
+private:
+	LaunchDaemon*	fDaemon;
+	BString			fName;
+	team_id			fTeam;
+	bool			fTracked;
+};
+
+
+class StopRequest : public WorkQueue::Item {
+public:
+	StopRequest(team_id team, port_id defaultPort, int32 token)
+		:
+		fTeam(team),
+		fDefaultPort(defaultPort),
+		fToken(token)
+	{
+	}
+
+	virtual void Do()
+	{
+		// Be nice first, and send a simple quit message
+		BMessenger messenger;
+		if (Job::GetMessenger(fTeam, fDefaultPort, fToken, messenger)
+				== B_OK) {
+			BMessage request(B_QUIT_REQUESTED);
+			messenger.SendMessage(&request);
+
+			// TODO: wait a bit before going further
+		} else {
+			// TODO: allow custom shutdown
+
+			send_signal(fTeam, SIGTERM);
+			// TODO: this would be the next step, again, after a delay
+			//send_signal(fTeam, SIGKILL);
+		}
+	}
+
+	virtual bool IsSameAs(const WorkQueue::Item* _other) const
+	{
+		const StopRequest* other = dynamic_cast<const StopRequest*>(_other);
+		return other != NULL && other->fTeam == fTeam;
+	}
+
+private:
+	team_id			fTeam;
+	port_id			fDefaultPort;
+	int32			fToken;
+};
+
+
+// The system launch_daemon passes the requests for the lists of targets and
+// jobs and for the log on to the session's launch_daemon, and adds what it
+// knows itself to the answer. A thread waits for that answer and posts it
+// to the looper, which then replies to the request it has kept. The looper
+// doesn't wait: it has to answer B_GET_LAUNCH_DATA, which every BRoster and
+// every BMessenger made from a signature needs, and the session's
+// launch_daemon may itself be waiting for one of those.
+struct _SessionRequest {
+	LaunchDaemon*	daemon;
+	BMessenger		session;
+	BMessage		request;
+	int32			id;
+};
+
+
+static status_t
+session_request_thread(void* data)
+{
+	_SessionRequest* request = (_SessionRequest*)data;
+
+	BMessage reply;
+	status_t status = request->session.SendMessage(&request->request, &reply,
+		kSessionDaemonTimeout, kSessionDaemonTimeout);
+
+	BMessage message(kMsgSessionReply);
+	message.AddInt32("id", request->id);
+	message.AddInt32("status", status);
+	if (status == B_OK)
+		message.AddMessage("reply", &reply);
+
+	// Somebody waits for this: try again for some seconds when it could
+	// not be posted (for lack of memory). After that the looper gives up
+	// on the request by itself when the next one arrives, see
+	// LaunchDaemon::_ExpireSessionRequests().
+	status_t posted = B_NO_MEMORY;
+	for (int32 tries = 0; tries < 100 && posted != B_OK; tries++) {
+		if (posted == B_NO_MEMORY)
+			posted = request->daemon->PostInternal(message);
+		else {
+			// it is in the queue, the looper has not been told
+			posted = request->daemon->WakeForInternal();
+		}
+		if (posted != B_OK)
+			snooze(100000);
+	}
+
+	delete request;
+	sSessionRequestThreads.Release();
+	return B_OK;
+}
+
+
 void
 LaunchDaemon::DispatchMessage(BMessage* message, BHandler* handler)
 {
+	if (_IsAnsweredToUs(message)) {
+		// Nothing of this is looked at, and nothing is sent to the address
+		// it names (when a message that asks for a reply is deleted, it
+		// tells that address so).
+		_NoteRefused(message, "a message whose reply would go to the "
+			"launch_daemon");
+		BMessage::Private messagePrivate(message);
+		messagePrivate.GetMessageHeader()->flags |= MESSAGE_FLAG_REPLY_DONE;
+		return;
+	}
+
+	// (the message may be gone when it has been handled: a request for
+	// launch data is deleted when it has been answered)
+	const bool registrarRestarted
+		= message->what == B_REG_REGISTRAR_RESTARTED && handler == this;
+
 	BServer::DispatchMessage(message, handler);
 
 	// (BApplication handles this message itself)
-	if (message->what == B_REG_REGISTRAR_RESTARTED && handler == this)
+	if (registrarRestarted)
 		_CheckTeams();
+}
+
+
+/*!	Puts a copy of \a message, one of the messages of LaunchDaemon.h, into
+	the daemon's own queue, and tells the looper to handle it. May be called
+	by any thread of the daemon.
+
+	That queue is how the daemon tells itself something. It is filled by
+	this method only, which is called within this program: nothing that
+	arrives from outside, through the port of the looper or as a reply to
+	whatever the daemon has sent, gets into it. The looper's queue is not
+	used for that: replies to the daemon's own team are put into it
+	directly, as the daemon's own messages are, and can't be told apart
+	from them there.
+	\return \c B_NO_MEMORY if the message is not in the queue; another
+		error if it is, but the looper could not be told, see
+		WakeForInternal().
+*/
+status_t
+LaunchDaemon::PostInternal(const BMessage& message)
+{
+	BMessage* copy = new(std::nothrow) BMessage(message);
+	if (copy == NULL)
+		return B_NO_MEMORY;
+
+	fInternalQueue.AddMessage(copy);
+	status_t status = WakeForInternal();
+	return status == B_NO_MEMORY ? B_ERROR : status;
+}
+
+
+/*!	Tells the looper to handle what is in the daemon's own queue. The
+	message for that says nothing: it does not matter who sends it.
+*/
+status_t
+LaunchDaemon::WakeForInternal()
+{
+	if (atomic_get_and_set(&fInternalWakePending, 1) != 0)
+		return B_OK;
+
+	BMessage wake(kMsgInternalWake);
+	status_t status = PostMessage(&wake, this);
+	if (status != B_OK)
+		atomic_set(&fInternalWakePending, 0);
+	return status;
+}
+
+
+void
+LaunchDaemon::_HandleInternalMessages()
+{
+	atomic_set(&fInternalWakePending, 0);
+
+	while (BMessage* message = fInternalQueue.NextMessage()) {
+		_HandleInternal(message);
+		delete message;
+	}
 }
 
 
@@ -703,10 +1114,370 @@ LaunchDaemon::_CheckTeams()
 }
 
 
+/*!	Whether \a message was sent by another team, and names the
+	launch_daemon as the one to reply to.
+
+	The address a reply goes to is written by the sender of a message. A
+	reply the daemon sends to its own team is put into the queue of its
+	looper directly, and one sent to its own port is written by the daemon
+	itself: either way it would arrive as a message from the daemon, with
+	a code and with fields that depend on the request. The same goes for
+	the ports the daemon has created for its services, which would get a
+	message from the launch_daemon. Nobody has a reason to ask for that,
+	except the job itself for its own ports; such a message is not handled
+	at all.
+
+	(Whether the port belongs to the daemon's team does not tell: whoever
+	waits for a reply gives the port it waits at to the team it asks, until
+	the reply has arrived.)
+*/
+bool
+LaunchDaemon::_IsAnsweredToUs(BMessage* message)
+{
+	team_id sender;
+	uid_t user;
+	if (!BMessage::Private(message).GetPortSender(sender, user)
+		|| sender == Team()) {
+		return false;
+	}
+
+	BMessage::Private messagePrivate(message);
+	if (messagePrivate.GetMessageHeader() == NULL)
+		return false;
+	const team_id replyTeam = messagePrivate.GetMessageHeader()->reply_team;
+	const port_id replyPort = messagePrivate.GetMessageHeader()->reply_port;
+	if (replyTeam == Team())
+		return true;
+	if (replyPort < 0)
+		return false;
+	if (replyPort == BMessenger::Private(be_app_messenger).Port())
+		return true;
+
+	for (JobMap::const_iterator iterator = fJobs.begin();
+			iterator != fJobs.end(); iterator++) {
+		Job* job = iterator->second;
+		if (!job->HasPort(replyPort))
+			continue;
+
+		// A job that wants the reply at a port of its own is an ordinary
+		// sender: BMessenger names the looper port of the sender when a
+		// message is sent without waiting for the reply, and for a job
+		// that is such a port. (By the team of the job as the daemon
+		// knows it, not by who owns the port now: any team can make
+		// itself the owner of a port.)
+		return job->Team() != sender;
+	}
+
+	return false;
+}
+
+
+/*!	Tells who sent \a message, as the kernel has recorded it when the
+	message was read from the port (see BMessage::Private::GetPortSender();
+	what the message itself says about its origin, like its "user" field,
+	is written by the sender).
+	\return \c true if the daemon has sent the message to itself: one of
+		its threads through the port, or put into the queue directly, which
+		only the daemon's own team can do.
+*/
+bool
+LaunchDaemon::_GetSender(BMessage* message, team_id& _team, uid_t& _user)
+{
+	if (!BMessage::Private(message).GetPortSender(_team, _user)) {
+		_team = Team();
+		_user = geteuid();
+		return true;
+	}
+
+	return _team == Team();
+}
+
+
+/*!	Whether the sender of \a message may start, stop, enable or disable
+	what belongs to \a owner (the user of this daemon for its own jobs and
+	targets, the user of a session for what is passed on to the session's
+	launch_daemon): root, and that user. The system launch_daemon passes
+	requests on as root, which a session's launch_daemon therefore accepts.
+*/
+bool
+LaunchDaemon::_MayControl(BMessage* message, uid_t owner)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user))
+		return true;
+
+	// (not for being root, see there)
+	if (_IsRegistrarTeam(team))
+		return false;
+
+	return user == 0 || user == owner;
+}
+
+
+/*!	Whether \a message is a request for the session of another user than the
+	one of this launch_daemon (that of a session).
+
+	The system launch_daemon passes the requests for a user on to the port
+	that was registered for that user's session, as root. Who owns a port
+	can be changed by any team, so that port can be the one of another
+	user's session: its launch_daemon would take the request of a user who
+	is nobody there for one of root. The user a request is for is what the
+	system launch_daemon has checked the sender for, so go by that.
+	(0 is the system, and every session: only root is passed on with that.)
+*/
+bool
+LaunchDaemon::_IsForAnotherSession(BMessage* message)
+{
+	int32 user;
+	return fUserMode && message->FindInt32("user", &user) == B_OK
+		&& user != 0 && (uid_t)user != geteuid();
+}
+
+
+/*!	Whether \a message is from the registrar, which reports the teams that
+	have ended and the applications that were launched, or from the daemon
+	itself (see _CheckTeams() and _WatchRegistrar()).
+
+	The system launch_daemon has launched the registrar and knows its
+	team. A session's launch_daemon does not, and must not wait for an
+	answer to that question here: it takes the word of root.
+
+	This tells who reports, not whether the report is true. What the
+	registrar says about an application that was launched is what it was
+	told when that application was registered: it takes the team and the
+	port from the request, and does not compare them with the sender.
+*/
+bool
+LaunchDaemon::_IsFromRegistrar(BMessage* message)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user))
+		return true;
+
+	if (fUserMode)
+		return user == 0;
+
+	Job* registrar = FindJob(kRegistrarJobName);
+	return registrar != NULL && registrar->Team() >= 0
+		&& registrar->Team() == team;
+}
+
+
+/*!	Whether \a team runs the program of the registrar.
+*/
+static bool
+is_registrar_program(team_id team)
+{
+	BPath path;
+	struct stat st;
+	if (find_directory(B_SYSTEM_SERVERS_DIRECTORY, &path) != B_OK
+		|| path.Append("registrar") != B_OK
+		|| stat(path.Path(), &st) != 0) {
+		return false;
+	}
+
+	image_info info;
+	int32 cookie = 0;
+	while (get_next_image_info(team, &cookie, &info) == B_OK) {
+		if (info.type == B_APP_IMAGE)
+			return info.device == st.st_dev && info.node == st.st_ino;
+	}
+
+	return false;
+}
+
+
+/*!	Whether \a team is the registrar: the one this daemon has launched (now
+	or before: a message of a registrar that has ended can still be in the
+	port), or any team that runs the registrar's program, which is how the
+	launch_daemon of a session knows it.
+
+	This is for refusing only. The registrar is root, but it also sends
+	messages for others: it delivers what a message runner was given, to
+	whatever target, and what was asked to be broadcast. Such a message
+	comes from the registrar's team as far as the kernel can tell. The
+	registrar itself never asks the launch_daemon to start, stop, enable
+	or register anything (it asks for launch data only), so a request for
+	that from its team is somebody else's, and is not granted for the
+	registrar being root. (The registrar does not deliver such messages
+	to a launch_daemon either, see is_launch_daemon_port() there.)
+*/
+bool
+LaunchDaemon::_IsRegistrarTeam(team_id team)
+{
+	if (team < 0)
+		return false;
+
+	MutexLocker locker(fTeamsLock);
+	for (int32 i = 0; i < fRegistrarTeamCount
+			&& i < (int32)B_COUNT_OF(fRegistrarTeams); i++) {
+		if (fRegistrarTeams[i] == team)
+			return true;
+	}
+	locker.Unlock();
+
+	Job* registrar = FindJob(kRegistrarJobName);
+	if (registrar != NULL && registrar->Team() == team)
+		return true;
+
+	return is_registrar_program(team);
+}
+
+
+/*!	Whether the sender of \a message may register, remove, notify or reset
+	the event the message names, for the session of \a user (0: for the
+	system and every session).
+
+	Like _MayControl(). On top of that, in the system launch_daemon the
+	events of a job that runs are that job's: if the owner the message
+	names is one of the daemon's running jobs, the sender has to be its
+	team.
+*/
+bool
+LaunchDaemon::_MayChangeEvent(BMessage* message, uid_t user)
+{
+	team_id team;
+	uid_t senderUser;
+	if (_GetSender(message, team, senderUser))
+		return true;
+
+	// (not for being root, see there)
+	if (_IsRegistrarTeam(team))
+		return false;
+
+	if (user != 0 && !fUserMode) {
+		// only passed on, to the session of that user
+		return senderUser == 0 || senderUser == user;
+	}
+
+	if (senderUser != 0 && (!fUserMode || senderUser != geteuid()))
+		return false;
+
+	// (the owner the message names; the owner of the event that is found
+	// by its name is checked where it is found)
+	return _MayChangeEventOf(message, message->GetString("owner"));
+}
+
+
+/*!	Whether the sender of \a message may change an event of \a ownerName
+	as far as that owner goes: in the system launch_daemon the events of
+	one of its jobs that runs are that job's, and the sender has to be
+	its team.
+
+	An event is found by its name alone if that is enough to tell it,
+	whatever owner the request names: so this has to be asked for the
+	owner of the event that was found, too.
+*/
+bool
+LaunchDaemon::_MayChangeEventOf(BMessage* message, const char* ownerName)
+{
+	team_id team;
+	uid_t user;
+	if (_GetSender(message, team, user) || fUserMode)
+		return true;
+
+	Job* owner = FindJob(get_leaf(ownerName));
+	return owner == NULL || owner->Team() < 0 || owner->Team() == team;
+}
+
+
+/*!	Whether \a port is one this daemon reads from, or one it has created
+	for one of its jobs.
+*/
+bool
+LaunchDaemon::_IsOwnPort(port_id port) const
+{
+	if (port < 0)
+		return false;
+	if (port == BMessenger::Private(be_app_messenger).Port())
+		return true;
+
+	for (JobMap::const_iterator iterator = fJobs.begin();
+			iterator != fJobs.end(); iterator++) {
+		if (iterator->second->HasPort(port))
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Passes \a message on to the launch_daemon of \a session, unless that
+	would be to a port of our own: a session is not registered with such a
+	port (see _HandleRegisterSessionDaemon()), but a port we create later
+	could get the number of one that is gone.
+*/
+status_t
+LaunchDaemon::_SendToSession(Session* session, BMessage* message)
+{
+	BMessenger daemon(session->Daemon());
+	if (_IsOwnPort(BMessenger::Private(daemon).Port()))
+		return B_NOT_ALLOWED;
+
+	return daemon.SendMessage(message);
+}
+
+
+/*!	Answers a request that the sender may not make.
+*/
+void
+LaunchDaemon::_Refuse(BMessage* message)
+{
+	_NoteRefused(message, "a request its sender may not make");
+
+	BMessage reply((uint32)B_PERMISSION_DENIED);
+	message->SendReply(&reply);
+}
+
+
+/*!	Notes a message that is not handled because of who sent it.
+*/
+void
+LaunchDaemon::_NoteRefused(BMessage* message, const char* why)
+{
+	// don't let them fill the log either
+	if (fRefusedMessages++ >= 16)
+		return;
+
+	team_id team = -1;
+	uid_t user = (uid_t)-1;
+	if (BMessage::Private(message).GetPortSender(team, user)) {
+		syslog(LOG_WARNING, "launch_daemon: ignoring %s (%#" B_PRIx32
+			") sent by team %" B_PRId32 " (user %d)\n", why, message->what,
+			team, (int)user);
+	} else {
+		syslog(LOG_WARNING, "launch_daemon: ignoring %s (%#" B_PRIx32
+			") that did not come through the port%s\n", why, message->what,
+			message->IsReply() ? ", a reply" : "");
+	}
+}
+
+
 void
 LaunchDaemon::MessageReceived(BMessage* message)
 {
+	if (_IsForAnotherSession(message)) {
+		_Refuse(message);
+		return;
+	}
+
 	switch (message->what) {
+		case kMsgInternalWake:
+			_HandleInternalMessages();
+			break;
+
+		case kMsgUpdateDefaultPort:
+		case kMsgRestartJob:
+		case kMsgSessionReply:
+		case kMsgEventTriggered:
+			// The daemon passes these to itself in a queue of its own,
+			// see PostInternal(): one that is in the looper's queue,
+			// however it got there, is not ours.
+			_NoteRefused(message, "an internal message");
+			break;
+
 		case B_SYSTEM_OBJECT_UPDATE:
 		{
 			int32 opcode = message->GetInt32("opcode", 0);
@@ -714,12 +1485,22 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			if (opcode != B_TEAM_DELETED || team < 0)
 				break;
 
+			// The end of a team is reported by the registrar, through
+			// which the kernel tells it, and by ourselves. What the old
+			// registrar could not report anymore, _CheckTeams() finds.
+			if (!_IsFromRegistrar(message)) {
+				_NoteRefused(message, "the end of a team reported by "
+					"somebody else");
+				break;
+			}
+
 			MutexLocker locker(fTeamsLock);
 
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				Job* job = found->second;
 				fTeams.erase(found);
+				locker.Unlock();
 				if (job->Team() != team) {
 					// The end of this team has been handled already: it
 					// can be reported twice, by the kernel and by
@@ -736,13 +1517,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				fLog.JobTerminated(job, exitStatus);
 				job->TeamDeleted();
 
+				// We are the parent of the team, and are told how it ended.
+				int childStatus = 0;
+				const bool killed = waitpid(team, &childStatus, WNOHANG) == team
+					&& WIFSIGNALED(childStatus);
+
 				if (job->IsService()) {
-					bool inProgress = false;
-					BRoster roster;
-					BRoster::Private rosterPrivate(roster);
-					status_t status = rosterPrivate.IsShutDownInProgress(
-						&inProgress);
-					if (status != B_OK || !inProgress) {
+					{
 						// Services that exit again right after being
 						// launched (for example because something they
 						// depend on, like a network link, isn't ready yet)
@@ -778,35 +1559,35 @@ LaunchDaemon::MessageReceived(BMessage* message)
 						if (delay < kMinRestartInterval - elapsed)
 							delay = kMinRestartInterval - elapsed;
 
-						if (delay <= 0) {
-							_LaunchJob(job);
-						} else {
-							_DeferredRestart* restart
-								= new (std::nothrow) _DeferredRestart;
-							if (restart != NULL) {
-								restart->daemon = this;
-								restart->name = job->Name();
-								restart->delay = delay;
-								restart->generation
-									= job->RestartBackoff().Generation();
-
-								thread_id thread = spawn_thread(
-									deferred_restart_thread,
-									"launch job restart delay",
-									B_LOW_PRIORITY, restart);
-								if (thread >= 0) {
-									resume_thread(thread);
-								} else {
-									fprintf(stderr, "launch_daemon: could "
-										"not spawn restart-delay thread for "
-										"\"%s\": %s, restarting now\n",
-										job->Name(), strerror(thread));
-									delete restart;
-									_LaunchJob(job);
-								}
-							} else {
-								_LaunchJob(job);
-							}
+						// (unless the system is shutting down then)
+						_RestartJob(job, delay);
+					}
+				} else if (killed) {
+					// A job that did not get to its end. If that is because
+					// the app_server was restarted (which notifies the event
+					// of the job's target again), the job is launched
+					// again, see _RelaunchKilledJobs(): the event may have
+					// come before the job was gone.
+					job->SetWasKilled(true);
+					Target* target = job->Target();
+					if (target != NULL && target->EventRepeated() != 0
+						&& system_time() - target->EventRepeated()
+							< kRelaunchKilledJobsTime) {
+						// One that is killed again and again right after
+						// its launch (it crashes) is launched again after
+						// longer and longer delays, like a service, not as
+						// fast as it can crash.
+						const bigtime_t delay = job->RestartBackoff().Exited(
+							system_time() - job->LastLaunchTime());
+						if (delay == 0)
+							_RelaunchKilledJobs(target);
+						else {
+							syslog(LOG_NOTICE, "launch_daemon: \"%s\" was "
+								"killed %.1f s after its launch, launching "
+								"it again in %d s\n", job->Name(),
+								(system_time() - job->LastLaunchTime())
+									/ 1000000.0, (int)(delay / 1000000));
+							_RestartJob(job, delay);
 						}
 					}
 				}
@@ -815,14 +1596,23 @@ LaunchDaemon::MessageReceived(BMessage* message)
 		}
 		case B_SOME_APP_LAUNCHED:
 		{
+			// (the registrar tells those who watch the roster)
+			if (!_IsFromRegistrar(message)) {
+				_NoteRefused(message, "an application reported by somebody "
+					"else");
+				break;
+			}
+
 			team_id team = (team_id)message->GetInt32("be:team", -1);
 			Job* job = NULL;
+			bool tracked = false;
 
 			MutexLocker locker(fTeamsLock);
 
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				job = found->second;
+				tracked = true;
 				locker.Unlock();
 			} else {
 				locker.Unlock();
@@ -837,18 +1627,17 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 
 			if (job != NULL) {
-				// Update port info
-				app_info info;
-				status_t status = be_roster->GetRunningAppInfo(team, &info);
-				if (status == B_OK && info.port != job->DefaultPort()) {
-					TRACE("Update default port for %s to %d\n", job->Name(),
-						(int)info.port);
-					job->SetDefaultPort(info.port);
-				}
+				// Update port info: a thread asks the registrar for it.
+				// While the registrar does not answer, these threads
+				// stay, so there are only a few of them: each job is
+				// asked about in its turn.
+				DefaultPortUpdate* update = new (std::nothrow)
+					DefaultPortUpdate(this, job->Name(), team, tracked);
+				if (update != NULL)
+					sDefaultPortUpdates.Add(update);
 			}
 			break;
 		}
-
 		case B_GET_LAUNCH_DATA:
 			_HandleGetLaunchData(message);
 			break;
@@ -906,10 +1695,45 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			_HandleGetLaunchLog(message);
 			break;
 
+		default:
+			BServer::MessageReceived(message);
+			break;
+	}
+}
+
+
+/*!	Handles a message from the daemon's own queue, see PostInternal().
+*/
+void
+LaunchDaemon::_HandleInternal(BMessage* message)
+{
+	switch (message->what) {
+		case kMsgUpdateDefaultPort:
+		{
+			Job* job = FindJob(message->GetString("name"));
+			port_id port = message->GetInt32("port", -1);
+			if (job == NULL || port < 0)
+				break;
+
+			// (the job of a team we launched may have been launched again
+			// since the registrar was asked)
+			if (message->GetBool("tracked")
+				&& job->Team() != message->GetInt32("team", -1)) {
+				break;
+			}
+
+			if (port != job->DefaultPort()) {
+				TRACE("Update default port for %s to %d\n", job->Name(),
+					(int)port);
+				job->SetDefaultPort(port);
+			}
+			break;
+		}
+
 		case kMsgRestartJob:
 		{
-			// A throttled service restart (see B_SYSTEM_OBJECT_UPDATE
-			// above) is now due.
+			// A service restart (see B_SYSTEM_OBJECT_UPDATE above) is now
+			// due.
 			const char* name = message->GetString("name");
 			if (name == NULL)
 				break;
@@ -920,19 +1744,23 @@ LaunchDaemon::MessageReceived(BMessage* message)
 					== job->RestartBackoff().Generation()) {
 				// (a restart scheduled before the backoff was reset, by an
 				// explicit start, is stale)
-				// The throttle delay means real time passed since the
-				// B_TEAM_DELETED handler decided to defer this -- shutdown
-				// could have started in the meantime, same check as there.
-				bool inProgress = false;
-				BRoster roster;
-				BRoster::Private rosterPrivate(roster);
-				status_t status = rosterPrivate.IsShutDownInProgress(
-					&inProgress);
-				if (status != B_OK || !inProgress)
-					_LaunchJob(job);
+				// The thread that sent this has made sure that no shutdown
+				// is in progress.
+				if (!job->IsService()) {
+					// a job that was killed, see B_SYSTEM_OBJECT_UPDATE:
+					// unless it has been launched again since
+					if (!job->WasKilled() || job->IsLaunching())
+						break;
+					job->SetWasKilled(false);
+				}
+				_LaunchJob(job);
 			}
 			break;
 		}
+
+		case kMsgSessionReply:
+			_HandleSessionReply(message);
+			break;
 
 		case kMsgEventTriggered:
 		{
@@ -942,7 +1770,7 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			if (name == NULL)
 				break;
 
-			Event* event = (Event*)message->GetPointer("event");
+			const char* event = message->GetString("event", "");
 
 			Job* job = FindJob(name);
 			if (job != NULL) {
@@ -956,17 +1784,272 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				fLog.EventTriggered(target, event);
 				// The event only starts targets the session asked for;
 				// the run block picks one of first_boot and desktop.
-				if (target->IsRequested())
+				// And it starts them once: the app_server notifies
+				// desktop_available again whenever it has been restarted,
+				// and the jobs of the session (the first boot prompt, the
+				// user's boot script) are not to run again then. Services
+				// that ended with the app_server are restarted as such.
+				// A job that ended with the app_server before it was done
+				// is launched again, though: nothing else brings the first
+				// boot prompt back, which launches the desktop when it is
+				// done.
+				if (target->IsRequested() && !target->HasLaunched())
 					_LaunchJobs(target);
+				else if (target->IsRequested()) {
+					target->SetEventRepeated(system_time());
+					_RelaunchKilledJobs(target);
+				}
 				break;
 			}
 			break;
 		}
+	}
+}
 
-		default:
-			BServer::MessageReceived(message);
+
+/*!	Launches the jobs of \a target again that are no services (those are
+	restarted anyway) and whose team was ended by a signal within the last
+	minute. Called when the event of the target is triggered again after
+	the target was launched, that is, when the app_server has been
+	restarted, and when a job is killed shortly after that.
+
+	A job that has run to its end, with whatever exit status, is not
+	launched again: the jobs of a session are to run once.
+*/
+void
+LaunchDaemon::_RelaunchKilledJobs(Target* target)
+{
+	for (JobMap::iterator iterator = fJobs.begin(); iterator != fJobs.end();
+			iterator++) {
+		Job* job = iterator->second;
+		if (job->Target() != target || job->IsService() || job->IsRunning()
+			|| job->IsLaunching() || !job->WasKilled()) {
+			continue;
+		}
+
+		// (one that was killed long before has nothing to do with this)
+		if (system_time() - job->KilledTime() > kRelaunchKilledJobsTime) {
+			job->SetWasKilled(false);
+			continue;
+		}
+
+		syslog(LOG_NOTICE, "launch_daemon: launching \"%s\" again, it was "
+			"killed and \"%s\" has been triggered again\n", job->Name(),
+			target->Name());
+		job->SetWasKilled(false);
+		_LaunchJob(job);
+	}
+}
+
+
+/*!	Launches the service \a job, which has ended, again after \a delay,
+	unless the system is shutting down then. The registrar knows that, and
+	a thread asks it: the looper must not wait for the registrar, which may
+	be about to be restarted by this very looper, or by the looper of the
+	system launch_daemon while that one waits for us.
+*/
+void
+LaunchDaemon::_RestartJob(Job* job, bigtime_t delay)
+{
+	_DeferredRestart* restart = new (std::nothrow) _DeferredRestart;
+	if (restart != NULL) {
+		restart->daemon = this;
+		restart->name = job->Name();
+		restart->delay = delay;
+		restart->generation = job->RestartBackoff().Generation();
+		// the registrar that has just ended can't be asked
+		restart->askRegistrar
+			= strcasecmp(job->Name(), "x-vnd.haiku-registrar") != 0;
+
+		thread_id thread = spawn_thread(deferred_restart_thread,
+			"launch job restart", B_NORMAL_PRIORITY, restart);
+		if (thread >= 0 && resume_thread(thread) == B_OK)
+			return;
+
+		fprintf(stderr, "launch_daemon: could not spawn the restart thread "
+			"for \"%s\": %s, restarting now\n", job->Name(),
+			strerror(thread));
+		delete restart;
+	}
+
+	_LaunchJob(job);
+}
+
+
+/*!	Sends \a request to the launch_daemon of \a session, and keeps the
+	current message until the answer has arrived, or the wait for it has
+	timed out: _HandleSessionReply() is called then.
+	\param partialReply What is to be kept with the request for the reply.
+	\return \c B_OK if the current message has been kept; it is still the
+		caller's to answer otherwise.
+*/
+status_t
+LaunchDaemon::_SendSessionRequest(Session* session, BMessage& request,
+	const BMessage* partialReply)
+{
+	_ExpireSessionRequests();
+
+	// (see _SendToSession())
+	BMessenger sessionDaemon(session->Daemon());
+	if (_IsOwnPort(BMessenger::Private(sessionDaemon).Port()))
+		return B_NOT_ALLOWED;
+
+	// Each request has a thread that waits for the answer, for some
+	// seconds if the session's launch_daemon does not answer: when there
+	// are too many, the caller answers with what it has.
+	if (!sSessionRequestThreads.Acquire())
+		return B_BUSY;
+
+	_SessionRequest* sessionRequest = new (std::nothrow) _SessionRequest;
+	PendingSessionRequest* pending
+		= new (std::nothrow) PendingSessionRequest;
+	if (sessionRequest == NULL || pending == NULL) {
+		delete sessionRequest;
+		delete pending;
+		sSessionRequestThreads.Release();
+		return B_NO_MEMORY;
+	}
+
+	sessionRequest->daemon = this;
+	sessionRequest->session = session->Daemon();
+	sessionRequest->request = request;
+	sessionRequest->id = fNextSessionRequest++;
+	if (partialReply != NULL)
+		pending->partialReply = *partialReply;
+
+	thread_id thread = spawn_thread(session_request_thread,
+		"session request", B_NORMAL_PRIORITY, sessionRequest);
+	if (thread < 0) {
+		delete sessionRequest;
+		delete pending;
+		sSessionRequestThreads.Release();
+		return thread;
+	}
+
+	const int32 id = sessionRequest->id;
+	pending->message = DetachCurrentMessage();
+	pending->deadline = system_time() + 2 * kSessionDaemonTimeout + 5000000;
+	fSessionRequests.insert(std::make_pair(id, pending));
+
+	status_t status = resume_thread(thread);
+	if (status != B_OK) {
+		// Nobody will ask the session's launch_daemon: answer the request,
+		// which is ours now, without it.
+		kill_thread(thread);
+		delete sessionRequest;
+		sSessionRequestThreads.Release();
+
+		BMessage failed(kMsgSessionReply);
+		failed.AddInt32("id", id);
+		failed.AddInt32("status", status);
+		_HandleSessionReply(&failed);
+	}
+
+	return B_OK;
+}
+
+
+/*!	Answers the requests whose thread has not reported back in time, which
+	it does even if the session's launch_daemon does not answer: it could
+	not post its message then, and the client would wait forever.
+*/
+void
+LaunchDaemon::_ExpireSessionRequests()
+{
+	const bigtime_t now = system_time();
+
+	SessionRequestMap::iterator iterator = fSessionRequests.begin();
+	while (iterator != fSessionRequests.end()) {
+		const int32 id = iterator->first;
+		const bool expired = iterator->second->deadline < now;
+		iterator++;
+			// _HandleSessionReply() removes the entry
+		if (expired) {
+			BMessage failed(kMsgSessionReply);
+			failed.AddInt32("id", id);
+			failed.AddInt32("status", B_TIMED_OUT);
+			_HandleSessionReply(&failed);
+		}
+	}
+}
+
+
+/*!	Copies the strings \a name of \a from to \a to, and nothing else.
+*/
+static status_t
+copy_strings(const BMessage& from, const char* name, BMessage& to)
+{
+	const char* string;
+	for (int32 index = 0; from.FindString(name, index, &string) == B_OK;
+			index++) {
+		status_t status = to.AddString(name, string);
+		if (status != B_OK)
+			return status;
+	}
+	return B_OK;
+}
+
+
+/*!	Answers the request that waited for the launch_daemon of its session.
+
+	That daemon is a program of the session's user, and what it has sent is
+	whatever it likes. The reply to the client is made here: of the answer
+	only the fields the request asks for are copied, and its code is taken
+	as an error code or not at all. The answer itself is not passed on.
+*/
+void
+LaunchDaemon::_HandleSessionReply(BMessage* message)
+{
+	SessionRequestMap::iterator found = fSessionRequests.find(
+		message->GetInt32("id", -1));
+	if (found == fSessionRequests.end())
+		return;
+
+	PendingSessionRequest* pending = found->second;
+	fSessionRequests.erase(found);
+
+	BMessage answer;
+	status_t status = message->GetInt32("status", B_ERROR);
+	if (status == B_OK)
+		status = message->FindMessage("reply", &answer);
+	if (status == B_OK) {
+		// (error codes are negative)
+		status = (status_t)answer.what <= 0 ? (status_t)answer.what
+			: B_ERROR;
+	}
+
+	BMessage reply;
+	switch (pending->message->what) {
+		case B_GET_LAUNCH_TARGETS:
+			if (status == B_OK)
+				status = copy_strings(answer, "target", reply);
+			_SendLaunchTargets(pending->message, status, reply);
+			break;
+
+		case B_GET_LAUNCH_JOBS:
+			if (status == B_OK)
+				status = copy_strings(answer, "job", reply);
+			_SendLaunchJobs(pending->message, status, reply);
+			break;
+
+		case B_GET_LAUNCH_LOG:
+			// the log comes without the user part on error
+			if (status == B_OK) {
+				reply.what = (uint32)B_OK;
+				BMessage item;
+				for (int32 index = 0; answer.FindMessage("item", index,
+						&item) == B_OK; index++) {
+					if (reply.AddMessage("item", &item) != B_OK)
+						break;
+				}
+				pending->partialReply.AddMessage("user", &reply);
+			}
+			pending->message->SendReply(&pending->partialReply);
 			break;
 	}
+
+	delete pending->message;
+	delete pending;
 }
 
 
@@ -985,10 +2068,16 @@ LaunchDaemon::_HandleGetLaunchData(BMessage* message)
 		Session* session = FindSession(user);
 		if (session != NULL) {
 			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 		reply.what = B_NAME_NOT_FOUND;
+	} else if (!job->IsRunning() && !job->IsLaunching()
+		&& message->GetBool("running only")) {
+		// is_shutdown_in_progress() asks like this: the job is not to be
+		// launched for the request, and the request doesn't wait for it
+		reply.what = B_NO_INIT;
+		launchJob = false;
 	} else if (job->IsService() && !job->IsLaunched()) {
 		if (job->InitCheck() == B_NO_INIT || !job->CheckCondition(*this)) {
 			// The job exists, but cannot be started yet, as its
@@ -1049,6 +2138,12 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	const char* baseName = message->GetString("base target");
 
 	Target* target = FindTarget(name);
+	if ((target != NULL || FindTarget(baseName) != NULL)
+		&& !_MayControl(message, geteuid())) {
+		// one of our targets, or one to be made from ours
+		_Refuse(message);
+		return;
+	}
 	if (target == NULL && baseName != NULL) {
 		Target* baseTarget = FindTarget(baseName);
 		if (baseTarget != NULL) {
@@ -1072,8 +2167,13 @@ LaunchDaemon::_HandleLaunchTarget(BMessage* message)
 	if (target == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
@@ -1107,13 +2207,23 @@ LaunchDaemon::_HandleStopLaunchTarget(BMessage* message)
 	if (target == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -1143,12 +2253,39 @@ LaunchDaemon::_HandleLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
+		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		// Anybody else may ask for a service that is enabled to run: the
+		// daemon keeps such a service running anyway, and programs rely
+		// on being able to ask (launch_media_server() of the Media Kit
+		// does, for whoever uses it). Such a request does not enable
+		// anything, does not launch a job that is no service, does not
+		// override the event the service waits for, and does not end a
+		// restart backoff.
+		if (!job->IsService() || !job->IsEnabled()
+			|| job->InitCheck() == B_NO_INIT) {
+			_Refuse(message);
+			return;
+		}
+
+		if (!job->RestartBackoff().IsBackingOff())
+			_LaunchJob(job, TRIGGER_DEMAND);
+
+		BMessage reply((uint32)B_OK);
 		message->SendReply(&reply);
 		return;
 	}
@@ -1194,13 +2331,23 @@ LaunchDaemon::_HandleEnableLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -1225,13 +2372,23 @@ LaunchDaemon::_HandleStopLaunchJob(BMessage* message)
 	if (job == NULL) {
 		Session* session = FindSession(user);
 		if (session != NULL) {
-			// Forward request to user launch_daemon
-			if (session->Daemon().SendMessage(message) == B_OK)
+			// Forward request to user launch_daemon, for root and for
+			// the user of that session
+			if (!_MayControl(message, user)) {
+				_Refuse(message);
+				return;
+			}
+			if (_SendToSession(session, message) == B_OK)
 				return;
 		}
 
 		BMessage reply(B_NAME_NOT_FOUND);
 		message->SendReply(&reply);
+		return;
+	}
+
+	if (!_MayControl(message, geteuid())) {
+		_Refuse(message);
 		return;
 	}
 
@@ -1255,9 +2412,15 @@ LaunchDaemon::_HandleLaunchSession(BMessage* message)
 	const char* login = message->GetString("login");
 	if (login == NULL)
 		status = B_BAD_VALUE;
-	if (status == B_OK && user != 0) {
-		// Only the root user can start sessions
-		// TODO: we'd actually need to know the uid of the sender
+	team_id senderTeam;
+	uid_t sender;
+	if (status == B_OK && (user != 0
+			|| (!_GetSender(message, senderTeam, sender)
+				&& (sender != 0 || _IsRegistrarTeam(senderTeam))))) {
+		// Only the root user can start sessions: whoever sent this, not
+		// whoever it says it is for (and not the registrar, which sends
+		// what others give it, see _IsRegistrarTeam())
+		_NoteRefused(message, "a request its sender may not make");
 		status = B_PERMISSION_DENIED;
 	}
 	if (status == B_OK)
@@ -1281,11 +2444,50 @@ LaunchDaemon::_HandleRegisterSessionDaemon(BMessage* message)
 	if (message->FindMessenger("daemon", &target) != B_OK)
 		status = B_BAD_VALUE;
 
+	// The launch_daemon of a session is a program of the session's user
+	// that registers itself: requests for that user are passed on to it,
+	// and its answers to the clients. Nobody registers one for somebody
+	// else, or names another team than its own, least of all this one.
+	team_id senderTeam;
+	uid_t sender;
+	if (status == B_OK && (_GetSender(message, senderTeam, sender)
+			|| sender != user || target.Team() != senderTeam
+			|| _IsRegistrarTeam(senderTeam))) {
+		_NoteRefused(message, "a request its sender may not make");
+		status = B_PERMISSION_DENIED;
+	}
+
+	// The team in a messenger is what the sender has written there: where
+	// the requests go is its port. That has to be a port of the sender,
+	// and never one of ours: what we pass on to our own port, or to the
+	// port of one of our jobs, would arrive there as a message of the
+	// launch_daemon (and a request for a job we don't know would be passed
+	// on to ourselves again and again). The owner of a port can be
+	// changed by any team, so the second check does not rely on it.
+	if (status == B_OK) {
+		const port_id port = BMessenger::Private(target).Port();
+		port_info portInfo;
+		if (_IsOwnPort(port) || get_port_info(port, &portInfo) != B_OK
+			|| portInfo.team != senderTeam || portInfo.team == Team()) {
+			_NoteRefused(message, "a session daemon whose port is not its "
+				"own");
+			status = B_PERMISSION_DENIED;
+		}
+	}
+
 	if (status == B_OK) {
 		Session* session = new (std::nothrow) Session(user, target);
-		if (session != NULL)
-			fSessions.insert(std::make_pair(user, session));
-		else
+		if (session != NULL) {
+			// (the launch_daemon of a session that has ended is replaced)
+			SessionMap::iterator found = fSessions.find(user);
+			if (found != fSessions.end()
+				&& !found->second->Daemon().IsValid()) {
+				delete found->second;
+				fSessions.erase(found);
+			}
+			if (!fSessions.insert(std::make_pair(user, session)).second)
+				delete session;
+		} else
 			status = B_NO_MEMORY;
 
 		// Send registration messages for all already-known events.
@@ -1321,6 +2523,11 @@ LaunchDaemon::_HandleRegisterLaunchEvent(BMessage* message)
 	uid_t user = _GetUserID(message);
 	if (user < 0)
 		return;
+
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
 
 	if (user == 0 || fUserMode) {
 		status_t status = B_OK;
@@ -1368,6 +2575,11 @@ LaunchDaemon::_HandleUnregisterLaunchEvent(BMessage* message)
 	if (user < 0)
 		return;
 
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
+
 	if (user == 0 || fUserMode) {
 		status_t status = B_OK;
 
@@ -1379,8 +2591,21 @@ LaunchDaemon::_HandleUnregisterLaunchEvent(BMessage* message)
 			// Unregister short and fully qualified event name
 			ownerName = get_leaf(ownerName);
 
+			// The short name may be that of another owner's event (the
+			// first one registered has it): that one is not ours to
+			// remove, and if it is the event of a job that runs, only
+			// that job is to try.
 			BString eventName = name;
-			fEvents.erase(eventName);
+			EventMap::iterator found = fEvents.find(eventName);
+			if (found != fEvents.end()) {
+				if (!_MayChangeEventOf(message,
+						found->second->OwnerName())) {
+					_Refuse(message);
+					return;
+				}
+				if (strcasecmp(found->second->OwnerName(), ownerName) == 0)
+					fEvents.erase(found);
+			}
 
 			eventName.Prepend("/");
 			eventName.Prepend(ownerName);
@@ -1405,6 +2630,11 @@ LaunchDaemon::_HandleNotifyLaunchEvent(BMessage* message)
 	if (user < 0)
 		return;
 
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
+
 	if (user == 0 || fUserMode) {
 		// Trigger events
 		const char* name = message->GetString("name");
@@ -1413,6 +2643,12 @@ LaunchDaemon::_HandleNotifyLaunchEvent(BMessage* message)
 
 		ExternalEventSource* event = _FindExternalEventSource(ownerName, name);
 		if (event != NULL) {
+			// (found by its name alone, maybe: it is its owner that
+			// counts, not the one the message names)
+			if (!_MayChangeEventOf(message, event->OwnerName())) {
+				_Refuse(message);
+				return;
+			}
 			fLog.ExternalEventTriggered(name);
 			event->Trigger();
 		}
@@ -1429,6 +2665,11 @@ LaunchDaemon::_HandleResetStickyLaunchEvent(BMessage* message)
 	if (user < 0)
 		return;
 
+	if (!_MayChangeEvent(message, user)) {
+		_Refuse(message);
+		return;
+	}
+
 	if (user == 0 || fUserMode) {
 		// Reset sticky events
 		const char* name = message->GetString("name");
@@ -1436,8 +2677,13 @@ LaunchDaemon::_HandleResetStickyLaunchEvent(BMessage* message)
 		// TODO: support arguments (as selectors)
 
 		ExternalEventSource* eventSource = _FindExternalEventSource(ownerName, name);
-		if (eventSource != NULL)
+		if (eventSource != NULL) {
+			if (!_MayChangeEventOf(message, eventSource->OwnerName())) {
+				_Refuse(message);
+				return;
+			}
 			eventSource->ResetSticky();
+		}
 	}
 
 	_ForwardEventMessage(user, message);
@@ -1460,16 +2706,27 @@ LaunchDaemon::_HandleGetLaunchTargets(BMessage* message)
 		if (session != NULL) {
 			BMessage request(B_GET_LAUNCH_TARGETS);
 			status = request.AddInt32("user", 0);
-			if (status == B_OK) {
-				status = session->Daemon().SendMessage(&request,
-					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
-			}
 			if (status == B_OK)
-				status = reply.what;
+				status = _SendSessionRequest(session, request);
+			if (status == B_OK) {
+				// answered by _HandleSessionReply()
+				return;
+			}
 		} else
 			status = B_NAME_NOT_FOUND;
 	}
 
+	_SendLaunchTargets(message, status, reply);
+}
+
+
+/*!	Answers the B_GET_LAUNCH_TARGETS request \a message with our targets,
+	added to \a reply (the answer of the session's launch_daemon, if any).
+*/
+void
+LaunchDaemon::_SendLaunchTargets(BMessage* message, status_t status,
+	BMessage& reply)
+{
 	if (status == B_OK) {
 		TargetMap::const_iterator iterator = fTargets.begin();
 		for (; iterator != fTargets.end(); iterator++)
@@ -1530,15 +2787,28 @@ LaunchDaemon::_HandleGetLaunchJobs(BMessage* message)
 			status = request.AddInt32("user", 0);
 			if (status == B_OK && targetName != NULL)
 				status = request.AddString("target", targetName);
-			if (status == B_OK) {
-				status = session->Daemon().SendMessage(&request,
-					&reply, kSessionDaemonTimeout, kSessionDaemonTimeout);
-			}
 			if (status == B_OK)
-				status = reply.what;
+				status = _SendSessionRequest(session, request);
+			if (status == B_OK) {
+				// answered by _HandleSessionReply()
+				return;
+			}
 		} else
 			status = B_NAME_NOT_FOUND;
 	}
+
+	_SendLaunchJobs(message, status, reply);
+}
+
+
+/*!	Answers the B_GET_LAUNCH_JOBS request \a message with our jobs, added
+	to \a reply (the answer of the session's launch_daemon, if any).
+*/
+void
+LaunchDaemon::_SendLaunchJobs(BMessage* message, status_t status,
+	BMessage& reply)
+{
+	const char* targetName = message->GetString("target");
 
 	if (status == B_OK) {
 		JobMap::const_iterator iterator = fJobs.begin();
@@ -1576,6 +2846,7 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		_GetBaseJobInfo(job, info);
 
 		info.SetInt32("team", job->Team());
+		info.SetInt32("default port", job->DefaultPort());
 		info.SetBool("enabled", job->IsEnabled());
 		info.SetBool("running", job->IsRunning());
 		info.SetBool("launched", job->IsLaunched());
@@ -1594,8 +2865,10 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		for (int32 i = 0; i < job->Requirements().CountStrings(); i++)
 			info.AddString("requires", job->Requirements().StringAt(i));
 
-		PortMap::const_iterator iterator = job->Ports().begin();
-		for (; iterator != job->Ports().end(); iterator++)
+		PortMap ports;
+		job->GetPorts(ports);
+		PortMap::const_iterator iterator = ports.begin();
+		for (; iterator != ports.end(); iterator++)
 			info.AddMessage("port", &iterator->second);
 	}
 	message->SendReply(&info);
@@ -1665,8 +2938,6 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			}
 		}
 
-		BMessage reply;
-
 		BMessage request(B_GET_LAUNCH_LOG);
 		status_t status = request.AddInt32("user", 0);
 		if (status == B_OK && (limit != 0 || !jobName.IsEmpty()
@@ -1676,12 +2947,12 @@ LaunchDaemon::_HandleGetLaunchLog(BMessage* message)
 			if (status == B_OK)
 				status = request.AddMessage("filter", &filter);
 		}
-		if (status == B_OK) {
-			status = session->Daemon().SendMessage(&request, &reply,
-				kSessionDaemonTimeout, kSessionDaemonTimeout);
-		}
 		if (status == B_OK)
-			info.AddMessage("user", &reply);
+			status = _SendSessionRequest(session, request, &info);
+		if (status == B_OK) {
+			// answered by _HandleSessionReply(), with the user part
+			return;
+		}
 	}
 
 	message->SendReply(&info);
@@ -2156,20 +3427,17 @@ LaunchDaemon::_StopJob(Job* job, bool force)
 	if (!job->IsRunning())
 		return;
 
-	// Be nice first, and send a simple quit message
-	BMessenger messenger;
-	if (job->GetMessenger(messenger) == B_OK) {
-		BMessage request(B_QUIT_REQUESTED);
-		messenger.SendMessage(&request);
-
-		// TODO: wait a bit before going further
+	// A thread asks an application to quit, and sends a signal to anything
+	// else: only the registrar knows which it is. While the registrar does
+	// not answer, these threads stay, so there are only a few of them, and
+	// the job waits for one of them. It gets the signal right away only if
+	// no thread at all can do that.
+	StopRequest* stop = new (std::nothrow) StopRequest(job->Team(),
+		job->DefaultPort(), job->Token());
+	if (stop != NULL && sStopRequests.Add(stop) == B_OK)
 		return;
-	}
-	// TODO: allow custom shutdown
 
 	send_signal(job->Team(), SIGTERM);
-	// TODO: this would be the next step, again, after a delay
-	//send_signal(job->Team(), SIGKILL);
 }
 
 
@@ -2310,13 +3578,13 @@ LaunchDaemon::_ForwardEventMessage(uid_t user, BMessage* message)
 		for (SessionMap::iterator iterator = fSessions.begin();
 				iterator != fSessions.end(); iterator++) {
 			Session* session = iterator->second;
-			session->Daemon().SendMessage(message);
+			_SendToSession(session, message);
 				// ignore reply
 		}
 	} else {
 		Session* session = FindSession(user);
 		if (session != NULL)
-			session->Daemon().SendMessage(message);
+			_SendToSession(session, message);
 	}
 }
 

@@ -60,6 +60,10 @@ ssize_t		_user_port_count(port_id port);
 ssize_t		_user_read_port_etc(port_id port, int32 *msgCode,
 				void *msgBuffer, size_t bufferSize, uint32 flags,
 				bigtime_t timeout);
+ssize_t		_user_read_port_info_etc(port_id port, int32 *msgCode,
+				void *msgBuffer, size_t bufferSize, uint32 flags,
+				bigtime_t timeout, port_message_info *info,
+				size_t infoSize);
 status_t	_user_set_port_owner(port_id port, team_id team);
 status_t	_user_write_port_etc(port_id port, int32 msgCode,
 				const void *msgBuffer, size_t bufferSize,

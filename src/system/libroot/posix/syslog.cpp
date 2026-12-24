@@ -14,6 +14,7 @@
 #include <launch.h>
 #include <syslog_daemon.h>
 #include <TLS.h>
+#include <TokenSpace.h>
 #include <util/KMessage.h>
 
 
@@ -32,6 +33,27 @@ static syslog_context sTeamContext = {
 };
 static int32 sThreadContextSlot = -1;
 static port_id sSystemLoggerPort = -1;
+static bool sSystemLoggerLost = false;
+	// the syslog daemon we knew has gone
+static int32 sSystemLoggerAsked = 0;
+	// when the launch_daemon did not tell us the port of its successor (in
+	// seconds of system_time(), never 0 then)
+static int32 sSystemLoggerRetryTime = 0;
+	// for how many seconds it is not asked again after that
+	// (Both are read and written by any thread without a lock, as whole
+	// 32 bit values: a thread that sees the one of before and the other of
+	// after asks once too often, or once too late.)
+static int32 sSystemLoggerFull = 0;
+	// when a write to the port of a later syslog daemon timed out (in
+	// seconds, as above)
+static int32 sDroppedMessages = 0;
+	// what could not be delivered since the syslog daemon was lost
+
+static const bigtime_t kLoggerLookupTimeout = 1000000;
+static const bigtime_t kLoggerWriteTimeout = 1000000;
+static const int32 kLoggerFullRetryTime = 5;
+static const int32 kLoggerMinRetryTime = 1;
+static const int32 kLoggerMaxRetryTime = 32;
 
 
 static syslog_context *
@@ -120,11 +142,123 @@ get_system_logger_port()
 	if (sSystemLoggerPort >= 0)
 		return sSystemLoggerPort;
 
+	if (!sSystemLoggerLost) {
+		BPrivate::KMessage data;
+		if (BPrivate::get_launch_data(B_SYSTEM_LOGGER_SIGNATURE, data)
+				== B_OK) {
+			sSystemLoggerPort = data.GetInt32("logger_port", -1);
+		}
+		return sSystemLoggerPort;
+	}
+
+	// The syslog daemon we knew is gone, and we are in the middle of
+	// whatever the program does, maybe with its locks held: the
+	// launch_daemon, which answers when it has launched the daemon again,
+	// is not waited for longer than a moment, and after it didn't answer
+	// not asked again right away, and later each time it doesn't: a
+	// program that logs all the time waits for a second every now and
+	// then, however long there is no daemon. The messages are counted
+	// meanwhile (and go to the console with LOG_CONS), see
+	// send_syslog_message().
+	const int32 now = (int32)(system_time() / 1000000) + 1;
+	const int32 asked = atomic_get(&sSystemLoggerAsked);
+	if (asked != 0 && now - asked < atomic_get(&sSystemLoggerRetryTime))
+		return -1;
+
+	BPrivate::KMessage request(BPrivate::B_GET_LAUNCH_DATA);
 	BPrivate::KMessage data;
-	if (BPrivate::get_launch_data(B_SYSTEM_LOGGER_SIGNATURE, data) == B_OK)
+	if (request.AddString("name", B_SYSTEM_LOGGER_SIGNATURE) == B_OK
+		&& request.SendTo(BPrivate::get_launch_daemon_port(),
+			B_PREFERRED_TOKEN, &data, kLoggerLookupTimeout,
+			kLoggerLookupTimeout) == B_OK
+		&& (status_t)data.What() == B_OK) {
 		sSystemLoggerPort = data.GetInt32("logger_port", -1);
+	}
+
+	if (sSystemLoggerPort >= 0) {
+		atomic_set(&sSystemLoggerAsked, 0);
+		atomic_set(&sSystemLoggerRetryTime, 0);
+	} else {
+		int32 retryTime = atomic_get(&sSystemLoggerRetryTime);
+		if (retryTime < kLoggerMinRetryTime)
+			retryTime = kLoggerMinRetryTime;
+		else if (retryTime < kLoggerMaxRetryTime)
+			retryTime *= 2;
+		atomic_set(&sSystemLoggerRetryTime, retryTime);
+		atomic_set(&sSystemLoggerAsked,
+			(int32)(system_time() / 1000000) + 1);
+	}
 
 	return sSystemLoggerPort;
+}
+
+
+/*!	Writes \a message to the port of the syslog daemon. The first daemon
+	is waited for, as ever. Once one was lost the write has a timeout: the
+	daemon that follows it may be one that doesn't read its port, and the
+	caller is in the middle of whatever the program does. After a write
+	has timed out the next ones don't wait at all for some seconds, so
+	that a program that logs a lot does not wait for each message.
+*/
+static status_t
+write_to_system_logger(port_id port, const syslog_message *message,
+	size_t size)
+{
+	if (!sSystemLoggerLost) {
+		status_t status;
+		do {
+			status = write_port(port, SYSLOG_MESSAGE, message, size);
+		} while (status == B_INTERRUPTED);
+		return status;
+	}
+
+	const int32 now = (int32)(system_time() / 1000000) + 1;
+	const int32 full = atomic_get(&sSystemLoggerFull);
+	const bigtime_t timeout = full != 0 && now - full < kLoggerFullRetryTime
+		? 0 : kLoggerWriteTimeout;
+
+	status_t status;
+	do {
+		status = write_port_etc(port, SYSLOG_MESSAGE, message, size,
+			B_RELATIVE_TIMEOUT, timeout);
+	} while (status == B_INTERRUPTED);
+
+	if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+		if (timeout != 0)
+			atomic_set(&sSystemLoggerFull, now);
+	} else if (full != 0)
+		atomic_set(&sSystemLoggerFull, 0);
+
+	return status;
+}
+
+
+/*!	Tells the syslog daemon how many messages of this program it did not
+	get while there was none (or none that took them). Called when there is
+	a port again; the count is kept if this can't be delivered either.
+*/
+static void
+report_dropped_messages(port_id port, const syslog_message &original)
+{
+	const int32 dropped = atomic_get_and_set(&sDroppedMessages, 0);
+	if (dropped <= 0)
+		return;
+
+	char buffer[sizeof(syslog_message) + 128];
+	syslog_message &message = *(syslog_message *)&buffer[0];
+	message.from = original.from;
+	message.when = original.when;
+	message.options = original.options;
+	message.priority = (original.priority & ~LOG_PRIMASK) | LOG_WARNING;
+	strcpy(message.ident, original.ident);
+	int length = snprintf(message.message, 128, "syslog: %" B_PRId32
+		" messages were not logged while there was no syslog daemon\n",
+		dropped);
+
+	if (write_to_system_logger(port, &message,
+			sizeof(syslog_message) + length) != B_OK) {
+		atomic_add(&sDroppedMessages, dropped);
+	}
 }
 
 
@@ -132,6 +266,12 @@ get_system_logger_port()
 	daemon, if the priority mask matches.
 	If the message couldn't be delivered, and LOG_CONS was set, it will
 	redirect the message to stderr.
+
+	While there is no syslog daemon after one was lost (it is a service,
+	and launched again), messages are not kept: with LOG_CONS or LOG_PERROR
+	they are on stderr, otherwise they are lost. They are counted, and the
+	first message that is delivered again is preceded by one that says how
+	many of this program are missing.
 */
 static void
 send_syslog_message(syslog_context *context, int priority, const char *text,
@@ -151,6 +291,8 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 	}
 	if (port < B_OK) {
 		// apparently, there is no syslog daemon running;
+		if (sSystemLoggerLost)
+			atomic_add(&sDroppedMessages, 1);
 		return;
 	}
 
@@ -183,25 +325,29 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 	if (length == 0 || message.message[length - 1] != '\n')
 		message.message[length++] = '\n';
 
-	status_t status;
-	do {
-		// make sure the message gets send (if there is a valid port)
-		status = write_port(port, SYSLOG_MESSAGE, &message,
-			sizeof(syslog_message) + length);
-	} while (status == B_INTERRUPTED);
+	// make sure the message gets send (if there is a valid port)
+	const size_t size = sizeof(syslog_message) + length;
+	if (sSystemLoggerLost)
+		report_dropped_messages(port, message);
+	status_t status = write_to_system_logger(port, &message, size);
 
 	if (status == B_BAD_PORT_ID) {
 		// The syslog daemon we knew is gone. It is a service, and has a
 		// new port when it has been launched again: ask for that once.
+		// (the flag first: with the port already unknown and the flag not
+		// yet set, another thread would look for the daemon as if for the
+		// first time, which waits for the launch_daemon without a limit)
+		sSystemLoggerLost = true;
 		sSystemLoggerPort = -1;
 		port = get_system_logger_port();
 		if (port >= 0) {
-			do {
-				status = write_port(port, SYSLOG_MESSAGE, &message,
-					sizeof(syslog_message) + length);
-			} while (status == B_INTERRUPTED);
+			report_dropped_messages(port, message);
+			status = write_to_system_logger(port, &message, size);
 		}
 	}
+
+	if (status < B_OK && sSystemLoggerLost)
+		atomic_add(&sDroppedMessages, 1);
 
 	if (status < B_OK && (options & LOG_CONS) != 0
 		&& (options & LOG_PERROR) == 0) {

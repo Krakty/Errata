@@ -10,25 +10,36 @@
 #include <util/KMessage.h>
 
 
-static port_id sLaunchDaemonPort = -1;
+// Several threads may look these up at the same time. The team is
+// published before the port, and read after it: who sees the port sees
+// the team that belongs to it (atomic_set() and atomic_get() don't let
+// the compiler or the CPU change that order).
+static int32 sLaunchDaemonPort = -1;
+static int32 sLaunchDaemonTeam = -1;
 
 
 port_id
 BPrivate::get_launch_daemon_port()
 {
-	if (sLaunchDaemonPort < 0) {
-		sLaunchDaemonPort = find_port(B_LAUNCH_DAEMON_PORT_NAME);
+	port_id port = atomic_get(&sLaunchDaemonPort);
+	if (port < 0) {
+		port = find_port(B_LAUNCH_DAEMON_PORT_NAME);
 
 		port_info info;
-		if (get_port_info(sLaunchDaemonPort, &info) == B_OK
-			&& info.team == find_thread(NULL)) {
-			// Make sure that the launch_daemon doesn't wait on itself
-			sLaunchDaemonPort = -1;
+		if (get_port_info(port, &info) != B_OK)
 			return -1;
-		}
+
+		atomic_set(&sLaunchDaemonTeam, info.team);
+		atomic_set(&sLaunchDaemonPort, port);
 	}
 
-	return sLaunchDaemonPort;
+	// Make sure that the launch_daemon doesn't wait on itself: its main
+	// thread reads the port. This has to be checked every time, as another
+	// thread of the launch_daemon may have asked for the port before.
+	if (atomic_get(&sLaunchDaemonTeam) == find_thread(NULL))
+		return -1;
+
+	return port;
 }
 
 

@@ -33,6 +33,7 @@
 #include <DirectMessageTarget.h>
 #include <LooperList.h>
 #include <MessagePrivate.h>
+#include <syscalls.h>
 #include <TokenSpace.h>
 
 
@@ -1092,20 +1093,70 @@ BLooper::_task0_(void* arg)
 }
 
 
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+/*!	Whether the kernel has _kern_read_port_info_etc().
+
+	That syscall is newer than the others, and the last of the table. After
+	an update of the system packages the libraries are the new ones while
+	the kernel is the old one until the system is restarted. A kernel that
+	does not know a syscall returns something, but does nothing: ask it
+	about a port that cannot exist, and see whether it says so. Without
+	the call the looper reads as it did before, and does not know who has
+	sent a message.
+*/
+static bool
+kernel_reads_port_info()
+{
+	static int32 sState = 0;
+		// 0: not asked yet, 1: it has the call, 2: it has not
+
+	int32 state = atomic_get(&sState);
+	if (state == 0) {
+		state = 1;
+		// (twice: what an unknown syscall returns is left over from
+		// something else, and could be this very value once)
+		for (int32 i = 0; i < 2; i++) {
+			port_message_info info;
+			int32 code;
+			if (_kern_read_port_info_etc(-1, &code, NULL, 0,
+					B_RELATIVE_TIMEOUT, 0, &info, sizeof(info))
+					!= B_BAD_PORT_ID) {
+				state = 2;
+				break;
+			}
+		}
+		atomic_set(&sState, state);
+	}
+
+	return state == 1;
+}
+#endif
+
+
 void*
 BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 {
 	ssize_t bufferSize;
-	return _ReadRawFromPort(msgCode, &bufferSize, timeout);
+	team_id senderTeam;
+	uid_t sender;
+	return _ReadRawFromPort(msgCode, &bufferSize, timeout, &senderTeam,
+		&sender);
 }
 
 
+/*!	Reads the next message from the port.
+	\param _senderTeam Set to the team that wrote the message that was read,
+		as the kernel reports it, or to -1 if that is not known.
+	\param _sender Set to the effective user of that team, or to -1.
+*/
 void*
 BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
-	bigtime_t timeout)
+	bigtime_t timeout, team_id* _senderTeam, uid_t* _sender)
 {
 	PRINT(("BLooper::ReadRawFromPort()\n"));
 	*_bufferSize = 0;
+	*_senderTeam = -1;
+	*_sender = (uid_t)-1;
 	uint8* buffer = NULL;
 	ssize_t bufferSize;
 
@@ -1118,6 +1169,7 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 		return NULL;
 	}
 
+	const size_t allocated = bufferSize;
 	if (bufferSize > 0)
 		buffer = (uint8*)malloc(bufferSize);
 
@@ -1125,13 +1177,46 @@ BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
 	// that someone else has read our message and our bufferSize
 	// is now probably wrong
 	PRINT(("read_port()...\n"));
-	bufferSize = read_port_etc(fMsgPort, msgCode, buffer, bufferSize,
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	// Any team can read from a port: the message that was first when its
+	// size was asked for may be gone, and this reads the next one then.
+	// The sender has to be that of the message that is read, so the read
+	// itself reports it.
+	port_message_info info;
+	const bool senderKnown = kernel_reads_port_info();
+	if (senderKnown) {
+		do {
+			bufferSize = _kern_read_port_info_etc(fMsgPort, msgCode, buffer,
+				allocated, B_RELATIVE_TIMEOUT, 0, &info, sizeof(info));
+		} while (bufferSize == B_INTERRUPTED);
+	} else {
+		bufferSize = read_port_etc(fMsgPort, msgCode, buffer, allocated,
+			B_RELATIVE_TIMEOUT, 0);
+	}
+#else
+	bufferSize = read_port_etc(fMsgPort, msgCode, buffer, allocated,
 		B_RELATIVE_TIMEOUT, 0);
+#endif
 
 	if (bufferSize < B_OK) {
 		free(buffer);
 		return NULL;
 	}
+
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	if (senderKnown) {
+		if (info.size > allocated) {
+			// Another message than the one the buffer was made for, and a
+			// larger one: the read has cut it off, and what is left of it
+			// is not a message.
+			free(buffer);
+			return NULL;
+		}
+
+		*_senderTeam = info.sender_team;
+		*_sender = info.sender;
+	}
+#endif
 
 	PRINT(("BLooper::ReadRawFromPort() read: %.4s, %p (%d bytes)\n",
 		(char*)msgCode, buffer, bufferSize));
@@ -1149,7 +1234,10 @@ BLooper::ReadMessageFromPort(bigtime_t timeout)
 	BMessage* message = NULL;
 
 	ssize_t bufferSize;
-	void* buffer = _ReadRawFromPort(&msgCode, &bufferSize, timeout);
+	team_id senderTeam;
+	uid_t sender;
+	void* buffer = _ReadRawFromPort(&msgCode, &bufferSize, timeout,
+		&senderTeam, &sender);
 	if (buffer == NULL)
 		return NULL;
 
@@ -1162,6 +1250,10 @@ BLooper::ReadMessageFromPort(bigtime_t timeout)
 	if (sRawMessageSlot >= 0)
 		tls_set(sRawMessageSlot, NULL);
 	free(buffer);
+
+	// Who sent it is what the kernel says, not what the message says.
+	if (message != NULL)
+		BMessage::Private(message).SetPortSender(senderTeam, sender);
 
 	PRINT(("BLooper::ReadMessageFromPort() done: %p\n", message));
 	return message;

@@ -1,11 +1,13 @@
 SubDir HAIKU_TOP src tests system kernel unit ;
 
 UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src system kernel messaging ;
 
 
 KernelAddon kernel_unit_tests :
 	kernel_unit_tests.cpp
 	LowResourceTests.cpp
+	MessagingAreaTests.cpp
 	Test.cpp
 	TestContext.cpp
 	TestError.cpp

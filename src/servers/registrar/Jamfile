@@ -21,6 +21,7 @@ Application registrar
 	Event.cpp
 	EventMaskWatcher.cpp
 	EventQueue.cpp
+	LaunchDaemonTarget.cpp
 	MessageDeliverer.cpp
 	MessageEvent.cpp
 	MessageHandler.cpp

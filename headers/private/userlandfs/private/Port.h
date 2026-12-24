@@ -33,6 +33,12 @@ public:
 
 			const Info*			GetInfo() const;
 
+			// The team at the other end, if this end knows it (the kernel
+			// does: the server that has registered the file system).
+			void				SetPeerTeam(team_id team)
+									{ fPeerTeam = team; }
+			team_id				PeerTeam() const	{ return fPeerTeam; }
+
 			void*				GetBuffer() const	{ return fBuffer; }
 			int32				GetCapacity() const	{ return fCapacity; }
 
@@ -53,6 +59,7 @@ private:
 			int32				fReservedSize;
 			status_t			fInitStatus;
 			bool				fOwner;
+			team_id				fPeerTeam;
 };
 
 }	// namespace UserlandFSUtil

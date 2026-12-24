@@ -125,6 +125,45 @@ class BMessage::Private {
 			return fMessage->fHeader->target;
 		}
 
+		/*!	Records who wrote the message to the port it was read from,
+			as the kernel reports it: the header of the message is filled
+			in by its sender and says what that likes. Set by BLooper for
+			every message it reads from its port; a message that was put
+			into the queue of the looper directly, by a thread of its own
+			team, has none. It is not part of the flattened message.
+
+			What a looper may rely on: the record is that of the very
+			message it belongs to. The kernel reports the sender together
+			with the message when BLooper reads it, so another team that
+			reads from the same port cannot make one message carry the
+			sender of another. The team and the user are those of the
+			thread that called write_port() (the effective user at that
+			time); for a message that the launch_daemon or the registrar
+			passes on, that is the one that passed it on. A copy of the
+			message keeps the record. \c -1 stands for a sender that is not
+			known; BLooper does not record that anymore.
+		*/
+		void
+		SetPortSender(team_id team, uid_t user)
+		{
+			fMessage->fReserved[0] = kPortSenderSet;
+			fMessage->fReserved[1] = (uint32)team;
+			fMessage->fReserved[2] = (uint32)user;
+		}
+
+		/*!	\return \c false if the message did not come through a port.
+		*/
+		bool
+		GetPortSender(team_id& _team, uid_t& _user) const
+		{
+			if (fMessage->fReserved[0] != kPortSenderSet)
+				return false;
+
+			_team = (team_id)fMessage->fReserved[1];
+			_user = (uid_t)fMessage->fReserved[2];
+			return true;
+		}
+
 		bool
 		UsePreferredTarget()
 		{
@@ -240,6 +279,10 @@ class BMessage::Private {
 		}
 
 	private:
+		enum {
+			kPortSenderSet = 'psnd'
+		};
+
 		BMessage* fMessage;
 };
 

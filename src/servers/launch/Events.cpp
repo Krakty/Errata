@@ -344,10 +344,14 @@ EventContainer::Trigger(Event* origin)
 	Event::Trigger(origin);
 
 	if (Parent() == NULL && Owner() != NULL) {
+		// The looper finds the owner by its name again when it gets to
+		// this, and of the event it only needs the description: no
+		// pointer is passed on, the owner and the event may be gone by
+		// then.
 		BMessage message(kMsgEventTriggered);
-		message.AddPointer("event", origin);
+		message.AddString("event", origin->ToString());
 		message.AddString("owner", Owner()->Name());
-		fTarget.SendMessage(&message);
+		post_internal_message(message);
 	}
 }
 

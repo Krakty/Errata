@@ -30,8 +30,49 @@ MessagingService *MessagingService::sService = NULL;
 	the area.
 */
 
+/*!	Whether the kernel has _kern_clone_messaging_area().
+
+	After an update of the system packages a registrar that is started again
+	before the next boot is the new one, on the kernel that was booted. A
+	kernel that does not know a syscall returns something, but does nothing:
+	ask with an address that no kernel which knows the call accepts, and
+	see whether it says so. The kernels without the call are the ones whose
+	messaging areas can be cloned by their ID.
+*/
+static bool
+kernel_clones_messaging_areas()
+{
+	static int32 sState = 0;
+		// 0: not asked yet, 1: it has the call, 2: it has not
+
+	int32 state = atomic_get(&sState);
+	if (state == 0) {
+		state = 1;
+		// (twice: what an unknown syscall returns is left over from
+		// something else, and could be this very value once)
+		for (int32 i = 0; i < 2; i++) {
+			if (_kern_clone_messaging_area(-1, (void**)~(addr_t)0)
+					!= B_BAD_ADDRESS) {
+				state = 2;
+				break;
+			}
+		}
+		atomic_set(&sState, state);
+	}
+
+	return state == 1;
+}
+
+
 // constructor
 MessagingArea::MessagingArea()
+	:
+	fHeader(NULL),
+	fID(-1),
+	fSize(0),
+	fLockSem(-1),
+	fCounterSem(-1),
+	fNextArea(NULL)
 {
 }
 
@@ -52,17 +93,35 @@ MessagingArea::Create(area_id kernelAreaID, sem_id lockSem, sem_id counterSem,
 	if (!area)
 		return B_NO_MEMORY;
 
-	// clone the kernel area
-	area_id areaID = clone_area("messaging", (void**)&area->fHeader,
-		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, kernelAreaID);
+	// Have the kernel map its area for us: nobody can clone it, as nobody
+	// else is to see or change what is in it.
+	void *address = NULL;
+	area_id areaID;
+	if (kernel_clones_messaging_areas())
+		areaID = _kern_clone_messaging_area(kernelAreaID, &address);
+	else {
+		// a kernel from before that syscall: its areas can be cloned
+		areaID = clone_area("messaging", &address, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA, kernelAreaID);
+	}
 	if (areaID < 0) {
 		delete area;
 		return areaID;
 	}
+	area->fHeader = (messaging_area_header*)address;
 
 	// finish the initialization of the object
 	area->fID = areaID;
-	area->fSize = area->fHeader->size;
+	area_info info;
+	status_t error = get_area_info(areaID, &info);
+	if (error != B_OK
+		|| info.size < sizeof(messaging_area_header)
+			+ sizeof(messaging_command)) {
+		delete area;
+		return error != B_OK ? error : B_BAD_DATA;
+	}
+	area->fSize = (int32)info.size;
+		// not what the header says: that is checked with it
 	area->fLockSem = lockSem;
 	area->fCounterSem = counterSem;
 	area->fNextArea = NULL;
@@ -115,12 +174,26 @@ MessagingArea::CountCommands() const
 const messaging_command *
 MessagingArea::PopCommand()
 {
-	if (fHeader->command_count == 0)
+	if (fHeader->command_count <= 0)
 		return NULL;
 
-	// get the command
-	messaging_command *command
-		= (messaging_command*)((char*)fHeader + fHeader->first_command);
+	// Get the command. The kernel is trusted, but nothing outside of the
+	// area is read whatever is in it: an offset or a size that can't be
+	// right ends the list.
+	const int32 offset = fHeader->first_command;
+	messaging_command *command = (messaging_command*)((char*)fHeader + offset);
+	if (offset < (int32)sizeof(messaging_area_header)
+		|| offset > fSize - (int32)sizeof(messaging_command)
+		|| (offset & 0x3) != 0
+		|| command->size < (int32)sizeof(messaging_command)
+		|| command->size > fSize - offset) {
+		ERROR("MessagingArea::PopCommand(): area %" B_PRId32 ": no command "
+			"can be at offset %" B_PRId32 ", dropping %" B_PRId32
+			" commands\n", fID, offset, fHeader->command_count);
+		fHeader->command_count = 0;
+		fHeader->first_command = fHeader->last_command = 0;
+		return NULL;
+	}
 
 	// remove it from the area
 	// (as long as the area is still locked, no one will overwrite the contents)
@@ -183,16 +256,37 @@ class MessagingService::DefaultSendCommandHandler
 	virtual void HandleMessagingCommand(uint32 _command, const void *data,
 		int32 dataSize)
 	{
+		// The targets and the message must be in the command: the counts
+		// are not used before they were checked against its size.
 		const messaging_command_send_message *sendData
 			= (const messaging_command_send_message*)data;
+		if (dataSize < (int32)sizeof(messaging_command_send_message)) {
+			ERROR("MessagingService: send message command of %" B_PRId32
+				" bytes ignored\n", dataSize);
+			return;
+		}
+
+		const int32 targetCount = sendData->target_count;
+		const int32 messageSize = sendData->message_size;
+		const int32 available
+			= dataSize - (int32)sizeof(messaging_command_send_message);
+		if (targetCount <= 0 || messageSize <= 0
+			|| targetCount > available / (int32)sizeof(messaging_target)
+			|| messageSize > available
+				- targetCount * (int32)sizeof(messaging_target)) {
+			ERROR("MessagingService: send message command with %" B_PRId32
+				" targets and a message of %" B_PRId32 " bytes in %" B_PRId32
+				" bytes ignored\n", targetCount, messageSize, dataSize);
+			return;
+		}
+
 		const void *messageData = (uint8*)data
 			+ sizeof(messaging_command_send_message)
-			+ sizeof(messaging_target) * sendData->target_count;
+			+ sizeof(messaging_target) * targetCount;
 
-		DefaultMessagingTargetSet set(sendData->targets,
-			sendData->target_count);
-		MessageDeliverer::Default()->DeliverMessage(messageData,
-			sendData->message_size, set);
+		DefaultMessagingTargetSet set(sendData->targets, targetCount);
+		MessageDeliverer::Default()->DeliverMessage(messageData, messageSize,
+			set);
 	}
 };
 
@@ -288,6 +382,16 @@ MessagingService::Init()
 	if (fCommandProcessor < 0)
 		return fCommandProcessor;
 
+	// install the default send message command handler, before the command
+	// processor runs: the kernel may have commands queued for us already,
+	// from the time without a registrar. And before we register: nothing
+	// that can fail may come after that without unregistering again, or
+	// the kernel has a server that does not serve.
+	MessagingCommandHandler *handler = new(nothrow) DefaultSendCommandHandler;
+	if (!handler)
+		return B_NO_MEMORY;
+	SetCommandHandler(MESSAGING_COMMAND_SEND_MESSAGE, handler);
+
 	// register with the kernel
 	area_id areaID = _kern_register_messaging_service(fLockSem, fCounterSem);
 	if (areaID < 0)
@@ -303,12 +407,6 @@ MessagingService::Init()
 
 	// resume the command processor
 	resume_thread(fCommandProcessor);
-
-	// install the default send message command handler
-	MessagingCommandHandler *handler = new(nothrow) DefaultSendCommandHandler;
-	if (!handler)
-		return B_NO_MEMORY;
-	SetCommandHandler(MESSAGING_COMMAND_SEND_MESSAGE, handler);
 
 	return B_OK;
 }

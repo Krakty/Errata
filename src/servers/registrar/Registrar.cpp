@@ -218,7 +218,8 @@ Registrar::_AskApplicationsToRegister()
 		while (get_next_port_info(teamInfo.team, &portCookie, &portInfo)
 				== B_OK) {
 			if (strcmp(portInfo.name, "AppLooperPort") != 0
-				&& strcmp(portInfo.name, "AppPort") != 0
+				&& strcmp(portInfo.name, B_SESSION_LAUNCH_DAEMON_PORT_NAME)
+					!= 0
 					// the user launch_daemon's
 				&& strcmp(portInfo.name, B_LAUNCH_DAEMON_PORT_NAME) != 0
 					// the system launch_daemon's: it doesn't register, but

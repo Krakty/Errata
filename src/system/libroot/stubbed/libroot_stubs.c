@@ -1036,6 +1036,7 @@ void _kern_change_root() {}
 void _kern_clear_caches() {}
 void _kern_clear_debugger_breakpoint() {}
 void _kern_clone_area() {}
+void _kern_clone_messaging_area() {}
 void _kern_close() {}
 void _kern_close_port() {}
 void _kern_close_range() {}
@@ -1184,6 +1185,7 @@ void _kern_read_index_stat() {}
 void _kern_read_kernel_image_symbols() {}
 void _kern_read_link() {}
 void _kern_read_port_etc() {}
+void _kern_read_port_info_etc() {}
 void _kern_read_stat() {}
 void _kern_readv() {}
 void _kern_realtime_sem_close() {}

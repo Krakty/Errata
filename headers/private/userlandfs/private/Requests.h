@@ -19,6 +19,11 @@ enum {
 	MAX_REQUEST_ADDRESS_COUNT	= 4,
 };
 
+// The name of the areas through which the server gets the data of a kernel
+// request that does not fit into the port buffer. The kernel maps them into
+// the server team, see RequestAllocator::AllocateAddress().
+#define KERNEL_REQUEST_DATA_AREA_NAME	"kernel request data"
+
 // request types
 enum {
 	// kernel -> userland requests

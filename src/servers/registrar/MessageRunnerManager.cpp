@@ -14,12 +14,14 @@
 #include <Message.h>
 #include <MessagePrivate.h>
 #include <Messenger.h>
+#include <MessengerPrivate.h>
 #include <OS.h>
 #include <RegistrarDefs.h>
 
 #include "Debug.h"
 #include "Event.h"
 #include "EventQueue.h"
+#include "LaunchDaemonTarget.h"
 #include "MessageDeliverer.h"
 #include "MessageRunnerManager.h"
 
@@ -140,7 +142,8 @@ struct MessageRunnerManager::RunnerInfo {
 		  replyTarget(replyTarget),
 		  time(0),
 		  event(NULL),
-		  rescheduled(false)
+		  rescheduled(false),
+		  targetOwner(-1)
 	{
 	}
 
@@ -163,6 +166,17 @@ struct MessageRunnerManager::RunnerInfo {
 	{
 		if (count > 0)
 			count--;
+
+		// The target was checked when the runner was registered, see
+		// HandleRegisterRunner(). Who owns its port may have changed
+		// since.
+		const port_id port = BMessenger::Private(target).Port();
+		port_info portInfo;
+		if (get_port_info(port, &portInfo) == B_OK
+			&& portInfo.team != targetOwner
+			&& is_launch_daemon_port(port, &targetOwner)) {
+			return B_NOT_ALLOWED;
+		}
 
 		// set the reply target
 		BMessage::Private(message).SetReply(replyTarget);
@@ -204,6 +218,8 @@ struct MessageRunnerManager::RunnerInfo {
 	bool		rescheduled;	/*!< Set to \c true when the event has been
 									 started to be executed while it was
 									 rescheduled. */
+	team_id		targetOwner;	/*!< The team that owned the target's port
+									 when it was last checked. */
 };
 
 
@@ -280,6 +296,15 @@ MessageRunnerManager::HandleRegisterRunner(BMessage *request)
 	if (error == B_OK && count == 0)
 		error = B_BAD_VALUE;
 
+	// The message will be written by the registrar, and be one of the
+	// registrar for whoever looks at its sender: not to a launch_daemon,
+	// see is_launch_daemon_port().
+	team_id targetOwner = -1;
+	if (error == B_OK && is_launch_daemon_port(
+			BMessenger::Private(target).Port(), &targetOwner)) {
+		error = B_NOT_ALLOWED;
+	}
+
 	// add a new runner info
 	RunnerInfo *info = NULL;
 	if (error == B_OK) {
@@ -288,6 +313,7 @@ MessageRunnerManager::HandleRegisterRunner(BMessage *request)
 									   interval, count, replyTarget);
 		if (info) {
 			info->time = system_time();
+			info->targetOwner = targetOwner;
 			if (!_AddInfo(info))
 				error = B_NO_MEMORY;
 		} else

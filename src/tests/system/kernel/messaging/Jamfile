@@ -19,5 +19,24 @@ SimpleTest messaging_service_impostor_test :
 	messaging_service_impostor_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+SimpleTest messaging_service_carryover_test :
+	messaging_service_carryover_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest messaging_area_clone_test :
+	messaging_area_clone_test.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SimpleTest messaging_server_exec_test :
+	messaging_server_exec_test.cpp
+;
+
+SimpleTest messaging_service_stopped_server_test :
+	messaging_service_stopped_server_test.cpp
+	: be [ TargetLibsupc++ ]
+;
 	}
 }

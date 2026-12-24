@@ -1,5 +1,9 @@
 SubDir HAIKU_TOP src tests add-ons kernel file_systems userlandfs ;
 
+SimpleTest userlandfs_request_area_test :
+	userlandfs_request_area_test.cpp
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs bfs ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs fat ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs cdda ;
@@ -7,3 +11,5 @@ SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs nfs4 ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs ntfs ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs ramfs ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs reiserfs ;
+SubInclude HAIKU_TOP src tests add-ons kernel file_systems userlandfs
+	request_area_test_fs ;
