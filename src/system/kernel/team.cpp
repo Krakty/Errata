@@ -1493,7 +1493,18 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 
 	if (flatArgsSize > MAX_PROCESS_ARGS_SIZE)
 		return B_TOO_MANY_ARGS;
-	if ((argCount + envCount + 2) * sizeof(char*) > flatArgsSize)
+
+	// Both counts come from userland. Their sum must not be computed as an
+	// int32: two counts of INT32_MAX and the two terminators add up to 0, the
+	// check below passed for any size, and the loop that validates and
+	// relocates the pointers was left to what the compiler made of the
+	// overflow. Each pointer needs room in the buffer, which bounds the
+	// counts.
+	const size_t maxCount = MAX_PROCESS_ARGS_SIZE / sizeof(char*);
+	if ((size_t)argCount > maxCount || (size_t)envCount > maxCount)
+		return B_BAD_VALUE;
+	const size_t pointerCount = (size_t)argCount + (size_t)envCount + 2;
+	if (pointerCount * sizeof(char*) > flatArgsSize)
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userFlatArgs))
@@ -1516,10 +1527,10 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 	// check and relocate the array
 	status_t error = B_OK;
 	// the strings follow the two NULL terminated pointer arrays
-	const char* stringBase = (char*)(flatArgs + argCount + envCount + 2);
+	const char* stringBase = (char*)(flatArgs + pointerCount);
 	const char* stringEnd = (char*)flatArgs + flatArgsSize;
-	for (int32 i = 0; i < argCount + envCount + 2; i++) {
-		if (i == argCount || i == argCount + envCount + 1) {
+	for (size_t i = 0; i < pointerCount; i++) {
+		if (i == (size_t)argCount || i == pointerCount - 1) {
 			// check array null termination
 			if (flatArgs[i] != NULL) {
 				error = B_BAD_VALUE;
@@ -4287,7 +4298,8 @@ copy_user_exec_args(const char* userPath, const char* const* userFlatArgs,
 		return B_BAD_ADDRESS;
 
 	// copy and relocate the flat arguments
-	char** flatArgs;
+	char** flatArgs = NULL;
+		// not set if copying fails, and freed below in any case
 	status_t error = copy_user_process_args(userFlatArgs, flatArgsSize,
 		argCount, envCount, flatArgs);
 
